@@ -99,18 +99,18 @@ export class LocalWorkspace {
  async recoverStartup(){
   const cleanup=await this.recoverCleanup();
   const staged=await this.db.blobManifest.where('profileId').equals(this.profileId).filter(row=>row.partition==='NORMAL'&&row.state==='STAGED').limit(32).toArray();
-  let blobPending=0;
   for(const row of staged){
    try{await this.run('mutate',ctx=>recoverNormalBlob(this.db,ctx,row.id,this.isCurrent));}
-   catch{blobPending++;}
+   catch{/* Retain the durable stage for the next recovery attempt. */}
   }
+  const blobPending=await this.db.blobManifest.where('profileId').equals(this.profileId).filter(row=>row.partition==='NORMAL'&&row.state==='STAGED').count();
   const index=await this.repairIndex();
   return {cleanupPending:cleanup.pending,blobPending,indexPartial:index.partial};
  }
  async recoverCleanup(){
   const journals=await this.db.mutationJournal.where('profileId').equals(this.profileId).filter(row=>(row.kind==='delete'||row.kind==='edit')&&row.state==='FENCED').limit(32).toArray();
-  let pending=0;
-  for(const row of journals)if(await this.cleanup(row.operationId)!=='cleaned')pending++;
+  for(const row of journals)await this.cleanup(row.operationId);
+  const pending=await this.db.mutationJournal.where('profileId').equals(this.profileId).filter(row=>(row.kind==='delete'||row.kind==='edit')&&row.state==='FENCED').count();
   return {pending};
  }
  async repairIndex(){
@@ -118,7 +118,9 @@ export class LocalWorkspace {
    const repair=await reconcileIndex(this.db,this.repo,ctx);
    const dirty=await this.db.dirty.where('profileId').equals(ctx.profileId).limit(32).toArray();
    for(const row of dirty)await indexRecord(this.repo,this.index,ctx,row.id).catch(()=>{});
-   return repair;
+   const remaining=await this.db.dirty.where('profileId').equals(ctx.profileId).count();
+   await this.repo.assertEpoch(ctx);
+   return {...repair,partial:repair.partial||remaining>0};
   });
  }
  async newChat(title:string){

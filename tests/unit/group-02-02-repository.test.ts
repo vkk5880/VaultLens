@@ -168,3 +168,17 @@ it('publishes normalized page-relative chunks and rejects forged provenance',asy
  expect(claim).not.toBeNull();
  await expect(jobs.publish(ctx,claim!,[{...chunks[0]!,text:'forged'}])).rejects.toThrow('INVALID_INPUT');
 });
+
+it('cleans earlier fenced edits when a later delete erases their record',async()=>{
+ const repo=new KnowledgeRepository(db,{current:()=>true,allows:()=>true});
+ const record=captureValue(profile,{kind:'note',title:'synthetic',tags:[],fields:{text:'first'}});
+ await repo.save(context(profile,await readEpoch(db)),record,null);
+ const edited=await repo.save(context(profile,await readEpoch(db)),{...record,metadata:{...record.metadata,revision:2},
+  payload:{...record.payload,fields:{text:'second'}}},1);
+ const deleted=await repo.fenceDelete(context(profile,await readEpoch(db)),record.metadata.id,2);
+ const ctx=context(profile,await readEpoch(db));
+ const participants={current:()=>true,purgeExternal:async()=>true};
+ expect(await resumeLocalDeletion(db,ctx,deleted.operationId,participants)).toBe('cleaned');
+ expect((await db.mutationJournal.get([profile,edited.operationId]))?.state).toBe('CLEANED');
+ expect(await resumeLocalDeletion(db,ctx,edited.operationId,participants)).toBe('cleaned');
+});

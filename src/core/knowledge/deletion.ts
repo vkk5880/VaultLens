@@ -41,8 +41,14 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
     (journal.kind==='edit'&&root.value.metadata.state!=='active'))throw new Error('STALE_OPERATION');
    return journal;
  };
- const targets=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',[db.settings,db.mutationJournal,db.normalRecords,db.reverseLineage,db.vaultEnvelopes],async()=>{
+ const targets=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('rw',[db.settings,db.mutationJournal,db.normalRecords,db.reverseLineage,db.vaultEnvelopes],async()=>{
    await check();
+   const earlier=await db.mutationJournal.get([ctx.profileId,operationId]);
+   if(!transition&&earlier?.kind==='edit'&&earlier.state==='FENCED'&&!await db.normalRecords.get([ctx.profileId,earlier.id])){
+    const tombstone=await db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,earlier.id])
+     .filter(row=>row.kind==='delete'&&row.state==='CLEANED').first();
+    if(tombstone){await db.mutationJournal.put({...earlier,state:'CLEANED'});await check();return null;}
+   }
    const journal=await validateJournal();
    if(journal.state==='CLEANED')return null;
    return collect(journal.id,journal.kind as 'delete'|'edit'|'transition');
@@ -84,6 +90,10 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
      await db.reverseLineage.where('[profileId+sourceId]').equals([ctx.profileId,id]).delete();
      await db.dirty.delete([ctx.profileId,id]);
      await db.normalRecords.delete([ctx.profileId,id]);
+     // A completed purge subsumes older local edit/delete journals for the same erased identity.
+     const pending=await db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id])
+      .filter(row=>row.state==='FENCED'&&(row.kind==='edit'||row.kind==='delete')).toArray();
+     for(const entry of pending)await db.mutationJournal.put({...entry,state:'CLEANED'});
      // Descendant tombstones prevent reuse of a purged identity.
      if(id!==journal.id)await db.mutationJournal.add({profileId:ctx.profileId,operationId:crypto.randomUUID(),id,state:'CLEANED',kind:'delete',revision:journal.revision});
    }
@@ -100,6 +110,7 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
      await db.dirty.put({profileId:ctx.profileId,id,revision:journal.revision,sequence,policyEpoch:ctx.policyEpoch});
    }
    await db.mutationJournal.put({...journal,state:'CLEANED'});
+   await check();
    return 'cleaned' as const;
  }));
 }
