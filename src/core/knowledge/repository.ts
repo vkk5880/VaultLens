@@ -114,7 +114,7 @@ export class KnowledgeRepository {
     const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(['delete',id,expected])));
     this.assertCurrent(ctx);
     const result=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
-      this.db.normalRecords,this.db.settings,this.db.dirty,this.db.receipts,this.db.mutationJournal,this.db.revisions,this.db.outbox
+      this.db.normalRecords,this.db.settings,this.db.dirty,this.db.receipts,this.db.mutationJournal,this.db.revisions,this.db.outbox,this.db.datasetManifest
     ],async()=>{
       const current=await readEpoch(this.db);
       if(current!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
@@ -136,6 +136,7 @@ export class KnowledgeRepository {
       const value=normalRecord.parse({...old.value,metadata:{...old.value.metadata,revision:nextRevision,state:'deleted',updatedAt:new Date().toISOString()}});
       await reserveCanonicalBytes(this.db,ctx.profileId,logicalBytes(value)-logicalBytes(old.value),true);
       await fenceSyncOutbox(this.db,ctx.profileId,id,'NORMAL');
+      await this.db.datasetManifest.delete([ctx.profileId,id]);
       await this.db.normalRecords.put({...old,value,policyEpoch});
       await this.db.dirty.put({profileId:ctx.profileId,id,revision:nextRevision,sequence,policyEpoch});
       await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id,state:'FENCED',kind:'delete',revision:nextRevision,backupTier:portableDeletionTier(old.value.metadata)});
@@ -181,7 +182,7 @@ export class KnowledgeRepository {
     const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(parsedOriginalHash===undefined?[expected,value,reviewed??null,attachment??null]:[expected,value,reviewed??null,attachment??null,parsedOriginalHash])));
     this.assertCurrent(ctx);
     const result=await withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('rw',[
-      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors,this.db.blobManifest,this.db.outbox
+      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors,this.db.blobManifest,this.db.outbox,this.db.datasetManifest
     ],async () => {
       this.assertCurrent(ctx);
       const current = await readEpoch(this.db);
@@ -267,6 +268,7 @@ export class KnowledgeRepository {
       if(resultGuard&&!await resultGuard.claim(this.db,ctx,meta))throw new Error('POLICY_DENIED');
       const policyEpoch = await bumpEpoch(this.db,current);
       const sequence = await nextSequence(this.db,ctx.profileId);
+      if(old)await this.db.datasetManifest.delete([ctx.profileId,meta.id]);
       await this.db.normalRecords.put({profileId:ctx.profileId,id:meta.id,value,policyEpoch});
       await this.db.revisions.add({profileId:ctx.profileId,id:meta.id,revision:meta.revision,value});
       await this.db.reverseLineage.where('[profileId+targetId]').equals([ctx.profileId,meta.id]).delete();
