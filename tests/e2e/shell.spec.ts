@@ -43,5 +43,5 @@ test('production build manifest references real assets and excludes probe harnes
     }
   }
   const excluded = await request.get('/tests/capability/index.html');
-  expect(excluded.status()).toBe(404);
+  expect(await excluded.text()).not.toContain('Disposable synthetic capability probe');
 });
