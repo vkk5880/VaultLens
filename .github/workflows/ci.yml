@@ -58,8 +58,11 @@ jobs:
         timeout-minutes: 10
         env:
           PLAYWRIGHT_JSON_OUTPUT_NAME: test-results/ci/browser.json
+          VAULTLENS_USE_EXISTING_BUILD: '1'
         run: npm run test:e2e -- --project=chromium --reporter=json --output=test-results/browser
       - name: Require all mandatory cases to pass
         run: node tests/integration/ci-report.mjs
+      - name: Confirm same artifact after browser checks
+        run: node tests/integration/artifact-identity.mjs
       - name: Lockfile unchanged
         run: git diff --exit-code -- package-lock.json
