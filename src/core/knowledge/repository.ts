@@ -13,6 +13,8 @@ import type {ResultCommitGuard} from '../policy/result-commit';
 import {logicalBytes,reserveCanonicalBytes} from '../storage/canonical-budget';
 import { normalizedSourceText,validateSourceLocator } from './provenance';
 import {proposalSchema,reviewProposal} from './extraction';
+import {stageOutbox} from '../sync/outbox';
+import type {PreparedSync} from '../sync/sync-crypto';
 
 /** Internal host boundary; only the policy coordinator may construct this adapter. */
 export interface RepositoryAuthority {
@@ -23,6 +25,8 @@ export interface RepositoryAuthority {
   allowsCloudScope?(ctx:OperationContext,sources:readonly Source[],publicQuery:string):boolean;
   /** Explicit host-reviewed policy edit, not ordinary mutation or model proposal. */
   allowsPolicyChange?(ctx:OperationContext,before:RecordMetadata,after:RecordMetadata):boolean;
+  /** Host must attest exact user-approved ciphertext sync and selected account; default deny. */
+  allowsSync?(ctx:OperationContext,value:NormalRecord,prepared:PreparedSync):boolean;
 }
 export class KnowledgeRepository {
   constructor(private readonly db: KnowledgeDb, private readonly authority: RepositoryAuthority) {}
@@ -158,8 +162,12 @@ export class KnowledgeRepository {
     const receipt=await this.saveInternal(ctx,input,expected,undefined,undefined,undefined,false,guard);
     guard.markCommitted(receipt);return receipt;
   }
+  async saveWithSync(ctx:OperationContext,input:unknown,expected:number|null,prepared:PreparedSync,policyEdit=false):Promise<ReceiptRow>{
+    if(!this.authority.allowsSync)throw new Error('POLICY_DENIED');
+    return this.saveInternal(ctx,input,expected,undefined,undefined,undefined,policyEdit,undefined,prepared);
+  }
   private async saveInternal(ctx:OperationContext,input:unknown,expected:number|null,reviewed:Readonly<{id:string;factIndex:number}>|undefined,
-    attachment:Readonly<{id:string;checksum:string}>|undefined,parsedOriginalHash:string|undefined,policyEdit:boolean,resultGuard?:ResultCommitGuard):Promise<ReceiptRow>{
+    attachment:Readonly<{id:string;checksum:string}>|undefined,parsedOriginalHash:string|undefined,policyEdit:boolean,resultGuard?:ResultCommitGuard,preparedSync?:PreparedSync):Promise<ReceiptRow>{
     // Zod's unknown payload field retains references; snapshot before the first asynchronous digest.
     let value = normalRecord.parse(structuredClone(normalRecord.parse(input)));
     reviewed=reviewed?Object.freeze({...reviewed}):undefined;
@@ -170,7 +178,7 @@ export class KnowledgeRepository {
     const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(parsedOriginalHash===undefined?[expected,value,reviewed??null,attachment??null]:[expected,value,reviewed??null,attachment??null,parsedOriginalHash])));
     this.assertCurrent(ctx);
     const result=await withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('rw',[
-      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors,this.db.blobManifest
+      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors,this.db.blobManifest,this.db.outbox
     ],async () => {
       this.assertCurrent(ctx);
       const current = await readEpoch(this.db);
@@ -266,6 +274,10 @@ export class KnowledgeRepository {
       if(linked)await this.db.blobManifest.put(linked);
       if (old) await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id:meta.id,state:'FENCED',kind:'edit',revision:meta.revision});
       const receipt = {profileId:ctx.profileId,operationId:ctx.operationId,digest,id:meta.id,revision:meta.revision,policyEpoch};
+      if(preparedSync){
+        if(!this.authority.allowsSync?.(ctx,value,preparedSync))throw new Error('POLICY_DENIED');
+        await stageOutbox(this.db,ctx.profileId,preparedSync,value,policyEpoch,ctx.signal);
+      }
       await this.db.receipts.add(receipt);
       if(resultGuard&&!resultGuard.current(ctx))throw new Error('STALE_OPERATION');
       this.assertCurrent(ctx);

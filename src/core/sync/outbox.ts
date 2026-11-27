@@ -2,22 +2,26 @@ import Dexie from 'dexie';
 import {z} from 'zod';
 import {identity} from '../contracts/domain';
 import type {KnowledgeDb} from '../storage/db';
+import {DEVICE_ONLY} from '../storage/db';
+import type {NormalRecord} from '../storage/schema';
+import {exactPreparedSync} from './sync-crypto';
+import type {PreparedSync} from './sync-crypto';
 import {readEpoch} from '../storage/transactions';
-import {canonicalOperation,parseOperation,MAX_SYNC_WIRE_BYTES} from './sync-envelope';
+import {parseOperation,MAX_SYNC_WIRE_BYTES} from './sync-envelope';
 
-const rowSchema=z.object({profileId:identity,id:identity,wire:z.string().max(MAX_SYNC_WIRE_BYTES),
- state:z.enum(['pending','uncertain','confirmed','quarantined']),attempts:z.number().int().min(0).max(5)}).strict();
+export const rowSchema=z.object({profileId:identity,id:identity,wire:z.string().max(MAX_SYNC_WIRE_BYTES),
+ state:z.enum(['pending','uncertain','confirmed','quarantined','conflict']),attempts:z.number().int().min(0).max(5)}).strict();
 export type OutboxRow=z.infer<typeof rowSchema>;
 export const MAX_OUTBOX_OPERATIONS=1000;
 export const MAX_OUTBOX_BYTES=32*1024*1024;
 /** Only inside the canonical mutation's existing writer transaction; never a separate enqueue. */
-export async function stageOutbox(db:KnowledgeDb,profileId:string,input:unknown,signal:AbortSignal):Promise<void>{
+export async function stageOutbox(db:KnowledgeDb,profileId:string,candidate:PreparedSync,value:NormalRecord,policyEpoch:number,signal:AbortSignal):Promise<void>{
  identity.parse(profileId);
  const tx=Dexie.currentTransaction;
  if(!tx||tx.db!==db||!tx.storeNames.includes('outbox')||!tx.storeNames.includes('settings')||signal.aborted)
   throw new Error('POLICY_DENIED');
- const wire=canonicalOperation(input),op=parseOperation(wire);
- if(await readEpoch(db)!==op.policyEpoch||signal.aborted)throw new Error('STALE_OPERATION');
+ const op=exactPreparedSync(candidate,profileId,value,policyEpoch),wire=candidate.wire;
+ if(await readEpoch(db)!==op.policyEpoch||(await db.settings.get(DEVICE_ONLY))?.value!==false||signal.aborted)throw new Error('STALE_OPERATION');
  const prior=await db.outbox.get([profileId,op.operationId]);
  if(prior){
   if(rowSchema.parse(prior).wire!==wire)throw new Error('CONFLICT');
