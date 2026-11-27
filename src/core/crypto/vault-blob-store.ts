@@ -9,7 +9,8 @@ import type {VaultCipher} from './envelope';
 import type {VaultAccess} from './vault-session';
 import {sealBlob,openBlob,MAX_VAULT_BLOB_BYTES} from './blob-envelope';
 
-const MAX_ENCODED=22*1024*1024;
+export const MAX_VAULT_BLOB_ENCODED=22*1024*1024;
+const MAX_ENCODED=MAX_VAULT_BLOB_ENCODED;
 const PROFILE_BUDGET=64*1024*1024;
 export const vaultAttachment=z.object({id:identity,sourceId:identity,revision,manifestId:identity,
  chunkCount:z.number().int().min(1).max(60)}).strict();
@@ -46,7 +47,7 @@ export async function commitVaultBlob(db:KnowledgeDb,prepared:PreparedVaultBlob)
   offset,bytes:encoded.slice(offset,offset+CHUNK_BYTES)});
  await db.blobManifest.add(manifest);await db.blobChunks.bulkAdd(chunks);
 }
-export async function readVaultBlob(db:KnowledgeDb,access:VaultAccess,recordId:string,input:VaultAttachment){
+export async function readVaultBlobEncoded(db:KnowledgeDb,access:VaultAccess,recordId:string,input:VaultAttachment){
  const pointer=vaultAttachment.parse(input);
  const m=await db.blobManifest.get([access.profileId,pointer.id]);
  if(!m||m.recordId!==recordId||m.revision!==pointer.revision||m.partition!=='VAULT'||m.backend!=='idb'||
@@ -61,7 +62,16 @@ export async function readVaultBlob(db:KnowledgeDb,access:VaultAccess,recordId:s
    encoded.set(c.bytes,offset);offset+=c.bytes.length;
   }
   if(offset!==encoded.length||await digestBytes(encoded)!==m.checksum||access.signal.aborted)throw new Error('BLOB_DAMAGED');
-  const sealed=sealedSchema.parse(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(encoded)));
-  return await openBlob(access.key,base(access,pointer.id,pointer.revision),pointer.manifestId,pointer.chunkCount,sealed,access.signal);
- }finally{encoded.fill(0);}
+  return encoded;
+ }catch(e){encoded.fill(0);throw e;}
+}
+export async function decryptVaultBlobEncoded(access:VaultAccess,input:VaultAttachment,encoded:Uint8Array){
+ const pointer=vaultAttachment.parse(input);
+ if(!encoded.length||encoded.length>MAX_ENCODED||access.signal.aborted)throw new Error('POLICY_DENIED');
+ const sealed=sealedSchema.parse(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(encoded)));
+ return openBlob(access.key,base(access,pointer.id,pointer.revision),pointer.manifestId,pointer.chunkCount,sealed,access.signal);
+}
+export async function readVaultBlob(db:KnowledgeDb,access:VaultAccess,recordId:string,pointer:VaultAttachment){
+ const encoded=await readVaultBlobEncoded(db,access,recordId,pointer);
+ try{return await decryptVaultBlobEncoded(access,pointer,encoded);}finally{encoded.fill(0);}
 }
