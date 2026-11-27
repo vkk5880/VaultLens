@@ -1,3 +1,4 @@
+import type {BackupSelection} from '../storage/backup-export';
 import {restoreRemoteVault} from '../sync/recovery-read';
 import type {RecoveryBatch} from '../sync/recovery-read';
 import type {SyncSessionHost} from '../sync/session-host';
@@ -91,7 +92,7 @@ export class VaultWorkspace{
    return result;
   }finally{this.#active.delete(ctx);}
  }
- async exportBackup(host:SyncSessionHost,ids:readonly string[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean,signal:AbortSignal){
+ async exportBackup(host:SyncSessionHost,ids:readonly BackupSelection[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean,signal:AbortSignal){
   const access=await this.#session.access();
   return host.exportBackup(ids,password,{tier:'VAULT',session:this.#session,includeSecrets,includeHistory},confirmed,AbortSignal.any([signal,access.signal]));
  }
@@ -179,7 +180,7 @@ export class VaultWorkspace{
   }
   return {remaining};
  }
- list(){return this.run('retrieve',ctx=>this.#repo.list(ctx));}
+ list(backupOnly=false){return this.run('retrieve',ctx=>this.#repo.list(ctx,backupOnly));}
  reveal(id:string,confirmed:boolean){return this.run('retrieve',ctx=>this.#repo.read(ctx,id,'manual',confirmed));}
  capture(kind:'note'|'chat'|'secret',title:string,text:string){
   return this.run('capture',ctx=>{

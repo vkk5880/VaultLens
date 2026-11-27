@@ -26,14 +26,14 @@ export function BackupPanel({workspace,onClose}:{workspace:LocalWorkspace;onClos
   </select></label>
   <button type="button" disabled={busy} onClick={()=>void run(async()=>{const ticket=++generation.current,rows=await workspace.backupCandidates(tier);if(ticket===generation.current){setItems(rows);setSelected([]);}})}>Load eligible selection</button>
   {items.map(item=><label key={item.id}><input type="checkbox" checked={selected.includes(item.id)} disabled={busy||(item.kind==='secret'&&!secrets)}
-   onChange={e=>setSelected(before=>e.target.checked?[...before,item.id]:before.filter(id=>id!==item.id))}/>{item.title||'Untitled'} ({item.kind})</label>)}
+   onChange={e=>setSelected(before=>e.target.checked?[...before,item.id]:before.filter(id=>id!==item.id))}/>{item.title||'Untitled'} ({item.kind}, revision {item.revision})</label>)}
   <label><input type="checkbox" checked={history} disabled={busy} onChange={e=>setHistory(e.target.checked)}/>Include authorized revision history</label>
   {tier==='VAULT'&&<label><input type="checkbox" checked={secrets} disabled={busy} onChange={e=>{setSecrets(e.target.checked);if(!e.target.checked)setSelected(before=>before.filter(id=>items.find(item=>item.id===id)?.kind!=='secret'));}}/>Separately authorize encrypted secret backup</label>}
   <form onSubmit={e=>{
    e.preventDefault();if(busy||!selected.length)return;
    const form=e.currentTarget,data=new FormData(form),password=String(data.get('password')??'');form.reset();
    if(!window.confirm('Export the selected exact encrypted records? Keep this password and the backup safely.'))return;
-   void run(async()=>{await workspace.exportBackup(tier,selected,password,secrets,history,true);setStatus('Encrypted backup export requested.');});
+   void run(async()=>{const selection=items.filter(item=>selected.includes(item.id)).map(({id,revision})=>({id,revision}));if(selection.length!==selected.length)throw new Error('STALE_OPERATION');await workspace.exportBackup(tier,selection,password,secrets,history,true);setStatus('Encrypted backup export requested.');});
   }}>
    <label>Backup password<input name="password" type="password" autoComplete="new-password" required disabled={busy}/></label>
    <button disabled={busy||!selected.length}>Export selected records</button>

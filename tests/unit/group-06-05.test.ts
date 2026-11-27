@@ -1,3 +1,4 @@
+import {backupRevisions} from '../../src/core/storage/backup-export';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {createBackup} from '../../src/core/storage/backup';
 import {verifyBackup} from '../../src/core/storage/restore';
@@ -24,4 +25,14 @@ describe('encrypted backup format',()=>{
     await expect(createBackup({...r,scope:{...r.scope,strict:'STRICT_READY'}})).rejects.toThrow('POLICY_DENIED');
     await expect(createBackup({...r,entries:[...r.entries,...r.entries]})).rejects.toThrow('POLICY_DENIED');
   });
+});
+
+describe('exact backup revision selection',()=>{
+ it('preserves the reviewed revision and rejects duplicates or invalid revisions',()=>{
+  const id=crypto.randomUUID();
+  expect(backupRevisions([{id,revision:2}]).get(id)).toBe(2);
+  expect(()=>backupRevisions([{id,revision:2},{id,revision:3}])).toThrow();
+  expect(()=>backupRevisions([{id,revision:0}])).toThrow();
+  expect(()=>backupRevisions([])).toThrow();
+ });
 });

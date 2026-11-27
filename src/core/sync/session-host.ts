@@ -1,3 +1,4 @@
+import type {BackupSelection} from '../storage/backup-export';
 import type {Auth} from 'firebase/auth';
 import type {Firestore} from 'firebase/firestore';
 import type {KnowledgeDb} from '../storage/db';
@@ -363,7 +364,7 @@ export class SyncSessionHost{
   const intent={effect,binding,check:()=>this.selected(s)&&this.runtime.strict.state==='ONLINE_ALLOWED'};
   this.#intent=intent;return ()=>{if(this.#intent===intent)this.#intent=null;};
  });}
- async exportBackup(ids:readonly string[],password:string,options:{tier:'NORMAL';namespace:string;includeHistory?:boolean}|{tier:'VAULT';session:VaultSession;includeSecrets:boolean;includeHistory:boolean},confirmed:boolean,signal:AbortSignal){
+ async exportBackup(ids:readonly BackupSelection[],password:string,options:{tier:'NORMAL';namespace:string;includeHistory?:boolean}|{tier:'VAULT';session:VaultSession;includeSecrets:boolean;includeHistory:boolean},confirmed:boolean,signal:AbortSignal){
   if(!confirmed||!this.release.backupCurrent?.()||this.runtime.strict.state!=='ONLINE_ALLOWED'||signal.aborted)throw new Error('POLICY_DENIED');
   const ctx=await this.runtime.operation('export',115000,signal),binding=this.runtime.binding(ctx,[]);
   try{

@@ -1,6 +1,6 @@
 import type {KnowledgeDb} from './db';
 import {DEVICE_ONLY} from './db';
-import {identity} from '../contracts/domain';
+import {identity,revision} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
 import type {EffectAdapter,EffectRequest,ScopedEffect} from '../policy/scoped-effect';
 import type {BackupAuthority} from './backup-snapshot';
@@ -14,20 +14,30 @@ type ExportEffect=Extract<ScopedEffect,{purpose:'backup-export'}>;
 type Proof={ctx:OperationContext;effect:ExportEffect;blob:Blob;authority:BackupAuthority;
  tier:'NORMAL'|'VAULT';revisions:ReadonlyMap<string,number>;delivered:boolean};
 const maxSelected=1000;
+export type BackupSelection=Readonly<{id:string;revision:number}>;
+export function backupRevisions(selection:readonly BackupSelection[]):ReadonlyMap<string,number>{
+ if(!selection.length||selection.length>maxSelected)throw new Error('POLICY_DENIED');
+ const result=new Map<string,number>();
+ for(const item of selection){
+  const id=identity.parse(item.id),rev=revision.parse(item.revision);
+  if(result.has(id))throw new Error('INVALID_INPUT');
+  result.set(id,rev);
+ }
+ return result;
+}
 /** Exact artifact admission. Blob remains in memory; broker carries only its opaque identity, size and digest.
  * The only minting path constructs the encrypted artifact from canonical storage. */
 export class BackupExports{
  #proof:Proof|null=null;
  constructor(private readonly db:KnowledgeDb){}
  clear(){this.#proof=null;}
- async prepare(ctx:OperationContext,ids:readonly string[],password:string,authority:BackupAuthority,
+ async prepare(ctx:OperationContext,selection:readonly BackupSelection[],password:string,authority:BackupAuthority,
   options:{tier:'NORMAL';namespace:string;includeHistory?:boolean}|{tier:'VAULT';session:VaultSession;includeSecrets:boolean;includeHistory:boolean}){
-  if(this.#proof||ctx.purpose!=='export'||!ids.length||ids.length>maxSelected||new Set(ids).size!==ids.length)throw new Error('POLICY_DENIED');
-  const revisions=new Map<string,number>();
-  for(const raw of ids){
-   const id=identity.parse(raw),row=options.tier==='NORMAL'?await this.db.normalRecords.get([ctx.profileId,id]):await this.db.vaultEnvelopes.get([ctx.profileId,id]);
-   if(!row)throw new Error('CONFLICT');
-   revisions.set(id,'value' in row?row.value.metadata.revision:row.revision);
+  if(this.#proof||ctx.purpose!=='export')throw new Error('POLICY_DENIED');
+  const revisions=backupRevisions(selection),ids=[...revisions.keys()];
+  for(const [id,expected] of revisions){
+   const row=options.tier==='NORMAL'?await this.db.normalRecords.get([ctx.profileId,id]):await this.db.vaultEnvelopes.get([ctx.profileId,id]);
+   if(!row||('value' in row?row.value.metadata.revision:row.revision)!==expected)throw new Error('CONFLICT');
   }
   const blob=options.tier==='NORMAL'?await snapshotNormalBackup(this.db,ctx,ids,options.namespace,password,authority,options.includeHistory??false):
    await snapshotVaultBackup(this.db,ctx,options.session,ids,password,authority,options.includeSecrets,options.includeHistory);

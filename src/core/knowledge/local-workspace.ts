@@ -1,3 +1,4 @@
+import type {BackupSelection} from '../storage/backup-export';
 import {inspectBackup} from '../storage/restore';
 import {restoreNormalBackup} from '../storage/restore-normal';
 import {finishTransition} from './policy-transition';
@@ -159,7 +160,7 @@ export class LocalWorkspace {
  async applyRemoteRevocation(id:string,confirmed:boolean){return this.online.sync.applyRevocation(id,confirmed);}
  async cleanupRemote(id:string,confirmed:boolean){return this.online.sync.cleanup(id,confirmed);}
  async beginBackupSession(confirmed:boolean){if(this.vault?.snapshot().unlocked)await this.vault.lock();await this.online.beginBackupSession(confirmed,this.lifetime.signal);}
- async exportBackup(tier:Tier,ids:readonly string[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean){
+ async exportBackup(tier:Tier,ids:readonly BackupSelection[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean){
   if(!this.recoveryVerified()||!confirmed)throw new Error('POLICY_DENIED');
   if(tier==='VAULT'){
    const vault=await this.openVault();
@@ -168,9 +169,9 @@ export class LocalWorkspace {
   return this.online.sync.exportBackup(ids,password,{tier:'NORMAL',namespace:crypto.randomUUID(),includeHistory},confirmed,this.lifetime.signal);
  }
  async backupCandidates(tier:Tier){
-  if(tier==='VAULT'){const vault=await this.openVault();return vault.list();}
+  if(tier==='VAULT'){const vault=await this.openVault();return vault.list(true);}
   const result=await this.list();if(result.partial)throw new Error('QUOTA');
-  return result.records.map(record=>({id:record.metadata.id,revision:record.metadata.revision,kind:record.metadata.kind,title:record.payload.title}));
+  return result.records.filter(({metadata:m})=>m.policy.egress!=='NEVER'&&m.origin==='captured'&&!m.lineage.length).map(record=>({id:record.metadata.id,revision:record.metadata.revision,kind:record.metadata.kind,title:record.payload.title}));
  }
  get recoveryEnabled(){return this.recoveryVerified();}
  async restoreBackup(file:File,password:string,sourcePassword:string,approve:(count:number,conflicts:number)=>Promise<boolean>){

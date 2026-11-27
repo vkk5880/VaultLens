@@ -194,7 +194,7 @@ export class VaultRepository{
     }));
     this.check(ctx,access);
   }
-  async list(ctx:OperationContext){
+  async list(ctx:OperationContext,backupOnly=false){
     if(ctx.purpose!=='retrieve')throw new Error('POLICY_DENIED');
     const access=await this.session.access();this.check(ctx,access);
     const rows=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[
@@ -215,6 +215,7 @@ export class VaultRepository{
       size+=row.ciphertext.length;if(size>16*1024*1024)throw new Error('QUOTA');
       const {value}=await openPackage(access,row.id,row.revision,row.ciphertext);
       try{await this.checkLineage(ctx,access,value);}catch{this.check(ctx,access);if(await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');continue;}
+      if(backupOnly&&(value.metadata.policy.egress!=='CIPHERTEXT_ONLY'||value.metadata.origin!=='captured'||value.metadata.lineage.length))continue;
       result.push({id:row.id,revision:row.revision,kind:value.metadata.kind,
         title:value.metadata.kind==='secret'?'Protected secret':value.payload.title});
     }
