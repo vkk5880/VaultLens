@@ -5,8 +5,8 @@ for (const fixture of ['stream','json','enum','png','jpeg']) {
     await page.goto('/tests/capability/index.html');
     await page.locator('#fixture').selectOption(fixture);
     await page.getByRole('button', { name: 'Prepare approved synthetic probe' }).click();
-  await expect(page.locator('#result')).toHaveText('Prepared', { timeout: 520_000 });
-  await page.getByRole('button', { name: 'Run approved synthetic probe' }).click();
+    await expect(page.locator('#result')).toHaveText('Prepared', { timeout: 520_000 });
+    await page.getByRole('button', { name: 'Run approved synthetic probe' }).click();
     const status = page.locator('#result');
     await expect(status).toContainText('"observed":"ON_DEVICE"', { timeout: 610_000 });
     await expect(status).toContainText('"status":"observed"');
@@ -32,7 +32,7 @@ for (const fixture of ['search','url-context','function-call']) {
 
 test('cancel stops result publication during local streaming', async ({ page }) => {
   await page.goto('/tests/capability/index.html');
-  await page.locator('#fixture').selectOption('stream');
+  await page.locator('#fixture').selectOption('cancel-stream');
   await page.getByRole('button', { name: 'Prepare approved synthetic probe' }).click();
   await expect(page.locator('#result')).toHaveText('Prepared', { timeout: 520_000 });
   await page.getByRole('button', { name: 'Run approved synthetic probe' }).click();

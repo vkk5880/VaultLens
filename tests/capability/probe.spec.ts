@@ -17,8 +17,8 @@ for (const [mode, expected] of [['ONLY_IN_CLOUD','IN_CLOUD'],['PREFER_ON_DEVICE'
     await page.goto('/tests/capability/index.html');
     await page.locator('#mode').selectOption(mode);
     await page.getByRole('button', { name: 'Prepare approved synthetic probe' }).click();
-  await expect(page.locator('#result')).toHaveText('Prepared', { timeout: 520_000 });
-  await page.getByRole('button', { name: 'Run approved synthetic probe' }).click();
+    await expect(page.locator('#result')).toHaveText('Prepared', { timeout: 520_000 });
+    await page.getByRole('button', { name: 'Run approved synthetic probe' }).click();
     const status = page.locator('#result');
     await expect(status).toContainText('"observed":"' + expected + '"', { timeout: 610_000 });
     await expect(status).toContainText('"status":"observed"');
@@ -91,11 +91,12 @@ test('prepared preference falls back after simulated connectivity loss', async (
   } finally { await context.setOffline(false); }
 });
 
-test('missing attestation fails in explicitly authorized enforced dev project', async ({ page, context, baseURL }, info) => {
+for (const scenario of ['missing-attestation','invalid-attestation']) {
+test(scenario + ' fails in explicitly authorized enforced dev project', async ({ page, context, baseURL }, info) => {
   test.skip(process.env.VITE_CAPABILITY_NEGATIVE_ATTESTATION !== '1' || process.env.VITE_CAPABILITY_CLOUD !== '1', 'Separate negative attestation approval required');
   if (!baseURL) throw new Error('Missing probe origin');
   await page.goto('/tests/capability/index.html');
-  await page.locator('#scenario').selectOption('missing-attestation');
+  await page.locator('#scenario').selectOption(scenario);
   await page.locator('#mode').selectOption('ONLY_IN_CLOUD');
   const { recordRequests } = await import('../e2e/helpers');
   const recorder = recordRequests(context, new URL(baseURL).origin);
@@ -107,4 +108,38 @@ test('missing attestation fails in explicitly authorized enforced dev project', 
     expect(recorder.observations.some(v => v.category === 'external' && (v.status === 401 || v.status === 403))).toBe(true);
     await info.attach('redacted-negative-attestation', { body: JSON.stringify(recorder.observations), contentType: 'application/json' });
   } finally { recorder.dispose(); }
+});
+}
+
+test('clean reload on physically disconnected prepared device', async ({ page, context, baseURL }, info) => {
+  test.skip(process.env.VAULTLENS_PHYSICAL_OFFLINE !== '1' || baseURL !== 'http://127.0.0.1:4174',
+    'Operator must disconnect internet and confirm model is prepared; loopback only');
+  const { recordRequests } = await import('../e2e/helpers');
+  const recorder = recordRequests(context, 'http://127.0.0.1:4174');
+  try {
+    await page.goto('/tests/capability/index.html');
+    await page.reload();
+    await page.locator('#scenario').selectOption('prepared-only');
+    await page.locator('#fixture').selectOption('private-canary');
+    await page.getByRole('button', { name: 'Prepare approved synthetic probe' }).click();
+    await expect(page.locator('#result')).toHaveText('Prepared', { timeout: 520_000 });
+    await page.getByRole('button', { name: 'Run approved synthetic probe' }).click();
+    await expect(page.locator('#result')).toContainText('"observed":"ON_DEVICE"', { timeout: 100_000 });
+    expect(recorder.overflowed).toBe(false);
+    expect(recorder.observations.filter(v => v.category === 'external')).toEqual([]);
+    await info.attach('operator-asserted-offline', { body: JSON.stringify({ operatorAsserted: true, simulated: false, network: recorder.observations }), contentType: 'application/json' });
+  } finally { recorder.dispose(); }
+});
+
+test('cloud-only fails without silently falling back when disconnected', async ({ page, context }) => {
+  test.skip(process.env.VAULTLENS_PREPARED_OFFLINE !== '1' || process.env.VITE_CAPABILITY_CLOUD !== '1', 'Authorized connectivity-loss test only');
+  await page.goto('/tests/capability/index.html');
+  await page.locator('#mode').selectOption('ONLY_IN_CLOUD');
+  await page.getByRole('button', { name: 'Prepare approved synthetic probe' }).click();
+  await expect(page.locator('#result')).toHaveText('Prepared', { timeout: 60_000 });
+  await context.setOffline(true);
+  try {
+    await page.getByRole('button', { name: 'Run approved synthetic probe' }).click();
+    await expect(page.locator('#result')).toHaveText('{"status":"inference-blocked-or-error"}', { timeout: 100_000 });
+  } finally { await context.setOffline(false); }
 });
