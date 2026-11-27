@@ -62,7 +62,7 @@ export class NormalBlobStore {
  }
  /** Group 05 validates format/signature first; Group 02 atomically publishes the immutable original. */
  async attachDocument(repo:KnowledgeRepository,ctx:OperationContext,recordId:string,expected:number,mime:string,bytes:Uint8Array){
-  const allowed=new Set(['application/pdf','text/plain','text/markdown','application/json','text/csv','image/jpeg','image/png']);
+  const allowed=new Set(['application/pdf','text/plain','text/markdown','application/json','text/csv','image/jpeg','image/png','application/vnd.openxmlformats-officedocument.wordprocessingml.document','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','video/mp4']);
   if(!allowed.has(mime))throw new Error('INVALID_INPUT');
   const current=await repo.read(ctx,recordId);
   if(!current||current.metadata.kind!=='document'||current.metadata.revision!==expected)throw new Error('STALE_OPERATION');

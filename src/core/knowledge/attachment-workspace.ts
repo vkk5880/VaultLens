@@ -15,11 +15,13 @@ import {previewPdf,acceptPdf} from './pdf-import';
 import type {PdfPreview} from './pdf-import';
 import {IMPORT_BYTES,packLocal,decodeResult,runLocalProcessing} from './local-processing';
 import {z} from 'zod';
+import {DOCX,XLSX,readOfficeAttachment,readOptionalMedia} from './optional-attachment';
+import type {OcrAssets} from './ocr';
 
-export type AttachmentFeature='original'|'pdf'|'analytics'|'image';
-export interface AttachmentRelease{current(feature:AttachmentFeature):boolean}
+export type AttachmentFeature='original'|'pdf'|'analytics'|'image'|'office'|'ocr'|'video';
+export interface AttachmentRelease{current(feature:AttachmentFeature):boolean;ocrAssets?:OcrAssets}
 const types:Readonly<Record<string,string>>=Object.freeze({txt:'text/plain',md:'text/markdown',json:'application/json',
- pdf:'application/pdf',csv:'text/csv',jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png'});
+ pdf:'application/pdf',csv:'text/csv',jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',docx:DOCX,xlsx:XLSX,mp4:'video/mp4'});
 const textMimes=['text/plain','text/markdown','application/json'];
 const headerSchema=z.object({header:z.array(z.string().max(1024)).min(1).max(256),rows:z.number().int().min(0).max(100000),
  rejected:z.array(z.number().int().min(2).max(100001)).max(100000)}).strict();
@@ -27,6 +29,7 @@ export type CsvHeader=z.infer<typeof headerSchema>;
 export class AttachmentWorkspace{
  readonly analytics:AnalyticsClient;
  private readonly blobs:NormalBlobStore;
+ private readonly optionalPreviews=new WeakMap<object,{value:object;text:string;hash:string;id:string;revision:number;epoch:number;feature:'office'|'ocr'}>();
  private readonly textPreviews=new WeakMap<object,{value:Awaited<ReturnType<typeof importText>>;id:string;revision:number;epoch:number}>();
  constructor(db:KnowledgeDb,private readonly repo:KnowledgeRepository,private readonly active:(ctx:OperationContext)=>boolean,
   private readonly release:AttachmentRelease|undefined){
@@ -47,6 +50,8 @@ export class AttachmentWorkspace{
   const ext=file.name.split('.').at(-1)?.toLowerCase()??'',mime=types[ext];
   if(!mime||file.size<1||file.size>IMPORT_BYTES||file.name.length>256||
    (file.type&&file.type!==mime&&!(mime==='text/csv'&&file.type==='application/vnd.ms-excel')&&!(mime==='text/markdown'&&file.type==='text/plain')))throw new Error('INVALID_INPUT');
+  if(mime===DOCX||mime===XLSX)await this.check(ctx,'office');
+  if(mime==='video/mp4')await this.check(ctx,'video');
   const bytes=new Uint8Array(await file.arrayBuffer());
   await this.check(ctx,'original');
   if(mime==='image/jpeg'||mime==='image/png')inspectImage(bytes,mime,file.name);
@@ -58,8 +63,28 @@ export class AttachmentWorkspace{
    for(let i=0;i<bytes.length;i+=65536)decoder.decode(bytes.subarray(i,i+65536),{stream:true});
    decoder.decode();
   }
+  if((mime===DOCX||mime===XLSX)&&(bytes[0]!==80||bytes[1]!==75||bytes[2]!==3||bytes[3]!==4))throw new Error('INVALID_INPUT');
+  if(mime==='video/mp4'&&new TextDecoder().decode(bytes.subarray(4,8))!=='ftyp')throw new Error('INVALID_INPUT');
   await this.check(ctx,'original');
   return this.blobs.attachDocument(this.repo,ctx,id,revision,mime,bytes);
+ }
+ async officePreview(ctx:OperationContext,id:string,revision:number,format:'docx'|'xlsx'){
+  await this.check(ctx,'office');
+  const {ref,value}=await readOfficeAttachment(this.repo,this.blobs,ctx,()=>this.snapshot(ctx),()=>this.available('office'),id,revision,format);
+  if(value.kind==='docx')this.optionalPreviews.set(value,{value:structuredClone(value),text:value.text,hash:ref.hash,id,revision,epoch:ctx.policyEpoch,feature:'office'});
+  return value;
+ }
+ async mediaPreview(ctx:OperationContext,id:string,revision:number,mime:'image/png'|'image/jpeg'|'video/mp4'){
+  const feature=mime==='video/mp4'?'video':'ocr';await this.check(ctx,feature);
+  const {ref,result}=await readOptionalMedia(this.repo,this.blobs,ctx,()=>this.available(feature),id,revision,mime,this.release?.ocrAssets);
+  if(result.kind==='ocr')this.optionalPreviews.set(result,{value:structuredClone(result),text:result.text,hash:ref.hash,id,revision,epoch:ctx.policyEpoch,feature:'ocr'});
+  return result;
+ }
+ async confirmOptional(ctx:OperationContext,id:string,revision:number,preview:object){
+  const entry=this.optionalPreviews.get(preview);
+  if(!entry||entry.id!==id||entry.revision!==revision||entry.epoch!==ctx.policyEpoch||JSON.stringify(entry.value)!==JSON.stringify(preview))throw new Error('POLICY_DENIED');
+  await this.check(ctx,entry.feature);this.optionalPreviews.delete(preview);
+  return commitParsedDocument(this.repo,ctx,{recordId:id,revision,parserVersion:1,originalHash:entry.hash,originalPages:1,partial:false,pages:[{page:1,text:entry.text}]},false);
  }
  async textPreview(ctx:OperationContext,id:string,revision:number,mime:TextMime){
   await this.check(ctx,'original');

@@ -3,6 +3,7 @@ import type {NormalRecord} from '../core/storage/schema';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 import type {TextMime} from '../core/knowledge/text-import';
 import type {PdfPreview} from '../core/knowledge/pdf-import';
+import {OptionalAttachmentPanel} from './OptionalAttachmentPanel';
 import {CsvAttachmentPanel} from './CsvAttachmentPanel';
 
 export function AttachmentPanel({workspace,record,onChanged}:{workspace:LocalWorkspace;record:NormalRecord;onChanged:()=>Promise<void>}){
@@ -22,7 +23,7 @@ export function AttachmentPanel({workspace,record,onChanged}:{workspace:LocalWor
  }
  if(!workspace.attachmentAvailable('original'))return <p>Attachment processing requires verified local runtime readiness.</p>;
  return <section aria-label="Document attachments">
-  {!mime&&<><label>Select local file<input type="file" accept=".txt,.md,.json,.csv,.pdf,.jpg,.jpeg,.png" disabled={busy}
+  {!mime&&<><label>Select local file<input type="file" accept={".txt,.md,.json,.csv,.pdf,.jpg,.jpeg,.png"+(workspace.attachmentAvailable("office")?",.docx,.xlsx":"")+(workspace.attachmentAvailable("video")?",.mp4":"")} disabled={busy}
    onChange={e=>setFile(e.currentTarget.files?.[0]??null)}/></label>
    <button type="button" disabled={busy||!file} onClick={()=>void work(async signal=>{
     if(!file||!window.confirm('Store this original on this device?'))return;
@@ -55,6 +56,7 @@ export function AttachmentPanel({workspace,record,onChanged}:{workspace:LocalWor
     if(!s.aborted)setAnswer(result.text);
    })}>Analyze image on device</button>{answer&&<pre>{answer}</pre>}
   </>}
+  {mime&&<OptionalAttachmentPanel workspace={workspace} id={id} revision={revision} mime={mime} onChanged={onChanged}/>}
   {busy&&<button onClick={()=>{active.current?.abort();active.current=null;setBusy(false);setStatus('Cancelled.');}}>Cancel</button>}
   <p role="status">{status}</p>
  </section>;

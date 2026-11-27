@@ -351,6 +351,9 @@ export class LocalWorkspace {
  }
  attachmentAvailable(feature:AttachmentFeature){return this.attachments.available(feature)&&(feature!=='image'||this.inference?.imageAvailable===true);}
  async attachOriginal(id:string,rev:number,file:File,signal:AbortSignal){const receipt=await this.run('mutate',c=>this.attachments.attach(c,id,rev,file),signal);this.changed();await this.indexSaved(id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
+ previewOffice(id:string,revision:number,format:'docx'|'xlsx',signal:AbortSignal){return this.run('retrieve',ctx=>this.attachments.officePreview(ctx,id,revision,format),signal);}
+ previewOptionalMedia(id:string,revision:number,mime:'image/png'|'image/jpeg'|'video/mp4',signal:AbortSignal){return this.run('retrieve',ctx=>this.attachments.mediaPreview(ctx,id,revision,mime),signal);}
+ async confirmOptionalAttachment(id:string,revision:number,preview:object,signal:AbortSignal){const receipt=await this.run('mutate',ctx=>this.attachments.confirmOptional(ctx,id,revision,preview),signal);this.changed();await this.indexSaved(id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
  previewAttachmentText(id:string,rev:number,mime:TextMime,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.textPreview(c,id,rev,mime),signal);}
  async confirmAttachmentText(id:string,rev:number,p:object,signal:AbortSignal){const receipt=await this.run('mutate',c=>this.attachments.textConfirm(c,id,rev,p,true),signal);this.changed();await this.indexSaved(id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
  previewAttachmentPdf(id:string,rev:number,start:number,end:number,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.pdfPreview(c,id,rev,start,end),signal);}
