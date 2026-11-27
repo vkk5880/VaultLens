@@ -8,3 +8,13 @@ export async function withWriter<T>(profileId: string, signal: AbortSignal, work
   return navigator.locks.request(ADMISSION_LOCK, {mode:'exclusive',signal}, () =>
     navigator.locks.request('vaultlens:writer:' + profileId, {mode:'exclusive',signal}, work));
 }
+
+export const POLICY_CHANNEL='vaultlens:policy-invalidated';
+/** Publish only after a durable writer commits. Notifications never convey authorization. */
+export function notifyPolicyEpoch():void{
+ if(typeof BroadcastChannel!=='function')return;
+ let channel:BroadcastChannel|undefined;
+ try{channel=new BroadcastChannel(POLICY_CHANNEL);channel.postMessage({type:'invalidate'});}
+ catch{/* Every admission still re-reads durable authority. */}
+ finally{channel?.close();}
+}

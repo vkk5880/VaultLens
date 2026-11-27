@@ -1,4 +1,4 @@
-import {ADMISSION_LOCK} from '../storage/writer-lock';
+import {ADMISSION_LOCK,POLICY_CHANNEL} from '../storage/writer-lock';
 import {DEVICE_ONLY} from '../storage/db';
 import type {KnowledgeDb} from '../storage/db';
 import {readEpoch,bumpEpoch} from '../storage/transactions';
@@ -9,7 +9,7 @@ export class TabCoordinator {
  #closed=false;
  constructor(private readonly db:KnowledgeDb,onInvalidate:()=>void){
   if(typeof BroadcastChannel==='function'){
-   this.#channel=new BroadcastChannel('vaultlens:policy-invalidated');
+   this.#channel=new BroadcastChannel(POLICY_CHANNEL);
    this.#channel.onmessage=()=>onInvalidate();
   }
  }

@@ -5,7 +5,7 @@ import { normalRecord,documentFields } from '../storage/schema';
 import type { NormalRecord, ReceiptRow, ProposalRow, BlobManifest } from '../storage/schema';
 import type { KnowledgeDb } from '../storage/db';
 import { readEpoch, bumpEpoch, nextSequence, digestBytes } from '../storage/transactions';
-import { withWriter } from '../storage/writer-lock';
+import { withWriter,notifyPolicyEpoch } from '../storage/writer-lock';
 import { currentLineage } from './lineage';
 import {eligibleSourcesCurrent} from '../policy/eligible-retrieval';
 import type {ResultCommitGuard} from '../policy/result-commit';
@@ -106,7 +106,7 @@ export class KnowledgeRepository {
     identity.parse(id); revision.parse(expected);
     const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(['delete',id,expected])));
     this.assertCurrent(ctx);
-    return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
+    const result=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
       this.db.normalRecords,this.db.settings,this.db.dirty,this.db.receipts,this.db.mutationJournal,this.db.revisions
     ],async()=>{
       const current=await readEpoch(this.db);
@@ -136,6 +136,8 @@ export class KnowledgeRepository {
       this.assertCurrent(ctx);
       return receipt;
     }));
+    if(result.policyEpoch!==ctx.policyEpoch)notifyPolicyEpoch();
+    return result;
   }
   async changeNormalPolicy(ctx:OperationContext,id:string,expected:number,expectedPolicyVersion:number,
     next:Pick<Policy,'egress'|'sync'>,confirmed:boolean):Promise<ReceiptRow>{
@@ -165,7 +167,7 @@ export class KnowledgeRepository {
     if (expected !== null) revision.parse(expected);
     const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(parsedOriginalHash===undefined?[expected,value,reviewed??null,attachment??null]:[expected,value,reviewed??null,attachment??null,parsedOriginalHash])));
     this.assertCurrent(ctx);
-    return withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('rw',[
+    const result=await withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('rw',[
       this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors,this.db.blobManifest
     ],async () => {
       this.assertCurrent(ctx);
@@ -255,5 +257,7 @@ export class KnowledgeRepository {
       this.assertCurrent(ctx);
       return receipt;
     }));
+    if(result.policyEpoch!==ctx.policyEpoch)notifyPolicyEpoch();
+    return result;
   }
 }

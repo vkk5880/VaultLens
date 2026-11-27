@@ -59,7 +59,7 @@ export class PrivacyRuntime {
    authorize:(request,effect)=>this.strict.authorizeEffect(request,effect),current:request=>this.strict.currentEffect(request)}:undefined,deps.live?{grants:this.liveGrants,adapters:deps.live.adapters,
    authorize:request=>this.strict.authorizeLive(request),current:request=>this.strict.currentLive(request)}:undefined);
   this.review=new ReviewSession(this.grants,{
-   current:(ctx,binding)=>this.current(ctx,binding),
+   current:(ctx,binding)=>this.current(ctx,binding)&&this.strict.state==='ONLINE_ALLOWED'&&this.deps.transportVerified(),
    verify:async(ctx,binding,payload)=>{
     if(!this.current(ctx,binding))return null;
     const verified=await deps.verifyPublic(payload,binding);
@@ -94,7 +94,7 @@ export class PrivacyRuntime {
   for(const controller of this.#active.values())controller.abort();
   this.#active.clear();
   this.review?.close();this.broker?.revoke();
-  this.deps.onInvalidate();
+  try{this.deps.onInvalidate();}catch{/* broker and grants are already closed */}
  }
  async boot(signal:AbortSignal){return this.strict.boot(signal);}
  async enterStrict(signal:AbortSignal){return this.strict.enter(signal);}

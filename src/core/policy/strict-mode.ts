@@ -12,12 +12,15 @@ import {effectPurposeMatches} from './scoped-effect';
 import {authorizeEffectData} from './effect-authority';
 import type {ProtectedEffectAuthority} from './effect-authority';
 import type {LiveRequest} from './live-consent';
+import {abortable} from './stream';
 
 export type TeardownReceipt=Readonly<{epoch:number;allContextsClosed:boolean;strictShellReady:boolean}>;
 export interface OnlineLifecycle {
  /** Group 08 provides verified teardown; no default success or SDK operation here. */
  teardown(epoch:number,signal:AbortSignal):Promise<TeardownReceipt>;
  canEnable():boolean;
+ /** Synchronously stop local capture/queues and detach local runtime on invalidation. */
+ disposeLocal?():void;
 }
 export type HostSession=Readonly<{fence:RuntimeFence;sessionId:string;chatId:string|null;
  configVersion:number;capabilityVersion:number;chatLocalOnly:boolean;transportVerified:boolean;
@@ -28,23 +31,52 @@ export class StrictMode implements AdmissionCoordinator {
  #tabs:TabCoordinator;
  #generation=0;
  #disposed=false;
- #wake=()=>{if(document.visibilityState==='visible')this.#invalidate();};
+ #requested:boolean|null=null;
+ #reason:'TEARDOWN_PENDING'|'COORDINATION_UNAVAILABLE'|'FRESH_SESSION_REQUIRED'|null='TEARDOWN_PENDING';
+ #reconcileAbort:AbortController|undefined;
+ #wake=()=>{if(document.visibilityState==='visible')this.#changed();};
  #invalidate=()=>{
-  this.#generation++;this.#state='STRICT_PENDING';this.#epoch=-1;this.revoke();
+  this.#generation++;this.#state='STRICT_PENDING';this.#epoch=-1;this.#requested=null;this.#reason='TEARDOWN_PENDING';
+  this.#reconcileAbort?.abort();
+  try{this.revoke();}finally{try{this.lifecycle.disposeLocal?.();}catch{/* remain closed */}}
  };
+ #changed=()=>{
+  if(this.#disposed)return;
+  this.#invalidate();void this.reconcile();
+ };
+ private async reconcile():Promise<void>{
+  const generation=this.#generation,controller=new AbortController();this.#reconcileAbort=controller;
+  const timer=setTimeout(()=>controller.abort(),10000);
+  try{
+   const pref=await this.run(controller.signal,()=>this.db.transaction('r',this.db.settings,()=>this.#tabs.read()));
+   if(this.#disposed||this.#generation!==generation)return;
+   this.#requested=pref.deviceOnly;
+   const receipt=await abortable(this.lifecycle.teardown(pref.epoch,controller.signal),controller.signal);
+   await this.run(controller.signal,async()=>{
+    const latest=await this.#tabs.read();
+    if(this.#disposed||this.#generation!==generation||latest.epoch!==pref.epoch||latest.deviceOnly!==pref.deviceOnly)return;
+    if(pref.deviceOnly&&receipt.epoch===pref.epoch&&receipt.allContextsClosed&&receipt.strictShellReady){
+     this.#epoch=pref.epoch;this.#state='STRICT_READY';this.#reason=null;
+    }else this.#reason=pref.deviceOnly?'TEARDOWN_PENDING':'FRESH_SESSION_REQUIRED';
+   });
+  }catch{if(this.#generation===generation)this.#reason='COORDINATION_UNAVAILABLE';}
+  finally{clearTimeout(timer);if(this.#reconcileAbort===controller)this.#reconcileAbort=undefined;}
+ }
  constructor(private readonly db:KnowledgeDb,private readonly host:()=>HostSession,
   private readonly lifecycle:OnlineLifecycle,private readonly revoke:()=>void,
   private readonly protectedEffects?:ProtectedEffectAuthority){
-  this.#tabs=new TabCoordinator(db,this.#invalidate);
+  this.#tabs=new TabCoordinator(db,this.#changed);
   if(typeof window!=='undefined'){
-   window.addEventListener('pageshow',this.#invalidate);
+   window.addEventListener('pageshow',this.#changed);
    window.addEventListener('pagehide',this.#invalidate);
-   window.addEventListener('online',this.#invalidate);
-   window.addEventListener('offline',this.#invalidate);
+   window.addEventListener('online',this.#changed);
+   window.addEventListener('offline',this.#changed);
    document.addEventListener('visibilitychange',this.#wake);
   }
  }
  get state():StrictState{return this.#state;}
+ get requestedDeviceOnly():boolean|null{return this.#requested;}
+ get blockedReason(){return this.#reason;}
  get admittedEpoch():number|null{return this.#epoch<0?null:this.#epoch;}
  get canCoordinate():boolean{return this.#tabs.supported;}
  run<T>(signal:AbortSignal,work:()=>Promise<T>):Promise<T>{return this.#tabs.run(signal,work);}
@@ -59,6 +91,7 @@ export class StrictMode implements AdmissionCoordinator {
   try{
    if(signal.aborted)abort();
    const pref=await this.#tabs.setPreference(true,controller.signal);
+   if(this.#generation===generation)this.#requested=true;
    this.revoke();
    const receipt=await new Promise<TeardownReceipt>((resolve,reject)=>{
     const stop=()=>reject(new Error('CANCELLED'));
@@ -71,7 +104,7 @@ export class StrictMode implements AdmissionCoordinator {
     const current=await this.#tabs.read();
     if(!this.#disposed&&this.#generation===generation&&current.deviceOnly&&current.epoch===pref.epoch&&
      receipt.epoch===pref.epoch&&receipt.allContextsClosed===true&&receipt.strictShellReady===true){
-     this.#epoch=pref.epoch;this.#state='STRICT_READY';
+     this.#epoch=pref.epoch;this.#state='STRICT_READY';this.#reason=null;
     }
    });
   }catch{if(this.#generation===generation){this.#state='STRICT_PENDING';this.#epoch=-1;}}
@@ -86,7 +119,7 @@ export class StrictMode implements AdmissionCoordinator {
    await this.run(signal,async()=>{
     const latest=await this.#tabs.read();
     if(this.#generation===generation&&!this.#disposed&&!latest.deviceOnly&&latest.epoch===pref.epoch&&this.lifecycle.canEnable()){
-     this.#epoch=pref.epoch;this.#state='ONLINE_ALLOWED';
+     this.#epoch=pref.epoch;this.#state='ONLINE_ALLOWED';this.#requested=false;this.#reason=null;
     }
    });
   }catch{if(this.#generation===generation)this.#invalidate();}
@@ -95,7 +128,7 @@ export class StrictMode implements AdmissionCoordinator {
  /** Account/profile/Vault lock revokes the runtime without changing the global preference. */
  async contextChanged(signal:AbortSignal):Promise<void>{
   this.#invalidate();
-  try{await this.#tabs.invalidate(signal);}catch{/* Remain closed on durable failure. */}
+  try{await this.#tabs.invalidate(signal);if(!this.#disposed)await this.reconcile();}catch{/* Remain closed on durable failure. */}
  }
  private currentBinding(request:Pick<AdmissionRequest,'context'|'binding'>):boolean{
   try{
@@ -153,10 +186,10 @@ export class StrictMode implements AdmissionCoordinator {
  close():void{
   this.#disposed=true;this.#invalidate();this.#tabs.close();
   if(typeof window!=='undefined'){
-   window.removeEventListener('pageshow',this.#invalidate);
+   window.removeEventListener('pageshow',this.#changed);
    window.removeEventListener('pagehide',this.#invalidate);
-   window.removeEventListener('online',this.#invalidate);
-   window.removeEventListener('offline',this.#invalidate);
+   window.removeEventListener('online',this.#changed);
+   window.removeEventListener('offline',this.#changed);
    document.removeEventListener('visibilitychange',this.#wake);
   }
  }

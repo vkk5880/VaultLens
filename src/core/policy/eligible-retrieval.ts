@@ -4,6 +4,7 @@ import type {OperationContext} from '../contracts/runtime';
 import type {KnowledgeDb} from '../storage/db';
 import {currentLineage} from '../knowledge/lineage';
 import {normalizedSourceText,validateSourceLocator} from '../knowledge/provenance';
+import {storedRecord} from '../storage/schema';
 import {readEpoch} from '../storage/transactions';
 import {activeOperation,sameFence} from './epoch';
 import type {RuntimeFence} from './epoch';
@@ -52,7 +53,7 @@ export async function eligibleSourcesCurrent(db:KnowledgeDb,ctx:OperationContext
     const ref=pending.pop()!;
     if(++edges>1024||ref.profileId!==ctx.profileId)return false;
     const row=await db.normalRecords.get([ref.profileId,ref.id]);
-    if(!row||row.value.metadata.revision!==ref.revision||row.value.metadata.policy.version!==ref.policyVersion||
+    if(!row||!storedRecord.safeParse(row).success||row.id!==ref.id||row.profileId!==ref.profileId||row.value.metadata.revision!==ref.revision||row.value.metadata.policy.version!==ref.policyVersion||
      !validateSourceLocator(row.value,ref))return false;
     if(checked.has(ref.id))continue;
     if(checked.size>=128)return false;
