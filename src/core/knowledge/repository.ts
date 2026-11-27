@@ -8,6 +8,7 @@ import { readEpoch, bumpEpoch, nextSequence, digestBytes } from '../storage/tran
 import { withWriter } from '../storage/writer-lock';
 import { currentLineage } from './lineage';
 import {eligibleSourcesCurrent} from '../policy/eligible-retrieval';
+import type {ResultCommitGuard} from '../policy/result-commit';
 import {logicalBytes,reserveCanonicalBytes} from '../storage/canonical-budget';
 import { normalizedSourceText,validateSourceLocator } from './provenance';
 import {proposalSchema,reviewProposal} from './extraction';
@@ -150,8 +151,11 @@ export class KnowledgeRepository {
   async save(ctx: OperationContext, input: unknown, expected: number | null, reviewed?:Readonly<{id:string;factIndex:number}>,attachment?:Readonly<{id:string;checksum:string}>,parsedOriginalHash?:string): Promise<ReceiptRow> {
     return this.saveInternal(ctx,input,expected,reviewed,attachment,parsedOriginalHash,false);
   }
+  async saveResult(ctx:OperationContext,input:unknown,expected:number|null,guard:ResultCommitGuard):Promise<ReceiptRow>{
+    return this.saveInternal(ctx,input,expected,undefined,undefined,undefined,false,guard);
+  }
   private async saveInternal(ctx:OperationContext,input:unknown,expected:number|null,reviewed:Readonly<{id:string;factIndex:number}>|undefined,
-    attachment:Readonly<{id:string;checksum:string}>|undefined,parsedOriginalHash:string|undefined,policyEdit:boolean):Promise<ReceiptRow>{
+    attachment:Readonly<{id:string;checksum:string}>|undefined,parsedOriginalHash:string|undefined,policyEdit:boolean,resultGuard?:ResultCommitGuard):Promise<ReceiptRow>{
     // Zod's unknown payload field retains references; snapshot before the first asynchronous digest.
     const value = normalRecord.parse(structuredClone(normalRecord.parse(input)));
     reviewed=reviewed?Object.freeze({...reviewed}):undefined;
@@ -227,6 +231,7 @@ export class KnowledgeRepository {
       if (!old && await this.db.normalRecords.where('profileId').equals(ctx.profileId).count() >= 10000) throw new Error('STORAGE_FULL');
       if (old && await this.db.revisions.where('[profileId+id]').equals([ctx.profileId,meta.id]).count() >= 64) throw new Error('STORAGE_FULL');
       await reserveCanonicalBytes(this.db,ctx.profileId,2*logicalBytes(value)-(old?logicalBytes(old.value):0));
+      if(resultGuard&&!await resultGuard.claim(this.db,ctx,meta))throw new Error('POLICY_DENIED');
       const policyEpoch = await bumpEpoch(this.db,current);
       const sequence = await nextSequence(this.db,ctx.profileId);
       await this.db.normalRecords.put({profileId:ctx.profileId,id:meta.id,value,policyEpoch});
@@ -244,6 +249,7 @@ export class KnowledgeRepository {
       if (old) await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id:meta.id,state:'FENCED',kind:'edit',revision:meta.revision});
       const receipt = {profileId:ctx.profileId,operationId:ctx.operationId,digest,id:meta.id,revision:meta.revision,policyEpoch};
       await this.db.receipts.add(receipt);
+      if(resultGuard&&!resultGuard.current(ctx))throw new Error('STALE_OPERATION');
       this.assertCurrent(ctx);
       return receipt;
     }));

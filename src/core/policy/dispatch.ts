@@ -7,9 +7,11 @@ import type {ConsentStore} from './consent';
 import type {Revocation,RequestTicket} from './revocation';
 import {abortable,StreamBudget} from './stream';
 import type {AuthorizedEvent,TransportEvent} from './stream';
+import {ResultCommitGuard} from './result-commit';
 
 export type DispatchOutcome=Readonly<{status:'applied'|'denied'|'cancelled'|'failed';potentiallySent:boolean}>;
-type Delivery=Readonly<{kind:'single';apply:(result:unknown)=>void}|{kind:'stream';apply:(event:AuthorizedEvent)=>void}>;
+export type PersistResult=(data:unknown,guard:ResultCommitGuard)=>Promise<void>;
+type Delivery=Readonly<{kind:'single';apply:(result:unknown)=>void;persist?:PersistResult}|{kind:'stream';apply:(event:AuthorizedEvent)=>void;persist?:PersistResult}>;
 type Handoff=Readonly<{ticket:RequestTicket;pending:Promise<unknown>|AsyncIterable<TransportEvent>}>;
 
 /** Single admission broker. No automatic retry, replay or model-driven dispatch. */
@@ -22,8 +24,16 @@ export class EgressBroker {
  dispatch(request:AdmissionRequest,adapterId:string,apply:(result:unknown)=>void):Promise<DispatchOutcome>{
   return this.deliver(request,adapterId,{kind:'single',apply});
  }
- stream(request:AdmissionRequest,adapterId:string,apply:(event:AuthorizedEvent)=>void):Promise<DispatchOutcome>{
-  return this.deliver(request,adapterId,{kind:'stream',apply});
+ stream(request:AdmissionRequest,adapterId:string,apply:(event:AuthorizedEvent)=>void,persist?:PersistResult):Promise<DispatchOutcome>{
+  return this.deliver(request,adapterId,{kind:'stream',apply,...(persist?{persist}:{})});
+ }
+ dispatchAndCommit(request:AdmissionRequest,adapterId:string,persist:PersistResult):Promise<DispatchOutcome>{
+  return this.deliver(request,adapterId,{kind:'single',apply:()=>{},persist});
+ }
+ private async persist(request:AdmissionRequest,payload:Payload,ticket:RequestTicket,data:unknown,commit:PersistResult){
+  // Writer obtains admission then profile lock; no recursive admission lock acquisition.
+  const guard=new ResultCommitGuard(request,payload,ticket,this.revocation,this.admission);
+  await commit(data,guard);
  }
  private async apply(request:AdmissionRequest,payload:Payload,ticket:RequestTicket,sequence:number,effect:()=>void){
   await this.admission.run(ticket.signal,async()=>{
@@ -32,7 +42,7 @@ export class EgressBroker {
    effect();
   });
  }
- private async consumeStream(request:AdmissionRequest,payload:Payload,handoff:Handoff,apply:(event:AuthorizedEvent)=>void){
+ private async consumeStream(request:AdmissionRequest,payload:Payload,handoff:Handoff,apply:(event:AuthorizedEvent)=>void,persist?:PersistResult){
   const iterator=(handoff.pending as AsyncIterable<TransportEvent>)[Symbol.asyncIterator]();
   const budget=new StreamBudget();
   try{
@@ -40,8 +50,11 @@ export class EgressBroker {
     const step=await abortable(iterator.next(),handoff.ticket.signal);
     if(step.done)break;
     const event=budget.accept(step.value,handoff.ticket);
-    await this.apply(request,payload,handoff.ticket,event.sequence,()=>apply(event));
-    if(budget.complete)break;
+    await this.apply(request,payload,handoff.ticket,event.sequence,()=>{if(!budget.complete||!persist)apply(event);});
+    if(budget.complete){
+     if(persist)await this.persist(request,payload,handoff.ticket,event.data,persist);
+     break;
+    }
    }
    if(!budget.complete)throw new Error('INTERNAL');
   }finally{
@@ -80,12 +93,13 @@ export class EgressBroker {
     if(pending instanceof Promise)pending.catch(()=>{});
     return {pending,ticket};
    });
-   if(delivery.kind==='stream')await this.consumeStream(request,reviewed,handed,delivery.apply);
+   if(delivery.kind==='stream')await this.consumeStream(request,reviewed,handed,delivery.apply,delivery.persist);
    else{
     const result=await abortable(handed.pending as Promise<unknown>,handed.ticket.signal);
     // Single responses receive the same bounded inert-data validation as stream frames.
     const event=new StreamBudget().accept({sequence:0,kind:'complete',data:result},handed.ticket);
-    await this.apply(request,reviewed,handed.ticket,0,()=>delivery.apply(event.data));
+    await this.apply(request,reviewed,handed.ticket,0,()=>{if(!delivery.persist)delivery.apply(event.data);});
+    if(delivery.persist)await this.persist(request,reviewed,handed.ticket,event.data,delivery.persist);
    }
    return {status:'applied',potentiallySent};
   }catch(error){
