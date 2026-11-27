@@ -33,8 +33,9 @@ export function parseOperation(wire:string):SyncOperation{
  return value;
 }
 export async function operationDigest(wire:string):Promise<string>{
- parseOperation(wire);
- const digest=await webCrypto().subtle.digest('SHA-256',new TextEncoder().encode(wire));
+ const operation=parseOperation(wire);
+ // Local policy epoch is not remote identity or remotely reconstructible.
+ const digest=await webCrypto().subtle.digest('SHA-256',new TextEncoder().encode(canonicalOperation({...operation,policyEpoch:0})));
  return Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,'0')).join('');
 }
 export function brokerEnvelope(wire:string):string{

@@ -1,5 +1,6 @@
 import {z} from 'zod';
 import {identity,revision} from '../contracts/domain';
+import {canonicalOperation,parseOperation,operationDigest} from './sync-envelope';
 import type {SyncOperation} from './sync-envelope';
 
 const digestSchema=z.string().regex(/^[a-f0-9]{64}$/);
@@ -15,6 +16,19 @@ export function remoteValue(op:SyncOperation,digest:string){
   recordId:op.recordId,operationId:op.operationId,deviceId:op.deviceId,generation:op.generation,
   keyId:op.sealed.identity.keyId,localRevision:op.localRevision,baseRevision:op.baseRevision,tombstone:op.tombstone,
   iv:op.sealed.iv,ciphertext:op.sealed.ciphertext,digest});
+}
+/** Reconstruct exactly the authenticated transport fields, excluding the device-local epoch. */
+export async function remoteOperation(uid:string,expected:{namespace:string;tier:'NORMAL'|'VAULT';keyId:string;recordId:string},input:unknown):Promise<SyncOperation>{
+ const row=remoteRecord.parse(input);
+ if(row.namespace!==expected.namespace||row.tier!==expected.tier||row.keyId!==expected.keyId||row.recordId!==expected.recordId)
+  throw new Error('POLICY_DENIED');
+ const wire=canonicalOperation({version:1,operationId:row.operationId,uid,namespace:row.namespace,tier:row.tier,
+  deviceId:row.deviceId,generation:row.generation,policyEpoch:0,recordId:row.recordId,localRevision:row.localRevision,
+  baseRevision:row.baseRevision,targetRevision:row.revision,tombstone:row.tombstone,
+  sealed:{identity:{version:1,purpose:'sync',namespace:row.namespace,tier:row.tier,id:row.recordId,revision:row.localRevision,
+   schemaVersion:1,keyId:row.keyId,manifestId:null,chunkIndex:null,chunkCount:null},iv:row.iv,ciphertext:row.ciphertext}});
+ if(await operationDigest(wire)!==row.digest)throw new Error('CONFLICT');
+ return parseOperation(wire);
 }
 export const remoteReceipt=z.object({operationId:identity,recordId:identity,targetRevision:identity,
  generation:revision,digest:digestSchema,deviceId:identity,namespace:identity,tier:z.enum(['NORMAL','VAULT']),result:z.enum(['applied','conflict'])}).strict();
