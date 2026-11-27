@@ -15,6 +15,7 @@ export interface ProtectedEffectAuthority {
  verifyCiphertext(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
  verifyCleanup(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
  verifyTelemetry(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
+ verifySyncControl?(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
  verifyAccountSelection?(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
 }
 const scope:PolicyScope=Object.freeze({strict:'ONLINE_ALLOWED',vaultUnlocked:false,chatLocalOnly:true,
@@ -25,6 +26,8 @@ export async function authorizeEffectData(db:KnowledgeDb,request:EffectRequest,e
  protectedAuthority?:ProtectedEffectAuthority):Promise<boolean>{
  try{
   if(await readEpoch(db)!==request.context.policyEpoch||request.context.signal.aborted)return false;
+  if(effect.purpose==='sync-control')return request.binding.sources.length===0&&
+   await protectedAuthority?.verifySyncControl?.(request,effect)===true;
   if(effect.purpose==='account-select')return request.binding.sources.length===0&&
    await protectedAuthority?.verifyAccountSelection?.(request,effect)===true;
   if(effect.purpose==='telemetry')return request.binding.sources.length===0&&

@@ -28,7 +28,7 @@ service cloud.firestore {
         (!s.normal || s.normalKeyId != null) && (!s.vault || s.vaultKeyId != null);
     }
     function keyBinding(uid, keyId, t) {
-      return keyId == null || (exists(keyPath(uid,keyId)) && get(keyPath(uid,keyId)).data.tier == t);
+      return keyId == null || (getAfter(keyPath(uid,keyId)).data.tier == t);
     }
     function recordShape(r, rid) {
       return fields(r,['version','namespace','tier','revision','recordId','operationId','deviceId','generation','keyId',
@@ -81,7 +81,8 @@ service cloud.firestore {
       allow create: if owner(uid) && id(kid) && fields(request.resource.data,['version','namespace','tier','writerDeviceId']) &&
         request.resource.data.version == 1 && id(request.resource.data.namespace) && tier(request.resource.data.tier) &&
         id(request.resource.data.writerDeviceId) &&
-        selectedKey(get(settingsPath(uid)).data,request.resource.data.tier) == null;
+        selectedKey(get(settingsPath(uid)).data,request.resource.data.tier) == null &&
+        selectedKey(getAfter(settingsPath(uid)).data,request.resource.data.tier) == kid;
     }
     match /users/{uid}/devices/{did} {
       function validDevice(d) {
