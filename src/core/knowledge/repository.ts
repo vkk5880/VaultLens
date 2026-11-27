@@ -104,7 +104,7 @@ export class KnowledgeRepository {
     const digest = await digestBytes(new TextEncoder().encode(JSON.stringify([expected,value])));
     this.assertCurrent(ctx);
     return withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('rw',[
-      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal
+      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts
     ],async () => {
       this.assertCurrent(ctx);
       const current = await readEpoch(this.db);
@@ -128,6 +128,7 @@ export class KnowledgeRepository {
       await this.db.reverseLineage.where('[profileId+targetId]').equals([ctx.profileId,meta.id]).delete();
       for (const source of meta.lineage) await this.db.reverseLineage.put({profileId:ctx.profileId,sourceId:source.id,sourceRevision:source.revision,targetId:meta.id});
       await this.db.dirty.put({profileId:ctx.profileId,id:meta.id,revision:meta.revision,sequence,policyEpoch});
+      if (old && meta.kind === 'chat') await this.db.drafts.delete([ctx.profileId,meta.id]);
       if (old) await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id:meta.id,state:'FENCED',kind:'edit',revision:meta.revision});
       const receipt = {profileId:ctx.profileId,operationId:ctx.operationId,digest,id:meta.id,revision:meta.revision,policyEpoch};
       await this.db.receipts.add(receipt);

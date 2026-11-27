@@ -37,11 +37,12 @@ export function LocalKnowledge(){
   {workspace&&<>
    <KnowledgeCapture onCapture={async input=>{const result=await workspace.capture(input);await refresh();if(result.index!=='READY')setStatus('Saved locally. Indexing pending.');}}/>
    <form onSubmit={e=>{e.preventDefault();void search();}}><label>Search local knowledge<input value={query} onChange={e=>setQuery(e.target.value)} maxLength={512}/></label><button>Search</button><button type="button" onClick={()=>void refresh()}>Show all</button></form>
+   <button type="button" onClick={()=>void workspace.repairIndex().then(()=>setStatus('Index recovery requested.')).catch(()=>setStatus('Index recovery unavailable.'))}>Repair local index</button>
    <button type="button" onClick={()=>void workspace.newChat('New chat').then(async r=>{await refresh();setSelected(r.id);}).catch(()=>setStatus('Unable to create chat.'))}>New local chat</button>
    <ul>{records.filter(r=>!matches||matches.has(r.metadata.id)).map(r=><li key={r.metadata.id}><button type="button" onClick={()=>setSelected(r.metadata.id)}>{r.payload.title||'Untitled'} ({r.metadata.kind})</button></li>)}</ul>
    {item&&<div key={item.metadata.id+':'+item.metadata.revision}>
     {item.metadata.kind==='chat'?<LocalChat workspace={workspace} record={item} onChanged={refresh}/>:<LocalRecordEditor workspace={workspace} record={item} onChanged={refresh}/>}
-    <button type="button" onClick={()=>{if(!window.confirm('Delete this revision? Cleanup may remain pending.'))return;void workspace.delete(item.metadata.id,item.metadata.revision).then(async()=>{setSelected(null);await refresh();setStatus('Record inaccessible. Cleanup pending.');}).catch(()=>setStatus('Delete failed or record changed.'));}}>Delete selected record</button>
+    <button type="button" onClick={()=>{if(!window.confirm('Delete this revision? Cleanup may remain pending.'))return;void workspace.delete(item.metadata.id,item.metadata.revision).then(async result=>{setSelected(null);await refresh();setStatus(result.cleanup==='cleaned'?'Deleted locally.':'Record inaccessible. Cleanup pending.');}).catch(()=>setStatus('Delete failed or record changed.'));}}>Delete selected record</button>
    </div>}
   </>}
  </section>;

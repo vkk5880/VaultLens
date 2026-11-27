@@ -15,6 +15,9 @@ import { IngestionJobs } from './ingestion';
 import { ingestSavedText } from './ingest-text';
 import { retrieveLocal } from './retrieval';
 import { createThread,appendTurn } from './chats';
+import {resumeLocalDeletion} from './cleanup';
+import {reconcileIndex} from './index-recovery';
+import {indexRecord} from './indexing';
 
 /** Local capture only: no cloud, protected content, policy changes, model execution or sync. */
 export class LocalWorkspace {
@@ -25,9 +28,11 @@ export class LocalWorkspace {
  private readonly index:IndexJobs;
  private readonly ingestion:IngestionJobs;
  private readonly changes:BroadcastChannel;
+ private readonly isCurrent:(ctx:OperationContext)=>boolean;
  private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void){
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
    ctx.signal===this.lifetime.signal&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
+  this.isCurrent=current;
   this.repo=new KnowledgeRepository(db,{current,allows:(ctx,meta,op,effective)=>
    current(ctx)&&meta.profileId===profileId&&meta.policy.storage==='NORMAL'&&effective.storage==='NORMAL'&&
    meta.policy.egress==='NEVER'&&meta.policy.sync==='NEVER'&&effective.egress==='NEVER'&&effective.sync==='NEVER'&&
@@ -76,7 +81,22 @@ export class LocalWorkspace {
  }
  async delete(id:string,expected:number){
   const receipt=await this.run('mutate',ctx=>this.repo.fenceDelete(ctx,id,expected));
-  this.changed();return receipt;
+  this.changed();
+  // This shell does not activate external caches or persistent SQLite. If a future owner has
+  // produced persistent index files, defer cleanup to that owner instead of acknowledging them.
+  const cleanup=await this.run('mutate',ctx=>resumeLocalDeletion(this.db,ctx,receipt.operationId,{
+   current:this.isCurrent,
+   purgeExternal:async context=>await this.db.indexState.where('profileId').equals(context.profileId).count()===0,
+  })).catch(()=> 'pending' as const);
+  return {...receipt,cleanup};
+ }
+ async repairIndex(){
+  return this.run('retrieve',async ctx=>{
+   const repair=await reconcileIndex(this.db,this.repo,ctx);
+   const dirty=await this.db.dirty.where('profileId').equals(ctx.profileId).limit(32).toArray();
+   for(const row of dirty)await indexRecord(this.repo,this.index,ctx,row.id).catch(()=>{});
+   return repair;
+  });
  }
  async newChat(title:string){
   const receipt=await this.run('capture',ctx=>createThread(this.repo,ctx,title));
