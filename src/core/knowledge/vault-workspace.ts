@@ -1,3 +1,5 @@
+import {restoreRemoteVault} from '../sync/recovery-read';
+import type {RecoveryBatch} from '../sync/recovery-read';
 import type {SyncSessionHost} from '../sync/session-host';
 import {restoreVaultBackup} from '../storage/restore-vault';
 import {identity,revision} from '../contracts/domain';
@@ -100,6 +102,9 @@ export class VaultWorkspace{
    current:context=>this.current(context)&&verified(),approve:(_context,count,conflicts)=>approve(count,conflicts)
   }));
   this.publish();return result;
+ }
+ async recoverRemote(batch:RecoveryBatch,approve:(records:number,tombstones:number,conflicts:number)=>Promise<boolean>,current:()=>boolean){
+  return this.run('mutate',ctx=>restoreRemoteVault(this.db,ctx,this.#session,batch,approve,()=>this.current(ctx)&&current()),true);
  }
  async stageSync(host:SyncSessionHost,id:string,expected:number,confirmed:boolean){
   if(!confirmed)throw new Error('POLICY_DENIED');

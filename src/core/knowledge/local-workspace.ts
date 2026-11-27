@@ -7,6 +7,7 @@ import { recoverStaticSetup } from '../policy/static-recovery';
 import type {WorkspaceRelease} from '../../sw/offline-setup';
 import type {PreparedSync} from '../sync/sync-crypto';
 import {parseOperation} from '../sync/sync-envelope';
+import {restoreRemoteNormal} from '../sync/recovery-read';
 import type {KeyEnvelope} from '../crypto/key-envelope';
 import type {Tier} from '../sync/account-scope';
 import { WorkspaceOnlineRuntime } from '../../sw/offline-setup';
@@ -140,6 +141,19 @@ export class LocalWorkspace {
   if(op.tier==='NORMAL')return this.online.sync.dispatchQueued(id,confirmed);
   const vault=await this.openVault(),proof=await vault.proveSync(row.wire,()=>this.syncSelected&&this.syncTiers.vault);
   return this.online.sync.dispatchQueued(id,confirmed,proof);
+ }
+ async recoverRemoteSync(tier:Tier,envelope:unknown,password:string,after:string|null,confirmed:boolean,
+  approve:(records:number,tombstones:number,conflicts:number)=>Promise<boolean>){
+  const host=this.online.sync,selection=host.selection;
+  if(!selection||!confirmed)throw new Error('POLICY_DENIED');
+  const batch=await host.recoverRemote(tier,envelope,password,after,true,this.lifetime.signal);
+  const current=()=>host.selection===selection&&host.accounts.enabled(selection,tier)&&host.enabled;
+  if(tier==='VAULT'){
+   const vault=await this.openVault();
+   return vault.recoverRemote(batch,approve,current);
+  }
+  const result=await this.run('mutate',ctx=>restoreRemoteNormal(this.db,ctx,batch,approve,()=>this.isCurrent(ctx)&&current()));
+  this.changed();return result;
  }
  async cleanupRemote(id:string,confirmed:boolean){return this.online.sync.cleanup(id,confirmed);}
  async beginBackupSession(confirmed:boolean){if(this.vault?.snapshot().unlocked)await this.vault.lock();await this.online.beginBackupSession(confirmed,this.lifetime.signal);}

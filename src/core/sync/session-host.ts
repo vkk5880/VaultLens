@@ -32,6 +32,8 @@ import {identity,revision} from '../contracts/domain';
 import {effectAcknowledgement} from '../policy/scoped-effect';
 import type {SyncHeader} from './sync-envelope';
 import type {Source} from '../contracts/domain';
+import {recoverPage} from './recovery-read';
+import type {RecoveryBatch} from './recovery-read';
 import {prepareNormalSync} from './sync-crypto';
 import type {NormalRecord} from '../storage/schema';
 import type {SyncEncryptionAccess} from './sync-crypto';
@@ -353,6 +355,17 @@ export class SyncSessionHost{
   }});
   try{await this.invoke(effect,'sync:read',binding,ctx,check);if(!page||!check())throw new Error('STALE_OPERATION');return page;}
   finally{this.adapters.delete('sync:read');this.runtime.finish(ctx);}
+ }
+ async recoverRemote(tier:Tier,envelope:unknown,password:string,after:string|null,confirmed:boolean,signal:AbortSignal):Promise<RecoveryBatch>{
+  const s=this.#selection;
+  if(!s||!confirmed||!this.selected(s)||!this.accounts.enabled(s,tier))throw new Error('POLICY_DENIED');
+  const remote=await this.inspect(tier,true,signal);
+  if(!remote.enabled||!remote.key)throw new Error('RECOVERY_REQUIRED');
+  const page=await this.readRemote({tier,namespace:remote.key.namespace,keyId:remote.key.keyId,generation:remote.generation,
+   after,recordId:null,conflictId:null},true,signal);
+  const batch=await recoverPage(s,remote.key,tier,envelope,password,page,()=>this.selected(s)&&this.accounts.enabled(s,tier));
+  if(!await this.durableEpochCurrent(s))throw new Error('STALE_OPERATION');
+  return batch;
  }
  async cleanup(id:string,confirmed:boolean){
   const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
