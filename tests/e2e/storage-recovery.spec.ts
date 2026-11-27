@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { installOfflineShell } from './offline-setup';
 
 test('reopening the same real browser store does not restore a deleted record or share it across profiles', async ({ page, context, browser, baseURL }) => {
   await page.goto('/');
@@ -36,4 +37,31 @@ test('reopening the same real browser store does not restore a deleted record or
   await expect(second.getByRole('button', { name: title + ' (note)' })).toHaveCount(0);
   await second.close();
   await reopened.close();
+});
+
+
+test('prepared offline shell reopens committed data and keeps deletion durable', async ({ page, context }) => {
+  await installOfflineShell(page);
+  const title = 'Synthetic offline recovery';
+  const body = 'local-only offline canary';
+  const knowledge = page.getByRole('region', { name: 'Local knowledge' });
+  await expect(knowledge.getByText('Local storage ready.')).toBeVisible();
+  await knowledge.getByLabel('Title', { exact: true }).fill(title);
+  await knowledge.getByLabel('Note', { exact: true }).fill(body);
+  await knowledge.getByRole('button', { name: 'Save note' }).click();
+  const row = knowledge.getByRole('button', { name: title + ' (note)' });
+  await expect(row).toBeVisible();
+  await context.setOffline(true);
+  try {
+    const response = await page.reload();
+    expect(response?.fromServiceWorker()).toBe(true);
+    await row.click();
+    await expect(page.getByLabel('Content')).toHaveValue(body);
+    page.once('dialog', dialog => void dialog.accept());
+    await page.getByRole('button', { name: 'Delete selected record' }).click();
+    await expect(row).toHaveCount(0);
+    await page.reload();
+    await expect(knowledge.getByText('Local storage ready.')).toBeVisible();
+    await expect(row).toHaveCount(0);
+  } finally { await context.setOffline(false); }
 });
