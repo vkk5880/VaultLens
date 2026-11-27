@@ -7,7 +7,8 @@ import { check, openRecoveryHost, operation, localRepository, profile, current, 
 export async function stageInterruptedBlob() {
   const db = await openRecoveryHost();
   try {
-    check(await probeOpfs() && await db.blobManifest.count() === 0, 'Fresh OPFS-capable browser required');
+    check(await probeOpfs() && await db.blobManifest.count() === 0 && await db.normalRecords.count() === 0 &&
+      await db.vaultEnvelopes.count() === 0 && await db.keyEnvelopes.count() === 0, 'Fresh OPFS-capable browser required');
     const repo = localRepository(db);
     const record = captureValue(profile, { kind: 'document', title: canary, tags: [], fields: { text: '', attachmentIds: [] } });
     const saved = await repo.save(await operation(db, 'capture'), record, null);
