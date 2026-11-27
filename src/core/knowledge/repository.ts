@@ -32,6 +32,27 @@ export class KnowledgeRepository {
       this.assertCurrent(ctx); return result;
     }));
   }
+  /** Local, bounded snapshot. Cloud retrieval requires the separate Group 03 scope broker. */
+  async scanLocal(ctx: OperationContext, limit = 1000): Promise<{ records: NormalRecord[]; partial: boolean }> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new Error('INVALID_INPUT');
+    this.assertCurrent(ctx);
+    return withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('r',[this.db.normalRecords,this.db.settings],async () => {
+      if (await readEpoch(this.db) !== ctx.policyEpoch) throw new Error('STALE_OPERATION');
+      const rows = await this.db.normalRecords.where('profileId').equals(ctx.profileId).limit(limit+1).toArray();
+      const records: NormalRecord[] = [];
+      for (const row of rows.slice(0,limit)) {
+        this.assertCurrent(ctx);
+        if (await this.allowed(ctx,row.value.metadata,'read')) records.push(normalRecord.parse(row.value));
+      }
+      this.assertCurrent(ctx);
+      return {records,partial:rows.length>limit};
+    }));
+  }
+  async assertEpoch(ctx: OperationContext): Promise<void> {
+    this.assertCurrent(ctx);
+    if (await readEpoch(this.db) !== ctx.policyEpoch) throw new Error('STALE_OPERATION');
+    this.assertCurrent(ctx);
+  }
   async save(ctx: OperationContext, input: unknown, expected: number | null): Promise<ReceiptRow> {
     const value = normalRecord.parse(input);
     const meta = value.metadata;
