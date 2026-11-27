@@ -17,11 +17,11 @@ export class CloudDrafts{
  async save(ctx:OperationContext,thread:string,revision:number,input:unknown){
   const value=cloudIntentSchema.parse(input);
   if(value.tier!=='NORMAL')throw new Error('POLICY_DENIED');
-  await this.drafts.save(ctx,thread,revision,JSON.stringify(value));
+  await this.drafts.save(ctx,thread,revision,JSON.stringify(value),'cloud-review');
  }
  async load(ctx:OperationContext,thread:string,revision:number):Promise<CloudDraft|null>{
-  const raw=await this.drafts.load(ctx,thread,revision);if(!raw)return null;
+  const raw=await this.drafts.load(ctx,thread,revision,'cloud-review');if(!raw)return null;
   try{const result=cloudIntentSchema.safeParse(JSON.parse(raw));return result.success&&result.data.tier==='NORMAL'?result.data:null;}catch{return null;}
  }
- clear(ctx:OperationContext,thread:string,revision:number){return this.drafts.save(ctx,thread,revision,'');}
+ clear(ctx:OperationContext,thread:string,revision:number){return this.drafts.save(ctx,thread,revision,'','cloud-review');}
 }
