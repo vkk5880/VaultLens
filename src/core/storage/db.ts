@@ -1,9 +1,11 @@
 import Dexie from 'dexie';
 import type { Table } from 'dexie';
+import type { KeyEnvelopeRow } from '../crypto/keys';
 import { v1Stores, v2Stores, v3Stores } from './migrations';
 import type { StoredRecord, RevisionRow, DirtyRow, ReceiptRow, LineageRow, JournalRow, SettingRow, ScopedRow, ChunkRow, BlobManifest, BlobChunk, JobRow, VaultEnvelope, DraftRow, ProposalRow, SummaryRow, IndexDocument, IndexGeneration, VectorRow, AuditRow } from './schema';
 
 export class KnowledgeDb extends Dexie {
+  keyEnvelopes!: Table<KeyEnvelopeRow, [string,string]>;
   normalRecords!: Table<StoredRecord, [string,string]>;
   vaultEnvelopes!: Table<VaultEnvelope, [string,string]>;
   normalChunks!: Table<ChunkRow, [string,string]>;
