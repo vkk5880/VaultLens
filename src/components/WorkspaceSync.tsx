@@ -73,17 +73,18 @@ export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;sel
    }}><label>Remote cleanup intent ID<input name="cleanup" required disabled={busy}/></label><button disabled={busy}>Run bounded cleanup</button></form>
    <form onSubmit={e=>{
     e.preventDefault();const data=new FormData(e.currentTarget),tier=data.get('tier')==='VAULT'?'VAULT':'NORMAL',
-     wrapper=String(data.get('envelope')??''),password=String(data.get('password')??''),after=String(data.get('after')??'')||null;e.currentTarget.reset();
+     wrapper=String(data.get('envelope')??''),password=String(data.get('password')??''),after=null;e.currentTarget.reset();
     void run(async()=>{
+     if(!window.confirm('Read and verify the entire bounded remote snapshot? Nothing is uploaded.'))return;
      const result=await workspace.recoverRemoteSync(tier,JSON.parse(wrapper),password,after,true,async(records,tombstones,conflicts)=>
       conflicts===0&&window.confirm('Recover '+records+' records and '+tombstones+' tombstones locally? Existing records are preserved.'));
-     setStatus('Recovered '+result.count+' records. '+(result.next?'Next page cursor: '+result.next:'No more records in this page.'));
+     setStatus('Recovered '+result.count+' records and '+result.tombstones+' deletion markers. Local recovery complete.');
     });
    }}><h3>Read-only remote recovery</h3><p>Use your local wrapped key and its secret/password. Vault recovery requires an unlocked destination Vault. Imported writer keys are never installed.</p>
     <label>Tier<select name="tier"><option value="NORMAL">Normal</option><option value="VAULT">Vault</option></select></label>
     <label>Local wrapped key<textarea name="envelope" required maxLength={8192} disabled={busy}/></label>
     <label>Recovery secret or Vault password<input type="password" name="password" autoComplete="off" required disabled={busy}/></label>
-    <label>Next page cursor (optional)<input name="after" disabled={busy}/></label><button disabled={busy}>Recover confirmed server page</button>
+    <button disabled={busy}>Recover complete bounded server snapshot</button>
    </form>
   </section>}
   {status&&<p role="status">{status}</p>}

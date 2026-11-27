@@ -15,6 +15,8 @@ import {syncHeader} from './sync-envelope';
 import {openSyncOperation} from './sync-crypto';
 import type {AccountSelection,Tier} from './account-scope';
 import type {RemotePage} from './read-adapter';
+import {MAX_RECOVERY_RECORDS,MAX_RECOVERY_BYTES} from './recovery-snapshot';
+import {canonicalOperation} from './sync-envelope';
 import {parseCanonicalJson} from '../storage/backup-format';
 
 type Item={id:string;revision:number;remoteRevision:string;value:NormalRecord|VaultRecord|null};
@@ -35,6 +37,7 @@ export async function recoverPage(selection:AccountSelection,expected:{namespace
  envelope:unknown,password:string,page:RemotePage,current:()=>boolean):Promise<RecoveryBatch>{
  const check=()=>{if(!current()||selection.signal.aborted)throw new Error('STALE_OPERATION');};
  check();
+ if(page.operations.length>MAX_RECOVERY_RECORDS||page.operations.reduce((n,op)=>n+new TextEncoder().encode(canonicalOperation(op)).length,0)>MAX_RECOVERY_BYTES)throw new Error('QUOTA');
  const key=await (tier==='NORMAL'?openNormalRecovery:openVaultRecovery)(password,expected.namespace,expected.keyId,envelope);
  const items:Item[]=[];
  for(const op of page.operations){
@@ -57,7 +60,7 @@ export async function recoverPage(selection:AccountSelection,expected:{namespace
    items.push({id:m.id,revision:m.revision,remoteRevision:op.targetRevision,value:tier==='NORMAL'?normalRecord.parse(next):vaultRecord.parse(next)});
   }finally{bytes.fill(0);}
  }
- check();if(new Set(items.map(i=>i.id)).size!==items.length||items.length>20)throw new Error('INVALID_INPUT');
+ check();if(new Set(items.map(i=>i.id)).size!==items.length||items.length>MAX_RECOVERY_RECORDS)throw new Error('INVALID_INPUT');
  const batch=Object.freeze({tier,profileId:selection.profileId,items:freezeRecord(items),next:page.next,complete:page.complete});
  verified.set(batch,selection);return batch;
 }

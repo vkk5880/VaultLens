@@ -35,6 +35,7 @@ import {identity,revision} from '../contracts/domain';
 import {canonicalEffect,effectAcknowledgement} from '../policy/scoped-effect';
 import type {SyncHeader} from './sync-envelope';
 import type {Source} from '../contracts/domain';
+import {confirmRecoverySnapshot} from './recovery-snapshot';
 import {recoverPage} from './recovery-read';
 import type {RecoveryBatch} from './recovery-read';
 import {prepareNormalSync} from './sync-crypto';
@@ -405,9 +406,12 @@ export class SyncSessionHost{
   if(!s||!confirmed||!this.selected(s)||!this.accounts.enabled(s,tier))throw new Error('POLICY_DENIED');
   const remote=await this.inspect(tier,true,signal);
   if(!remote.enabled||!remote.key)throw new Error('RECOVERY_REQUIRED');
-  const page=await this.readRemote({tier,namespace:remote.key.namespace,keyId:remote.key.keyId,generation:remote.generation,
-   after,recordId:null,conflictId:null},true,signal);
-  const batch=await recoverPage(s,remote.key,tier,envelope,password,page,()=>this.selected(s)&&this.accounts.enabled(s,tier));
+  if(after!==null)throw new Error('INVALID_INPUT');
+  const key=remote.key,current=()=>this.selected(s)&&this.accounts.enabled(s,tier)&&!signal.aborted;
+  const read=(cursor:string|null)=>this.readRemote({tier,namespace:key.namespace,keyId:key.keyId,generation:remote.generation,
+   after:cursor,recordId:null,conflictId:null},true,signal);
+  const page=await confirmRecoverySnapshot(read,current);
+  const batch=await recoverPage(s,key,tier,envelope,password,page,current);
   if(!await this.durableEpochCurrent(s))throw new Error('STALE_OPERATION');
   return batch;
  }
