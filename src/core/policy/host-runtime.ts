@@ -1,0 +1,143 @@
+import {createOperation} from '../contracts/runtime';
+import type {OperationContext} from '../contracts/runtime';
+import {identity,revision} from '../contracts/domain';
+import type {Source} from '../contracts/domain';
+import type {KnowledgeDb} from '../storage/db';
+import {readEpoch} from '../storage/transactions';
+import {ConsentStore,snapshotBinding} from './consent';
+import type {GrantBinding,ReviewApproval} from './consent';
+import {ReviewSession} from './review-session';
+import {EgressBroker} from './dispatch';
+import type {TransportAdapter} from './egress';
+import type {Payload} from './payload';
+import {Revocation} from './revocation';
+import {StrictMode} from './strict-mode';
+import type {OnlineLifecycle,HostSession} from './strict-mode';
+import {sameFence,advanceGeneration} from './epoch';
+import type {RuntimeFence} from './epoch';
+import {LocalAudit} from '../telemetry/audit';
+import {exactSnippetsCurrent} from './eligible-retrieval';
+
+type RuntimeIdentity=Readonly<{profileId:string;accountGeneration:number;unlockGeneration:number;
+ configVersion:number;capabilityVersion:number;chatId:string|null;chatLocalOnly:boolean}>;
+export interface PrivacyRuntimeDependencies {
+ lifecycle:OnlineLifecycle;
+ adapters:ReadonlyMap<string,TransportAdapter>;
+ /** Actual verified capability and provider policy from Group 04/08/11. */
+ transportVerified():boolean;
+ verifyPublic(payload:Payload,binding:GrantBinding):Promise<Omit<ReviewApproval,'humanConfirmed'>|null>;
+ onInvalidate():void;
+}
+export class PrivacyRuntime {
+ #sessionId=crypto.randomUUID();
+ #runtimeGeneration=0;
+ #epoch=0;
+ #identity:RuntimeIdentity;
+ #active=new Map<OperationContext,AbortController>();
+ #closed=false;
+ readonly grants=new ConsentStore();
+ readonly revocation=new Revocation();
+ readonly audit:LocalAudit;
+ readonly strict:StrictMode;
+ readonly broker:EgressBroker;
+ readonly review:ReviewSession;
+ constructor(private readonly db:KnowledgeDb,initial:RuntimeIdentity,private readonly deps:PrivacyRuntimeDependencies){
+  this.#identity=this.validateIdentity(initial);
+  this.audit=new LocalAudit(db);
+  this.strict=new StrictMode(db,()=>this.host(),deps.lifecycle,()=>this.invalidateLocal());
+  this.broker=new EgressBroker(this.strict,this.grants,this.revocation,this.audit,deps.adapters);
+  this.review=new ReviewSession(this.grants,{
+   current:(ctx,binding)=>this.current(ctx,binding),
+   verify:async(ctx,binding,payload)=>{
+    if(!this.current(ctx,binding))return null;
+    const verified=await deps.verifyPublic(payload,binding);
+    if(!verified||!this.current(ctx,binding))return null;
+    const eligible=await this.strict.run(ctx.signal,()=>db.transaction('r',[db.settings,db.normalRecords,db.mutationJournal],async()=>
+     await exactSnippetsCurrent(db,ctx,binding.sources,payload.snippets)&&this.current(ctx,binding)));
+    return eligible?verified:null;
+   },
+  },token=>this.broker.cancelGrant(token));
+ }
+ private validateIdentity(input:RuntimeIdentity):RuntimeIdentity {
+  identity.parse(input.profileId);
+  if(input.chatId!==null)identity.parse(input.chatId);
+  revision.parse(input.configVersion);revision.parse(input.capabilityVersion);
+  if(![input.accountGeneration,input.unlockGeneration].every(n=>Number.isSafeInteger(n)&&n>=0)||
+   typeof input.chatLocalOnly!=='boolean')throw new Error('INVALID_INPUT');
+  return Object.freeze({...input});
+ }
+ private fence():RuntimeFence{
+  return Object.freeze({profileId:this.#identity.profileId,accountGeneration:this.#identity.accountGeneration,
+   unlockGeneration:this.#identity.unlockGeneration,runtimeGeneration:this.#runtimeGeneration,policyEpoch:this.#epoch});
+ }
+ private host():HostSession{
+  return {fence:this.fence(),sessionId:this.#sessionId,chatId:this.#identity.chatId,
+   configVersion:this.#identity.configVersion,capabilityVersion:this.#identity.capabilityVersion,
+   chatLocalOnly:this.#identity.chatLocalOnly,transportVerified:!this.#closed&&this.deps.transportVerified(),
+   activeOperation:ctx=>this.#active.has(ctx)};
+ }
+ private invalidateLocal():void{
+  this.#runtimeGeneration=advanceGeneration(this.#runtimeGeneration);
+  this.#sessionId=crypto.randomUUID();
+  for(const controller of this.#active.values())controller.abort();
+  this.#active.clear();
+  this.review?.close();this.broker?.revoke();
+  this.deps.onInvalidate();
+ }
+ async boot(signal:AbortSignal){return this.strict.boot(signal);}
+ async enterStrict(signal:AbortSignal){return this.strict.enter(signal);}
+ async allowOnline(explicit:boolean,signal:AbortSignal){
+  const state=await this.strict.exit(explicit,signal);
+  if(state==='ONLINE_ALLOWED'){
+   const epoch=this.strict.admittedEpoch;
+   if(epoch===null)throw new Error('POLICY_DENIED');
+   this.#epoch=epoch;
+  }
+  return state;
+ }
+ /** Changes to profile, lock, chat, config or capability close all previous operations. */
+ async changeContext(next:RuntimeIdentity,signal:AbortSignal){
+  const value=this.validateIdentity(next);
+  if(value.accountGeneration<this.#identity.accountGeneration||value.unlockGeneration<this.#identity.unlockGeneration)
+   throw new Error('POLICY_DENIED');
+  this.#identity=value;
+  await this.strict.contextChanged(signal);
+ }
+ async operation(purpose:OperationContext['purpose'],durationMs:number,signal?:AbortSignal):Promise<OperationContext>{
+  if(this.#closed||this.#active.size>=32||signal?.aborted)throw new Error('POLICY_DENIED');
+  if(!['infer','probe','retrieve','mutate','capture','sync','export'].includes(purpose))throw new Error('INVALID_INPUT');
+  const expected=this.fence();
+  const durable=await readEpoch(this.db);
+  if(this.#closed||!sameFence(expected,this.fence())||signal?.aborted)throw new Error('STALE_OPERATION');
+  if(durable!==this.#epoch){
+   if(this.strict.state==='ONLINE_ALLOWED'){
+    await this.strict.contextChanged(signal??new AbortController().signal);
+    throw new Error('STALE_OPERATION');
+   }
+   this.invalidateLocal();this.#epoch=durable;
+  }
+  const controller=new AbortController();
+  const combined=signal?AbortSignal.any([controller.signal,signal]):controller.signal;
+  const ctx=createOperation({operationId:crypto.randomUUID(),profileId:this.#identity.profileId,policyEpoch:this.#epoch,
+   configVersion:this.#identity.configVersion,capabilityVersion:this.#identity.capabilityVersion,purpose},durationMs,combined);
+  this.#active.set(ctx,controller);
+  return ctx;
+ }
+ binding(ctx:OperationContext,sources:readonly Source[]):GrantBinding{
+  const host=this.host();
+  const binding=snapshotBinding({fence:host.fence,sessionId:host.sessionId,chatId:host.chatId,
+   configVersion:host.configVersion,capabilityVersion:host.capabilityVersion,sources});
+  if(!this.current(ctx,binding))throw new Error('POLICY_DENIED');
+  return binding;
+ }
+ current(ctx:OperationContext,binding:GrantBinding):boolean{
+  const host=this.host();
+  return !this.#closed&&this.#active.has(ctx)&&!ctx.signal.aborted&&performance.now()<ctx.deadline&&
+   ctx.profileId===host.fence.profileId&&ctx.policyEpoch===host.fence.policyEpoch&&
+   ctx.configVersion===host.configVersion&&ctx.capabilityVersion===host.capabilityVersion&&
+   sameFence(binding.fence,host.fence)&&binding.sessionId===host.sessionId&&binding.chatId===host.chatId&&
+   binding.configVersion===host.configVersion&&binding.capabilityVersion===host.capabilityVersion;
+ }
+ finish(ctx:OperationContext):void{this.#active.get(ctx)?.abort();this.#active.delete(ctx);}
+ close():void{if(this.#closed)return;this.#closed=true;this.strict.close();}
+}

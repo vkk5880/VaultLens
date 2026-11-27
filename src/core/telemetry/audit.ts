@@ -22,6 +22,11 @@ export class LocalAudit implements ConsentAudit {
   await this.append(fence.profileId,{id:crypto.randomUUID(),category:purpose,outcome:'approved',
    timestamp:Date.now(),policyEpoch:fence.policyEpoch,reason:'CONSENT'});
  }
+ async outcome(fence:RuntimeFence,purpose:EgressPurpose,outcome:'denied'|'cancelled'|'failed'):Promise<void>{
+  if(!validFence(fence))return;
+  await this.append(fence.profileId,{id:crypto.randomUUID(),category:purpose,outcome,timestamp:Date.now(),
+   policyEpoch:fence.policyEpoch,reason:outcome==='denied'?'POLICY_DENIED':outcome==='cancelled'?'CANCELLED':'INTERNAL'});
+ }
  async append(profileId:string,input:unknown):Promise<void>{
   identity.parse(profileId);
   const event=eventSchema.parse(input);

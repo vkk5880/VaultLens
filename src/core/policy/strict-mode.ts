@@ -15,7 +15,8 @@ export interface OnlineLifecycle {
  canEnable():boolean;
 }
 export type HostSession=Readonly<{fence:RuntimeFence;sessionId:string;chatId:string|null;
- configVersion:number;capabilityVersion:number;chatLocalOnly:boolean;transportVerified:boolean}>;
+ configVersion:number;capabilityVersion:number;chatLocalOnly:boolean;transportVerified:boolean;
+ activeOperation?:(ctx:AdmissionRequest['context'])=>boolean}>;
 export class StrictMode implements AdmissionCoordinator {
  #state:StrictState='STRICT_PENDING';
  #epoch=-1;
@@ -96,7 +97,7 @@ export class StrictMode implements AdmissionCoordinator {
    return !this.#disposed&&this.#tabs.supported&&this.#state==='ONLINE_ALLOWED'&&this.#epoch===binding.fence.policyEpoch&&
     host.transportVerified===true&&this.lifecycle.canEnable()&&
     (request.context.purpose==='probe'||host.chatLocalOnly===false)&&
-    activeOperation(request.context,host.fence)&&sameFence(binding.fence,host.fence)&&
+    activeOperation(request.context,host.fence)&&(host.activeOperation?.(request.context)??false)&&sameFence(binding.fence,host.fence)&&
     host.sessionId===binding.sessionId&&host.chatId===binding.chatId&&host.configVersion===binding.configVersion&&
     host.capabilityVersion===binding.capabilityVersion&&request.context.configVersion===binding.configVersion&&
     request.context.capabilityVersion===binding.capabilityVersion&&['infer','probe'].includes(request.context.purpose);
