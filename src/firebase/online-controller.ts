@@ -99,7 +99,7 @@ export class FirebaseOnlineController{
    });
    if(!snapshot)throw new Error('CONFIG_UNAVAILABLE');
    const committed=await commitConfigSnapshot(this.db,snapshot,this.target.project.projectId,this.target.verifiedModels,
-    ctx.signal,()=>this.runtime.current(ctx,binding)&&this.target.current());
+    ctx.signal,()=>this.runtime.current(ctx,binding)&&this.target.current(),ctx.policyEpoch);
    // A changed configuration fences old requests; use a fresh reviewed session.
    this.close();await this.runtime.enterStrict(AbortSignal.timeout(12000));
    return committed;

@@ -1,4 +1,7 @@
-import { describe,expect,it } from 'vitest';
+import { describe,expect,it,afterEach,vi } from 'vitest';
+import type { KnowledgeDb } from '../../src/core/storage/db';
+import { POLICY_EPOCH } from '../../src/core/storage/db';
+import { commitConfigSnapshot,loadConfigSnapshot } from '../../src/core/policy/config-controller';
 import { DEFAULT_CONFIG,CONFIG_MAX_AGE,parseConfig,effectiveConfig,configChanged } from '../../src/core/policy/config-snapshot';
 const now=1700000000000, project='vault-prod';
 const verified={models:[DEFAULT_CONFIG.cloud_model],cloud:true,search:true,urlContext:true,live:true,sync:true};
@@ -24,5 +27,47 @@ describe('atomic config',()=>{
   const snapshot=parseConfig(wire,project,now,now)!;
   expect(configChanged(snapshot,snapshot)).toBe(false);
   expect(configChanged(snapshot,parseConfig({...wire,version:2},project,now,now)!)).toBe(true);
+ });
+});
+
+const configKey='origin:routingConfig';
+function configDb(previous:unknown,epoch=7){
+ const rows=new Map<string,unknown>([[POLICY_EPOCH,epoch],[configKey,previous]]);
+ const db={
+  settings:{get:async(key:string)=>rows.has(key)?{key,value:rows.get(key)}:undefined,
+   put:async(row:{key:string;value:unknown})=>{rows.set(row.key,row.value);}},
+  transaction:async(_mode:string,_table:unknown,work:()=>Promise<unknown>)=>work(),
+ } as unknown as KnowledgeDb;
+ vi.stubGlobal('navigator',{locks:{request:async(_name:string,_options:unknown,work:()=>Promise<unknown>)=>work()}});
+ return {db,rows};
+}
+describe('durable configuration fencing',()=>{
+ afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
+ it('retains version and content history even after the snapshot expires',async()=>{
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  const oldTime=now-CONFIG_MAX_AGE-1;
+  const prior=parseConfig({...wire,version:3},project,oldTime,oldTime)!;
+  const {db,rows}=configDb(JSON.stringify(prior));
+  const signal=new AbortController().signal;
+  const apply=(version:number,config=DEFAULT_CONFIG)=>commitConfigSnapshot(db,
+   parseConfig({schema:1,version,config},project,now,now)!,project,verified.models,signal,()=>true,7);
+  expect(await loadConfigSnapshot(db,project,now)).toBeNull();
+  await expect(apply(2)).rejects.toThrow('POLICY_DENIED');
+  await expect(apply(3,{...DEFAULT_CONFIG,cloud_enabled:false})).rejects.toThrow('POLICY_DENIED');
+  expect(rows.get(configKey)).toBe(JSON.stringify(prior));
+  expect(rows.get(POLICY_EPOCH)).toBe(7);
+  await expect(apply(3)).resolves.toMatchObject({version:3,fetchedAt:now});
+  expect(rows.get(POLICY_EPOCH)).toBe(8);
+ });
+ it('rejects stale durable epochs and malformed persisted history without a write',async()=>{
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  const next=parseConfig(wire,project,now,now)!;
+  const {db,rows}=configDb('invalid',8);
+  const apply=(epoch:number)=>commitConfigSnapshot(db,next,project,verified.models,
+   new AbortController().signal,()=>true,epoch);
+  await expect(apply(7)).rejects.toThrow('POLICY_DENIED');
+  await expect(apply(8)).rejects.toThrow('POLICY_DENIED');
+  expect(rows.get(configKey)).toBe('invalid');
+  expect(rows.get(POLICY_EPOCH)).toBe(8);
  });
 });
