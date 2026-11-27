@@ -87,18 +87,20 @@ export class EgressBroker {
    if(!adapter||!matchesAdapter(adapter,reviewed,request.candidate.bytes)||
     (delivery.kind==='stream'&&!adapter.beginStream))return {status:'denied',potentiallySent};
    const handed=await this.admission.run(request.context.signal,async():Promise<Handoff>=>{
-    if(!this.grants.valid(request.token,request.candidate,request.binding)||
+    if(!this.grants.valid(request.token,request.context,request.candidate,request.binding)||
      !await this.admission.authorize(request,reviewed))throw new Error('POLICY_DENIED');
     await this.audit.record(request.binding.fence,reviewed.purpose);
     if(!await this.admission.authorize(request,reviewed)||!this.admission.current(request)||
      !matchesAdapter(adapter,reviewed,request.candidate.bytes)||this.adapters.get(adapterId)!==adapter||
-     !this.grants.valid(request.token,request.candidate,request.binding))throw new Error('POLICY_DENIED');
-    ticket=this.revocation.start(request.context,request.binding.fence);
+     !this.grants.valid(request.token,request.context,request.candidate,request.binding))throw new Error('POLICY_DENIED');
+    const expires=this.grants.expiresAt(request.token,request.context,request.candidate,request.binding);
+    if(expires===null)throw new Error('POLICY_DENIED');
+    ticket=this.revocation.start(request.context,request.binding.fence,expires);
     if(ticket.signal.aborted)throw new Error('CANCELLED');
     const set=this.#active.get(request.token)??new Set<RequestTicket>();
     set.add(ticket);this.#active.set(request.token,set);
     const exact=readPayload(request.candidate);
-    this.grants.reserve(request.token,request.candidate,request.binding);
+    this.grants.reserve(request.token,request.context,request.candidate,request.binding);
     potentiallySent=true;
     const pending=delivery.kind==='stream'?adapter.beginStream!(exact,ticket.signal):Promise.resolve(adapter.begin(exact,ticket.signal));
     if(pending instanceof Promise)pending.catch(()=>{});
