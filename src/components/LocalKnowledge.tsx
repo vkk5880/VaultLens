@@ -11,16 +11,18 @@ import {KnowledgeCapture} from './KnowledgeCapture';
 import {LocalRecordEditor} from './LocalRecordEditor';
 import {LocalChat} from './LocalChat';
 import {LocalRecordPolicy} from './LocalRecordPolicy';
+import {LocalSearchResults,matchesSearchRevision} from './LocalSearchResults';
+import type {LocalSearchView,LocalSearchHit} from './LocalSearchResults';
 
 export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{release?:WorkspaceRelease;transitionVerified?:()=>boolean;recoveryVerified?:()=>boolean}={}){
  const [workspace,setWorkspace]=useState<LocalWorkspace|null>(null);
  const [records,setRecords]=useState<NormalRecord[]>([]);
  const [selected,setSelected]=useState<string|null>(null),[status,setStatus]=useState('Opening local storage…');
- const [query,setQuery]=useState(''),[matches,setMatches]=useState<Set<string>|null>(null);
+ const [query,setQuery]=useState(''),[searchView,setSearchView]=useState<LocalSearchView|null>(null);
  const current=useRef<LocalWorkspace|null>(null),generation=useRef(0);
  const refresh=useCallback(async()=>{
   const w=current.current;if(!w)return;
-  const ticket=++generation.current;setRecords([]);setMatches(null);
+  const ticket=++generation.current;setRecords([]);setSearchView(null);
   try{const result=await w.list();if(ticket!==generation.current)return;setRecords(result.records);setStatus(result.partial?'Showing a bounded subset of saved records.':'Local storage ready.');}
   catch{if(ticket===generation.current)setStatus('Storage unavailable or changed. Reload to retry.');}
  },[]);
@@ -35,10 +37,23 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
  const item=records.find(r=>r.metadata.id===selected);
  async function search(){
   if(!workspace)return;
-  const ticket=++generation.current;setMatches(null);
+  const ticket=++generation.current;setSearchView(null);setSelected(null);
   try{const result=await workspace.search({text:query});if(ticket!==generation.current)return;
-   setMatches(new Set(result.results.map(r=>r.id)));setStatus(result.status==='partial'?'Partial search results.':result.status==='no-match'?'No matching records.':'Local search results.');}
+   setSearchView(result);setStatus(result.status==='partial'?'Partial search results.':result.status==='no-match'?'No matching records.':'Local search results.');}
   catch{if(ticket===generation.current)setStatus('Search unavailable.');}
+ }
+ async function openSearchHit(hit:LocalSearchHit){
+  if(!workspace||current.current!==workspace)return;
+  const ticket=++generation.current;setSelected(null);
+  try{
+   const record=await workspace.read(hit.id);
+   if(ticket!==generation.current||current.current!==workspace)return;
+   if(!record||!matchesSearchRevision(hit,record)){
+    setSearchView(null);setStatus('Record changed. Search again.');return;
+   }
+   setRecords(previous=>[...previous.filter(r=>r.metadata.id!==hit.id),record]);
+   setSelected(hit.id);
+  }catch{if(ticket===generation.current){setSearchView(null);setStatus('Record unavailable. Search again.');}}
  }
  return <section aria-label="Local knowledge">
   <p role="status">{status}</p>
@@ -48,11 +63,12 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
    <WorkspaceStorage workspace={workspace} onChanged={refresh}/>
    <WorkspaceSync workspace={workspace} selected={item??null}/>
    <KnowledgeCapture onCapture={async input=>{const result=await workspace.capture(input);await refresh();if(result.index!=='READY')setStatus('Saved locally. Indexing pending.');}}/>
-   <form onSubmit={e=>{e.preventDefault();void search();}}><label>Search local knowledge<input value={query} onChange={e=>setQuery(e.target.value)} maxLength={512}/></label><button>Search</button><button type="button" onClick={()=>void refresh()}>Show all</button></form>
+   <form onSubmit={e=>{e.preventDefault();void search();}}><label>Search local knowledge<input value={query} onChange={e=>{generation.current++;setSearchView(null);setQuery(e.target.value);}} maxLength={512}/></label><button>Search</button><button type="button" onClick={()=>void refresh()}>Show all</button></form>
    <button type="button" onClick={()=>void workspace.recoverCleanup().then(result=>setStatus(result.pending?'Cleanup still pending.':'Local cleanup recovered.')).catch(()=>setStatus('Cleanup unavailable.'))}>Resume local cleanup</button>
    <button type="button" onClick={()=>void workspace.repairIndex().then(()=>setStatus('Index recovery requested.')).catch(()=>setStatus('Index recovery unavailable.'))}>Repair local index</button>
    <button type="button" onClick={()=>void workspace.newChat('New chat').then(async r=>{await refresh();setSelected(r.id);}).catch(()=>setStatus('Unable to create chat.'))}>New local chat</button>
-   <ul>{records.filter(r=>!matches||matches.has(r.metadata.id)).map(r=><li key={r.metadata.id}><button type="button" onClick={()=>setSelected(r.metadata.id)}>{r.payload.title||'Untitled'} ({r.metadata.kind})</button></li>)}</ul>
+   {searchView?<LocalSearchResults view={searchView} onOpen={hit=>void openSearchHit(hit)}/>:
+   <ul>{records.map(r=><li key={r.metadata.id}><button type="button" onClick={()=>setSelected(r.metadata.id)}>{r.payload.title||'Untitled'} ({r.metadata.kind})</button></li>)}</ul>}
    {item&&<div key={item.metadata.id+':'+item.metadata.revision}>
     {item.metadata.kind==='chat'?<LocalChat workspace={workspace} record={item} onChanged={refresh}/>:<LocalRecordEditor workspace={workspace} record={item} onChanged={refresh}/>}
     <LocalRecordPolicy workspace={workspace} record={item} onChanged={refresh}/>
