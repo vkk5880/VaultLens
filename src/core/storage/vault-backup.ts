@@ -8,6 +8,8 @@ import {withWriter} from './writer-lock';
 import {permits} from '../policy/classification';
 import type {BackupAuthority} from './backup-snapshot';
 import {checkBackupContext} from './backup-snapshot';
+import {validateArchiveGraph} from './archive-graph';
+import type {ArchiveGroup} from './archive-graph';
 import {createBackup} from './backup';
 import type {BackupInput} from './backup';
 import {MAX_BACKUP_BYTES,MAX_BACKUP_ENTRIES,MAX_BACKUP_ENTRY} from './backup-format';
@@ -49,7 +51,7 @@ export async function snapshotVaultBackup(db:KnowledgeDb,ctx:OperationContext,se
   }
   return {envelope,rows};
  }));
- const entries:BackupInput[]=[];let total=0;
+ const entries:BackupInput[]=[],graph:ArchiveGroup[]=[];let total=0;
  const add=(entry:BackupInput)=>{
   total+=entry.bytes.length+16;
   if(entries.length>=MAX_BACKUP_ENTRIES||entry.bytes.length>MAX_BACKUP_ENTRY||total>MAX_BACKUP_BYTES-1024*1024){
@@ -63,8 +65,9 @@ export async function snapshotVaultBackup(db:KnowledgeDb,ctx:OperationContext,se
    const archive=await openPackage(access,row.id,row.revision,row.ciphertext),m=archive.value.metadata,secret=m.kind==='secret';
    const scope=authority.scope(ctx);
    if(!scope.vaultUnlocked||!permits(m.policy,secret,'ciphertext-backup',scope)||
-    (secret&&!includeSecrets)||m.lineage.length||
-    (includeHistory&&archive.history.some(v=>v.metadata.lineage.length||v.metadata.policy.storage!=='VAULT'||!permits(v.metadata.policy,secret,'ciphertext-backup',scope))))throw new Error('POLICY_DENIED');
+    (secret&&!includeSecrets)||
+    (includeHistory&&archive.history.some(v=>v.metadata.policy.storage!=='VAULT'||!permits(v.metadata.policy,secret,'ciphertext-backup',scope))))throw new Error('POLICY_DENIED');
+   graph.push({value:archive.value,history:includeHistory?archive.history:[]});
    const fields=archive.value.payload.fields;
    const refs=m.kind==='document'?documentFields.parse(fields).attachmentIds:m.kind==='dataset'?[identity.parse(fields.attachmentId)]:[];
    const pointers=(archive.attachments??[]).filter(p=>includeHistory||refs.includes(p.sourceId));
@@ -87,6 +90,7 @@ export async function snapshotVaultBackup(db:KnowledgeDb,ctx:OperationContext,se
     add({id:row.id,revision:row.revision,kind:'record',bytes:new TextEncoder().encode(JSON.stringify(value)),policy:m.policy,secret});
    }finally{if(!includeHistory)ciphertext.fill(0);}
   }
+  validateArchiveGraph(graph,(policy,secret)=>permits(policy,secret,'ciphertext-backup',authority.scope(ctx)));
   const result=await createBackup({namespace:access.namespace,tier:'VAULT',password:backupPassword,entries,
    vaultRecovery:snapshot.envelope,scope:authority.scope(ctx),current,allowSecretBackup:includeSecrets});
   await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',[db.settings,db.vaultEnvelopes,db.mutationJournal],async()=>{

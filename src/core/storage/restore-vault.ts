@@ -1,6 +1,8 @@
 import type {KnowledgeDb} from './db';
 import type {OperationContext} from '../contracts/runtime';
 import {verifyBackup} from './restore';
+import {validateArchiveGraph,rebindArchiveRecord} from './archive-graph';
+import type {ArchiveGroup} from './archive-graph';
 import {parseCanonicalJson} from './backup-format';
 import {vaultArchive} from './vault-backup';
 import {decodeBytes} from '../crypto/kdf';
@@ -28,7 +30,7 @@ export async function restoreVaultBackup(db:KnowledgeDb,ctx:OperationContext,ses
  if(!current()||sourceNamespace===access.namespace)throw new Error('POLICY_DENIED');
  const backup=await verifyBackup(file,backupPassword,sourceNamespace,'VAULT',current);
  const staged:{id:string;revision:number;ciphertext:Uint8Array;blobs:PreparedVaultBlob[]}[]=[];
- const allocations:PreparedVaultBlob[]=[];
+ const allocations:PreparedVaultBlob[]=[],graph:ArchiveGroup[]=[];
  try{
   const recovery=backup.manifest.vaultRecovery;
   if(!recovery||recovery.keyId===access.keyId)throw new Error('POLICY_DENIED');
@@ -43,8 +45,8 @@ export async function restoreVaultBackup(db:KnowledgeDb,ctx:OperationContext,ses
    const bytes=decodeBytes(archive.ciphertext,1,800000);
    let original;
    try{original=await openPackage(source,entry.metadata.id,entry.metadata.revision,bytes);}finally{bytes.fill(0);}
-   if(original.value.metadata.lineage.length||original.history.some(h=>h.metadata.lineage.length))
-    throw new Error('POLICY_DENIED');
+   if(original.history.some(h=>h.metadata.policy.storage!=='VAULT'))throw new Error('POLICY_DENIED');
+   graph.push(original);
    const pointers=original.attachments??[],blobs:PreparedVaultBlob[]=[];
    if(pointers.length!==archive.blobs.length)throw new Error('INVALID_INPUT');
    for(const pointer of pointers){
@@ -67,12 +69,12 @@ export async function restoreVaultBackup(db:KnowledgeDb,ctx:OperationContext,ses
      }finally{plain.fill(0);}
     }finally{encoded.fill(0);}
    }
-   const rebind=(v:typeof original.value|typeof original.history[number])=>({...v,metadata:{...v.metadata,profileId:ctx.profileId,
-    policy:{...v.metadata.policy,egress:'NEVER',sync:'NEVER'}}});
+   const rebind=(v:typeof original.value|typeof original.history[number])=>rebindArchiveRecord(v,ctx.profileId);
    const next=vaultPackage.parse({value:rebind(original.value),history:original.history.map(rebind),attachments:blobs.map(b=>b.pointer)});
    const ciphertext=await sealPackage(cipher,access,next);
    staged.push({id:entry.metadata.id,revision:entry.metadata.revision,ciphertext,blobs});used.add(entry.metadata.id);
   }
+  validateArchiveGraph(graph);
   if(!staged.length||used.size!==backup.entries.length||!current())throw new Error('INVALID_INPUT');
   const tables=[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal,db.revisions,db.blobManifest,db.blobChunks];
   const check=async()=>{

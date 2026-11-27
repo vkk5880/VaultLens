@@ -215,7 +215,7 @@ export class VaultRepository{
       size+=row.ciphertext.length;if(size>16*1024*1024)throw new Error('QUOTA');
       const {value}=await openPackage(access,row.id,row.revision,row.ciphertext);
       try{await this.checkLineage(ctx,access,value);}catch{this.check(ctx,access);if(await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');continue;}
-      if(backupOnly&&(value.metadata.policy.egress!=='CIPHERTEXT_ONLY'||value.metadata.origin!=='captured'||value.metadata.lineage.length))continue;
+      if(backupOnly&&(value.metadata.policy.egress!=='CIPHERTEXT_ONLY'))continue;
       result.push({id:row.id,revision:row.revision,kind:value.metadata.kind,
         title:value.metadata.kind==='secret'?'Protected secret':value.payload.title});
     }

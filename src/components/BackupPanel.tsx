@@ -16,7 +16,7 @@ export function BackupPanel({workspace,onClose}:{workspace:LocalWorkspace;onClos
  const run=async(action:()=>Promise<void>)=>{setBusy(true);setStatus('');try{await action();}catch{setStatus('Backup unavailable, locked, or permission denied.');}finally{setBusy(false);}};
  return <section aria-label="Encrypted backup selection">
   <h3>Portable encrypted backup</h3>
-  <p>Only explicitly permitted records are eligible. History and secrets require separate approval. Device Only must be explicitly paused for export.</p>
+  <p>Only explicitly permitted records are eligible. Select all exact source records for derived content. History and secrets require separate approval. Device Only must be explicitly paused for export.</p>
   <button type="button" disabled={busy} onClick={()=>void run(async()=>{
    if(!window.confirm('Pause Device Only for this explicitly authorized backup session? No account is required.'))return;
    await workspace.beginBackupSession(true);setItems([]);setSelected([]);setStatus('Backup session ready. Unlock Vault again if needed.');
