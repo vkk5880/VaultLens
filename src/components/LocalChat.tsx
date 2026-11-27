@@ -2,6 +2,9 @@ import {useEffect,useState,useRef} from 'react';
 import type {NormalRecord} from '../core/storage/schema';
 import {threadSchema} from '../core/storage/schema';
 import {CloudComposer} from './CloudComposer';
+import {SafeMarkdown} from './SafeMarkdown';
+import {SourceViewer} from './SourceViewer';
+import {SaveNote} from './SaveNote';
 import {MutationReview} from './MutationReview';
 import type {MutationPreview} from '../core/tools/mutation-review';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
@@ -18,7 +21,13 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
  const last=turns[turns.length-1];
  return <section aria-label="Local chat history">
   <h3>{record.payload.title}</h3><p>{workspace.aiAvailable?'Local AI: '+deviceState:'AI is not configured. You can save messages and drafts locally.'}</p>
-  {turns.map(turn=><p key={turn.id}><strong>{turn.role}: </strong>{turn.text}</p>)}
+  {turns.map(turn=><article key={turn.id} className="chat-turn" aria-label={turn.role==='assistant'?'Assistant response':'User message'}>
+   <strong>{turn.role==='assistant'?'Assistant':'You'}</strong>
+   {turn.role==='assistant'?<SafeMarkdown text={turn.text}/>:<p style={{whiteSpace:'pre-wrap'}}>{turn.text}</p>}
+   {turn.evidence.map((ref,i)=><SourceViewer key={i} workspace={workspace} thread={id} revision={revision} turn={turn.id} reference={ref} label={'Source '+(i+1)}/>)}
+   <SaveNote workspace={workspace} thread={id} revision={revision} turn={turn} onSaved={onChanged} disabled={busy||cloudActive||setup||!!proposal}/>
+   {turn.role==='user'&&<button type="button" disabled={busy||cloudActive||setup||!!proposal} onClick={()=>setDraft(turn.text)}>Reuse as new draft</button>}
+  </article>)}
   <label>Draft<textarea value={draft} onChange={e=>setDraft(e.target.value)} maxLength={32768} disabled={!ready||busy||cloudActive}/></label>
   <button type="button" disabled={!ready||busy||cloudActive} onClick={()=>{setBusy(true);void workspace.draft(id,revision,draft).then(()=>setStatus('Draft saved.')).catch(()=>setStatus('Draft not saved.')).finally(()=>setBusy(false));}}>Save draft</button>
   <button type="button" disabled={!ready||busy||cloudActive||setup||!draft.trim()} onClick={()=>{setBusy(true);void workspace.addUserTurn(id,revision,draft,last?.id??null,last?.branchId??crypto.randomUUID()).then(()=>onChanged()).catch(()=>setStatus('Message not saved.')).finally(()=>setBusy(false));}}>Save message</button>
@@ -53,7 +62,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
    {proposal&&<MutationReview preview={proposal} onConfirm={async(id,digest)=>{await workspace.confirmAI(id,digest);setProposal(null);await onChanged();}}
     onCancel={()=>{workspace.cancelAI();setProposal(null);}}/>}
   </>}
-  {partial&&<section aria-label="Uncommitted partial response"><p>Generating locally — not yet saved</p><pre>{partial}</pre></section>}
+  {partial&&<section aria-label="Uncommitted partial response"><p>Generating locally — not yet saved</p><SafeMarkdown text={partial}/></section>}
   <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} disabled={busy||setup||!!proposal||!ready} onActive={setCloudActive} onChanged={onChanged}/>
   <button type="button" disabled={busy||cloudActive||setup||!turns.length} onClick={()=>{
    if(!window.confirm('Replace the current draft with a deferred review intent referencing the latest saved turns? Nothing will be sent.'))return;
