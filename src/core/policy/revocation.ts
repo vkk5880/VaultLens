@@ -2,17 +2,18 @@ import type {OperationContext} from '../contracts/runtime';
 import type {RuntimeFence} from './epoch';
 import {activeOperation,sameFence} from './epoch';
 
-export type RequestTicket=Readonly<{id:string;context:OperationContext;fence:RuntimeFence;signal:AbortSignal}>;
+export type RequestTicket=Readonly<{id:string;context:OperationContext;fence:RuntimeFence;signal:AbortSignal;deadline:number}>;
 type Pending={ticket:RequestTicket;controller:AbortController;lastSequence:number;dispose:()=>void};
 export class Revocation {
  #pending=new Map<string,Pending>();
- start(context:OperationContext,fence:RuntimeFence):RequestTicket {
-  if(this.#pending.size>=16||!activeOperation(context,fence))throw new Error('POLICY_DENIED');
+ start(context:OperationContext,fence:RuntimeFence,expires=context.deadline):RequestTicket {
+  const deadline=Math.min(context.deadline,expires);
+  if(!Number.isFinite(deadline)||deadline<=performance.now()||this.#pending.size>=16||!activeOperation(context,fence))throw new Error('POLICY_DENIED');
   const controller=new AbortController();
   const abort=()=>controller.abort();
   context.signal.addEventListener('abort',abort,{once:true});
-  const timer=setTimeout(abort,Math.max(0,context.deadline-performance.now()));
-  const ticket=Object.freeze({id:crypto.randomUUID(),context,fence:Object.freeze({...fence}),signal:controller.signal});
+  const timer=setTimeout(abort,Math.max(0,deadline-performance.now()));
+  const ticket=Object.freeze({id:crypto.randomUUID(),context,fence:Object.freeze({...fence}),signal:controller.signal,deadline});
   this.#pending.set(ticket.id,{ticket,controller,lastSequence:-1,dispose:()=>{
    clearTimeout(timer);context.signal.removeEventListener('abort',abort);
   }});
@@ -21,7 +22,7 @@ export class Revocation {
  }
  current(ticket:RequestTicket,fence:RuntimeFence):boolean{
   return this.#pending.get(ticket.id)?.ticket===ticket&&!ticket.signal.aborted&&
-   sameFence(ticket.fence,fence)&&activeOperation(ticket.context,fence);
+   performance.now()<ticket.deadline&&sameFence(ticket.fence,fence)&&activeOperation(ticket.context,fence);
  }
  /** An effect may consume a sequence only once, in increasing order. */
  consume(ticket:RequestTicket,fence:RuntimeFence,sequence:number):boolean{
