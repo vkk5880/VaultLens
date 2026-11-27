@@ -12,6 +12,7 @@ import {vaultAttachment,prepareVaultBlob,commitVaultBlob,readVaultBlob} from './
 import {stageOutbox} from '../sync/outbox';
 import type {PreparedSync} from '../sync/sync-crypto';
 import {vaultLineage,assertNoVaultDependents} from './vault-lineage';
+import {portableDeletionTier} from '../storage/backup-tombstones';
 import {fenceSyncOutbox} from '../sync/cleanup-intent';
 
 const payload=z.object({title:z.string().max(256),tags:z.array(z.string().max(64)).max(32),
@@ -303,6 +304,10 @@ export class VaultRepository{
     if(!confirmed||ctx.purpose!=='mutate')throw new Error('POLICY_DENIED');
     const access=await this.session.access();this.check(ctx,access);
     identity.parse(id);revision.parse(expected);
+    const before=await this.db.vaultEnvelopes.get([ctx.profileId,id]);
+    if(!before||before.revision!==expected||before.envelopeVersion!==1)throw new Error('CONFLICT');
+    const {value}=await openPackage(access,id,expected,before.ciphertext);
+    const backupTier=portableDeletionTier(value.metadata);
     await assertNoVaultDependents(this.db,access,id);
     await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
       this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal,this.db.blobManifest,this.db.blobChunks,this.db.outbox],async()=>{
@@ -315,7 +320,7 @@ export class VaultRepository{
       await bumpEpoch(this.db,ctx.policyEpoch);
       await this.db.vaultEnvelopes.delete([ctx.profileId,id]);
       await this.db.mutationJournal.add({profileId:ctx.profileId,id,operationId:ctx.operationId,
-        revision:revision.parse(expected+1),kind:'delete',state:'CLEANED'});
+        revision:revision.parse(expected+1),kind:'delete',state:'CLEANED',backupTier});
       this.check(ctx,access);
     }));
     this.session.invalidate();notifyPolicyEpoch();

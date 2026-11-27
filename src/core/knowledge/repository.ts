@@ -13,6 +13,7 @@ import type {ResultCommitGuard} from '../policy/result-commit';
 import {logicalBytes,reserveCanonicalBytes} from '../storage/canonical-budget';
 import { normalizedSourceText,validateSourceLocator } from './provenance';
 import {proposalSchema,reviewProposal} from './extraction';
+import {portableDeletionTier} from '../storage/backup-tombstones';
 import {fenceSyncOutbox} from '../sync/cleanup-intent';
 import {stageOutbox} from '../sync/outbox';
 import type {PreparedSync} from '../sync/sync-crypto';
@@ -137,7 +138,7 @@ export class KnowledgeRepository {
       await fenceSyncOutbox(this.db,ctx.profileId,id,'NORMAL');
       await this.db.normalRecords.put({...old,value,policyEpoch});
       await this.db.dirty.put({profileId:ctx.profileId,id,revision:nextRevision,sequence,policyEpoch});
-      await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id,state:'FENCED',kind:'delete',revision:nextRevision});
+      await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id,state:'FENCED',kind:'delete',revision:nextRevision,backupTier:portableDeletionTier(old.value.metadata)});
       const receipt={profileId:ctx.profileId,operationId:ctx.operationId,id,revision:nextRevision,policyEpoch,digest};
       await this.db.receipts.add(receipt);
       this.assertCurrent(ctx);

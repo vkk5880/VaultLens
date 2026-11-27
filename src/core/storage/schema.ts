@@ -69,7 +69,7 @@ export interface RevisionRow { profileId: string; id: string; revision: number; 
 export interface DirtyRow { profileId: string; id: string; revision: number; sequence: number; policyEpoch: number }
 export interface ReceiptRow { profileId: string; operationId: string; digest: string; id: string; revision: number; policyEpoch: number }
 export interface LineageRow { profileId: string; sourceId: string; sourceRevision: number; targetId: string }
-export interface JournalRow { profileId: string; operationId: string; id: string; state: 'FENCED'|'STAGED'|'COMMITTED'|'CLEANED'; kind: 'delete'|'edit'|'transition'|'blob'; revision: number }
+export interface JournalRow { profileId: string; operationId: string; id: string; state: 'FENCED'|'STAGED'|'COMMITTED'|'CLEANED'; kind: 'delete'|'edit'|'transition'|'blob'; revision: number; backupTier?:'NORMAL'|'VAULT' }
 export interface SettingRow { key: string; value: number | boolean | string }
 export interface ScopedRow { profileId: string; id: string }
 export interface ChunkRow extends ScopedRow { recordId: string; revision: number; parserVersion: number; text: string; start: number; end: number; page?: number }
