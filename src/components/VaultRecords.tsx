@@ -3,10 +3,11 @@ import type {VaultWorkspace} from '../core/knowledge/vault-workspace';
 import type {VaultRecord} from '../core/crypto/vault-repository';
 
 type Item=Awaited<ReturnType<VaultWorkspace['list']>>[number];
-export function VaultRecords({vault}:{vault:VaultWorkspace}){
+export function VaultRecords({vault,moveEnabled,onReverse,onResume}:{vault:VaultWorkspace;moveEnabled:boolean;onReverse:(id:string,rev:number)=>Promise<void>;onResume:()=>Promise<void>}){
  const [items,setItems]=useState<Item[]>([]),[selected,setSelected]=useState<VaultRecord|null>(null);
  const [kind,setKind]=useState<'note'|'chat'|'secret'>('note'),[title,setTitle]=useState(''),[text,setText]=useState('');
  const [oldPassword,setOld]=useState(''),[nextPassword,setNext]=useState('');
+ const [preview,setPreview]=useState('');
  const [error,setError]=useState(false),[busy,setBusy]=useState(false);
  const generation=useRef(0),active=useRef(false);
  const current=(ticket:number)=>active.current&&generation.current===ticket&&vault.snapshot().unlocked;
@@ -15,7 +16,7 @@ export function VaultRecords({vault}:{vault:VaultWorkspace}){
   void vault.list().then(rows=>{if(current(ticket))setItems(rows);}).catch(()=>{if(current(ticket))setError(true);});
   return()=>{active.current=false;generation.current++;};
  },[vault]);
- const clear=()=>{setSelected(null);setTitle('');setText('');setOld('');setNext('');};
+ const clear=()=>{setSelected(null);setTitle('');setText('');setOld('');setNext('');setPreview('');};
  const execute=async(work:()=>Promise<void>,refresh=false)=>{
   const ticket=++generation.current;setBusy(true);setError(false);
   try{
@@ -35,6 +36,7 @@ export function VaultRecords({vault}:{vault:VaultWorkspace}){
  return <div>
   <p>Vault records stay encrypted on this device. Browser extensions or compromised application code can access unlocked content. Memory clearing is best effort.</p>
   <ul>{items.map(item=><li key={item.id}><button type="button" disabled={busy} onClick={()=>select(item)}>{item.title||'Untitled'} ({item.kind})</button></li>)}</ul>
+  <button type="button" disabled={busy||!moveEnabled} onClick={()=>void execute(onResume,true)}>Resume pending Vault moves</button>
   <button type="button" disabled={busy} onClick={clear}>New protected record</button>
   <label>Store encrypted attachment<input type="file" disabled={busy} onChange={event=>{const file=event.currentTarget.files?.[0];event.currentTarget.value='';if(file)void execute(async()=>{await vault.captureDocument(file);},true);}}/></label>
   <form onSubmit={event=>{
@@ -50,6 +52,17 @@ export function VaultRecords({vault}:{vault:VaultWorkspace}){
    {selected?.metadata.kind==='chat'&&<pre>{selected.payload.fields.text}</pre>}
    <label>{selected?.metadata.kind==='chat'?'New message':'Content'}<textarea value={text} maxLength={selected?.metadata.kind==='chat'||kind==='chat'?32768:131072} disabled={busy} onChange={e=>setText(e.target.value)}/></label>
    <button disabled={busy||!!selected&&!['note','chat','secret'].includes(selected.metadata.kind)} type="submit">{selected?'Save revision':'Save encrypted record'}</button>
+   {selected?.metadata.kind==='document'&&selected.payload.mime?.startsWith('text/')&&Array.isArray(selected.payload.fields.attachmentIds)&&
+    selected.payload.fields.attachmentIds.filter((id):id is string=>typeof id==='string').map(id=><button key={id} type="button" disabled={busy} onClick={()=>{
+     if(!window.confirm('Reveal the encrypted attachment in this tab?'))return;
+     const recordId=selected.metadata.id;
+     void execute(async()=>{const ticket=generation.current,result=await vault.previewAttachment(recordId,id,true);if(current(ticket))setPreview(result);});
+    }}>Preview text attachment</button>)}
+   {preview&&<pre>{preview}</pre>}
+   {selected&&selected.metadata.kind!=='secret'&&<button type="button" disabled={busy||!moveEnabled} onClick={()=>{
+    if(!window.confirm('Move to unencrypted local storage? Cloud and sync stay off.'))return;
+    const {id,revision}=selected.metadata;clear();void execute(()=>onReverse(id,revision));
+   }}>Move to Normal storage</button>}
    {selected&&<button disabled={busy} type="button" onClick={()=>{
     if(!window.confirm('Permanently delete this local Vault record and its local history? Existing backups are unaffected.'))return;
     const {id,revision}=selected.metadata;clear();void execute(()=>vault.remove(id,revision,true),true);

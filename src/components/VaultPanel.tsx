@@ -12,12 +12,14 @@ export function VaultPanel({workspace}:{workspace:LocalWorkspace}){
   return()=>{active=false;};
  },[workspace]);
  if(!vault)return <section aria-label="Vault"><h2>Vault</h2><p>{unavailable?'Secure Vault unavailable.':'Opening Vault…'}</p></section>;
- return <ConnectedVault vault={vault}/>;
+ return <ConnectedVault vault={vault} workspace={workspace}/>;
 }
-function ConnectedVault({vault}:{vault:VaultWorkspace}){
+function ConnectedVault({vault,workspace}:{vault:VaultWorkspace;workspace:LocalWorkspace}){
  const view=useSyncExternalStore(vault.subscribe,vault.snapshot,vault.snapshot);
  return <VaultDrawer configured={view.configured} unlocked={view.unlocked} pending={false}
   onUnlock={(password,setup)=>vault.unlock(password,setup)} onLock={()=>vault.lock()}>
-  {view.unlocked&&<VaultRecords key={view.generation} vault={vault}/>}
+  {view.unlocked&&<VaultRecords key={view.generation} vault={vault} moveEnabled={workspace.vaultMovesEnabled}
+   onReverse={async(id,rev)=>{await workspace.moveToNormal(id,rev,true);}}
+   onResume={async()=>{const result=await workspace.resumeVaultMoves();if(result.remaining)throw new Error('CLEANUP_PENDING');}}/>}
  </VaultDrawer>;
 }

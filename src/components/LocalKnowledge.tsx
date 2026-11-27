@@ -1,6 +1,7 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
 import type {NormalRecord} from '../core/storage/schema';
 import {LocalWorkspace} from '../core/knowledge/local-workspace';
+import {ChatPrivacyAction} from './ChatPrivacyAction';
 import {VaultPanel} from './VaultPanel';
 import {OfflineSetup} from './OfflineSetup';
 import {KnowledgeCapture} from './KnowledgeCapture';
@@ -50,6 +51,8 @@ export function LocalKnowledge(){
    {item&&<div key={item.metadata.id+':'+item.metadata.revision}>
     {item.metadata.kind==='chat'?<LocalChat workspace={workspace} record={item} onChanged={refresh}/>:<LocalRecordEditor workspace={workspace} record={item} onChanged={refresh}/>}
     <LocalRecordPolicy workspace={workspace} record={item} onChanged={refresh}/>
+    <ChatPrivacyAction locked={false} enabled={workspace.vaultMovesEnabled} pending={false} remoteCleanupPending={false}
+     onMove={async()=>{try{await workspace.moveToVault(item.metadata.id,item.metadata.revision,true);setSelected(null);await refresh();setStatus('Record fenced. Unlock Vault and resume the move.');}catch{setStatus('Move unavailable or Vault locked.');}}}/>
     <button type="button" onClick={()=>{if(!window.confirm('Delete this revision? Cleanup may remain pending.'))return;void workspace.delete(item.metadata.id,item.metadata.revision).then(async result=>{setSelected(null);await refresh();setStatus(result.cleanup==='cleaned'?'Deleted locally.':'Record inaccessible. Cleanup pending.');}).catch(()=>setStatus('Delete failed or record changed.'));}}>Delete selected record</button>
    </div>}
   </>}
