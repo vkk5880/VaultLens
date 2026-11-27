@@ -1,7 +1,8 @@
 import Dexie from 'dexie';
 import type { Table } from 'dexie';
 import type { KeyEnvelopeRow } from '../crypto/keys';
-import { v1Stores, v2Stores, v3Stores } from './migrations';
+import { v1Stores, v2Stores, v3Stores, KNOWLEDGE_SCHEMA_VERSION } from './migrations';
+import { additiveUpgrade } from './migration-gate';
 import type { StoredRecord, RevisionRow, DirtyRow, ReceiptRow, LineageRow, JournalRow, SettingRow, ScopedRow, ChunkRow, BlobManifest, BlobChunk, JobRow, VaultEnvelope, DraftRow, ProposalRow, SummaryRow, IndexDocument, IndexGeneration, VectorRow, AuditRow } from './schema';
 
 export class KnowledgeDb extends Dexie {
@@ -45,8 +46,8 @@ export async function openKnowledgeDb(onBlocked: () => void,beforeUpgrade?:(from
     const previous=new Dexie('vaultlens-knowledge');
     let version:number;
     try{await previous.open();version=previous.verno;}finally{previous.close();}
-    if(version>3)throw new Error('STORAGE_UNAVAILABLE');
-    if(version<3&&(!beforeUpgrade||!await beforeUpgrade(version,3)))throw new Error('MIGRATION_CONFIRMATION_REQUIRED');
+    if(version>KNOWLEDGE_SCHEMA_VERSION)throw new Error('STORAGE_UNAVAILABLE');
+    if(version<KNOWLEDGE_SCHEMA_VERSION&&(!additiveUpgrade(version,KNOWLEDGE_SCHEMA_VERSION)||!beforeUpgrade||!await beforeUpgrade(version,KNOWLEDGE_SCHEMA_VERSION)))throw new Error('MIGRATION_CONFIRMATION_REQUIRED');
   }
   const db = new KnowledgeDb();
   db.on('blocked', onBlocked);

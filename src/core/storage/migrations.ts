@@ -31,3 +31,5 @@ export const v2Stores = {
 };
 
 export const v3Stores={...v2Stores,normalVectors:'[profileId+id],[profileId+recordId],profileId'};
+
+export const KNOWLEDGE_SCHEMA_VERSION=3;

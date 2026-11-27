@@ -1,0 +1,69 @@
+import { cacheName,READY_PATH,STRICT_CSP,mimeAllowed,sha256 } from './cache-manifest';
+import type { OfflineManifest,AssetEntry } from './cache-manifest';
+
+export async function cacheReady(manifest:OfflineManifest,origin:string):Promise<boolean>{
+ try{
+  const name=cacheName(manifest);
+  if(!await caches.has(name))return false;
+  const cache=await caches.open(name), marker=await cache.match(origin+READY_PATH);
+  if(!marker||await marker.text()!==manifest.buildId)return false;
+  for(const asset of manifest.assets)if(!await cache.match(origin+asset.path))return false;
+  return true;
+ }catch{return false;}
+}
+async function boundedBytes(response:Response,size:number,signal:AbortSignal):Promise<Uint8Array>{
+ if(!response.body)throw new Error('INVALID_ASSET');
+ const reader=response.body.getReader(),bytes=new Uint8Array(size);
+ let offset=0;
+ const stop=()=>{void reader.cancel().catch(()=>{});};
+ signal.addEventListener('abort',stop,{once:true});
+ try{
+  while(!signal.aborted){
+   const {done,value}=await reader.read();
+   if(done)break;
+   if(value.length>size-offset)throw new Error('INVALID_ASSET');
+   bytes.set(value,offset);offset+=value.length;
+  }
+  if(signal.aborted||offset!==size)throw new Error('INVALID_ASSET');
+  return bytes;
+ }finally{signal.removeEventListener('abort',stop);await reader.cancel().catch(()=>{});reader.releaseLock();}
+}
+export async function checkedAsset(response:Response,asset:AssetEntry,origin:string,signal:AbortSignal):Promise<Response>{
+ if(!response.ok||response.redirected||response.type!=='basic'||response.url!==origin+asset.path||
+  !mimeAllowed(asset.path,response.headers.get('content-type')))throw new Error('INVALID_ASSET');
+ const bytes=await boundedBytes(response,asset.bytes,signal);
+ if(await sha256(bytes)!==asset.sha256||signal.aborted)throw new Error('INVALID_ASSET');
+ return new Response(new Uint8Array(bytes),{headers:{
+  'Content-Type':response.headers.get('content-type')!,
+  'Content-Security-Policy':STRICT_CSP,'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
+  'Permissions-Policy':'camera=(), microphone=(), geolocation=()',
+ }});
+}
+/** Loader must hand off each exact asset through the host's authorized setup path.
+ * This module does not fetch, grant consent, download browser models or queue requests.
+ */
+export async function stageCache(manifest:OfflineManifest,origin:string,signal:AbortSignal,
+ current:()=>boolean,load:(asset:AssetEntry,signal:AbortSignal)=>Promise<Response>):Promise<void>{
+ if(!navigator.locks||signal.aborted||!current()||origin!==location.origin)throw new Error('POLICY_DENIED');
+ await navigator.locks.request('vaultlens:static-cache:'+manifest.buildId,{mode:'exclusive',signal},async()=>{
+  if(signal.aborted||!current())throw new Error('CANCELLED');
+  if(await cacheReady(manifest,origin))return;
+  const name=cacheName(manifest), existed=await caches.has(name),cache=await caches.open(name);
+  try{
+   await cache.delete(origin+READY_PATH);
+   for(const asset of manifest.assets){
+    if(signal.aborted||!current())throw new Error('CANCELLED');
+    const response=await checkedAsset(await load(asset,signal),asset,origin,signal);
+    if(signal.aborted||!current())throw new Error('CANCELLED');
+    await cache.put(origin+asset.path,response);
+   }
+   if(signal.aborted||!current())throw new Error('CANCELLED');
+   await cache.put(origin+READY_PATH,new Response(manifest.buildId));
+   if(!await cacheReady(manifest,origin))throw new Error('CACHE_INCOMPLETE');
+  }catch(error){
+   await cache.delete(origin+READY_PATH);
+   if(!existed)await caches.delete(name);
+   throw error;
+  }
+ });
+}
