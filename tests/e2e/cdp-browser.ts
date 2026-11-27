@@ -1,15 +1,16 @@
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from '@playwright/test';
 
 /** Independent temporary profile. No existing user browser, external debug port or security bypass. */
-export async function launchCaptureBrowser() {
+export async function launchCaptureBrowser(options: { executable?: string; headed?: boolean } = {}) {
+  if (options.executable && !isAbsolute(options.executable)) throw new Error('Explicit Chrome executable must be absolute');
   const directory = await mkdtemp(join(tmpdir(), 'vaultlens-cdp-'));
-  const child = spawn(chromium.executablePath(), [
-    '--headless=new', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+  const child = spawn(options.executable ?? chromium.executablePath(), [
+    ...(options.headed ? [] : ['--headless=new']), '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
     '--user-data-dir=' + directory, '--no-first-run', '--no-default-browser-check', 'about:blank',
   ], { stdio: 'ignore' });
   let failed = false;
