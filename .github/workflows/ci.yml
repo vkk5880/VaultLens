@@ -1,0 +1,47 @@
+name: VaultLens verification
+# Code-authoring phase: manual execution only. Enable PR/main triggers after owner-approved setup.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CI: 'true'
+      GCLOUD_PROJECT: demo-vaultlens
+      GOOGLE_CLOUD_PROJECT: demo-vaultlens
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Require reproducible toolchain and explicit rules
+        run: |
+          test "$(node --version)" = "v22.16.0"
+          test "$(npm --version)" = "10.9.2"
+          test -f package-lock.json
+          test -n "$JAVA_HOME_17_X64"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          node -e 'const c=require("./firebase.json");if(!c.firestore?.rules||!require("node:fs").existsSync(c.firestore.rules))process.exit(1)'
+      - name: Clean install
+        timeout-minutes: 8
+        run: npm ci
+      - name: Audit
+        timeout-minutes: 4
+        run: npm audit --audit-level=high
+      - name: Static, unit, integration, emulator and build checks
+        timeout-minutes: 12
+        run: npm run check
+      - name: Install browser
+        timeout-minutes: 5
+        run: npm exec --no -- playwright install --with-deps chromium
+      - name: Browser verification
+        timeout-minutes: 10
+        run: npm run test:e2e -- --project=chromium
+      - name: Lockfile unchanged
+        run: git diff --exit-code -- package-lock.json
