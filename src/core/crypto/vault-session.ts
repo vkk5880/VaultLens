@@ -68,7 +68,7 @@ export class VaultSession {
       if(!this.isCurrent(access)||await readEpoch(this.db)!==access.policyEpoch||!this.isCurrent(access))
         throw new Error('STALE_OPERATION');
     }catch{
-      this.invalidate();throw new Error('POLICY_DENIED');
+      if(this.#access===access)this.invalidate();throw new Error('POLICY_DENIED');
     }
   }
   async access():Promise<VaultAccess>{
