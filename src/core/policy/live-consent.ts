@@ -32,10 +32,11 @@ export class LiveConsentStore {
    opened:false,microphoneActive:false,bytes:0,frames:0};
   return request;
  }
- valid(request:LiveRequest):boolean{
+ valid(request:LiveRequest):boolean{return this.expiresAt(request)!==null;}
+ expiresAt(request:LiveRequest):number|null{
   const entry=this.#entry;
-  return !!entry&&entry.request===request&&performance.now()<entry.expires&&
-   activeOperation(request.context,request.binding.fence);
+  return entry&&entry.request===request&&performance.now()<entry.expires&&
+   activeOperation(request.context,request.binding.fence)?entry.expires:null;
  }
  reserveOpen(request:LiveRequest):void{
   if(!this.valid(request)||this.#entry!.opened)throw new Error('POLICY_DENIED');
