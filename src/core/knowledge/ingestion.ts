@@ -60,6 +60,12 @@ export class IngestionJobs {
     if(!eligible||job.policyEpoch!==ctx.policyEpoch){
      await this.db.jobs.put({...job,stage:'CANCELLED',claim:'',leaseUntil:0});
      if(!eligible)continue;
+     // Publish the replacement before retiring the old claim in this same transaction.
+     const id='ingest:'+job.recordId+':'+job.revision+':'+ctx.policyEpoch;
+     if(!await this.db.jobs.get([ctx.profileId,id])){
+      await this.db.jobs.add({profileId:ctx.profileId,id,recordId:job.recordId,revision:job.revision,
+       policyEpoch:ctx.policyEpoch,stage:'QUEUED',attempts:0,leaseUntil:0,claim:''});
+     }
     }
     candidates.set(job.recordId,{id:job.recordId,revision:job.revision});
    }

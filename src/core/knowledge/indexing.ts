@@ -8,7 +8,7 @@ import type { NormalRecord,ChunkRow } from '../storage/schema';
 import type { Source } from '../contracts/domain';
 
 /** Use normalized UTF-16 offsets, relative to the cited page when present. */
-async function recordChunks(record:NormalRecord):Promise<ChunkRow[]>{
+export async function recordChunks(record:NormalRecord):Promise<ChunkRow[]>{
  const meta=record.metadata;
  const parser=meta.kind==='document'?documentFields.parse(record.payload.fields).parser:undefined;
  const locators:Pick<Source,'page'|'extractionVersion'>[]=parser?parser.pages.map(p=>({page:p.page,extractionVersion:parser.version})):[{}];
