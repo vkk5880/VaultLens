@@ -27,6 +27,8 @@ describe('03.02 immutable consent',()=>{
   const token=store.approve(ctx,candidate,binding,approval);
   expect(store.valid(token,context(),candidate,binding)).toBe(false);
   expect(store.valid(token,ctx,freezePayload(input,10000),binding)).toBe(false);
+  expect(store.valid(token,ctx,freezePayload({...input,query:'Different and much longer unapproved query'},10000),binding)).toBe(false);
+  expect(store.valid(token,ctx,candidate,binding)).toBe(true);
   expect(store.valid(token,ctx,candidate,{...binding,fence:{...binding.fence,policyEpoch:2}})).toBe(false);
   store.reserve(token,ctx,candidate,binding);
   expect(store.valid(token,ctx,candidate,binding)).toBe(false);
