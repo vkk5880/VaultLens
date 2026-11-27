@@ -34,6 +34,8 @@ export interface WorkspaceRelease extends SyncRelease {
  localSpeech?:import('../core/tools/local-speech').LocalSpeechAuthority;
  localLanguage?:import('../core/tools/local-language').LocalLanguageAuthority;
  attachments?:import('../core/knowledge/attachment-workspace').AttachmentRelease;
+ /** Host evidence for local editor assets and the deployed style policy. */
+ markdownEditor?:{current():boolean;styleNonce():string|null};
  transportCurrent():boolean;
  teardownCurrent():boolean;
 }
