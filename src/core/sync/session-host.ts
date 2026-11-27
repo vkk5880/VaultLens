@@ -23,14 +23,17 @@ import {rowSchema} from './outbox';
 import {parseOperation} from './sync-envelope';
 import {withWriter} from '../storage/writer-lock';
 import {SyncEngine} from './engine';
+import type {BackupAuthority} from '../storage/backup-snapshot';
+import type {VaultSession} from '../crypto/vault-session';
 import {BackupExports} from '../storage/backup-export';
 
 type Control=Extract<ScopedEffect,{purpose:'sync-control'}>;
-type Approved={effect:ScopedEffect;binding:GrantBinding;check:()=>boolean;adapter:string};
+type Approved={effect:ScopedEffect;binding:GrantBinding;check:()=>boolean};
 export interface SyncRelease {
  current():boolean;
  authDestination:string;
  firestoreDestination:string;
+ backupCurrent?():boolean;
 }
 /** Trusted host composition. UI sees only outcomes, not Firebase handles, grants or keys.
  * All actual SDK initialization and network methods run inside an admitted effect.
@@ -51,14 +54,15 @@ export class SyncSessionHost{
  constructor(private readonly db:KnowledgeDb,private readonly profileId:string,private readonly release:SyncRelease){
   this.keys=new NormalKeyStore(db,this.accounts);this.backups=new BackupExports(db);
  }
- attach(runtime:PrivacyRuntime,controller:FirebaseOnlineController){if(this.#runtime)throw new Error('CONFLICT');this.#runtime=runtime;this.#controller=controller;}
+ attach(runtime:PrivacyRuntime){if(this.#runtime)throw new Error('CONFLICT');this.#runtime=runtime;}
+ attachController(controller:FirebaseOnlineController){if(this.#controller)throw new Error('CONFLICT');this.#controller=controller;}
  get selection(){return this.#selection;}
  get enabled(){return this.release.current();}
  private get runtime(){if(!this.#runtime)throw new Error('POLICY_DENIED');return this.#runtime;}
  private selected(s:AccountSelection){return this.release.current()&&this.accounts.current(s)&&selectedGoogleIdentity(this.#auth?.currentUser??null)?.uid===s.uid;}
  private exact(effect:ScopedEffect,binding:GrantBinding){
   const intent=this.#intent;
-  return !!intent&&intent.check()&&this.release.current()&&JSON.stringify(intent.effect)===JSON.stringify(effect)&&
+  return !!intent&&intent.check()&&(effect.purpose==='backup-export'?this.release.backupCurrent?.()===true:this.release.current())&&JSON.stringify(intent.effect)===JSON.stringify(effect)&&
    JSON.stringify(intent.binding)===JSON.stringify(binding);
  }
  async verify(effect:ScopedEffect,binding:GrantBinding):Promise<Omit<EffectApproval,'humanConfirmed'>|null>{
@@ -78,10 +82,10 @@ export class SyncSessionHost{
   verifyTelemetry:async()=>false,
   verifyBackupExport:async(request:EffectRequest,effect:ScopedEffect)=>this.exact(effect,request.binding)&&await this.backups.verify(request,effect),
   verifyCiphertext:async(request:EffectRequest,effect:ScopedEffect)=>{
-   const s=this.#selection;if(!s||!this.selected(s)||effect.purpose!=='sync')return false;
+   const s=this.#selection;if(!s||!this.selected(s)||effect.purpose!=='sync'||!this.exact(effect,request.binding))return false;
    const op=parseBrokerEnvelope(effect.envelope);
-   if(op.tier==='NORMAL')return verifyQueuedNormalSync(this.db,this.accounts,s,request,effect,this.release.firestoreDestination,this.release.current);
-   return !!this.#proof&&await verifyQueuedVaultSync(this.db,this.accounts,s,request,effect,this.release.firestoreDestination,this.release.current,this.#proof);
+   if(op.tier==='NORMAL')return verifyQueuedNormalSync(this.db,this.accounts,s,request,effect,this.release.firestoreDestination,()=>this.release.current());
+   return !!this.#proof&&await verifyQueuedVaultSync(this.db,this.accounts,s,request,effect,this.release.firestoreDestination,()=>this.release.current(),this.#proof);
   }
  };
  invalidate(){
@@ -90,7 +94,7 @@ export class SyncSessionHost{
  }
  async invoke(effect:ScopedEffect,adapterId:string,binding:GrantBinding,ctx:Parameters<PrivacyRuntime['finish']>[0],check:()=>boolean){
   if(this.#intent||!check()||!this.adapters.has(adapterId))throw new Error('POLICY_DENIED');
-  const intent={effect,binding,check,adapter:adapterId};this.#intent=intent;
+  const intent={effect,binding,check};this.#intent=intent;
   try{
    const grant=await this.runtime.approveEffect(ctx,binding,effect,4096,true);
    if(!grant)throw new Error('POLICY_DENIED');

@@ -3,6 +3,8 @@ import {DEVICE_ONLY} from '../storage/db';
 import {readEpoch,bumpEpoch} from '../storage/transactions';
 import {withWriter,notifyPolicyEpoch} from '../storage/writer-lock';
 import type {PrivacyRuntime} from '../policy/host-runtime';
+import type {ScopedEffect} from '../policy/scoped-effect';
+import type {GrantBinding} from '../policy/consent';
 import {effectAcknowledgement} from '../policy/scoped-effect';
 import type {Source} from '../contracts/domain';
 import type {AccountScope,AccountSelection,Tier} from './account-scope';
@@ -18,7 +20,8 @@ export class SyncEngine{
  constructor(private readonly db:KnowledgeDb,private readonly runtime:PrivacyRuntime,
   private readonly accounts:AccountScope,private readonly destination:string,
   private readonly writeAdapter:string,private readonly receiptAdapter:string,
-  private readonly releaseVerified:()=>boolean){}
+  private readonly releaseVerified:()=>boolean,
+  private readonly admit?:(effect:ScopedEffect,binding:GrantBinding)=>()=>void){}
  private async check(s:AccountSelection,tier:Tier){
   if(!this.releaseVerified()||!this.accounts.enabled(s,tier)||s.signal.aborted||
    await readEpoch(this.db)!==s.policyEpoch||(await this.db.settings.get(DEVICE_ONLY))?.value!==false)
@@ -39,13 +42,14 @@ export class SyncEngine{
    }));
    const op=parseOperation(row.wire);
    let next:OutboxRow['state']='uncertain',ctx:Awaited<ReturnType<PrivacyRuntime['operation']>>|undefined;
-   let mayHaveSent=false;
+   let mayHaveSent=false,release:undefined|(()=>void);
    try{
     ctx=await this.runtime.operation('sync',60000,s.signal);
     const binding=this.runtime.binding(ctx,[source]);
     if(binding.fence.accountGeneration!==s.generation)throw new Error('POLICY_DENIED');
-    const effect={purpose:'sync',destination:this.destination,namespace:op.namespace,
+    const effect:ScopedEffect={purpose:'sync',destination:this.destination,namespace:op.namespace,
      envelope:brokerEnvelope(row.wire),revision:op.localRevision};
+    release=this.admit?.(effect,binding);
     const request=await this.runtime.approveEffect(ctx,binding,effect,180000,true);
     if(!request)throw new Error('POLICY_DENIED');
     let result:unknown;
@@ -60,7 +64,7 @@ export class SyncEngine{
       receiptOnly?'pending':'uncertain';
     }else if(!mayHaveSent&&!receiptOnly)next='pending';
    }catch{if(!mayHaveSent&&!receiptOnly)next='pending';}
-   finally{if(ctx)this.runtime.finish(ctx);}
+   finally{release?.();if(ctx)this.runtime.finish(ctx);}
    // Revocation/epoch change leaves the old queue quarantined, never retargeted.
    return withWriter(s.profileId,s.signal,()=>this.db.transaction('rw',[this.db.settings,this.db.outbox],async()=>{
     await this.check(s,op.tier);
@@ -85,10 +89,12 @@ export class SyncEngine{
   const intent=await this.resolveCleanup(s,id);
   if(!intent)throw new Error('POLICY_DENIED');
   const ctx=await this.runtime.operation('sync',60000,s.signal);
+  let release:undefined|(()=>void);
   try{
    const binding=this.runtime.binding(ctx,[]);
    if(binding.fence.accountGeneration!==s.generation)throw new Error('POLICY_DENIED');
-   const effect={purpose:'remote-cleanup',destination:this.destination,namespace:intent.namespace,receipt:id};
+   const effect:ScopedEffect={purpose:'remote-cleanup',destination:this.destination,namespace:intent.namespace,receipt:id};
+   release=this.admit?.(effect,binding);
    const grant=await this.runtime.approveEffect(ctx,binding,effect,4096,true);
    if(!grant)throw new Error('POLICY_DENIED');
    let ack:unknown;
@@ -104,7 +110,7 @@ export class SyncEngine{
     await this.db.settings.delete('sync:cleanup:'+s.profileId+':'+id);
     return 'complete' as const;
    }));
-  }finally{this.runtime.finish(ctx);}
+  }finally{release?.();this.runtime.finish(ctx);}
  }
  /** Offline revocation fences old work locally before any remote action. */
  async revoke(s:AccountSelection,tier:Tier,confirmed:boolean){
