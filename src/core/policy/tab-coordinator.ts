@@ -13,6 +13,7 @@ export class TabCoordinator {
    this.#channel.onmessage=()=>onInvalidate();
   }
  }
+ get supported():boolean{return !this.#closed&&!!globalThis.navigator?.locks&&!!this.#channel;}
  async run<T>(signal:AbortSignal,work:()=>Promise<T>):Promise<T>{
   if(this.#closed||!globalThis.navigator?.locks||signal.aborted)throw new Error('POLICY_DENIED');
   const controller=new AbortController(),abort=()=>controller.abort();

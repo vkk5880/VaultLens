@@ -1,5 +1,5 @@
 import type {KnowledgeDb} from '../storage/db';
-import {eligibleSourcesCurrent} from './eligible-retrieval';
+import {exactSnippetsCurrent} from './eligible-retrieval';
 import {activeOperation,sameFence} from './epoch';
 import type {RuntimeFence} from './epoch';
 import type {StrictState} from './classification';
@@ -38,6 +38,8 @@ export class StrictMode implements AdmissionCoordinator {
   }
  }
  get state():StrictState{return this.#state;}
+ get admittedEpoch():number|null{return this.#epoch<0?null:this.#epoch;}
+ get canCoordinate():boolean{return this.#tabs.supported;}
  run<T>(signal:AbortSignal,work:()=>Promise<T>):Promise<T>{return this.#tabs.run(signal,work);}
  /** Boot always starts closed. Never infer online permission from a saved preference. */
  async boot(signal:AbortSignal):Promise<StrictState>{return this.enter(signal);}
@@ -70,7 +72,7 @@ export class StrictMode implements AdmissionCoordinator {
   return this.#state;
  }
  async exit(explicit:boolean,signal:AbortSignal):Promise<StrictState>{
-  if(explicit!==true||this.#state!=='STRICT_READY'||this.#disposed||!this.lifecycle.canEnable())return this.#state;
+  if(explicit!==true||this.#state!=='STRICT_READY'||this.#disposed||!this.#tabs.supported||!this.lifecycle.canEnable())return this.#state;
   this.#invalidate();const generation=this.#generation;
   try{
    const pref=await this.#tabs.setPreference(false,signal);
@@ -91,7 +93,7 @@ export class StrictMode implements AdmissionCoordinator {
  current(request:AdmissionRequest):boolean{
   try{
    const host=this.host(),binding=request.binding;
-   return !this.#disposed&&this.#state==='ONLINE_ALLOWED'&&this.#epoch===binding.fence.policyEpoch&&
+   return !this.#disposed&&this.#tabs.supported&&this.#state==='ONLINE_ALLOWED'&&this.#epoch===binding.fence.policyEpoch&&
     host.transportVerified===true&&this.lifecycle.canEnable()&&
     (request.context.purpose==='probe'||host.chatLocalOnly===false)&&
     activeOperation(request.context,host.fence)&&sameFence(binding.fence,host.fence)&&
@@ -109,7 +111,7 @@ export class StrictMode implements AdmissionCoordinator {
    return await this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.mutationJournal],async()=>{
     const state=await this.#tabs.read();
     if(state.deviceOnly||state.epoch!==request.binding.fence.policyEpoch)return false;
-    return await eligibleSourcesCurrent(this.db,request.context,request.binding.sources)&&this.current(request);
+    return await exactSnippetsCurrent(this.db,request.context,request.binding.sources,payload.snippets)&&this.current(request);
    });
   }catch{return false;}
  }

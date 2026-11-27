@@ -3,7 +3,7 @@ import type {Source} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
 import type {KnowledgeDb} from '../storage/db';
 import {currentLineage} from '../knowledge/lineage';
-import {validateSourceLocator} from '../knowledge/provenance';
+import {normalizedSourceText,validateSourceLocator} from '../knowledge/provenance';
 import {readEpoch} from '../storage/transactions';
 import {activeOperation,sameFence} from './epoch';
 import type {RuntimeFence} from './epoch';
@@ -69,5 +69,21 @@ export async function eligibleSourcesCurrent(db:KnowledgeDb,ctx:OperationContext
    if(!effective||effective.storage!=='NORMAL'||effective.egress!=='APPROVED_CLOUD')return false;
   }
   return !ctx.signal.aborted&&performance.now()<ctx.deadline&&await readEpoch(db)===ctx.policyEpoch;
+ }catch{return false;}
+}
+
+/** Exact outbound excerpts must be the current authorized spans, in the reviewed order.
+ * Empty source scope means no repository excerpt. Caller holds the admission lock.
+ */
+export async function exactSnippetsCurrent(db:KnowledgeDb,ctx:OperationContext,selected:readonly Source[],snippets:readonly string[]):Promise<boolean>{
+ try{
+  if(selected.length!==snippets.length||!await eligibleSourcesCurrent(db,ctx,selected))return false;
+  for(let i=0;i<selected.length;i++){
+   const ref=selected[i]!,row=await db.normalRecords.get([ref.profileId,ref.id]);
+   if(!row)return false;
+   const text=normalizedSourceText(row.value,ref);
+   if(text===null||(ref.offsets?text.slice(ref.offsets.start,ref.offsets.end):text)!==snippets[i])return false;
+  }
+  return true;
  }catch{return false;}
 }
