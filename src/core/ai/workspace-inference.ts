@@ -19,7 +19,6 @@ import type {ModelResult} from './adapters/hybrid';
 import {MutationReviewSession} from '../tools/mutation-review';
 import type {MutationAuthority} from '../tools/mutation-review';
 import {toolArguments} from './schemas';
-import {LocalEvidence} from '../knowledge/evidence';
 import {normalizedSourceText} from '../knowledge/provenance';
 
 export interface InferenceRelease{
@@ -34,6 +33,7 @@ type Proposal=Parameters<MutationReviewSession['prepare']>[0];
 export class WorkspaceInference{
  readonly device:DeviceHost;
  #active:OperationContext|undefined;
+ #starting=false;
  #review:{context:OperationContext;session:MutationReviewSession}|undefined;
  constructor(private readonly db:KnowledgeDb,private readonly runtime:PrivacyRuntime,private readonly release:InferenceRelease,
   private readonly cleanup:MutationAuthority['cleanup']){
@@ -53,13 +53,16 @@ export class WorkspaceInference{
    },m,effective,op==='write'?'mutate':write?'local-read':'model-read').allowed,
   });
  }
- async answer(threadId:string,revision:number,question:string,signal:AbortSignal,useTools:boolean):Promise<LocalAnswer>{
-  if(this.#active||!this.device.enabled||this.device.state!=='ready'||!question.trim()||question.length>4000)throw new Error('MODEL_UNAVAILABLE');
+ async answer(threadId:string,revision:number,question:string,signal:AbortSignal,useTools:boolean,onChunk?:(value:string)=>void):Promise<LocalAnswer>{
+  if(this.#starting||this.#active||!this.device.enabled||this.device.state!=='ready'||!question.trim()||question.length>4000)throw new Error('MODEL_UNAVAILABLE');
   this.cancelReview();
-  const ctx=await this.runtime.operation('infer',120000,signal);this.#active=ctx;
-  const repo=this.repository(ctx),budget=new InferenceBudget(ctx),evidence=new LocalEvidence(repo,ctx);
+  this.#starting=true;
+  let ctx:OperationContext;
+  try{ctx=await this.runtime.operation('infer',120000,signal);this.#active=ctx;}finally{this.#starting=false;}
+  const budget=new InferenceBudget(ctx);
   const staged:{proposal?:Proposal}={};
   try{
+   const repo=this.repository(ctx);
    const thread=await repo.read(ctx,threadId);
    if(!thread||thread.metadata.kind!=='chat'||thread.metadata.revision!==revision)throw new Error('CONFLICT');
    const limit=this.release.contextChars;
@@ -91,7 +94,10 @@ export class WorkspaceInference{
     else throw new Error('MODEL_UNAVAILABLE');
    }else{
     budget.dispatch(true);
-    const result=await local(ctx,prompt,ctx.signal,budget.stepTimeout(false,true));
+    const timeout=budget.stepTimeout(false,true);
+    const result=onChunk?await this.device.stream(ctx,prompt,ctx.signal,timeout,async value=>{
+     if(!await this.current(ctx))throw new Error('STALE_OPERATION');onChunk(value);
+    }):await local(ctx,prompt,ctx.signal,timeout);
     if(result.observed!=='ON_DEVICE'||result.blocked||result.finish!=='STOP'||!result.text.trim())throw new Error('MODEL_UNAVAILABLE');
     text=result.text;
    }
@@ -117,7 +123,7 @@ export class WorkspaceInference{
     catch(error){this.runtime.finish(mutation);throw error;}
    }
    return {text,evidence:sources,epoch:ctx.policyEpoch,partial,inference,proposal:preview};
-  }finally{evidence.clear();budget.clear();this.runtime.finish(ctx);this.#active=undefined;}
+  }finally{budget.clear();this.runtime.finish(ctx);this.#active=undefined;}
  }
  async confirm(id:string,digest:string){
   const review=this.#review;if(!review)throw new Error('POLICY_DENIED');

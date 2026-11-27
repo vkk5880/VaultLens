@@ -1,13 +1,12 @@
-import {getGenerativeModel,InferenceMode} from 'firebase/ai';
+import {getGenerativeModel,InferenceMode,Schema} from 'firebase/ai';
 import type {AI} from 'firebase/ai';
 import type {OperationContext} from '../../contracts/runtime';
 import {remainingMs} from '../../contracts/runtime';
 import {abortable} from '../../policy/stream';
-import {generate,checkSignal} from './hybrid';
+import {generate,checkSignal,normalizeResponse} from './hybrid';
 import type {Model} from './hybrid';
 
 type DeviceOptions=Extract<Parameters<typeof getGenerativeModel>[1],{mode:unknown}>;
-import {Schema} from 'firebase/ai';
 export type DevicePrompt=string|{text:string;image:{mimeType:'image/png'|'image/jpeg';data:string}};
 export type DeviceState='unavailable'|'downloadable'|'downloading'|'ready'|'error';
 export interface DeviceAuthority{
@@ -51,6 +50,28 @@ export class DeviceAdapter{
   const result=await abortable(generate(this.#model,'ONLY_ON_DEVICE',input,combined,timeout),combined);
   if(generation!==this.#generation||!await this.authority.current(ctx)||combined.aborted)throw new Error('STALE_OPERATION');
   return result;
+ }
+ async stream(ctx:OperationContext,text:string,signal:AbortSignal,stepTimeout:number,chunk:(text:string)=>void|Promise<void>){
+  if(!this.authority.verified()||this.#state!=='ready'||!await this.authority.current(ctx)||
+   typeof text!=='string'||!text.trim()||new TextEncoder().encode(text).length>32768)throw new Error('MODEL_UNAVAILABLE');
+  const timeout=Math.min(60000,stepTimeout,remainingMs(ctx));
+  if(timeout<=0)throw new Error('TIMEOUT');
+  const combined=AbortSignal.any([ctx.signal,signal,AbortSignal.timeout(timeout)]),generation=this.#generation;
+  const check=async()=>{checkSignal(combined);if(generation!==this.#generation||!await this.authority.current(ctx))throw new Error('STALE_OPERATION');};
+  const started=performance.now();await check();
+  const stream=await abortable(this.#model.generateContentStream(text,{signal:combined,timeout}),combined);
+  const iterator=stream.stream[Symbol.asyncIterator]();let bytes=0;
+  void stream.response.catch(()=>{});
+  try{
+   for(;;){
+    const next=await abortable(iterator.next(),combined);if(next.done)break;await check();
+    const value=next.value.text();bytes+=new TextEncoder().encode(value).length;
+    if(bytes>49152)throw new Error('QUOTA');
+    if(value)await chunk(value);
+   }
+   const response=await abortable(stream.response,combined);await check();
+   return normalizeResponse(response,'ONLY_ON_DEVICE',started);
+  }finally{try{void Promise.resolve(iterator.return?.()).catch(()=>{});}catch{/* settled */}}
  }
  invalidate(){this.#generation++;this.#state='unavailable';}
 }

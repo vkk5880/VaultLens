@@ -40,6 +40,10 @@ export class DeviceHost{
   const device=this.#device;if(!device||!this.enabled)throw new Error('MODEL_UNAVAILABLE');
   return device.run(ctx,prompt,signal,timeout);
  }
+ async stream(ctx:OperationContext,text:string,signal:AbortSignal,timeout:number,chunk:(text:string)=>void|Promise<void>){
+  const device=this.#device;if(!device||!this.enabled)throw new Error('MODEL_UNAVAILABLE');
+  return device.stream(ctx,text,signal,timeout,chunk);
+ }
  async close(){
   this.#generation++;this.#device?.invalidate();this.#device=undefined;
   const dispose=this.#dispose;this.#dispose=undefined;

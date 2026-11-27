@@ -61,7 +61,7 @@ export class LocalWorkspace {
  private readonly inference:WorkspaceInference|undefined;
  private preparingOffline=false;
  private setupTask:Promise<void>|undefined;
- private readonly active=new Set<string>();
+ private readonly active=new Map<string,OperationContext>();
  private readonly syncReviews=new Map<string,{prepared:PreparedSync;current:()=>boolean}>();
  private readonly policyReviews=new Map<string,PolicyChangeReview>();
  private readonly repo:KnowledgeRepository;
@@ -73,7 +73,7 @@ export class LocalWorkspace {
  private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void,
   private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean,private readonly recoveryVerified:()=>boolean,release?:WorkspaceRelease){
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
-   !ctx.signal.aborted&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
+   !ctx.signal.aborted&&this.active.get(ctx.operationId)===ctx&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
   this.online=new WorkspaceOnlineRuntime(db,profileId,release);
   this.inference=release?.inference?new WorkspaceInference(db,this.online.inferenceRuntime(),release.inference,async receipt=>this.cleanup(receipt.operationId)):undefined;
@@ -287,12 +287,13 @@ export class LocalWorkspace {
  }
  private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>,signal?:AbortSignal){
   if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
-  const operationId=crypto.randomUUID();this.active.add(operationId);
+  const operationId=crypto.randomUUID();
   try{
    const policyEpoch=await readEpoch(this.db);
    if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
    const ctx=createOperation({operationId,profileId:this.profileId,policyEpoch,
     configVersion:1,capabilityVersion:1,purpose},90000,signal?AbortSignal.any([this.lifetime.signal,signal]):this.lifetime.signal);
+   this.active.set(operationId,ctx);
    return await work(ctx);
   }finally{this.active.delete(operationId);}
  }
@@ -411,10 +412,10 @@ export class LocalWorkspace {
   if(!this.inference||this.online.onlineAllowed||this.preparingOffline)throw new Error('POLICY_DENIED');
   return this.inference.device.prepare(AbortSignal.any([signal,this.lifetime.signal]),progress);
  }
- async answerChat(thread:string,expected:number,text:string,signal:AbortSignal,tools:boolean):Promise<LocalAnswer>{
+ async answerChat(thread:string,expected:number,text:string,signal:AbortSignal,tools:boolean,onChunk?:(value:string)=>void):Promise<LocalAnswer>{
   if(!this.inference||this.preparingOffline)throw new Error('MODEL_UNAVAILABLE');
   const combined=AbortSignal.any([signal,this.lifetime.signal]);
-  const answer=await this.inference.answer(thread,expected,text,combined,tools);
+  const answer=await this.inference.answer(thread,expected,text,combined,tools,onChunk);
   if(combined.aborted||await readEpoch(this.db)!==answer.epoch)throw new Error('STALE_OPERATION');
   // A pending mutation remains inert; saving the conversation would advance its epoch.
   if(answer.proposal)return answer;
