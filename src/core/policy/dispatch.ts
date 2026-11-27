@@ -1,66 +1,99 @@
 import {readPayload} from './payload';
+import type {Payload} from './payload';
 import {matchesAdapter} from './egress';
 import type {AdmissionCoordinator,AdmissionRequest,ConsentAudit,TransportAdapter} from './egress';
 import {snapshotBinding} from './consent';
 import type {ConsentStore} from './consent';
 import type {Revocation,RequestTicket} from './revocation';
+import {abortable,StreamBudget} from './stream';
+import type {AuthorizedEvent,TransportEvent} from './stream';
 
 export type DispatchOutcome=Readonly<{status:'applied'|'denied'|'cancelled'|'failed';potentiallySent:boolean}>;
-function abortable(promise:Promise<unknown>,signal:AbortSignal):Promise<unknown>{
- return new Promise((resolve,reject)=>{
-  const abort=()=>reject(new Error('CANCELLED'));
-  signal.addEventListener('abort',abort,{once:true});
-  promise.then(resolve,reject).finally(()=>signal.removeEventListener('abort',abort)).catch(()=>{});
-  if(signal.aborted)abort();
- });
-}
+type Delivery=Readonly<{kind:'single';apply:(result:unknown)=>void}|{kind:'stream';apply:(event:AuthorizedEvent)=>void}>;
+type Handoff=Readonly<{ticket:RequestTicket;pending:Promise<unknown>|AsyncIterable<TransportEvent>}>;
 
-/** Only trusted adapters registered by the host can be invoked. No replay or automatic retry. */
+/** Single admission broker. No automatic retry, replay or model-driven dispatch. */
 export class EgressBroker {
  #pending=0;
  #active=new Map<string,Set<RequestTicket>>();
  constructor(private readonly admission:AdmissionCoordinator,private readonly grants:ConsentStore,
   private readonly revocation:Revocation,private readonly audit:ConsentAudit,
   private readonly adapters:ReadonlyMap<string,TransportAdapter>){}
- async dispatch(request:AdmissionRequest,adapterId:string,apply:(result:unknown)=>void):Promise<DispatchOutcome>{
+ dispatch(request:AdmissionRequest,adapterId:string,apply:(result:unknown)=>void):Promise<DispatchOutcome>{
+  return this.deliver(request,adapterId,{kind:'single',apply});
+ }
+ stream(request:AdmissionRequest,adapterId:string,apply:(event:AuthorizedEvent)=>void):Promise<DispatchOutcome>{
+  return this.deliver(request,adapterId,{kind:'stream',apply});
+ }
+ private async apply(request:AdmissionRequest,payload:Payload,ticket:RequestTicket,sequence:number,effect:()=>void){
+  await this.admission.run(ticket.signal,async()=>{
+   if(!await this.admission.authorize(request,payload)||!this.admission.current(request)||
+    !this.revocation.consume(ticket,request.binding.fence,sequence))throw new Error('CANCELLED');
+   effect();
+  });
+ }
+ private async consumeStream(request:AdmissionRequest,payload:Payload,handoff:Handoff,apply:(event:AuthorizedEvent)=>void){
+  const iterator=(handoff.pending as AsyncIterable<TransportEvent>)[Symbol.asyncIterator]();
+  const budget=new StreamBudget();
+  try{
+   for(;;){
+    const step=await abortable(iterator.next(),handoff.ticket.signal);
+    if(step.done)break;
+    const event=budget.accept(step.value,handoff.ticket);
+    await this.apply(request,payload,handoff.ticket,event.sequence,()=>apply(event));
+    if(budget.complete)break;
+   }
+   if(!budget.complete)throw new Error('INTERNAL');
+  }finally{
+   // A broken/hostile adapter must not hold the broker open during disposal.
+   try{void Promise.resolve(iterator.return?.()).catch(()=>{});}catch{/* already closed */}
+  }
+ }
+ private async deliver(request:AdmissionRequest,adapterId:string,delivery:Delivery):Promise<DispatchOutcome>{
   if(this.#pending>=16)return {status:'denied',potentiallySent:false};
   this.#pending++;
   let ticket:RequestTicket|undefined;
   let potentiallySent=false;
+  let payload:Payload|undefined;
   try{
    request=Object.freeze({...request,binding:snapshotBinding(request.binding)});
-   const payload=readPayload(request.candidate);
+   payload=readPayload(request.candidate);
+   const reviewed=payload;
    const adapter=this.adapters.get(adapterId);
-   if(!adapter||!matchesAdapter(adapter,payload,request.candidate.bytes))return {status:'denied',potentiallySent};
-   const handed=await this.admission.run(request.context.signal,async()=>{
+   if(!adapter||!matchesAdapter(adapter,reviewed,request.candidate.bytes)||
+    (delivery.kind==='stream'&&!adapter.beginStream))return {status:'denied',potentiallySent};
+   const handed=await this.admission.run(request.context.signal,async():Promise<Handoff>=>{
     if(!this.grants.valid(request.token,request.candidate,request.binding)||
-     !await this.admission.authorize(request,payload))throw new Error('POLICY_DENIED');
-    await this.audit.record(request.binding.fence,payload.purpose);
-    if(!this.admission.current(request)||!matchesAdapter(adapter,payload,request.candidate.bytes)||!this.grants.valid(request.token,request.candidate,request.binding))
-     throw new Error('POLICY_DENIED');
+     !await this.admission.authorize(request,reviewed))throw new Error('POLICY_DENIED');
+    await this.audit.record(request.binding.fence,reviewed.purpose);
+    if(!await this.admission.authorize(request,reviewed)||!this.admission.current(request)||
+     !matchesAdapter(adapter,reviewed,request.candidate.bytes)||this.adapters.get(adapterId)!==adapter||
+     !this.grants.valid(request.token,request.candidate,request.binding))throw new Error('POLICY_DENIED');
     ticket=this.revocation.start(request.context,request.binding.fence);
     if(ticket.signal.aborted)throw new Error('CANCELLED');
     const set=this.#active.get(request.token)??new Set<RequestTicket>();
     set.add(ticket);this.#active.set(request.token,set);
-    // Reconstruct the reviewed input rather than reuse mutable caller data.
     const exact=readPayload(request.candidate);
     this.grants.reserve(request.token,request.candidate,request.binding);
     potentiallySent=true;
-    // Do not await transport completion under the origin admission lock.
-    const pending=Promise.resolve(adapter.begin(exact,ticket.signal));
-    pending.catch(()=>{});
+    const pending=delivery.kind==='stream'?adapter.beginStream!(exact,ticket.signal):Promise.resolve(adapter.begin(exact,ticket.signal));
+    if(pending instanceof Promise)pending.catch(()=>{});
     return {pending,ticket};
    });
-   const result=await abortable(handed.pending,handed.ticket.signal);
-   await this.admission.run(handed.ticket.signal,async()=>{
-    if(!await this.admission.authorize(request,payload)||!this.admission.current(request)||
-     !this.revocation.consume(handed.ticket,request.binding.fence,0))throw new Error('CANCELLED');
-    // Apply is a synchronous host effect. Durable commits independently use canonical revision fencing.
-    apply(result);
-   });
+   if(delivery.kind==='stream')await this.consumeStream(request,reviewed,handed,delivery.apply);
+   else{
+    const result=await abortable(handed.pending as Promise<unknown>,handed.ticket.signal);
+    // Single responses receive the same bounded inert-data validation as stream frames.
+    const event=new StreamBudget().accept({sequence:0,kind:'complete',data:result},handed.ticket);
+    await this.apply(request,reviewed,handed.ticket,0,()=>delivery.apply(event.data));
+   }
    return {status:'applied',potentiallySent};
-  }catch{
-   return {status:potentiallySent?(ticket?.signal.aborted||request.context.signal.aborted?'cancelled':'failed'):'denied',potentiallySent};
+  }catch(error){
+   const cancelled=ticket?.signal.aborted||request.context.signal.aborted||
+    (error instanceof Error&&error.message==='CANCELLED');
+   const status=potentiallySent?(cancelled?'cancelled':'failed'):'denied';
+   if(payload)try{await this.audit.outcome?.(request.binding.fence,payload.purpose,status);}catch{/* diagnostic only */}
+   return {status,potentiallySent};
   }finally{
    this.#pending--;
    if(ticket){
@@ -75,6 +108,5 @@ export class EgressBroker {
   for(const ticket of this.#active.get(token)??[])this.revocation.finish(ticket);
   this.#active.delete(token);
  }
- /** Invoke after the durable fence is closed; already handed-off bytes cannot be recalled. */
  revoke():void{this.grants.revokeAll();this.revocation.revokeAll();this.#active.clear();}
 }
