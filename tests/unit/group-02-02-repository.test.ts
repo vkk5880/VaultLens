@@ -205,3 +205,21 @@ it('rejects forged parser text and metadata on an ordinary document edit',async(
  await expect(repo.save(context(profile,await readEpoch(db)),forged,2)).rejects.toThrow('POLICY_DENIED');
  expect((await repo.read(context(profile,await readEpoch(db)),record.metadata.id))?.metadata.revision).toBe(2);
 });
+
+it('recovers interrupted ingestion under a fresh epoch without reviving a stale claim',async()=>{
+ const authority={current:()=>true,allows:()=>true},repo=new KnowledgeRepository(db,authority);
+ const note=captureValue(profile,{kind:'note',title:'synthetic',tags:[],fields:{text:'resume this'}});
+ await repo.save(context(profile,await readEpoch(db)),note,null);
+ const before=context(profile,await readEpoch(db));
+ const ingestion=new IngestionJobs(db,authority.current,repo),index=new IndexJobs(db,authority.current,repo);
+ const queued=await ingestion.enqueue(before,note.metadata.id,1);
+ const claimed=await ingestion.claim(before,queued.id);
+ await ingestion.advance(before,queued.id,claimed!.claim,'PARSING');
+ await repo.save(context(profile,await readEpoch(db)),captureValue(profile,{kind:'note',title:'another',tags:[],fields:{text:'new epoch'}}),null);
+ const current=context(profile,await readEpoch(db));
+ expect(await ingestion.recoverPending(current)).toEqual([{id:note.metadata.id,revision:1}]);
+ expect((await db.jobs.get([profile,queued.id]))?.stage).toBe('CANCELLED');
+ await expect(ingestion.advance(current,queued.id,claimed!.claim,'EXTRACTING')).rejects.toThrow('STALE_OPERATION');
+ expect(await ingestSavedText(repo,ingestion,index,current,note.metadata.id,1)).toBe('READY');
+ expect(await ingestion.pendingCount(current)).toBe(0);
+});

@@ -115,12 +115,15 @@ export class LocalWorkspace {
  }
  async repairIndex(){
   return this.run('retrieve',async ctx=>{
+   const resumable=await this.ingestion.recoverPending(ctx);
+   for(const item of resumable)await ingestSavedText(this.repo,this.ingestion,this.index,ctx,item.id,item.revision).catch(()=>{});
    const repair=await reconcileIndex(this.db,this.repo,ctx);
    const dirty=await this.db.dirty.where('profileId').equals(ctx.profileId).limit(32).toArray();
    for(const row of dirty)await indexRecord(this.repo,this.index,ctx,row.id).catch(()=>{});
    const remaining=await this.db.dirty.where('profileId').equals(ctx.profileId).count();
+   const ingestionPending=await this.ingestion.pendingCount(ctx);
    await this.repo.assertEpoch(ctx);
-   return {...repair,partial:repair.partial||remaining>0};
+   return {...repair,partial:repair.partial||remaining>0||ingestionPending>0};
   });
  }
  async newChat(title:string){

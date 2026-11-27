@@ -14,6 +14,8 @@ const transitions:Record<Stage,readonly Stage[]>={
  READY:[],PARTIAL:[],FAILED:[],CANCELLED:[],
 };
 export function canTransition(from:Stage,to:Stage){return transitions[from].includes(to);}
+const activeStage=(stage:string)=>['QUEUED','PARSING','EXTRACTING','INDEXING'].includes(stage);
+const pendingIngestion=(job:JobRow)=>job.id.startsWith('ingest:')&&activeStage(job.stage);
 export class IngestionJobs {
  constructor(private readonly db:KnowledgeDb,private readonly current:(ctx:OperationContext)=>boolean,private readonly repo:KnowledgeRepository){}
  private async check(ctx:OperationContext){
@@ -44,13 +46,40 @@ export class IngestionJobs {
    await this.db.jobs.put(claimed);return claimed;
   }));
  }
+ /** Restart only canonical, currently authorized local text jobs; old epoch claims cannot publish. */
+ async recoverPending(ctx:OperationContext,limit=32){
+  if(!Number.isSafeInteger(limit)||limit<1||limit>32)throw new Error('INVALID_INPUT');
+  return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[this.db.jobs,this.db.settings,this.db.normalRecords],async()=>{
+   await this.check(ctx);
+   const jobs=await this.db.jobs.where('profileId').equals(ctx.profileId)
+    .filter(job=>pendingIngestion(job)&&(job.policyEpoch!==ctx.policyEpoch||job.leaseUntil<=Date.now())).limit(limit).toArray();
+   const candidates=new Map<string,{id:string;revision:number}>();
+   for(const job of jobs){
+    const record=await this.db.normalRecords.get([ctx.profileId,job.recordId]);
+    const eligible=!!record&&record.value.metadata.revision===job.revision&&await this.repo.allowed(ctx,record.value.metadata,'read');
+    if(!eligible||job.policyEpoch!==ctx.policyEpoch){
+     await this.db.jobs.put({...job,stage:'CANCELLED',claim:'',leaseUntil:0});
+     if(!eligible)continue;
+    }
+    candidates.set(job.recordId,{id:job.recordId,revision:job.revision});
+   }
+   await this.check(ctx);
+   return [...candidates.values()];
+  }));
+ }
+ async pendingCount(ctx:OperationContext){
+  await this.check(ctx);
+  const count=await this.db.jobs.where('profileId').equals(ctx.profileId).filter(pendingIngestion).count();
+  await this.check(ctx);
+  return count;
+ }
  async cancel(ctx:OperationContext,id:string){
   return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[this.db.jobs,this.db.settings,this.db.normalRecords],async()=>{
    await this.check(ctx);
    const job=await this.db.jobs.get([ctx.profileId,id]);
    if(!job||job.policyEpoch!==ctx.policyEpoch||!stages.includes(job.stage as Stage)||!canTransition(job.stage as Stage,'CANCELLED'))throw new Error('STALE_OPERATION');
    const row=await this.db.normalRecords.get([ctx.profileId,job.recordId]);
-   if(!row||!await this.repo.allowed(ctx,row.value.metadata,'read'))throw new Error('POLICY_DENIED');
+   if(!row||row.value.metadata.revision!==job.revision||!await this.repo.allowed(ctx,row.value.metadata,'read'))throw new Error('POLICY_DENIED');
    await this.db.jobs.put({...job,stage:'CANCELLED',claim:'',leaseUntil:0});
   }));
  }

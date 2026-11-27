@@ -47,7 +47,11 @@ export async function ingestSavedText(repo:KnowledgeRepository,ingestion:Ingesti
   // READY is guarded by the durable dirty ledger, even if another claimant completed indexing.
   return (await ingestion.advance(ctx,job.id,job.claim,extractionIncomplete?'PARTIAL':'READY')).stage;
  }catch(error){
-  if(!ctx.signal.aborted)await ingestion.retry(ctx,job,error instanceof DOMException&&error.name==='QuotaExceededError').catch(()=>{});
+  if(!ctx.signal.aborted){
+   const transient=(error instanceof DOMException&&['QuotaExceededError','AbortError','UnknownError'].includes(error.name))||
+    (error instanceof Error&&error.message==='INDEX_PENDING');
+   await ingestion.retry(ctx,job,transient).catch(()=>{});
+  }
   throw error;
  }
 }
