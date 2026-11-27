@@ -3,13 +3,21 @@ import {identity,revision} from '../contracts/domain';
 import type {SyncOperation} from './sync-envelope';
 
 const digestSchema=z.string().regex(/^[a-f0-9]{64}$/);
-export const remoteSettings=z.object({generation:revision,normal:z.boolean(),vault:z.boolean()}).strict();
+export const remoteSettings=z.object({generation:revision,normal:z.boolean(),vault:z.boolean(),normalKeyId:identity.nullable(),vaultKeyId:identity.nullable()}).strict();
 export const remoteDevice=z.object({generation:revision,active:z.boolean(),namespace:identity,
  tier:z.enum(['NORMAL','VAULT']),keyId:identity}).strict();
-export const remoteRecord=z.object({namespace:identity,tier:z.enum(['NORMAL','VAULT']),revision:identity,
- tombstone:z.boolean(),wire:z.string().max(128*1024),digest:digestSchema}).strict();
+export const remoteRecord=z.object({version:z.literal(1),namespace:identity,tier:z.enum(['NORMAL','VAULT']),revision:identity,
+ recordId:identity,operationId:identity,deviceId:identity,generation:revision,keyId:identity,localRevision:revision,
+ baseRevision:identity.nullable(),tombstone:z.boolean(),iv:z.string().length(16).regex(/^[A-Za-z0-9_-]+$/),
+ ciphertext:z.string().min(22).max(128*1024).regex(/^[A-Za-z0-9_-]+$/),digest:digestSchema}).strict();
+export function remoteValue(op:SyncOperation,digest:string){
+ return remoteRecord.parse({version:1,namespace:op.namespace,tier:op.tier,revision:op.targetRevision,
+  recordId:op.recordId,operationId:op.operationId,deviceId:op.deviceId,generation:op.generation,
+  keyId:op.sealed.identity.keyId,localRevision:op.localRevision,baseRevision:op.baseRevision,tombstone:op.tombstone,
+  iv:op.sealed.iv,ciphertext:op.sealed.ciphertext,digest});
+}
 export const remoteReceipt=z.object({operationId:identity,recordId:identity,targetRevision:identity,
- generation:revision,digest:digestSchema,result:z.enum(['applied','conflict'])}).strict();
+ generation:revision,digest:digestSchema,deviceId:identity,namespace:identity,tier:z.enum(['NORMAL','VAULT']),result:z.enum(['applied','conflict'])}).strict();
 export type RemoteReceipt=z.infer<typeof remoteReceipt>;
 export type TransactionDecision={kind:'receipt';receipt:RemoteReceipt}|{kind:'apply'|'conflict';receipt:RemoteReceipt};
 
@@ -19,19 +27,20 @@ export function decideTransaction(op:SyncOperation,digest:string,settings:unknow
  const s=remoteSettings.parse(settings),d=remoteDevice.parse(device);
  if(s.generation!==op.generation||d.generation!==op.generation||!d.active||
  d.namespace!==op.namespace||d.tier!==op.tier||d.keyId!==op.sealed.identity.keyId||
- !(op.tier==='NORMAL'?s.normal:s.vault))throw new Error('POLICY_DENIED');
+ !(op.tier==='NORMAL'?s.normal&&s.normalKeyId===d.keyId:s.vault&&s.vaultKeyId===d.keyId))throw new Error('POLICY_DENIED');
  if(existingReceipt!==null){
   const receipt=remoteReceipt.parse(existingReceipt);
   if(receipt.operationId!==op.operationId||receipt.recordId!==op.recordId||
-   receipt.targetRevision!==op.targetRevision||receipt.generation!==op.generation||receipt.digest!==digest)
+   receipt.targetRevision!==op.targetRevision||receipt.generation!==op.generation||receipt.digest!==digest||receipt.deviceId!==op.deviceId||
+   receipt.namespace!==op.namespace||receipt.tier!==op.tier)
    throw new Error('CONFLICT');
   return {kind:'receipt',receipt};
  }
  const row=current===null?null:remoteRecord.parse(current);
- if(row&&(row.namespace!==op.namespace||row.tier!==op.tier))throw new Error('POLICY_DENIED');
+ if(row&&(row.namespace!==op.namespace||row.tier!==op.tier||row.keyId!==op.sealed.identity.keyId||row.recordId!==op.recordId))throw new Error('POLICY_DENIED');
  const matches=(row?.revision??null)===op.baseRevision;
  const applies=matches&&!(row?.tombstone&&!op.tombstone);
  const receipt:RemoteReceipt={operationId:op.operationId,recordId:op.recordId,targetRevision:op.targetRevision,
- generation:op.generation,digest,result:applies?'applied':'conflict'};
+ generation:op.generation,digest,deviceId:op.deviceId,namespace:op.namespace,tier:op.tier,result:applies?'applied':'conflict'};
  return {kind:applies?'apply':'conflict',receipt};
 }

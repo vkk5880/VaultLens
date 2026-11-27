@@ -1,8 +1,136 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /{document=**} {
-      allow read, write: if false;
+    function owner(uid) {
+      return request.auth != null && request.auth.uid == uid &&
+        request.auth.token.firebase.sign_in_provider != 'anonymous' &&
+        'google.com' in request.auth.token.firebase.identities;
     }
+    function id(value) {
+      return value is string && value.matches('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$');
+    }
+    function counter(value) { return value is int && value > 0 && value <= 9007199254740991; }
+    function tier(value) { return value == 'NORMAL' || value == 'VAULT'; }
+    function fields(value, names) { return value.keys().hasAll(names) && value.keys().hasOnly(names); }
+    function settingsPath(uid) { return /databases/$(database)/documents/users/$(uid)/settings/sync; }
+    function keyPath(uid, keyId) { return /databases/$(database)/documents/users/$(uid)/keys/$(keyId); }
+    function devicePath(uid, deviceId) { return /databases/$(database)/documents/users/$(uid)/devices/$(deviceId); }
+    function receiptPath(uid, op) { return /databases/$(database)/documents/users/$(uid)/operations/$(op); }
+    function recordPath(uid, rid) { return /databases/$(database)/documents/users/$(uid)/records/$(rid); }
+    function conflictPath(uid, rid, op) { return /databases/$(database)/documents/users/$(uid)/records/$(rid)/conflicts/$(op); }
+    function grant(s, t) { return t == 'NORMAL' ? s.normal == true : t == 'VAULT' && s.vault == true; }
+    function selectedKey(s, t) { return t == 'NORMAL' ? s.normalKeyId : s.vaultKeyId; }
+    function readable(uid, t) { return owner(uid) && grant(get(settingsPath(uid)).data, t); }
+    function settingShape(s) {
+      return fields(s,['generation','normal','vault','normalKeyId','vaultKeyId']) &&
+        counter(s.generation) && s.normal is bool && s.vault is bool &&
+        (s.normalKeyId == null || id(s.normalKeyId)) && (s.vaultKeyId == null || id(s.vaultKeyId)) &&
+        (!s.normal || s.normalKeyId != null) && (!s.vault || s.vaultKeyId != null);
+    }
+    function keyBinding(uid, keyId, t) {
+      return keyId == null || (exists(keyPath(uid,keyId)) && get(keyPath(uid,keyId)).data.tier == t);
+    }
+    function recordShape(r, rid) {
+      return fields(r,['version','namespace','tier','revision','recordId','operationId','deviceId','generation','keyId',
+        'localRevision','baseRevision','tombstone','iv','ciphertext','digest']) &&
+        r.version == 1 && id(r.namespace) && tier(r.tier) && id(r.revision) && r.recordId == rid && id(r.recordId) &&
+        id(r.operationId) && id(r.deviceId) && counter(r.generation) && id(r.keyId) && counter(r.localRevision) &&
+        (r.baseRevision == null || id(r.baseRevision)) && r.revision != r.baseRevision && r.tombstone is bool &&
+        r.iv is string && r.iv.size() == 16 && r.iv.matches('^[A-Za-z0-9_-]+$') &&
+        r.ciphertext is string && r.ciphertext.size() >= 22 && r.ciphertext.size() <= 131072 &&
+        r.ciphertext.matches('^[A-Za-z0-9_-]+$') &&
+        r.digest is string && r.digest.matches('^[a-f0-9]{64}$');
+    }
+    function writer(uid,r) {
+      let s = get(settingsPath(uid)).data;
+      let d = get(devicePath(uid,r.deviceId)).data;
+      let k = get(keyPath(uid,r.keyId)).data;
+      return owner(uid) && grant(s,r.tier) && s.generation == r.generation && selectedKey(s,r.tier) == r.keyId &&
+        d.active == true && d.generation == r.generation && d.keyId == r.keyId && d.namespace == r.namespace && d.tier == r.tier &&
+        k.version == 1 && k.namespace == r.namespace && k.tier == r.tier && k.writerDeviceId == r.deviceId;
+    }
+    function receiptMatches(p,r,result) {
+      return p.operationId == r.operationId && p.recordId == r.recordId && p.targetRevision == r.revision &&
+        p.digest == r.digest && p.generation == r.generation && p.deviceId == r.deviceId &&
+        p.namespace == r.namespace && p.tier == r.tier && p.result == result;
+    }
+    function companion(uid,r,result) {
+      return !exists(receiptPath(uid,r.operationId)) &&
+        receiptMatches(getAfter(receiptPath(uid,r.operationId)).data,r,result);
+    }
+    function sameIdentity(a,b) { return a.namespace == b.namespace && a.tier == b.tier && a.keyId == b.keyId; }
+    function canConflict(uid,r) {
+      let path = recordPath(uid,r.recordId);
+      return (!exists(path) && r.baseRevision != null) ||
+        (exists(path) && sameIdentity(get(path).data,r) &&
+          (get(path).data.revision != r.baseRevision || (get(path).data.tombstone && !r.tombstone)));
+    }
+    match /users/{uid}/settings/sync {
+      allow get: if owner(uid);
+      allow create: if owner(uid) && settingShape(request.resource.data) &&
+        request.resource.data.generation == 1 && !request.resource.data.normal && !request.resource.data.vault &&
+        request.resource.data.normalKeyId == null && request.resource.data.vaultKeyId == null;
+      allow update: if owner(uid) && settingShape(request.resource.data) &&
+        request.resource.data.generation == resource.data.generation + 1 &&
+        (resource.data.normalKeyId == null || resource.data.normalKeyId == request.resource.data.normalKeyId) &&
+        (resource.data.vaultKeyId == null || resource.data.vaultKeyId == request.resource.data.vaultKeyId) &&
+        keyBinding(uid,request.resource.data.normalKeyId,'NORMAL') && keyBinding(uid,request.resource.data.vaultKeyId,'VAULT');
+    }
+    match /users/{uid}/keys/{kid} {
+      allow get: if owner(uid);
+      allow create: if owner(uid) && id(kid) && fields(request.resource.data,['version','namespace','tier','writerDeviceId']) &&
+        request.resource.data.version == 1 && id(request.resource.data.namespace) && tier(request.resource.data.tier) &&
+        id(request.resource.data.writerDeviceId) &&
+        selectedKey(get(settingsPath(uid)).data,request.resource.data.tier) == null;
+    }
+    match /users/{uid}/devices/{did} {
+      function validDevice(d) {
+        let s = get(settingsPath(uid)).data;
+        let k = get(keyPath(uid,d.keyId)).data;
+        return owner(uid) && id(did) && fields(d,['generation','active','namespace','tier','keyId']) &&
+          counter(d.generation) && d.active is bool && id(d.namespace) && tier(d.tier) && id(d.keyId) &&
+          d.generation == s.generation && selectedKey(s,d.tier) == d.keyId &&
+          k.namespace == d.namespace && k.tier == d.tier && k.writerDeviceId == did;
+      }
+      allow get: if owner(uid);
+      allow create: if validDevice(request.resource.data);
+      allow update: if validDevice(request.resource.data) && sameIdentity(resource.data,request.resource.data) &&
+        request.resource.data.generation >= resource.data.generation;
+    }
+    match /users/{uid}/records/{rid} {
+      allow get: if owner(uid) && (!exists(recordPath(uid,rid)) || readable(uid,resource.data.tier));
+      allow list: if readable(uid,resource.data.tier) && request.query.limit <= 100;
+      allow create: if recordShape(request.resource.data,rid) && writer(uid,request.resource.data) &&
+        request.resource.data.baseRevision == null && companion(uid,request.resource.data,'applied');
+      allow update: if recordShape(request.resource.data,rid) && writer(uid,request.resource.data) &&
+        sameIdentity(resource.data,request.resource.data) && request.resource.data.baseRevision == resource.data.revision &&
+        !(resource.data.tombstone && !request.resource.data.tombstone) && companion(uid,request.resource.data,'applied');
+      match /conflicts/{op} {
+        allow get: if readable(uid,resource.data.tier);
+        allow list: if readable(uid,resource.data.tier) && request.query.limit <= 100;
+        allow create: if request.resource.data.operationId == op && recordShape(request.resource.data,rid) &&
+          writer(uid,request.resource.data) && canConflict(uid,request.resource.data) &&
+          companion(uid,request.resource.data,'conflict');
+      }
+      // Chunks remain denied until the separate attachment protocol is verified.
+    }
+    match /users/{uid}/operations/{op} {
+      function validReceipt(p) {
+        return fields(p,['operationId','recordId','targetRevision','generation','digest','deviceId','namespace','tier','result']) &&
+          p.operationId == op && id(op) && id(p.recordId) && id(p.targetRevision) && counter(p.generation) &&
+          id(p.deviceId) && id(p.namespace) && tier(p.tier) && p.digest is string && p.digest.matches('^[a-f0-9]{64}$') &&
+          (p.result == 'applied' || p.result == 'conflict');
+      }
+      allow get: if owner(uid) && (!exists(receiptPath(uid,op)) || readable(uid,resource.data.tier));
+      allow create: if owner(uid) && validReceipt(request.resource.data) &&
+        ((request.resource.data.result == 'applied' &&
+          receiptMatches(request.resource.data,getAfter(recordPath(uid,request.resource.data.recordId)).data,'applied') &&
+          (!exists(recordPath(uid,request.resource.data.recordId)) ||
+            get(recordPath(uid,request.resource.data.recordId)).data.operationId != op)) ||
+         (request.resource.data.result == 'conflict' &&
+          !exists(conflictPath(uid,request.resource.data.recordId,op)) &&
+          receiptMatches(request.resource.data,getAfter(conflictPath(uid,request.resource.data.recordId,op)).data,'conflict')));
+    }
+    match /{document=**} { allow read, write: if false; }
   }
 }

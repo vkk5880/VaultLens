@@ -1,6 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import {canonicalOperation,parseOperation,brokerEnvelope,parseBrokerEnvelope} from '../../src/core/sync/sync-envelope';
-import {decideTransaction} from '../../src/core/sync/remote-transaction';
+import {decideTransaction,remoteValue} from '../../src/core/sync/remote-transaction';
 import {nextAttempt,retryDelay} from '../../src/core/sync/outbox';
 function fixture(){
  const id=()=>crypto.randomUUID(),namespace=id(),recordId=id(),keyId=id();
@@ -18,15 +18,14 @@ describe('encrypted sync transaction protocol',()=>{
   expect(()=>canonicalOperation({...op,title:'private'})).toThrow();
  });
  it('uses CAS and idempotent receipts, rejecting stale generations',()=>{
-  const op=fixture(),s={generation:1,normal:true,vault:false},d={generation:1,active:true,
+  const op=fixture(),s={generation:1,normal:true,vault:false,normalKeyId:op.sealed.identity.keyId,vaultKeyId:null},d={generation:1,active:true,
    namespace:op.namespace,tier:op.tier,keyId:op.sealed.identity.keyId},hash='a'.repeat(64);
   const first=decideTransaction(op,hash,s,d,null,null);
   expect(first.kind).toBe('apply');
   expect(decideTransaction(op,hash,s,d,null,first.receipt).kind).toBe('receipt');
   expect(()=>decideTransaction(op,'b'.repeat(64),s,d,null,first.receipt)).toThrow();
   expect(()=>decideTransaction(op,hash,{...s,generation:2},d,null,null)).toThrow();
-  expect(decideTransaction(op,hash,s,d,{namespace:op.namespace,tier:op.tier,revision:crypto.randomUUID(),
-   tombstone:true,wire:'encrypted',digest:hash},null).kind).toBe('conflict');
+  expect(decideTransaction(op,hash,s,d,{...remoteValue(op,hash),revision:crypto.randomUUID(),tombstone:true},null).kind).toBe('conflict');
  });
  it('never automatically replays uncertain dispatch',()=>{
   const op=fixture(),row={profileId:crypto.randomUUID(),id:op.operationId,wire:canonicalOperation(op),
