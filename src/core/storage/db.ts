@@ -1,5 +1,7 @@
 import Dexie from 'dexie';
 import type { Table } from 'dexie';
+import type {DatasetRow} from './dataset-store';
+import type {OutboxRow} from '../sync/outbox';
 import type { KeyEnvelopeRow } from '../crypto/keys';
 import { v1Stores, v2Stores, v3Stores, KNOWLEDGE_SCHEMA_VERSION } from './migrations';
 import { additiveUpgrade } from './migration-gate';
@@ -16,12 +18,12 @@ export class KnowledgeDb extends Dexie {
   settings!: Table<SettingRow, string>;
   revisions!: Table<RevisionRow, [string,string,number]>;
   indexState!: Table<IndexGeneration, [string,string]>;
-  outbox!: Table<ScopedRow, [string,string]>;
+  outbox!: Table<OutboxRow, [string,string]>;
   audit!: Table<AuditRow, [string,string]>;
   chatThreads!: Table<ScopedRow, [string,string]>;
   chatMessages!: Table<ScopedRow, [string,string]>;
   mutationJournal!: Table<JournalRow, [string,string]>;
-  datasetManifest!: Table<ScopedRow, [string,string]>;
+  datasetManifest!: Table<DatasetRow, [string,string]>;
   reverseLineage!: Table<LineageRow, [string,string,number,string]>;
   dirty!: Table<DirtyRow, [string,string]>;
   receipts!: Table<ReceiptRow, [string,string]>;
