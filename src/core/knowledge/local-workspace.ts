@@ -403,6 +403,7 @@ export class LocalWorkspace {
  }
  editPublicQuestion(text:string){return this.online.editPublicQuestion(text);}
  reviewPublicQuestion(){return this.online.reviewPublicQuestion();}
+ preparePreferredAI(){return this.online.preparePreferredInference();}
  approveCloudAI(id:string){return this.online.approveInference(id);}
  async sendCloudAI(id:string,onChunk?:(value:string)=>void){const receipt=await this.online.sendInference(id,onChunk);this.changed();await this.indexSaved(receipt.id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
  cancelCloudAI(){void this.online.endInference().catch(()=>{});}

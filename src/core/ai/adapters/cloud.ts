@@ -8,6 +8,10 @@ import {deviceConstraints} from './device';
 import {generate,normalizeResponse,checkSignal} from './hybrid';
 import type {TransportEvent} from '../../policy/stream';
 
+export interface PreparedCloudTransport extends TransportAdapter{
+ prepare(signal:AbortSignal):Promise<void>;
+ prepared():boolean;
+}
 export interface CloudAdapterOptions{
  destination:string;backend:string;project:string;model:string;
  mode:Payload['config']['mode'];maxBytes:number;temperature:number;maxOutputTokens:number;
@@ -16,7 +20,7 @@ export interface CloudAdapterOptions{
  outputConstraint?:keyof typeof deviceConstraints;
 }
 /** Ordinary reviewed text only. Grounding, media and tool follow-up have separate gates. */
-export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAdapterOptions):TransportAdapter{
+export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAdapterOptions):PreparedCloudTransport{
  const config=Object.freeze({...options});
  if(!config.verified()||registry.signal.aborted||!config.model||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified()))
   throw new Error('POLICY_DENIED');
@@ -24,7 +28,8 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
   generationConfig:{temperature:config.temperature,maxOutputTokens:config.maxOutputTokens,
    ...(config.outputConstraint?{responseMimeType:config.outputConstraint==='enum'?'text/x.enum':'application/json',responseSchema:deviceConstraints[config.outputConstraint]}:{})}},
    ...(config.outputConstraint&&config.mode!=='ONLY_IN_CLOUD'?{onDeviceParams:{promptOptions:{responseConstraint:deviceConstraints[config.outputConstraint]}}}:{})});
- let ready=true;
+ let ready=config.mode==='ONLY_IN_CLOUD';
+ let preparing=false;
  const failed=(error:unknown):never=>{
   const raw=error&&typeof error==='object'?error as {status?:unknown;httpStatus?:unknown}:{};
   const status=typeof raw.status==='number'?raw.status:typeof raw.httpStatus==='number'?raw.httpStatus:0;
@@ -45,6 +50,17 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
  return Object.freeze({
   destination:config.destination,backend:config.backend,project:config.project,model:config.model,
   purposes:['inference'] as const,maxBytes:config.maxBytes,mode:config.mode,grounding:'none' as const,tools:[],media:false,
+  prepared:()=>ready&&!registry.signal.aborted,
+  async prepare(signal:AbortSignal){
+   if(ready)return;
+   if(preparing||signal.aborted||registry.signal.aborted||!config.verified()||!config.fallbackVerified()||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+   preparing=true;
+   const combined=AbortSignal.any([signal,registry.signal]);
+   try{
+    await model.initializeDeviceModel(()=>{});checkSignal(combined);
+    if(!config.verified()||!config.fallbackVerified())throw new Error('POLICY_DENIED');ready=true;
+   }finally{preparing=false;}
+  },
   begin(payload:Payload,signal:AbortSignal){
    const text=prompt(payload,signal);
    return generate(model,config.mode,text,AbortSignal.any([signal,registry.signal]),45000).catch(failed);
@@ -74,8 +90,9 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
  * model construction are acquired only during admitted synchronous handoff. */
 export function onlineCloudAdapter(controller:FirebaseOnlineController,options:CloudAdapterOptions):TransportAdapter{
  const config=Object.freeze({...options});
- const sessions=new WeakMap<ServiceRegistry,TransportAdapter>();
- const use=<T>(signal:AbortSignal,work:(adapter:TransportAdapter)=>T):T=>{
+ const sessions=new WeakMap<ServiceRegistry,PreparedCloudTransport>();
+ let preparedAdapter:PreparedCloudTransport|undefined;
+ const use=<T>(signal:AbortSignal,work:(adapter:PreparedCloudTransport)=>T):T=>{
   if(!config.verified()||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified()))throw new Error('POLICY_DENIED');
   return controller.withApp(signal,(app,registry)=>{
    if(app.options.projectId!==config.project)throw new Error('POLICY_DENIED');
@@ -84,12 +101,14 @@ export function onlineCloudAdapter(controller:FirebaseOnlineController,options:C
     adapter=cloudTextAdapter(getAI(app,{backend:new GoogleAIBackend()}),registry,config);
     sessions.set(registry,adapter);
    }
-   return work(adapter);
+   preparedAdapter=adapter;return work(adapter);
   });
  };
  return Object.freeze({
   destination:config.destination,backend:config.backend,project:config.project,model:config.model,
   purposes:['inference'] as const,maxBytes:config.maxBytes,mode:config.mode,grounding:'none' as const,tools:[],media:false,
+  prepared:()=>config.mode==='ONLY_IN_CLOUD'||preparedAdapter?.prepared()===true,
+  prepare:(signal:AbortSignal)=>use(signal,adapter=>adapter.prepare(signal)),
   begin:(payload:Payload,signal:AbortSignal)=>use(signal,adapter=>adapter.begin(payload,signal)),
   beginStream:(payload:Payload,signal:AbortSignal)=>use(signal,adapter=>adapter.beginStream!(payload,signal)),
  });

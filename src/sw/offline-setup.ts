@@ -113,6 +113,7 @@ export class WorkspaceOnlineRuntime{
  }
  editPublicQuestion(question:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.editPublic(question);}
  reviewPublicQuestion(){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.reviewPublic();}
+ preparePreferredInference(){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.preparePreferred();}
  approveInference(id:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.approve(id);}
  async sendInference(id:string,onChunk?:(value:string)=>void){
   if(!this.#cloud)throw new Error('POLICY_DENIED');

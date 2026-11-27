@@ -1,6 +1,8 @@
 import {z} from 'zod';
 import type {KnowledgeDb} from '../storage/db';
 import type {PrivacyRuntime} from '../policy/host-runtime';
+import {dispatchControl} from '../../firebase/control-adapter';
+import type {PreparedCloudTransport} from './adapters/cloud';
 import type {FirebaseOnlineController} from '../../firebase/online-controller';
 import type {TransportAdapter} from '../policy/egress';
 import type {Payload} from '../policy/payload';
@@ -27,15 +29,16 @@ export interface CloudModelRelease{
  providerTerms():boolean;
  fallbackVerified(mode:Payload['config']['mode']):boolean;
  providerHandling:string;
+ hybridSetupDestination?:string;
 }
 type PublicMode=ComposerMode;
 type Review=Extract<ReviewState,{status:'review'}>;
 type Redaction=NonNullable<ReturnType<RedactionReviewSession['preview']>>;
-export type CloudPreview={kind:'redaction';value:Redaction}|{kind:'review';value:Review;providerHandling:string};
+export type CloudPreview={kind:'redaction';value:Redaction}|{kind:'review';value:Review;providerHandling:string;prepareRequired:boolean};
 const normalized=z.object({text:z.string().min(1).max(32768),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.literal('STOP'),blocked:z.literal(false),elapsedMs:z.number().nonnegative()}).strict();
 type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudget;thread:string;revision:number;
- original:string;mode:PublicMode;payload?:Payload;reviewId?:string;adapterId?:string;redaction?:RedactionReviewSession};
+ original:string;mode:PublicMode;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession};
 export class CloudWorkspace{
  #pending:Pending|undefined;
 
@@ -100,7 +103,7 @@ export class CloudWorkspace{
    this.circuit.blocked(this.release.project,this.release.backend,config.config.cloud_model))throw new Error('MODEL_UNAVAILABLE');
   let mode:Payload['config']['mode']='ONLY_IN_CLOUD';
   const requested=p.mode==='prefer-cloud'?'PREFER_IN_CLOUD':p.mode==='prefer-device'?'PREFER_ON_DEVICE':null;
-  if(requested&&this.release.fallbackVerified(requested)&&this.#device?.state==='ready')mode=requested;
+  if(requested&&this.release.hybridSetupDestination&&this.release.fallbackVerified(requested)&&this.#device?.state==='ready')mode=requested;
   const payload:Payload={purpose:'inference',destination:this.release.destination,backend:this.release.backend,
    project:this.release.project,model:config.config.cloud_model,system:'',query:question,history:[],snippets:[],
    attachments:[],tools:[],toolResults:[],urls:[],headers:{},
@@ -108,16 +111,27 @@ export class CloudWorkspace{
   const adapterId='group04:'+mode+':'+payload.model;
   const {onlineCloudAdapter}=await import('./adapters/cloud');
   if(!await this.current(p))throw new Error('STALE_OPERATION');
-  this.adapters.set(adapterId,onlineCloudAdapter(this.controller,{destination:payload.destination,backend:payload.backend,
+  const adapter=onlineCloudAdapter(this.controller,{destination:payload.destination,backend:payload.backend,
    project:payload.project,model:payload.model,mode,maxBytes:16384,temperature:payload.config.temperature,
    maxOutputTokens:payload.config.maxOutputTokens,verified:()=>this.release.current()&&this.release.providerTerms(),
-   fallbackVerified:()=>this.release.fallbackVerified(mode),onFailure:status=>this.circuit.trip(payload.project,payload.backend,payload.model,status)}));
+   fallbackVerified:()=>this.release.fallbackVerified(mode),onFailure:status=>this.circuit.trip(payload.project,payload.backend,payload.model,status)});
+  this.adapters.set(adapterId,adapter);p.adapter=adapter;
   p.payload=payload;p.adapterId=adapterId;
   const review=this.runtime.review.prepare(p.context,p.binding,payload,16384);
   if(review.status!=='review')throw new Error('POLICY_DENIED');p.reviewId=review.id;
-  return {kind:'review',value:review,providerHandling:this.release.providerHandling};
+  return {kind:'review',value:review,providerHandling:this.release.providerHandling,prepareRequired:!adapter.prepared()};
  }
- async approve(id:string){const p=this.#pending;return !!p&&p.reviewId===id&&await this.current(p)&&await this.runtime.review.approve(id,true);}
+ async preparePreferred(){
+  const p=this.#pending,destination=this.release.hybridSetupDestination;
+  if(!p?.adapter||!destination||p.adapter.prepared()||!await this.current(p)||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+  const ctx=await this.runtime.operation('probe',Math.max(1,Math.min(30000,p.context.deadline-performance.now())),p.context.signal);
+  try{
+   const binding=this.runtime.binding(ctx,[]);
+   await dispatchControl(this.runtime,this.adapters,{id:'group04:hybrid-setup',destination,project:this.release.project,purpose:'model-setup'},ctx,binding,true,async signal=>{await p.adapter!.prepare(signal);return true;});
+   if(!await this.current(p)||!p.adapter.prepared())throw new Error('MODEL_UNAVAILABLE');return true;
+  }finally{this.runtime.finish(ctx);}
+ }
+ async approve(id:string){const p=this.#pending;return !!p&&p.adapter?.prepared()===true&&p.reviewId===id&&await this.current(p)&&await this.runtime.review.approve(id,true);}
  async send(id:string,onChunk?:(value:string)=>void):Promise<ReceiptRow>{
   const p=this.#pending;
   if(!p||p.reviewId!==id||!p.adapterId||!p.payload||!await this.current(p))throw new Error('POLICY_DENIED');
