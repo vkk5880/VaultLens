@@ -37,9 +37,11 @@ jobs:
       - name: Static, unit, integration, emulator and build checks
         timeout-minutes: 12
         run: npm run check
+      - name: Check built artifact for accidental disclosures
+        run: node tests/integration/artifact-identity.mjs
       - name: Install browser
         timeout-minutes: 5
-        run: npm exec --no -- playwright install --with-deps chromium
+        run: ./node_modules/.bin/playwright install --with-deps chromium
       - name: Browser verification
         timeout-minutes: 10
         run: npm run test:e2e -- --project=chromium
