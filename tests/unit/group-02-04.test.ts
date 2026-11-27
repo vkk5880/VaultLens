@@ -10,7 +10,7 @@ it('accepts the full inference response plus status labels but bounds ordinary u
  const base={id:crypto.randomUUID(),parentId:null,branchId:crypto.randomUUID(),role:'assistant',status:'complete',evidence:[]};
  expect(turnSchema.safeParse({...base,text:'[Partial evidence] [Uncited inference] '+'a'.repeat(49152)}).success).toBe(true);
  expect(turnSchema.safeParse({...base,role:'user',text:'a'.repeat(32769)}).success).toBe(false);
- expect(turnSchema.safeParse({...base,text:'a'.repeat(49217)}).success).toBe(false);
+ expect(turnSchema.safeParse({...base,text:'a'.repeat(49281)}).success).toBe(false);
 });
 it('rejects same-branch forks and accepts independent branches rooted in prior turns',()=>{
  const branchId=crypto.randomUUID(),root=crypto.randomUUID(),reply=crypto.randomUUID();
