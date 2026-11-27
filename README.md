@@ -2,7 +2,7 @@
 
 VaultLens is a planned privacy-first AI workspace for field workers and anyone who needs to make sense of notes, receipts, documents, and spreadsheets on a laptop. It starts on desktop Chrome. You can ask questions, save the answers as editable notes, and decide when VaultLens can use a cloud model.
 
-**Project status** · Foundation source and test definitions are under development. Runtime, security, model and deployment verification remain open. Features below describe the planned product, not a released application.
+**Project status** · Foundation source and test definitions have been authored on the draft implementation branch. Runtime, security, model and deployment verification remain open. Features below describe the planned product, not a released application.
 
 ## A typical session
 
