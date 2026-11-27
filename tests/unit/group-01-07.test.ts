@@ -30,3 +30,11 @@ it('rejects getters, sparse arrays, hidden fields and unapproved binary transfer
   expect(boundedData(new Uint8Array(8))).toBe(false);
   expect(boundedData({ value: Infinity })).toBe(false);
 });
+
+it('bounds encoded text including non-ASCII and JSON escape expansion', () => {
+  const request = { ...ids, type: 'REQUEST', remainingMs: 100 };
+  expect(parseWire({ ...request, payload: '界'.repeat(100_000) })).toBeNull();
+  expect(parseWire({ ...request, payload: '\u0000'.repeat(50_000) })).toBeNull();
+  expect(parseWire({ ...request, payload: '界'.repeat(100) })).not.toBeNull();
+  expect(boundedData({ ['界'.repeat(100)]: 1 }, 256)).toBe(false);
+});
