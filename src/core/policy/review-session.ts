@@ -54,14 +54,14 @@ export class ReviewSession {
    if(!verified||this.#pending!==p||this.#generation!==generation||p.token||this.state().status!=='review')return false;
    const durationMs=Math.floor(Math.min(p.budget.durationMs,p.expires-performance.now()));
    if(durationMs<1){this.close();return false;}
-   p.token=this.grants.approve(p.candidate,p.binding,{...verified,humanConfirmed:true},{...p.budget,durationMs});
+   p.token=this.grants.approve(p.context,p.candidate,p.binding,{...verified,humanConfirmed:true},{...p.budget,durationMs});
    return true;
   }catch{if(this.#pending===p)this.close();return false;}
  }
  request(id:string):AdmissionRequest|null{
   const p=this.#pending;
   if(!p||p.id!==id||!p.token||this.state().status!=='approved'||
-   !this.grants.valid(p.token,p.candidate,p.binding))return null;
+   !this.grants.valid(p.token,p.context,p.candidate,p.binding))return null;
   return Object.freeze({context:p.context,binding:p.binding,candidate:p.candidate,token:p.token});
  }
  /** Edit, cancel, session replacement and policy invalidation all discard the old candidate. */
