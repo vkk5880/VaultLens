@@ -7,6 +7,7 @@ import {withWriter,notifyPolicyEpoch} from '../storage/writer-lock';
 import {logicalBytes,reserveCanonicalBytes} from '../storage/canonical-budget';
 import {openPackage,reserveVaultBytes} from './vault-repository';
 import type {VaultSession} from './vault-session';
+import {assertNoVaultDependents} from './vault-lineage';
 import {readVaultBlob} from './vault-blob-store';
 import {reserveBlob,CHUNK_BYTES} from '../storage/blob-journal';
 import {digestBytes} from '../storage/transactions';
@@ -23,6 +24,7 @@ export async function reverseVaultRecord(db:KnowledgeDb,ctx:OperationContext,ses
  check();
  const row=await db.vaultEnvelopes.get([ctx.profileId,id]);
  if(!row||row.revision!==expected||row.envelopeVersion!==1)throw new Error('CONFLICT');
+ await assertNoVaultDependents(db,access,id);
  const packageValue=await openPackage(access,id,expected,row.ciphertext),m=packageValue.value.metadata;
  if(m.kind==='secret'||m.lineage.length||m.policy.sync!=='NEVER'||
    packageValue.history.some(h=>h.metadata.lineage.length||h.metadata.kind==='secret'))throw new Error('POLICY_DENIED');

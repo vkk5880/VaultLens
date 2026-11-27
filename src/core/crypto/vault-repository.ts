@@ -11,6 +11,8 @@ import type {VaultAccess,VaultSession} from './vault-session';
 import {vaultAttachment,prepareVaultBlob,commitVaultBlob,readVaultBlob} from './vault-blob-store';
 import {stageOutbox} from '../sync/outbox';
 import type {PreparedSync} from '../sync/sync-crypto';
+import {vaultLineage,assertNoVaultDependents} from './vault-lineage';
+import {fenceSyncOutbox} from '../sync/cleanup-intent';
 
 const payload=z.object({title:z.string().max(256),tags:z.array(z.string().max(64)).max(32),
   capturedAt:instant,mime:z.string().max(128).nullable(),hash:z.string().regex(/^[a-f0-9]{64}$/).nullable(),
@@ -56,12 +58,16 @@ export async function sealPackage(cipher:VaultCipher,access:VaultAccess,value:Va
     return new TextEncoder().encode(JSON.stringify(sealed));
   }finally{plain.fill(0);}
 }
+function canonicalJson(bytes:Uint8Array):unknown{
+  const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes),value:unknown=JSON.parse(text);
+  if(JSON.stringify(value)!==text)throw new Error('INVALID_INPUT');return value;
+}
 export async function openPackage(access:VaultAccess,id:string,rev:number,bytes:Uint8Array):Promise<VaultPackage>{
   if(bytes.length>Math.ceil((MAX_ENVELOPE_BYTES+16)*4/3)+2048)throw new Error('INVALID_INPUT');
   const plain=await openEnvelope(access.key,recordPointer(access,id,rev),
-    JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)),access.signal);
+    canonicalJson(bytes),access.signal);
   try{
-    const value=vaultPackage.parse(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(plain)));
+    const value=vaultPackage.parse(canonicalJson(plain));
     if(value.value.metadata.profileId!==access.profileId||value.value.metadata.id!==id||value.value.metadata.revision!==rev)
       throw new Error('POLICY_DENIED');
     return value;
@@ -135,10 +141,11 @@ export class VaultRepository{
     if(!row||row.envelopeVersion!==1)throw new Error('POLICY_DENIED');
     await this.recheck(ctx,access,id,row.revision);
     const value=await openPackage(access,id,row.revision,row.ciphertext);
+    await this.checkLineage(ctx,access,value.value);
     const pointer=value.attachments?.find(a=>a.sourceId===sourceId);
     if(!pointer||value.value.metadata.kind==='secret')throw new Error('POLICY_DENIED');
     const bytes=await readVaultBlob(this.db,access,id,pointer);
-    try{await this.recheck(ctx,access,id,row.revision);return bytes;}
+    try{await this.checkLineage(ctx,access,value.value);await this.recheck(ctx,access,id,row.revision);return bytes;}
     catch(e){bytes.fill(0);throw e;}
   }
   async read(ctx:OperationContext,id:string,intent:'manual'|'local-model',confirmed=false):Promise<VaultRecord>{
@@ -156,9 +163,24 @@ export class VaultRepository{
       return row;
     }));
     const result=await openPackage(access,id,snapshot.revision,snapshot.ciphertext);
-    await this.recheck(ctx,access,id,snapshot.revision);
+    await this.checkLineage(ctx,access,result.value);
     if(result.value.metadata.kind==='secret'&&(intent!=='manual'||!confirmed))throw new Error('POLICY_DENIED');
     return result.value;
+  }
+  private async checkLineage(ctx:OperationContext,access:VaultAccess,value:VaultRecord){
+    const ancestors=await vaultLineage(this.db,access,value);
+    await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[
+      this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
+      this.check(ctx,access);
+      if(await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
+      for(const item of [value.metadata,...ancestors]){
+        const row=await this.db.vaultEnvelopes.get([ctx.profileId,item.id]);
+        if(!row||row.revision!==item.revision||row.envelopeVersion!==1||
+          await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,item.id]).filter(j=>j.state!=='CLEANED').first())
+          throw new Error('STALE_OPERATION');
+      }
+      this.check(ctx,access);
+    }));
   }
   private async recheck(ctx:OperationContext,access:VaultAccess,id:string,rev:number){
     await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[
@@ -192,7 +214,7 @@ export class VaultRepository{
     for(const row of rows){
       size+=row.ciphertext.length;if(size>16*1024*1024)throw new Error('QUOTA');
       const {value}=await openPackage(access,row.id,row.revision,row.ciphertext);
-      await this.recheck(ctx,access,row.id,row.revision);
+      try{await this.checkLineage(ctx,access,value);}catch{this.check(ctx,access);if(await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');continue;}
       result.push({id:row.id,revision:row.revision,kind:value.metadata.kind,
         title:value.metadata.kind==='secret'?'Protected secret':value.payload.title});
     }
@@ -205,6 +227,7 @@ export class VaultRepository{
     const before=await this.db.vaultEnvelopes.get([ctx.profileId,id]);
     if(!before||before.envelopeVersion!==1||before.revision!==expected)throw new Error('CONFLICT');
     const old=await openPackage(access,id,expected,before.ciphertext);
+    await assertNoVaultDependents(this.db,access,id);
     const value=vaultRecord.parse(structuredClone(input)),m=value.metadata,previous=old.value.metadata;
     if(m.id!==id||m.profileId!==ctx.profileId||m.revision!==revision.parse(expected+1)||
       m.kind!==previous.kind||m.createdAt!==previous.createdAt||m.lineage.length||m.origin!=='captured'||previous.policy.egress!=='NEVER'||previous.policy.sync!=='NEVER'||JSON.stringify(m.policy)!==JSON.stringify(previous.policy)||
@@ -253,9 +276,11 @@ export class VaultRepository{
     if(!confirmed||ctx.purpose!=='mutate')throw new Error('POLICY_DENIED');
     const access=await this.session.access();this.check(ctx,access);
     identity.parse(id);revision.parse(expected);
+    await assertNoVaultDependents(this.db,access,id);
     await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
-      this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal,this.db.blobManifest,this.db.blobChunks],async()=>{
+      this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal,this.db.blobManifest,this.db.blobChunks,this.db.outbox],async()=>{
       const row=await this.assertMutation(ctx,access,id,expected);
+      await fenceSyncOutbox(this.db,ctx.profileId,id,'VAULT');
       const blobs=await this.db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).toArray();
       if(blobs.some(b=>b.partition!=='VAULT'||b.backend!=='idb'))throw new Error('POLICY_DENIED');
       for(const blob of blobs){await this.db.blobChunks.where('[profileId+id]').equals([ctx.profileId,blob.id]).delete();await this.db.blobManifest.delete([ctx.profileId,blob.id]);}
