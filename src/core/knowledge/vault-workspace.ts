@@ -25,7 +25,7 @@ import {parseOperation,syncHeader} from '../sync/sync-envelope';
 import type {VaultQueueProof} from '../sync/authority';
 import type {VaultRecord} from '../crypto/vault-repository';
 
-export type VaultView=Readonly<{configured:boolean;unlocked:boolean;generation:number}>;
+export type VaultView=Readonly<{configured:boolean;unlocked:boolean;pending:boolean;generation:number}>;
 /** Local-only UI facade. The key and raw storage are never exposed to React. */
 export class VaultWorkspace{
  #session:VaultSession;
@@ -37,7 +37,7 @@ export class VaultWorkspace{
  #view:VaultView;
  #closed=false;
  private constructor(private readonly db:KnowledgeDb,profileId:string,namespace:string,configured:boolean){
-  this.#view=Object.freeze({configured,unlocked:false,generation:0});
+  this.#view=Object.freeze({configured,unlocked:false,pending:false,generation:0});
   this.#session=new VaultSession(db,profileId,namespace,()=>this.publish());
   this.#lock=new VaultLockCoordinator(db,this.#session,{clear:()=>this.#active.clear()});
   this.#repo=new VaultRepository(db,this.#session,this.current);
@@ -61,11 +61,12 @@ export class VaultWorkspace{
  }
  private publish(){
   if(!this.#session.unlocked)this.#active.clear();
-  this.#view=Object.freeze({...this.#view,unlocked:!this.#closed&&this.#session.unlocked,generation:this.#view.generation+1});
+  this.#view=Object.freeze({...this.#view,unlocked:!this.#closed&&this.#session.unlocked,pending:this.#session.locking,generation:this.#view.generation+1});
   for(const fn of this.#listeners)fn();
  }
  subscribe=(fn:()=>void)=>{this.#listeners.add(fn);return ()=>{this.#listeners.delete(fn);};};
  snapshot=()=>this.#view;
+ get busy(){return this.#active.size>0||this.#session.locking; }
  async unlock(password:string,setup:boolean){
   if(this.#closed)throw new Error('CANCELLED');
   try{await this.#session.unlock(password,setup);}
@@ -192,6 +193,7 @@ export class VaultWorkspace{
     if(await finish(handoff)!=='cleaned')remaining++;
    }catch{remaining++;}
   }
+  remaining=await this.db.mutationJournal.where('profileId').equals(this.#session.profileId).filter(j=>j.kind==='transition'&&j.state!=='CLEANED').count();
   return {remaining};
  }
  list(backupOnly=false){return this.run('retrieve',ctx=>this.#repo.list(ctx,backupOnly));}
