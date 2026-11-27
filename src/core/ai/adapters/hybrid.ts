@@ -9,12 +9,17 @@ export type Mode=z.infer<typeof requestedMode>;
 export type Source=z.infer<typeof observedSource>;
 type Response=Awaited<ReturnType<Model['generateContent']>>['response'];
 export type ModelResult=Readonly<{text:string;observed:Source;finish:string;blocked:boolean;elapsedMs:number}>;
-export function normalizeResponse(response:Response,mode:Mode,started:number):ModelResult{
+/** A chunk without source metadata is not a verified response. */
+export function responseSource(response:Pick<Response,'inferenceSource'>,mode:Mode):Source{
  const observed:Source=response.inferenceSource===InferenceSource.ON_DEVICE?'ON_DEVICE':
   response.inferenceSource===InferenceSource.IN_CLOUD?'IN_CLOUD':'UNKNOWN';
+ if(observed!=='UNKNOWN'&&((mode==='ONLY_ON_DEVICE'&&observed!=='ON_DEVICE')||
+  (mode==='ONLY_IN_CLOUD'&&observed!=='IN_CLOUD')))throw new Error('POLICY_DENIED');
+ return observed;
+}
+export function normalizeResponse(response:Response,mode:Mode,started:number):ModelResult{
+ const observed=responseSource(response,mode);
  if(observed==='UNKNOWN')throw new Error('MODEL_UNAVAILABLE');
- if(mode==='ONLY_ON_DEVICE'&&observed!=='ON_DEVICE'||mode==='ONLY_IN_CLOUD'&&observed!=='IN_CLOUD')
-  throw new Error('POLICY_DENIED');
  const finish=String(response.candidates?.[0]?.finishReason??'UNKNOWN');
  const blocked=Boolean(response.promptFeedback?.blockReason)||['SAFETY','RECITATION','BLOCKLIST','PROHIBITED_CONTENT','SPII'].includes(finish);
  const text=blocked?'':response.text();

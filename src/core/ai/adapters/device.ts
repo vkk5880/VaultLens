@@ -3,7 +3,7 @@ import type {AI,OnDeviceParams} from 'firebase/ai';
 import type {OperationContext} from '../../contracts/runtime';
 import {remainingMs} from '../../contracts/runtime';
 import {abortable} from '../../policy/stream';
-import {generate,checkSignal,normalizeResponse} from './hybrid';
+import {generate,checkSignal,normalizeResponse,responseSource} from './hybrid';
 import type {Model} from './hybrid';
 
 export type DevicePrompt=string|{text:string;image:{mimeType:'image/png'|'image/jpeg';data:string}};
@@ -45,7 +45,7 @@ export class DeviceAdapter{
    if(btoa(bytes)!==data||(mimeType==='image/png'?!bytes.startsWith('\x89PNG\r\n\x1a\n'):!bytes.startsWith('\xff\xd8\xff')))throw new Error('INVALID_INPUT');
    input=[{text},{inlineData:{mimeType,data}}];
   }
-  const timeout=Math.min(60000,stepTimeout,remainingMs(ctx));if(timeout<=0)throw new Error('TIMEOUT');
+  const timeout=Math.min(60000,stepTimeout,remainingMs(ctx));if(!Number.isFinite(timeout)||timeout<1)throw new Error('TIMEOUT');
   const result=await abortable(generate(this.#model,'ONLY_ON_DEVICE',input,combined,timeout),combined);
   if(generation!==this.#generation||!await this.authority.current(ctx)||combined.aborted)throw new Error('STALE_OPERATION');
   return result;
@@ -54,23 +54,32 @@ export class DeviceAdapter{
   if(!this.authority.verified()||this.#state!=='ready'||!await this.authority.current(ctx)||
    typeof text!=='string'||!text.trim()||new TextEncoder().encode(text).length>32768)throw new Error('MODEL_UNAVAILABLE');
   const timeout=Math.min(60000,stepTimeout,remainingMs(ctx));
-  if(timeout<=0)throw new Error('TIMEOUT');
-  const combined=AbortSignal.any([ctx.signal,signal,AbortSignal.timeout(timeout)]),generation=this.#generation;
+  if(!Number.isFinite(timeout)||timeout<1)throw new Error('TIMEOUT');
+  const timer=AbortSignal.timeout(Math.floor(timeout));
+  const combined=AbortSignal.any([ctx.signal,signal,timer]),generation=this.#generation;
   const check=async()=>{checkSignal(combined);if(generation!==this.#generation||!await this.authority.current(ctx))throw new Error('STALE_OPERATION');};
   const started=performance.now();await check();
-  const stream=await abortable(this.#model.generateContentStream(text,{signal:combined,timeout}),combined);
-  const iterator=stream.stream[Symbol.asyncIterator]();let bytes=0;
-  void stream.response.catch(()=>{});
+  let iterator:ReturnType<Awaited<ReturnType<Model['generateContentStream']>>['stream'][typeof Symbol.asyncIterator]>|undefined;
+  let bytes=0;
   try{
+   const stream=await abortable(this.#model.generateContentStream(text,{signal:combined,timeout}),combined);
+   iterator=stream.stream[Symbol.asyncIterator]();
+   void stream.response.catch(()=>{});
    for(;;){
     const next=await abortable(iterator.next(),combined);if(next.done)break;await check();
+    const source=responseSource(next.value,'ONLY_ON_DEVICE');
     const value=next.value.text();bytes+=new TextEncoder().encode(value).length;
     if(bytes>49152)throw new Error('QUOTA');
-    if(value)await chunk(value);
+    // Unknown chunks are withheld; the verified final remains available.
+    if(value&&source!=='UNKNOWN')await abortable(Promise.resolve(chunk(value)),combined);
    }
    const response=await abortable(stream.response,combined);await check();
    return normalizeResponse(response,'ONLY_ON_DEVICE',started);
-  }finally{try{void Promise.resolve(iterator.return?.()).catch(()=>{});}catch{/* settled */}}
+  }catch(error){
+   if(ctx.signal.aborted||signal.aborted)throw new Error('CANCELLED');
+   if(timer.aborted)throw new Error('TIMEOUT');
+   throw error;
+  }finally{try{void Promise.resolve(iterator?.return?.()).catch(()=>{});}catch{/* settled */}}
  }
  invalidate(){this.#generation++;this.#state='unavailable';}
 }

@@ -5,8 +5,9 @@ import type {Payload} from '../../policy/payload';
 import type {FirebaseOnlineController} from '../../../firebase/online-controller';
 import type {ServiceRegistry} from '../../../firebase/service-registry';
 import {deviceConstraints} from './device';
-import {generate,normalizeResponse,checkSignal} from './hybrid';
+import {generate,normalizeResponse,checkSignal,responseSource} from './hybrid';
 import type {TransportEvent} from '../../policy/stream';
+import {abortable} from '../../policy/stream';
 
 export interface PreparedCloudTransport extends TransportAdapter{
  prepare(signal:AbortSignal):Promise<void>;
@@ -31,6 +32,7 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
  let ready=config.mode==='ONLY_IN_CLOUD';
  let preparing=false;
  const failed=(error:unknown):never=>{
+  if(error instanceof Error&&['CANCELLED','TIMEOUT','POLICY_DENIED','QUOTA','INVALID_INPUT'].includes(error.message))throw error;
   const raw=error&&typeof error==='object'?error as {status?:unknown;httpStatus?:unknown}:{};
   const status=typeof raw.status==='number'?raw.status:typeof raw.httpStatus==='number'?raw.httpStatus:0;
   config.onFailure?.(status);
@@ -66,21 +68,39 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
    return generate(model,config.mode,text,AbortSignal.any([signal,registry.signal]),45000).catch(failed);
   },
   beginStream(payload:Payload,signal:AbortSignal):AsyncIterable<TransportEvent>{
-   const text=prompt(payload,signal),combined=AbortSignal.any([signal,registry.signal]),started=performance.now();
+   const text=prompt(payload,signal),timer=AbortSignal.timeout(45000);
+   const combined=AbortSignal.any([signal,registry.signal,timer]),started=performance.now();
    if(config.outputConstraint)throw new Error('POLICY_DENIED'); // structured responses are complete-only
    // Start SDK handoff synchronously while the existing broker holds admission.
    const pending=model.generateContentStream(text,{signal:combined,timeout:45000});
    void pending.catch(()=>{});
    return (async function*(){
+    let iterator:ReturnType<Awaited<ReturnType<typeof model.generateContentStream>>['stream'][typeof Symbol.asyncIterator]>|undefined;
     try{
-    const stream=await pending;void stream.response.catch(()=>{});let sequence=0;
-    for await(const chunk of stream.stream){
-     checkSignal(combined);const value=chunk.text();
-     if(value)yield {sequence:sequence++,kind:'chunk',data:value};
-    }
-    const response=await stream.response;checkSignal(combined);
-    yield {sequence,kind:'complete',data:normalizeResponse(response,config.mode,started)};
-    }catch(error){if(combined.aborted)throw new Error('CANCELLED');failed(error);}
+     const stream=await abortable(pending,combined);void stream.response.catch(()=>{});
+     iterator=stream.stream[Symbol.asyncIterator]();let sequence=0,bytes=0;
+     let observed:ReturnType<typeof responseSource>='UNKNOWN';
+     for(;;){
+      const next=await abortable(iterator.next(),combined);if(next.done)break;
+      checkSignal(combined);
+      const source=responseSource(next.value,config.mode);
+      if(source!=='UNKNOWN'){
+       if(observed!=='UNKNOWN'&&observed!==source)throw new Error('POLICY_DENIED');
+       observed=source;
+      }
+      const value=next.value.text();bytes+=new TextEncoder().encode(value).length;
+      if(bytes>49152)throw new Error('QUOTA');
+      if(value&&source!=='UNKNOWN')yield {sequence:sequence++,kind:'chunk',data:value};
+     }
+     const response=await abortable(stream.response,combined);checkSignal(combined);
+     const result=normalizeResponse(response,config.mode,started);
+     if(observed!=='UNKNOWN'&&observed!==result.observed)throw new Error('POLICY_DENIED');
+     yield {sequence,kind:'complete',data:result};
+    }catch(error){
+     if(signal.aborted||registry.signal.aborted)throw new Error('CANCELLED');
+     if(timer.aborted)throw new Error('TIMEOUT');
+     failed(error);
+    }finally{try{void Promise.resolve(iterator?.return?.()).catch(()=>{});}catch{/* settled */}}
    })();
   },
  });

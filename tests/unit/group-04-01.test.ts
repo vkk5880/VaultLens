@@ -1,6 +1,6 @@
 import {describe,it,expect,vi} from 'vitest';
 import {InferenceSource} from 'firebase/ai';
-import {normalizeResponse,generate} from '../../src/core/ai/adapters/hybrid';
+import {normalizeResponse,generate,responseSource} from '../../src/core/ai/adapters/hybrid';
 type Response=Parameters<typeof normalizeResponse>[0];
 function response(source:unknown):Response{return {inferenceSource:source,candidates:[{finishReason:'STOP'}],text:()=> 'answer'} as unknown as Response;}
 describe('04.01 source boundary',()=>{
@@ -21,4 +21,10 @@ describe('04.01 SDK deadlines',()=>{
   await expect(generate(model,'ONLY_ON_DEVICE','synthetic',new AbortController().signal,NaN)).rejects.toThrow('TIMEOUT');
   expect(send).not.toHaveBeenCalled();
  });
+});
+
+it('withholds unverified stream source and denies incompatible explicit source',()=>{
+ expect(responseSource(response(undefined),'ONLY_ON_DEVICE')).toBe('UNKNOWN');
+ expect(responseSource(response(InferenceSource.IN_CLOUD),'PREFER_ON_DEVICE')).toBe('IN_CLOUD');
+ expect(()=>responseSource(response(InferenceSource.IN_CLOUD),'ONLY_ON_DEVICE')).toThrow('POLICY_DENIED');
 });
