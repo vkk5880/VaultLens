@@ -1,0 +1,50 @@
+import type {KnowledgeDb} from '../storage/db';
+import type {EffectRequest,ScopedEffect} from './scoped-effect';
+import {readEpoch} from '../storage/transactions';
+import {normalRecord} from '../storage/schema';
+import {currentLineage} from '../knowledge/lineage';
+import {normalizedSourceText,validateSourceLocator} from '../knowledge/provenance';
+import {permits} from './classification';
+import type {PolicyScope} from './classification';
+
+/** Group 06 provides canonical encrypted-envelope proof, never a caller-supplied boolean.
+ * Group 08 provides actual scoped remote cleanup/metrics authorization and destination proof.
+ */
+export interface ProtectedEffectAuthority {
+ verifyCiphertext(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
+ verifyCleanup(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
+ verifyTelemetry(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
+}
+const scope:PolicyScope=Object.freeze({strict:'ONLINE_ALLOWED',vaultUnlocked:false,chatLocalOnly:true,
+ humanConfirmed:true,publicReviewed:false,capabilityVerified:true,ciphertextVerified:false,ciphertextOptIn:false});
+
+/** Caller holds the origin lock and canonical read transaction. Vault ciphertext is never decrypted here. */
+export async function authorizeEffectData(db:KnowledgeDb,request:EffectRequest,effect:ScopedEffect,
+ protectedAuthority?:ProtectedEffectAuthority):Promise<boolean>{
+ try{
+  if(await readEpoch(db)!==request.context.policyEpoch||request.context.signal.aborted)return false;
+  if(effect.purpose==='telemetry')return request.binding.sources.length===0&&
+   await protectedAuthority?.verifyTelemetry(request,effect)===true;
+  if(effect.purpose==='remote-cleanup')return await protectedAuthority?.verifyCleanup(request,effect)===true;
+  if(effect.purpose==='sync'||(effect.purpose==='user-transfer'&&'encoding' in effect&&effect.encoding==='ciphertext')){
+   // The encrypted repository must validate all sources, current policy, opt-in, bytes and remote namespace.
+   return request.binding.sources.length>0&&await protectedAuthority?.verifyCiphertext(request,effect)===true;
+  }
+  if(effect.purpose!=='user-transfer')return false;
+  if(effect.operation==='external-navigation')return request.binding.sources.length===0;
+  if(!('content' in effect)||!request.binding.sources.length)return false;
+  const excerpts:string[]=[];
+  for(const ref of request.binding.sources){
+   if(ref.profileId!==request.context.profileId)return false;
+   const row=await db.normalRecords.get([ref.profileId,ref.id]);
+   if(!row||!normalRecord.safeParse(row.value).success||row.value.metadata.revision!==ref.revision||
+    row.value.metadata.policy.version!==ref.policyVersion||!validateSourceLocator(row.value,ref))return false;
+   const effective=await currentLineage(db,row.value.metadata);
+   if(!effective||!permits(effective,false,effect.operation,scope))return false;
+   const text=normalizedSourceText(row.value,ref);
+   if(text===null)return false;
+   excerpts.push(ref.offsets?text.slice(ref.offsets.start,ref.offsets.end):text);
+  }
+  return effect.content===excerpts.join('\n');
+ }catch{return false;}
+}
