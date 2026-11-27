@@ -1,0 +1,20 @@
+import { defineConfig, devices } from '@playwright/test';
+
+const origin = 'http://127.0.0.1:4173';
+const hosted = process.env.VAULTLENS_HOSTED_URL;
+const physical = process.env.VAULTLENS_PHYSICAL_CHROME === '1';
+if (hosted && new URL(hosted).protocol !== 'https:') throw new Error('Hosted target must use HTTPS');
+
+export default defineConfig({
+  testDir: './tests/e2e',
+  timeout: 30_000,
+  expect: { timeout: 5_000 },
+  retries: 0,
+  use: { trace: 'off', screenshot: 'off', video: 'off' },
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'], baseURL: origin } },
+    ...(hosted ? [{ name: 'hosted', use: { ...devices['Desktop Chrome'], baseURL: hosted } }] : []),
+    ...(physical ? [{ name: 'physical-chrome', use: { ...devices['Desktop Chrome'], channel: 'chrome', headless: false, baseURL: origin } }] : []),
+  ],
+  webServer: { command: 'npm run build && npm run preview -- --port 4173 --strictPort', url: origin, reuseExistingServer: false, timeout: 120_000 },
+});
