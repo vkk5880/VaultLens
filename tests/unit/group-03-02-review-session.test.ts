@@ -38,6 +38,6 @@ describe('03.02 review lifecycle',()=>{
  it('rejects mislabeled media and cumulative budgets beyond adapter cap',()=>{
   expect(()=>freezePayload({...input,attachments:[{filename:'a.png',mime:'image/png',base64:'AAAA',metadata:{description:''}}]},10000)).toThrow();
   const candidate=freezePayload(input,1000),grants=new ConsentStore();
-  expect(()=>grants.approve(candidate,binding,{...verified,humanConfirmed:true},{durationMs:1000,uses:10,bytes:1001})).toThrow();
+  expect(()=>grants.approve(ctx(),candidate,binding,{...verified,humanConfirmed:true},{durationMs:1000,uses:10,bytes:1001})).toThrow();
  });
 });
