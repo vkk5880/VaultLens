@@ -275,7 +275,7 @@ export class KnowledgeRepository {
       for (const source of meta.lineage) await this.db.reverseLineage.put({profileId:ctx.profileId,sourceId:source.id,sourceRevision:source.revision,targetId:meta.id});
       await this.db.dirty.put({profileId:ctx.profileId,id:meta.id,revision:meta.revision,sequence,policyEpoch});
       if (old) {
-        if(meta.kind==='chat')await this.db.drafts.delete([ctx.profileId,meta.id]);
+        if(meta.kind==='chat')await this.db.drafts.where('[profileId+recordId]').equals([ctx.profileId,meta.id]).delete();
         await this.db.localSummaries.where('[profileId+recordId]').equals([ctx.profileId,meta.id]).delete();
         await this.db.normalVectors.where('[profileId+recordId]').equals([ctx.profileId,meta.id]).delete();
       }
