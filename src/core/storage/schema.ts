@@ -8,7 +8,7 @@ const money = z.object({ minor: z.number().int().safe(), currency: z.string().re
 export const turnSchema = z.object({
  id:identity,parentId:identity.nullable(),branchId:identity,role:z.enum(['user','assistant']),
  text:z.string().min(1).max(49152 + 64),status:z.literal('complete'),evidence:z.array(source).max(32),
-}).strict();
+}).strict().refine(t=>t.role!=='user'||t.text.length<=32768,'User turn exceeds storage limit');
 export type Turn = z.infer<typeof turnSchema>;
 export const threadSchema = z.object({text:z.string().max(131072),turns:z.array(turnSchema).max(256)}).strict()
  .superRefine((v,ctx)=>{
@@ -20,7 +20,7 @@ export const threadSchema = z.object({text:z.string().max(131072),turns:z.array(
      if (ids.has(t.id) || (t.parentId !== null && !parent) ||
          (tip !== undefined && tip !== t.parentId) ||
          (tip === undefined && parent?.branchId === t.branchId) ||
-         (t.role === 'assistant' && parent?.role !== 'user')) {
+         (t.role === 'assistant' && parent !== undefined && parent.role !== 'user')) {
        ctx.addIssue({code:'custom',message:'Invalid thread graph'});
      }
      ids.set(t.id,t);
