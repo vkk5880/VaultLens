@@ -11,6 +11,7 @@ export interface CloudAdapterOptions{
  destination:string;backend:string;project:string;model:string;
  mode:Payload['config']['mode'];maxBytes:number;temperature:number;maxOutputTokens:number;
  verified:()=>boolean;fallbackVerified:()=>boolean;
+ onFailure?:(status:number)=>void;
 }
 /** Ordinary reviewed text only. Grounding, media and tool follow-up have separate gates. */
 export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAdapterOptions):TransportAdapter{
@@ -20,6 +21,12 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
  const model=getGenerativeModel(ai,{mode:InferenceMode[config.mode],inCloudParams:{model:config.model,
   generationConfig:{temperature:config.temperature,maxOutputTokens:config.maxOutputTokens}}});
  let ready=true;
+ const failed=(error:unknown):never=>{
+  const raw=error&&typeof error==='object'?error as {status?:unknown;httpStatus?:unknown}:{};
+  const status=typeof raw.status==='number'?raw.status:typeof raw.httpStatus==='number'?raw.httpStatus:0;
+  config.onFailure?.(status);
+  throw new Error(status===429?'QUOTA':[401,403].includes(status)?'POLICY_DENIED':'MODEL_UNAVAILABLE');
+ };
  registry.add('group04-ai-'+config.mode+'-'+config.model,()=>{ready=false;});
  function prompt(payload:Payload,signal:AbortSignal){
   checkSignal(signal);
@@ -36,7 +43,7 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
   purposes:['inference'] as const,maxBytes:config.maxBytes,mode:config.mode,grounding:'none' as const,tools:[],media:false,
   begin(payload:Payload,signal:AbortSignal){
    const text=prompt(payload,signal);
-   return generate(model,config.mode,text,AbortSignal.any([signal,registry.signal]),45000);
+   return generate(model,config.mode,text,AbortSignal.any([signal,registry.signal]),45000).catch(failed);
   },
   beginStream(payload:Payload,signal:AbortSignal):AsyncIterable<TransportEvent>{
    const text=prompt(payload,signal),combined=AbortSignal.any([signal,registry.signal]),started=performance.now();
@@ -44,13 +51,15 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
    const pending=model.generateContentStream(text,{signal:combined,timeout:45000});
    void pending.catch(()=>{});
    return (async function*(){
-    const stream=await pending;let sequence=0;
+    try{
+    const stream=await pending;void stream.response.catch(()=>{});let sequence=0;
     for await(const chunk of stream.stream){
      checkSignal(combined);const value=chunk.text();
      if(value)yield {sequence:sequence++,kind:'chunk',data:value};
     }
     const response=await stream.response;checkSignal(combined);
     yield {sequence,kind:'complete',data:normalizeResponse(response,config.mode,started)};
+    }catch(error){if(combined.aborted)throw new Error('CANCELLED');failed(error);}
    })();
   },
  });

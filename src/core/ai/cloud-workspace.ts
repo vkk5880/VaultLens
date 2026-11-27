@@ -17,7 +17,7 @@ import {InferenceBudget} from './budget';
 import {KnowledgeRepository} from '../knowledge/repository';
 import {authorizeResolved} from '../policy/engine';
 import {appendExchange} from '../knowledge/chats';
-import {QuotaCircuit} from './retry';
+import type {QuotaCircuit} from './retry';
 import type {ComposerMode} from './route-policy';
 import type {ReceiptRow} from '../storage/schema';
 
@@ -38,11 +38,11 @@ type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudg
  original:string;mode:PublicMode;payload?:Payload;reviewId?:string;adapterId?:string;redaction?:RedactionReviewSession};
 export class CloudWorkspace{
  #pending:Pending|undefined;
- #circuit=new QuotaCircuit();
+
  #device:DeviceHost|undefined;
  constructor(private readonly db:KnowledgeDb,private readonly runtime:PrivacyRuntime,
   private readonly release:CloudModelRelease,private readonly adapters:Map<string,TransportAdapter>,
-  private readonly controller:FirebaseOnlineController){}
+  private readonly controller:FirebaseOnlineController,private readonly circuit:QuotaCircuit){}
  attachDevice(device:DeviceHost){this.#device=device;}
  private async current(p:Pending){
   return this.#pending===p&&!p.context.signal.aborted&&this.release.current()&&this.release.providerTerms()&&
@@ -93,7 +93,7 @@ export class CloudWorkspace{
    models:this.release.models,cloud:true,search:false,urlContext:false,live:false,sync:false,
   },false,await configKilled(this.db));
   if(!config.cloud||!snapshot||snapshot.version!==p.context.configVersion||
-   this.#circuit.blocked(this.release.project,this.release.backend,config.config.cloud_model))throw new Error('MODEL_UNAVAILABLE');
+   this.circuit.blocked(this.release.project,this.release.backend,config.config.cloud_model))throw new Error('MODEL_UNAVAILABLE');
   let mode:Payload['config']['mode']='ONLY_IN_CLOUD';
   const requested=p.mode==='prefer-cloud'?'PREFER_IN_CLOUD':p.mode==='prefer-device'?'PREFER_ON_DEVICE':null;
   if(requested&&this.release.fallbackVerified(requested)&&this.#device?.state==='ready')mode=requested;
@@ -107,21 +107,26 @@ export class CloudWorkspace{
   this.adapters.set(adapterId,onlineCloudAdapter(this.controller,{destination:payload.destination,backend:payload.backend,
    project:payload.project,model:payload.model,mode,maxBytes:16384,temperature:payload.config.temperature,
    maxOutputTokens:payload.config.maxOutputTokens,verified:()=>this.release.current()&&this.release.providerTerms(),
-   fallbackVerified:()=>this.release.fallbackVerified(mode)}));
+   fallbackVerified:()=>this.release.fallbackVerified(mode),onFailure:status=>this.circuit.trip(payload.project,payload.backend,payload.model,status)}));
   p.payload=payload;p.adapterId=adapterId;
   const review=this.runtime.review.prepare(p.context,p.binding,payload,16384);
   if(review.status!=='review')throw new Error('POLICY_DENIED');p.reviewId=review.id;
   return {kind:'review',value:review,providerHandling:this.release.providerHandling};
  }
  async approve(id:string){const p=this.#pending;return !!p&&p.reviewId===id&&await this.current(p)&&await this.runtime.review.approve(id,true);}
- async send(id:string):Promise<ReceiptRow>{
+ async send(id:string,onChunk?:(value:string)=>void):Promise<ReceiptRow>{
   const p=this.#pending;
   if(!p||p.reviewId!==id||!p.adapterId||!p.payload||!await this.current(p))throw new Error('POLICY_DENIED');
   const request=this.runtime.review.request(id);if(!request)throw new Error('POLICY_DENIED');
   let receipt:ReceiptRow|undefined;
   try{
    p.budget.dispatch();
-   const outcome=await this.runtime.broker.dispatchAndCommit(request,p.adapterId,async(data,guard)=>{
+   let bytes=0;
+   const outcome=await this.runtime.broker.stream(request,p.adapterId,event=>{
+    if(event.kind!=='chunk'||typeof event.data!=='string'||p.mode==='sanitize-cloud')return;
+    bytes+=new TextEncoder().encode(event.data).length;if(bytes>49152)throw new Error('QUOTA');
+    if(!p.context.signal.aborted&&this.#pending===p)onChunk?.(event.data);
+   },async(data,guard)=>{
     const result=normalized.safeParse(data);
     if(!result.success||!await this.current(p)||result.data.observed==='UNKNOWN'||
      (p.payload!.config.mode==='ONLY_IN_CLOUD'&&result.data.observed!=='IN_CLOUD'))throw new Error('POLICY_DENIED');

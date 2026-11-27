@@ -14,6 +14,7 @@ import { workerManifest,workerAsset } from './worker-transport';
 import { schemaCompatible } from '../core/storage/migration-gate';
 import { KNOWLEDGE_SCHEMA_VERSION } from '../core/storage/migrations';
 import { cacheReady } from './cache-stage';
+import {QuotaCircuit} from '../core/ai/retry';
 import {CloudWorkspace} from '../core/ai/cloud-workspace';
 import {loadConfigSnapshot} from '../core/policy/config-controller';
 import type {DeviceHost} from '../core/ai/device-host';
@@ -37,6 +38,7 @@ export class WorkspaceOnlineRuntime{
  #controllerReady=false;
  #controller:FirebaseOnlineController|undefined;
  #cloud:CloudWorkspace|undefined;
+ #quota=new QuotaCircuit();
  #inferenceLease:AbortController|undefined;
  #inferenceClosing:Promise<void>|undefined;
  #connecting=false;
@@ -78,7 +80,7 @@ export class WorkspaceOnlineRuntime{
    }
    const controller=this.#controller;if(!controller)throw new Error('POLICY_DENIED');
    await controller.start(true,combined);
-   this.#cloud=new CloudWorkspace(this.db,this.#runtime,release,this.#adapters,controller);
+   this.#cloud=new CloudWorkspace(this.db,this.#runtime,release,this.#adapters,controller,this.#quota);
    if(device)this.#cloud.attachDevice(device);
    return await this.#cloud.prepare(thread,revision,question,mode,combined);
   }catch(error){await this.endInference().catch(()=>{});throw error;}
@@ -86,9 +88,9 @@ export class WorkspaceOnlineRuntime{
  editPublicQuestion(question:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.editPublic(question);}
  reviewPublicQuestion(){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.reviewPublic();}
  approveInference(id:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.approve(id);}
- async sendInference(id:string){
+ async sendInference(id:string,onChunk?:(value:string)=>void){
   if(!this.#cloud)throw new Error('POLICY_DENIED');
-  try{return await this.#cloud.send(id);}finally{await this.endInference().catch(()=>{});}
+  try{return await this.#cloud.send(id,onChunk);}finally{await this.endInference().catch(()=>{});}
  }
  async endInference(){
   if(this.#inferenceClosing)return this.#inferenceClosing;
