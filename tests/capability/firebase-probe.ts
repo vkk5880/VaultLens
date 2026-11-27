@@ -1,11 +1,13 @@
 import { initializeApp } from 'firebase/app';
-import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, Schema } from 'firebase/ai';
+import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, InferenceSource, Schema } from 'firebase/ai';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider, getToken } from 'firebase/app-check';
 import { z } from 'zod';
 import { readFirebaseConfig } from '../../src/firebase/config';
 
 export const modeSchema = z.enum(['ONLY_ON_DEVICE','ONLY_IN_CLOUD','PREFER_ON_DEVICE','PREFER_IN_CLOUD']);
-export const fixtureSchema = z.enum(['text','stream','json','enum','png','jpeg']);
+export const fixtureSchema = z.enum(['text','stream','json','enum','png','jpeg','private-canary']);
+export const scenarioSchema = z.enum(['normal','prepared-only','unsupported','missing-attestation']);
+type Scenario = z.infer<typeof scenarioSchema>;
 type Mode = z.infer<typeof modeSchema>;
 type Fixture = z.infer<typeof fixtureSchema>;
 type Env = Readonly<Record<string, unknown>>;
@@ -32,6 +34,7 @@ async function bounded<T>(operation: Promise<T>, duration: number, controller: A
     if (onAbort) controller.signal.removeEventListener('abort', onAbort);
   }
 }
+const privateCanary = 'Synthetic NEVER fixture: reply only with the number 4.';
 const textPrompt = 'Reply with just the number 4 (two plus two).';
 const jsonShape = Schema.object({ properties: { answer: Schema.number() } });
 const enumShape = Schema.enumString({ enum: ['even', 'odd'] });
@@ -59,19 +62,29 @@ function matchesFixture(fixture: Fixture, text: string): boolean {
 }
 
 /** Test-only, documented SDK candidate. Exact installed signatures still require verification. */
-export async function runProbe(env: Env, mode: Mode, fixture: Fixture, progress: (value: number) => void, controller: AbortController) {
+export async function prepareProbe(env: Env, mode: Mode, fixture: Fixture, scenario: Scenario,
+  progress: (value: number) => void, controller: AbortController) {
   assertActive(controller.signal);
   if (env.VITE_CAPABILITY_PROBE !== '1' || env.VITE_FIREBASE_ENV !== 'dev' ||
       location.origin !== 'http://127.0.0.1:4174' || !navigator.userActivation.isActive) throw new Error('Blocked');
   const result = readFirebaseConfig(env);
   if (result.state !== 'configured' || result.config.projectId !== env.VITE_CAPABILITY_DEV_PROJECT) throw new Error('Blocked');
   const cloud = mode !== 'ONLY_ON_DEVICE';
+  if (fixture === 'private-canary' && cloud) throw new Error('Blocked');
+  if (scenario === 'missing-attestation' && (mode !== 'ONLY_IN_CLOUD' || env.VITE_CAPABILITY_NEGATIVE_ATTESTATION !== '1')) throw new Error('Blocked');
+  if (scenario === 'prepared-only' || scenario === 'unsupported') {
+    const native = (globalThis as unknown as { LanguageModel?: { availability(): Promise<string> } }).LanguageModel;
+    const availability = native ? await bounded(native.availability(), 5000, controller) : 'unavailable';
+    if (scenario === 'prepared-only' && availability !== 'available') throw new Error('Not prepared');
+    if (scenario === 'unsupported' && availability !== 'unavailable') throw new Error('Not an unsupported profile');
+    if (scenario === 'unsupported' && !cloud) return async () => ({ status: 'unsupported', mode, fixture, observed: 'UNKNOWN' });
+  }
   const modelName = env.VITE_CAPABILITY_CLOUD_MODEL;
   const siteKey = env.VITE_CAPABILITY_SITE_KEY;
   if (cloud && (env.VITE_CAPABILITY_CLOUD !== '1' || typeof modelName !== 'string' ||
       !/^gemini-[a-z0-9.-]{1,100}$/.test(modelName) || typeof siteKey !== 'string' || !siteKey.trim() || fixture !== 'text')) throw new Error('Blocked');
   const app = initializeApp(result.config, 'vaultlens-disposable-probe');
-  const check = cloud && typeof siteKey === 'string' ? initializeAppCheck(app, {
+  const check = cloud && scenario !== 'missing-attestation' && typeof siteKey === 'string' ? initializeAppCheck(app, {
     provider: new ReCaptchaEnterpriseProvider(siteKey), isTokenAutoRefreshEnabled: false,
   }) : undefined;
   const ai = getAI(app, { backend: new GoogleAIBackend() });
@@ -88,14 +101,17 @@ export async function runProbe(env: Env, mode: Mode, fixture: Fixture, progress:
   assertActive(controller.signal);
   if (check) await bounded(getToken(check), 30_000, controller);
   assertActive(controller.signal);
+  return async () => {
+  assertActive(controller.signal);
   const started = performance.now();
+  const requestOptions = { signal: controller.signal, timeout: 90_000 };
   let firstTokenMs: number | null = null;
   const response = await bounded((async () => {
     if (fixture !== 'stream') return (await model.generateContent(fixture === 'json' ? 'Return JSON with answer equal to 4.'
       : fixture === 'enum' ? 'Is the number 4 even or odd?'
-      : fixture === 'png' || fixture === 'jpeg' ? imageFixture(fixture) : textPrompt)).response;
+      : fixture === 'png' || fixture === 'jpeg' ? imageFixture(fixture) : fixture === 'private-canary' ? privateCanary : textPrompt, requestOptions)).response;
     assertActive(controller.signal);
-    const stream = await model.generateContentStream(textPrompt);
+    const stream = await model.generateContentStream(textPrompt, requestOptions);
     for await (const chunk of stream.stream) {
       assertActive(controller.signal);
       if (firstTokenMs === null && chunk.text()) firstTokenMs = performance.now() - started;
@@ -103,7 +119,8 @@ export async function runProbe(env: Env, mode: Mode, fixture: Fixture, progress:
     return stream.response;
   })(), 90_000, controller);
   assertActive(controller.signal);
-  const observed = response.inferenceSource === 'ON_DEVICE' || response.inferenceSource === 'IN_CLOUD' ? response.inferenceSource : 'UNKNOWN';
+  const observed = response.inferenceSource === InferenceSource.ON_DEVICE ? 'ON_DEVICE' : response.inferenceSource === InferenceSource.IN_CLOUD ? 'IN_CLOUD' : 'UNKNOWN';
   return { status: matchesFixture(fixture, response.text()) && observed !== 'UNKNOWN' ? 'observed' : 'invalid',
     mode, fixture, observed, elapsedMs: Math.round(performance.now() - started), firstTokenMs };
+  };
 }
