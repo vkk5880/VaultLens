@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import type {Firestore} from 'firebase/firestore';
 import {identity} from '../contracts/domain';
+import {canonicalEffect} from '../policy/scoped-effect';
 import type {EffectAdapter,ScopedEffect} from '../policy/scoped-effect';
 import {remoteSettings} from './remote-transaction';
 export type SyncInspect=Extract<ScopedEffect,{purpose:'sync-inspect'}>;
@@ -10,7 +11,7 @@ export type TierInspection=Readonly<{generation:number;enabled:boolean;key:null|
 export async function prepareInspectAdapter(db:Firestore,expected:SyncInspect,current:()=>boolean,publish:(state:TierInspection)=>void):Promise<EffectAdapter>{
  const sdk=await import('firebase/firestore');
  return {purpose:'sync-inspect',destination:expected.destination,maxBytes:4096,async begin(effect,signal){
-  if(effect.purpose!=='sync-inspect'||JSON.stringify(effect)!==JSON.stringify(expected))throw new Error('POLICY_DENIED');
+  if(effect.purpose!=='sync-inspect'||canonicalEffect(effect)!==canonicalEffect(expected))throw new Error('POLICY_DENIED');
   const check=()=>{if(signal.aborted||!current())throw new Error('STALE_OPERATION');};
   const root='users/'+effect.uid;
   check();const snapshot=await sdk.getDocFromServer(sdk.doc(db,root+'/settings/sync'));check();

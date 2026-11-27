@@ -1,4 +1,5 @@
 import type {Firestore} from 'firebase/firestore';
+import {canonicalEffect} from '../policy/scoped-effect';
 import type {EffectAdapter,ScopedEffect} from '../policy/scoped-effect';
 import {remoteSettings,remoteRecord,remoteOperation} from './remote-transaction';
 import type {SyncOperation} from './sync-envelope';
@@ -9,7 +10,7 @@ const PAGE_SIZE=20;
 export async function prepareReadAdapter(db:Firestore,expected:SyncRead,current:()=>boolean,publish:(page:RemotePage)=>void):Promise<EffectAdapter>{
  const sdk=await import('firebase/firestore');
  return {purpose:'sync-read',destination:expected.destination,maxBytes:4096,async begin(effect,signal){
-  if(effect.purpose!=='sync-read'||JSON.stringify(effect)!==JSON.stringify(expected))throw new Error('POLICY_DENIED');
+  if(effect.purpose!=='sync-read'||canonicalEffect(effect)!==canonicalEffect(expected))throw new Error('POLICY_DENIED');
   const check=()=>{if(signal.aborted||!current())throw new Error('STALE_OPERATION');};
   const root='users/'+effect.uid,settings=sdk.doc(db,root+'/settings/sync');
   const verify=async()=>{

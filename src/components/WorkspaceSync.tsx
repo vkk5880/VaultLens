@@ -6,12 +6,13 @@ import {SyncSettings} from './SyncSettings';
 type Queue=Awaited<ReturnType<LocalWorkspace['syncQueue']>>;
 export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;selected:NormalRecord|null}){
  const [busy,setBusy]=useState(false),[outcome,setOutcome]=useState<'selected'|'cancelled'|'collision'|'unavailable'|null>(null),[status,setStatus]=useState('');
+ const [actions,setActions]=useState<Awaited<ReturnType<LocalWorkspace['pendingSyncActions']>>>([]);
  const [queue,setQueue]=useState<Queue>([]),[retention,setRetention]=useState<{secret:string;envelope:string}|null>(null);
  const retain=useRef<((value:boolean)=>void)|null>(null);
  const [,refresh]=useState(0);
  useEffect(()=>{
   const unsubscribe=workspace.syncSubscribe(()=>{
-   if(!workspace.syncSelected){retain.current?.(false);retain.current=null;setRetention(null);setQueue([]);}
+   if(!workspace.syncSelected){retain.current?.(false);retain.current=null;setRetention(null);setQueue([]);setActions([]);}
    refresh(n=>n+1);
   });
   return()=>{unsubscribe();retain.current?.(false);retain.current=null;};
@@ -20,11 +21,11 @@ export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;sel
  const tiers=workspace.syncTiers;
  return <>
   <SyncAccount enabled={workspace.syncEnabled} selected={workspace.syncSelected} pending={busy} outcome={outcome}
-   onSelect={()=>run(async()=>{setOutcome(await workspace.connectSync(true));setQueue(await workspace.syncQueue());})}
+   onSelect={()=>run(async()=>{setOutcome(await workspace.connectSync(true));setQueue(await workspace.syncQueue());setActions(await workspace.pendingSyncActions());})}
    onDisconnect={()=>run(async()=>{retain.current?.(false);setRetention(null);await workspace.disconnectSync();setQueue([]);setOutcome(null);})}/>
   <SyncSettings releaseVerified={workspace.syncEnabled&&workspace.syncSelected} normal={tiers.normal} vault={tiers.vault} busy={busy}
    onChange={(tier,enabled)=>void run(async()=>{if(!window.confirm(enabled?'Explicitly enable encrypted sync for this tier?':'Revoke this tier locally? Remote copies require a separate confirmed action.'))return;
-    await workspace.optInSync(tier,enabled,true);setQueue(await workspace.syncQueue());})}/>
+    await workspace.optInSync(tier,enabled,true);setQueue(await workspace.syncQueue());setActions(await workspace.pendingSyncActions());})}/>
   {workspace.syncSelected&&<section aria-label="Sync operations">
    <button type="button" disabled={busy||!tiers.normal} onClick={()=>void run(async()=>{
     await workspace.setupNormalSync(material=>new Promise<boolean>(resolve=>{
@@ -40,15 +41,22 @@ export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;sel
    {selected&&['note','chat'].includes(selected.metadata.kind)&&<form onSubmit={e=>{
     e.preventDefault();const data=new FormData(e.currentTarget),secret=String(data.get('secret')??'');e.currentTarget.reset();
     if(!window.confirm('Stage this exact revision for encrypted sync? A new account review is required before upload.'))return;
-    void run(async()=>{await workspace.stageNormalSync(selected.metadata.id,selected.metadata.revision,secret,true);setStatus('Encrypted revision staged. Reconnect and opt in before dispatch.');setQueue(await workspace.syncQueue());});
+    void run(async()=>{await workspace.stageNormalSync(selected.metadata.id,selected.metadata.revision,secret,true);setStatus('Encrypted revision staged. Reconnect and opt in before dispatch.');setQueue(await workspace.syncQueue());setActions(await workspace.pendingSyncActions());});
    }}><label>Normal recovery secret<input type="password" name="secret" autoComplete="off" required disabled={busy||!tiers.normal}/></label>
     <button disabled={busy||!tiers.normal}>Stage selected Normal record</button></form>}
    <button type="button" disabled={busy} onClick={()=>void run(async()=>setQueue(await workspace.syncQueue()))}>Refresh encrypted queue</button>
    <ul>{queue.map(row=><li key={row.id}>{row.tier} revision {row.revision}: {row.state}
     {(row.state==='pending'||row.state==='uncertain')&&<button type="button" disabled={busy||!(row.tier==='NORMAL'?tiers.normal:tiers.vault)} onClick={()=>void run(async()=>{
      if(!window.confirm(row.state==='uncertain'?'Check the existing server receipt without replay?':'Send this exact encrypted operation?'))return;
-     await workspace.dispatchSync(row.id,true);setQueue(await workspace.syncQueue());
+     await workspace.dispatchSync(row.id,true);setQueue(await workspace.syncQueue());setActions(await workspace.pendingSyncActions());
     })}>{row.state==='uncertain'?'Check receipt':'Send encrypted revision'}</button>}</li>)}</ul>
+   <button type="button" disabled={busy} onClick={()=>void run(async()=>setActions(await workspace.pendingSyncActions()))}>Refresh pending remote actions</button>
+   <ul>{actions.map(action=><li key={action.id}>{action.tier} — {action.kind==='revoke'?'Remote revocation pending':'Remote cleanup pending'}
+    <button type="button" disabled={busy} onClick={()=>void run(async()=>{
+     if(!window.confirm('Apply this separately authorized remote action? Local revocation stays in effect.'))return;
+     const result=await (action.kind==='revoke'?workspace.applyRemoteRevocation(action.id,true):workspace.cleanupRemote(action.id,true));
+     setStatus(result==='complete'?'Remote action acknowledged.':'Remote action remains pending.');setActions(await workspace.pendingSyncActions());
+    })}>Apply remote action</button></li>)}</ul>
    <form onSubmit={e=>{
     e.preventDefault();const data=new FormData(e.currentTarget),id=String(data.get('cleanup')??'');
     if(!window.confirm('Authorize remote cleanup for this pending intent? Previous copies outside this service cannot be erased.'))return;

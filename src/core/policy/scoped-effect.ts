@@ -19,7 +19,7 @@ const schema=z.union([
   byteLength:z.number().int().min(1).max(100*1024*1024)}).strict(),
  z.object({purpose:z.literal('sync-control'),destination,action:z.enum(['initialize','provision','enroll','revoke']),
   uid:opaque,tier:z.enum(['NORMAL','VAULT']),namespace:identity,keyId:identity,deviceId:identity,
-  generation:z.number().int().nonnegative().safe()}).strict(),
+  generation:z.number().int().nonnegative().safe(),intentId:identity.optional()}).strict().refine(v=>v.action==='revoke'?!!v.intentId:v.intentId===undefined),
  z.object({purpose:z.literal('account-select'),destination,provider:z.literal('google.com')}).strict(),
  z.object({purpose:z.literal('sync'),destination,namespace:opaque,envelope:ciphertext,revision:z.number().int().positive().safe()}).strict(),
  z.object({purpose:z.literal('remote-cleanup'),destination,namespace:opaque,receipt:opaque}).strict(),
@@ -30,6 +30,7 @@ const schema=z.union([
  z.object({purpose:z.literal('user-transfer'),operation:z.literal('external-navigation'),destination}).strict(),
 ]);
 export type ScopedEffect=z.infer<typeof schema>;
+export function canonicalEffect(input:unknown):string{return JSON.stringify(schema.parse(input));}
 export type FrozenEffect=Readonly<{serialized:string;bytes:number}>;
 const prepared=new WeakSet<FrozenEffect>();
 export function freezeEffect(input:unknown,maxBytes:number):FrozenEffect {

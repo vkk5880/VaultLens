@@ -23,13 +23,14 @@ import {readQueued,rowSchema} from './outbox';
 import {parseOperation} from './sync-envelope';
 import {withWriter} from '../storage/writer-lock';
 import {SyncEngine} from './engine';
+import {readRevocation,pendingSyncActions} from './revocation';
 import type {BackupAuthority} from '../storage/backup-snapshot';
 import {prepareReadAdapter} from './read-adapter';
 import type {SyncRead,RemotePage} from './read-adapter';
 import {prepareInspectAdapter} from './inspect-adapter';
 import type {SyncInspect,TierInspection} from './inspect-adapter';
 import {identity,revision} from '../contracts/domain';
-import {effectAcknowledgement} from '../policy/scoped-effect';
+import {canonicalEffect,effectAcknowledgement} from '../policy/scoped-effect';
 import type {SyncHeader} from './sync-envelope';
 import type {Source} from '../contracts/domain';
 import {recoverPage} from './recovery-read';
@@ -79,7 +80,7 @@ export class SyncSessionHost{
  private selected(s:AccountSelection){return this.release.current()&&this.accounts.current(s)&&selectedGoogleIdentity(this.#auth?.currentUser??null)?.uid===s.uid;}
  private exact(effect:ScopedEffect,binding:GrantBinding){
   const intent=this.#intent;
-  return !!intent&&intent.check()&&(effect.purpose==='backup-export'?this.release.backupCurrent?.()===true:this.release.current())&&JSON.stringify(intent.effect)===JSON.stringify(effect)&&
+  return !!intent&&intent.check()&&(effect.purpose==='backup-export'?this.release.backupCurrent?.()===true:this.release.current())&&canonicalEffect(intent.effect)===canonicalEffect(effect)&&
    JSON.stringify(intent.binding)===JSON.stringify(binding);
  }
  async verify(effect:ScopedEffect,binding:GrantBinding):Promise<Omit<EffectApproval,'humanConfirmed'>|null>{
@@ -89,7 +90,9 @@ export class SyncSessionHost{
  readonly authority={
   verifyAccountSelection:async(request:EffectRequest,effect:ScopedEffect)=>effect.purpose==='account-select'&&this.exact(effect,request.binding),
   verifySyncControl:async(request:EffectRequest,effect:ScopedEffect)=>effect.purpose==='sync-control'&&this.exact(effect,request.binding)&&
-   !!this.#selection&&this.selected(this.#selection)&&effect.uid===this.#selection.uid,
+   !!this.#selection&&this.selected(this.#selection)&&effect.uid===this.#selection.uid&&
+   (effect.action!=='revoke'||!!effect.intentId&&!!(await readRevocation(this.db,this.#selection,effect.intentId))&&
+    (await readRevocation(this.db,this.#selection,effect.intentId))?.tier===effect.tier),
   verifyCleanup:async(request:EffectRequest,effect:ScopedEffect)=>{
    const s=this.#selection;if(!s||effect.purpose!=='remote-cleanup'||!this.selected(s)||!this.exact(effect,request.binding))return false;
    const row=await this.db.settings.get('sync:cleanup:'+s.profileId+':'+effect.receipt);
@@ -184,13 +187,37 @@ export class SyncSessionHost{
   const ctx=await this.runtime.operation('sync',60000,signal),binding=this.runtime.binding(ctx,[]);
   const check=()=>this.selected(s)&&this.runtime.current(ctx,binding);
   this.adapters.set('sync:control',{purpose:'sync-control',destination:input.destination,maxBytes:4096,begin:async(effect,ticket)=>{
-   const db=await this.firestore(s,ticket),adapter=await prepareSyncControlAdapter(db,input.destination,s.uid,control=>check()&&JSON.stringify(control)===JSON.stringify(input));
+   const db=await this.firestore(s,ticket),adapter=await prepareSyncControlAdapter(db,input.destination,s.uid,control=>check()&&canonicalEffect(control)===canonicalEffect(input));
    return adapter.begin(effect,ticket);
   }});
   try{return await this.invoke(input,'sync:control',binding,ctx,check);}
   finally{this.adapters.delete('sync:control');this.runtime.finish(ctx);}
  }
- optIn(tier:Tier,confirmed:boolean){const s=this.#selection;if(!s||!this.selected(s))throw new Error('POLICY_DENIED');this.accounts.optIn(s,tier,true,confirmed,this.enabled);this.changed();}
+ async pendingActions(){const s=this.#selection;if(!s||!this.selected(s))return [];return pendingSyncActions(this.db,s);}
+ async optIn(tier:Tier,confirmed:boolean){
+  const s=this.#selection;if(!s||!this.selected(s)||!confirmed)throw new Error('POLICY_DENIED');
+  if((await pendingSyncActions(this.db,s)).some(a=>a.tier===tier))throw new Error('CLEANUP_PENDING');
+  if(!await this.durableEpochCurrent(s))throw new Error('STALE_OPERATION');
+  this.accounts.optIn(s,tier,true,true,this.enabled);this.changed();
+ }
+ async applyRevocation(id:string,confirmed:boolean){
+  const s=this.#selection;if(!s||!confirmed||!await this.durableEpochCurrent(s))throw new Error('POLICY_DENIED');
+  const intent=await readRevocation(this.db,s,id);if(!intent)throw new Error('POLICY_DENIED');
+  const remote=await this.inspect(intent.tier,true,s.signal);
+  if(remote.enabled){
+   if(!remote.key)throw new Error('CONFLICT');
+   const result=effectAcknowledgement(await this.control({purpose:'sync-control',destination:this.release.firestoreDestination,
+    uid:s.uid,action:'revoke',tier:intent.tier,namespace:remote.key.namespace,keyId:remote.key.keyId,
+    deviceId:remote.key.writerDeviceId,generation:remote.generation,intentId:id},true,s.signal));
+   if(result.status!=='complete'||result.revision!==remote.generation+1)return 'pending' as const;
+  }
+  const verified=await this.inspect(intent.tier,true,s.signal);if(verified.enabled)return 'pending' as const;
+  return withWriter(s.profileId,s.signal,()=>this.db.transaction('rw',this.db.settings,async()=>{
+   if(!await this.durableEpochCurrent(s)||(await this.db.settings.get(intent.key))?.value!==intent.raw)throw new Error('STALE_OPERATION');
+   await this.db.settings.put({key:'sync:revokeAck:'+s.profileId+':'+id,value:true});
+   await this.db.settings.delete(intent.key);return 'complete' as const;
+  }));
+ }
  async inspect(tier:Tier,confirmed:boolean,signal:AbortSignal):Promise<TierInspection>{
   const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
   const ctx=await this.runtime.operation('sync',30000,signal),binding=this.runtime.binding(ctx,[]);

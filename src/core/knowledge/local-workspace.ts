@@ -113,7 +113,7 @@ export class LocalWorkspace {
  async disconnectSync(){await this.online.endOnline(this.lifetime.signal);this.changed();}
  async optInSync(tier:Tier,enabled:boolean,confirmed:boolean){
   const host=this.online.sync,s=host.selection;if(!s||!confirmed)throw new Error('POLICY_DENIED');
-  if(enabled)host.optIn(tier,true);
+  if(enabled)await host.optIn(tier,true);
   else{await host.engine().revoke(s,tier,true);await this.disconnectSync();}
  }
  async setupNormalSync(retain:(material:{secret:string;namespace:string;keyId:string;envelope:KeyEnvelope})=>Promise<boolean>){
@@ -157,6 +157,8 @@ export class LocalWorkspace {
   const result=await this.run('mutate',ctx=>restoreRemoteNormal(this.db,ctx,batch,approve,()=>this.isCurrent(ctx)&&current()));
   this.changed();return result;
  }
+ pendingSyncActions(){return this.online.sync.pendingActions();}
+ async applyRemoteRevocation(id:string,confirmed:boolean){return this.online.sync.applyRevocation(id,confirmed);}
  async cleanupRemote(id:string,confirmed:boolean){return this.online.sync.cleanup(id,confirmed);}
  async beginBackupSession(confirmed:boolean){if(this.vault?.snapshot().unlocked)await this.vault.lock();await this.online.beginBackupSession(confirmed,this.lifetime.signal);}
  async exportBackup(tier:Tier,ids:readonly string[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean){
