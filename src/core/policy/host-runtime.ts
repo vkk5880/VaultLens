@@ -100,6 +100,11 @@ export class PrivacyRuntime {
  }
  async boot(signal:AbortSignal){return this.strict.boot(signal);}
  async enterStrict(signal:AbortSignal){return this.strict.enter(signal);}
+ async beginStaticSetup(explicit:boolean,signal:AbortSignal):Promise<boolean>{
+  const epoch=await this.strict.beginStaticSetup(explicit,signal);
+  if(epoch===null)return false;
+  this.#epoch=epoch;return true;
+ }
  async allowOnline(explicit:boolean,signal:AbortSignal){
   const state=await this.strict.exit(explicit,signal);
   if(state==='ONLINE_ALLOWED'){
@@ -125,7 +130,7 @@ export class PrivacyRuntime {
   if(this.#closed||!sameFence(expected,this.fence())||signal?.aborted)throw new Error('STALE_OPERATION');
   if(this.#active.size>=32)throw new Error('POLICY_DENIED');
   if(durable!==this.#epoch){
-   if(this.strict.state==='ONLINE_ALLOWED'){
+   if(this.strict.state==='ONLINE_ALLOWED'||this.strict.staticSetupActive){
     await this.strict.contextChanged(signal??new AbortController().signal);
     throw new Error('STALE_OPERATION');
    }

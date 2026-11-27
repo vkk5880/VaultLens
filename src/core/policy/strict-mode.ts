@@ -14,6 +14,8 @@ import type {ProtectedEffectAuthority} from './effect-authority';
 import type {LiveRequest} from './live-consent';
 import {abortable} from './stream';
 import {configKilled} from './config-kill';
+import {staticSetupDestination} from './static-setup';
+import {readPayload} from './payload';
 
 export type TeardownReceipt=Readonly<{epoch:number;allContextsClosed:boolean;strictShellReady:boolean}>;
 export interface OnlineLifecycle {
@@ -28,6 +30,7 @@ export type HostSession=Readonly<{fence:RuntimeFence;sessionId:string;chatId:str
  activeOperation?:(ctx:AdmissionRequest['context'])=>boolean}>;
 export class StrictMode implements AdmissionCoordinator {
  #state:StrictState='STRICT_PENDING';
+ #staticSetup=false;
  #epoch=-1;
  #tabs:TabCoordinator;
  #generation=0;
@@ -37,7 +40,7 @@ export class StrictMode implements AdmissionCoordinator {
  #reconcileAbort:AbortController|undefined;
  #wake=()=>{if(document.visibilityState==='visible')this.#changed();};
  #invalidate=()=>{
-  this.#generation++;this.#state='STRICT_PENDING';this.#epoch=-1;this.#requested=null;this.#reason='TEARDOWN_PENDING';
+  this.#staticSetup=false;this.#generation++;this.#state='STRICT_PENDING';this.#epoch=-1;this.#requested=null;this.#reason='TEARDOWN_PENDING';
   this.#reconcileAbort?.abort();
   try{this.revoke();}finally{try{this.lifecycle.disposeLocal?.();}catch{/* remain closed */}}
  };
@@ -75,6 +78,7 @@ export class StrictMode implements AdmissionCoordinator {
    document.addEventListener('visibilitychange',this.#wake);
   }
  }
+ get staticSetupActive():boolean{return !this.#disposed&&this.#staticSetup&&this.#tabs.supported;}
  get state():StrictState{return this.#state;}
  get requestedDeviceOnly():boolean|null{return this.#requested;}
  get blockedReason(){return this.#reason;}
@@ -126,16 +130,30 @@ export class StrictMode implements AdmissionCoordinator {
   }catch{if(this.#generation===generation)this.#invalidate();}
   return this.#state;
  }
+ /** Explicit first-install setup only: no online SDK, inference, sync, or transfer admission. */
+ async beginStaticSetup(explicit:boolean,signal:AbortSignal):Promise<number|null>{
+  if(!explicit||signal.aborted||this.#disposed||this.#staticSetup||!this.#tabs.supported||this.#state==='ONLINE_ALLOWED')return null;
+  this.#invalidate();const generation=this.#generation;
+  try{
+   const pref=await this.#tabs.setPreference(false,signal,true);
+   await this.run(signal,async()=>{
+    const latest=await this.#tabs.read();
+    if(!this.#disposed&&this.#generation===generation&&!latest.deviceOnly&&latest.epoch===pref.epoch){
+     this.#epoch=pref.epoch;this.#staticSetup=true;this.#requested=false;
+    }
+   });
+   return this.#staticSetup?this.#epoch:null;
+  }catch{return null;}
+ }
  /** Account/profile/Vault lock revokes the runtime without changing the global preference. */
  async contextChanged(signal:AbortSignal):Promise<void>{
   this.#invalidate();
   try{await this.#tabs.invalidate(signal);if(!this.#disposed)await this.reconcile();}catch{/* Remain closed on durable failure. */}
  }
- private currentBinding(request:Pick<AdmissionRequest,'context'|'binding'>):boolean{
+ private currentBinding(request:Pick<AdmissionRequest,'context'|'binding'>,staticOnly=false):boolean{
   try{
    const host=this.host(),binding=request.binding;
-   return !this.#disposed&&this.#tabs.supported&&this.#state==='ONLINE_ALLOWED'&&this.#epoch===binding.fence.policyEpoch&&
-    host.transportVerified===true&&this.lifecycle.canEnable()&&
+   return !this.#disposed&&this.#tabs.supported&&(staticOnly?this.#staticSetup:(this.#state==='ONLINE_ALLOWED'&&host.transportVerified===true&&this.lifecycle.canEnable()))&&this.#epoch===binding.fence.policyEpoch&&
     activeOperation(request.context,host.fence)&&(host.activeOperation?.(request.context)??false)&&sameFence(binding.fence,host.fence)&&
     host.sessionId===binding.sessionId&&host.chatId===binding.chatId&&host.configVersion===binding.configVersion&&
     host.capabilityVersion===binding.capabilityVersion&&request.context.configVersion===binding.configVersion&&
@@ -143,7 +161,11 @@ export class StrictMode implements AdmissionCoordinator {
   }catch{return false;}
  }
  current(request:AdmissionRequest):boolean{
-  try{return this.currentBinding(request)&&(request.context.purpose==='probe'||
+  try{
+   if(this.#staticSetup){const p=readPayload(request.candidate);return this.currentBinding(request,true)&&request.context.purpose==='probe'&&
+    request.binding.sources.length===0&&p.purpose==='asset-setup'&&p.backend==='static-build'&&p.project==='local-shell'&&p.model==='static-v1'&&
+    isControlPayload(p)&&staticSetupDestination(p.destination,location.origin);}
+   return this.currentBinding(request)&&(request.context.purpose==='probe'||
    (request.context.purpose==='infer'&&this.host().chatLocalOnly===false));}catch{return false;}
  }
  currentLive(request:LiveRequest):boolean{
@@ -181,6 +203,7 @@ export class StrictMode implements AdmissionCoordinator {
     const state=await this.#tabs.read();
     if(state.deviceOnly||state.epoch!==request.binding.fence.policyEpoch||
      (payload.purpose!=='config'&&await configKilled(this.db)))return false;
+    if(this.#staticSetup)return payload.purpose==='asset-setup'&&this.current(request);
     return await exactSnippetsCurrent(this.db,request.context,request.binding.sources,payload.snippets)&&this.current(request);
    });
   }catch{return false;}

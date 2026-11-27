@@ -1,3 +1,4 @@
+import { WorkspaceOnlineRuntime } from '../../sw/offline-setup';
 import { createOperation } from '../contracts/runtime';
 import type { OperationContext } from '../contracts/runtime';
 import type { NormalRecord } from '../storage/schema';
@@ -30,6 +31,7 @@ import type {NormalPermission,PolicyChangeReview} from '../policy/policy-change'
 /** Local capture only: no cloud, Vault content, model execution or sync. */
 export class LocalWorkspace {
  private readonly lifetime=new AbortController();
+ private readonly online:WorkspaceOnlineRuntime;
  private readonly active=new Set<string>();
  private readonly policyReviews=new Map<string,PolicyChangeReview>();
  private readonly repo:KnowledgeRepository;
@@ -43,6 +45,7 @@ export class LocalWorkspace {
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
    ctx.signal===this.lifetime.signal&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
+  this.online=new WorkspaceOnlineRuntime(db,profileId);
   this.repo=new KnowledgeRepository(db,{current,allowsReceipt:(ctx,receipt)=>current(ctx)&&ctx.profileId===receipt.profileId&&ctx.operationId===receipt.operationId&&ctx.purpose==='mutate',allows:(ctx,meta,op,effective)=>
    current(ctx)&&meta.profileId===profileId&&meta.policy.storage==='NORMAL'&&effective.storage==='NORMAL'&&
    (op==='read'||ctx.purpose==='capture'||ctx.purpose==='mutate')&&authorizeResolved(ctx,{
@@ -69,7 +72,11 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.lifetime.abort();this.active.clear();this.policyReviews.clear();this.changes.close();this.db.close();}
+ close(){this.online.close();this.lifetime.abort();this.active.clear();this.policyReviews.clear();this.changes.close();this.db.close();}
+ async prepareOffline(explicit:boolean,signal:AbortSignal){
+  if(this.active.size||this.lifetime.signal.aborted)throw new Error('BUSY');
+  return this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));
+ }
  private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>){
   if(this.lifetime.signal.aborted)throw new Error('STALE_OPERATION');
   const ctx=createOperation({operationId:crypto.randomUUID(),profileId:this.profileId,policyEpoch:await readEpoch(this.db),

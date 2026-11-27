@@ -34,9 +34,10 @@ export class TabCoordinator {
   if(typeof value!=='boolean')throw new Error('POLICY_DENIED');
   return {deviceOnly:value,epoch:await readEpoch(this.db)};
  }
- async setPreference(deviceOnly:boolean,signal:AbortSignal):Promise<DurablePreference>{
+ async setPreference(deviceOnly:boolean,signal:AbortSignal,expected?:boolean):Promise<DurablePreference>{
   const result=await this.run(signal,()=>this.db.transaction('rw',this.db.settings,async()=>{
    const current=await this.read();
+   if(expected!==undefined&&current.deviceOnly!==expected)throw new Error('POLICY_DENIED');
    const epoch=await bumpEpoch(this.db,current.epoch);
    await this.db.settings.put({key:DEVICE_ONLY,value:deviceOnly});
    return {deviceOnly,epoch};

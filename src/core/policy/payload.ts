@@ -1,4 +1,5 @@
 import {z} from 'zod';
+import {staticSetupDestination} from './static-setup';
 import {boundedData} from '../contracts/worker-wire';
 
 const text=z.string().max(32768);
@@ -20,7 +21,7 @@ const media=z.object({filename:z.string().min(1).max(128),mime:z.enum(['image/jp
  base64:z.string().min(4).max(180000).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),
  metadata:z.object({description:z.string().max(512)}).strict()}).strict();
 const schema=z.object({
- purpose:z.enum(purposes),destination:url,backend:name,project:name,model:name,
+ purpose:z.enum(purposes),destination:z.string().max(2048),backend:name,project:name,model:name,
  system:text,query:text,history:z.array(z.object({role:z.enum(['user','assistant']),text}).strict()).max(32),
  snippets:z.array(text).max(20),attachments:z.array(media).max(8),
  tools:z.array(z.object({name,description:text,schema:data}).strict()).max(16),
@@ -31,6 +32,11 @@ const schema=z.object({
  urls:z.array(url).max(8),headers:z.object({'content-type':z.literal('application/json').optional(),
   accept:z.literal('application/json').optional()}).strict(),
 }).strict().superRefine((value,ctx)=>{
+ if(!safeHttps(value.destination)){
+  let allowed=false;
+  try{const origin=new URL(value.destination).origin;allowed=value.purpose==='asset-setup'&&staticSetupDestination(value.destination,origin);}catch{/* invalid */}
+  if(!allowed)ctx.addIssue({code:'custom',message:'Invalid destination'});
+ }
  for(const item of value.attachments){
   if(!validMedia(item.mime,item.base64))ctx.addIssue({code:'custom',message:'Invalid attachment bytes'});
  }
