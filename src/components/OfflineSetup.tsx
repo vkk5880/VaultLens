@@ -10,26 +10,30 @@ export function OfflineSetup({workspace}:{workspace:LocalWorkspace}){
  const active=useRef<AbortController|null>(null);
  useEffect(()=>{
   const controller=new AbortController();
-  let checking=false;
+  let checking=false,needsFull=true;
+  let previousPhase:string|undefined;
   const refresh=async(full:boolean)=>{
-   if(checking||active.current||controller.signal.aborted)return;
+   if(active.current){needsFull=true;return;}
+   if(checking||controller.signal.aborted)return;
    checking=true;
    try{
     const reg=await navigator.serviceWorker?.getRegistration();
     if(controller.signal.aborted||active.current)return;
+    const phase=reg?.waiting?'waiting':reg?.installing?'installing':reg?.active?'active':'missing';
+    const changed=previousPhase!==phase;previousPhase=phase;
     if(reg?.waiting){
-     setState('pending');
+     needsFull=true;setState('pending');
      const status=await readWaitingUpdateStatus(reg,await workspace.updateReport(),controller.signal);
      if(!controller.signal.aborted&&!active.current)setUpdate(status);
     }else{
      setUpdate(null);
-     if(reg?.installing){setState('pending');return;}
-     if(full){
+     if(reg?.installing){needsFull=true;setState('pending');return;}
+     if(full||changed||needsFull){
       const shell=await readShellStatus(controller.signal);
-      if(!controller.signal.aborted&&!active.current)setState(shell.ready?'ready':reg?.active?'pending':'missing');
+      if(!controller.signal.aborted&&!active.current){needsFull=false;setState(shell.ready?'ready':reg?.active?'pending':'missing');}
      }
     }
-   }catch{if(!controller.signal.aborted&&!active.current)setUpdate('blocked-contexts');}
+   }catch{if(!controller.signal.aborted&&!active.current){setUpdate('blocked-contexts');setState(s=>s==='checking'?'missing':s);}}
    finally{checking=false;}
   };
   const recheck=()=>void refresh(true);
