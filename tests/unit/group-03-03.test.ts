@@ -34,7 +34,8 @@ function fixture(){
  const candidate=freezePayload({purpose:'inference',destination:'https://example.com/generate',backend:'test',project:'test',
  model:'test-model',system:'',query:'Public test',history:[],snippets:[],attachments:[],tools:[],toolResults:[],
  config:{temperature:0,maxOutputTokens:32,mode:'ONLY_IN_CLOUD',grounding:'none'},urls:[],headers:{}},10000);
- const token=grants.approve(candidate,binding,{humanConfirmed:true,independentPublic:true,nonPersonal:true,nonConfidential:true,
+ const context=ctx();
+ const token=grants.approve(context,candidate,binding,{humanConfirmed:true,independentPublic:true,nonPersonal:true,nonConfidential:true,
  providerTermsVerified:true,adapterVerified:true,dualEligible:false,groundingVerified:false,mediaVerified:false});
  let tail:Promise<unknown>=Promise.resolve(),locked=false,live=true;
  const admission:AdmissionCoordinator={
@@ -50,7 +51,7 @@ function fixture(){
   purposes:['inference'],maxBytes:10000,mode:'ONLY_IN_CLOUD',grounding:'none',tools:[],media:false,begin};
  const audit={record:vi.fn(async()=>{})};
  const broker=new EgressBroker(admission,grants,revocation,audit,new Map([['test',adapter]]));
- return {broker,request:{context:ctx(),binding,candidate,token},begin,resolve,audit,close:()=>{live=false;},isLocked:()=>locked};
+ return {broker,request:{context,binding,candidate,token},begin,resolve,audit,close:()=>{live=false;},isLocked:()=>locked};
 }
 it('reserves one grant use and releases admission before awaiting transport',async()=>{
  const f=fixture(),apply=vi.fn();
@@ -68,6 +69,18 @@ it('revocation after handoff drops late results without refund',async()=>{
  f.close();f.broker.cancelGrant(f.request.token);f.resolve('late');
  expect(await pending).toEqual({status:'cancelled',potentiallySent:true});
  expect(apply).not.toHaveBeenCalled();
+});
+it('denies a grant copied to another operation',async()=>{
+ const f=fixture();
+ expect(await f.broker.dispatch({...f.request,context:ctx()},'test',()=>{})).toEqual({status:'denied',potentiallySent:false});
+ expect(f.begin).not.toHaveBeenCalled();
+});
+it('drops results after the consent deadline even before the operation deadline',()=>{
+ const revocation=new Revocation(),context=ctx();
+ const ticket=revocation.start(context,fence,performance.now()+100);
+ const now=vi.spyOn(performance,'now').mockReturnValue(ticket.deadline);
+ try{expect(revocation.consume(ticket,fence,0)).toBe(false);}
+ finally{now.mockRestore();revocation.finish(ticket);}
 });
 it('required audit failure prevents handoff',async()=>{
  const f=fixture();f.audit.record.mockRejectedValueOnce(new Error('storage'));
