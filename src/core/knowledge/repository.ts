@@ -1,6 +1,6 @@
 import type { OperationContext } from '../contracts/runtime';
 import type { Policy, RecordMetadata, Source } from '../contracts/domain';
-import { identity, revision } from '../contracts/domain';
+import { identity, revision, source, matchesSource } from '../contracts/domain';
 import { normalRecord,documentFields } from '../storage/schema';
 import type { NormalRecord, ReceiptRow, ProposalRow, BlobManifest } from '../storage/schema';
 import type { KnowledgeDb } from '../storage/db';
@@ -8,7 +8,6 @@ import { readEpoch, bumpEpoch, nextSequence, digestBytes } from '../storage/tran
 import { withWriter } from '../storage/writer-lock';
 import { currentLineage } from './lineage';
 import {proposalSchema,reviewProposal} from './extraction';
-import {matchesSource} from '../contracts/domain';
 
 /** Internal host boundary; only the policy coordinator may construct this adapter. */
 export interface RepositoryAuthority {
@@ -62,6 +61,9 @@ export class KnowledgeRepository {
     }));
   }
   async readExactApproved(ctx:OperationContext,sources:readonly Source[],publicQuery:string):Promise<NormalRecord[]> {
+    const parsed=source.array().min(1).max(20).safeParse(sources);
+    if(!parsed.success)throw new Error('POLICY_DENIED');
+    sources=Object.freeze(parsed.data.map(ref=>Object.freeze(ref)));
     if(typeof publicQuery!=='string'||publicQuery.length>512||!sources.length||sources.length>20||!this.authority.allowsCloudScope?.(ctx,sources,publicQuery))throw new Error('POLICY_DENIED');
     this.assertCurrent(ctx);
     return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.normalRecords,this.db.settings],async()=>{
@@ -156,7 +158,7 @@ export class KnowledgeRepository {
       let linked:BlobManifest|undefined;
       if(meta.kind==='document'){
         const fields=documentFields.parse(value.payload.fields);
-        const before=old?documentFields.parse(old.value.payload.fields):null;
+        const before=old?.value.metadata.kind==='document'?documentFields.parse(old.value.payload.fields):null;
         if(attachment){
           if(expected===null||!before||before.attachmentIds.length||before.parser||old?.value.payload.hash!==null||
             fields.attachmentIds.length!==1||fields.attachmentIds[0]!==attachment.id||fields.parser||

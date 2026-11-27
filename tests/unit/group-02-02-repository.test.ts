@@ -6,6 +6,13 @@ import type {KnowledgeDb} from '../../src/core/storage/db';
 import {KnowledgeRepository} from '../../src/core/knowledge/repository';
 import {captureValue} from '../../src/core/knowledge/capture';
 import {readEpoch} from '../../src/core/storage/transactions';
+import {IndexJobs} from '../../src/core/knowledge/index-jobs';
+import {IngestionJobs} from '../../src/core/knowledge/ingestion';
+import {ingestSavedText} from '../../src/core/knowledge/ingest-text';
+import {NormalBlobStore} from '../../src/core/storage/blob-store';
+import {ChatDrafts} from '../../src/core/knowledge/drafts';
+import {createThread,appendTurn} from '../../src/core/knowledge/chats';
+import {resumeLocalDeletion} from '../../src/core/knowledge/cleanup';
 import {createOperation} from '../../src/core/contracts/runtime';
 
 let db:KnowledgeDb;
@@ -47,4 +54,48 @@ it('a durable delete fence denies canonical reads before cleanup',async()=>{
  const deleted=await repo.fenceDelete(context(profile,receipt.policyEpoch),record.metadata.id,1);
  expect(await repo.read(context(profile,deleted.policyEpoch),record.metadata.id)).toBeNull();
  expect((await db.mutationJournal.where('[profileId+id]').equals([profile,record.metadata.id]).first())?.state).toBe('FENCED');
+});
+
+it('commits a dirty ledger only after revision-bound chunk publication',async()=>{
+ const authority={current:()=>true,allows:()=>true},repo=new KnowledgeRepository(db,authority);
+ const value=captureValue(profile,{kind:'note',title:'synthetic',tags:[],fields:{text:'alpha beta gamma'}});
+ await repo.save(context(profile,await readEpoch(db)),value,null);
+ const ctx=context(profile,await readEpoch(db));
+ const index=new IndexJobs(db,authority.current,repo),ingestion=new IngestionJobs(db,authority.current,repo);
+ expect(await ingestSavedText(repo,ingestion,index,ctx,value.metadata.id,1)).toBe('READY');
+ expect(await db.dirty.get([profile,value.metadata.id])).toBeUndefined();
+ expect(await db.normalChunks.where('[profileId+recordId]').equals([profile,value.metadata.id]).count()).toBe(1);
+});
+it('attaches original bytes atomically and preserves immutable checksum',async()=>{
+ const authority={current:()=>true,allows:()=>true},repo=new KnowledgeRepository(db,authority);
+ const value=captureValue(profile,{kind:'document',title:'synthetic',tags:[],fields:{text:'',attachmentIds:[]}});
+ await repo.save(context(profile,await readEpoch(db)),value,null);
+ const blobs=new NormalBlobStore(db,authority,'idb',32*1024*1024);
+ const bytes=new TextEncoder().encode('synthetic document');
+ const receipt=await blobs.attachDocument(repo,context(profile,await readEpoch(db)),value.metadata.id,1,'text/plain',bytes);
+ const manifests=await db.blobManifest.where('[profileId+recordId]').equals([profile,value.metadata.id]).toArray();
+ expect(manifests).toHaveLength(1);
+ expect(manifests[0]?.revision).toBe(receipt.revision);
+ expect(await blobs.read(context(profile,await readEpoch(db)),manifests[0]!.id)).toEqual(bytes);
+});
+it('reopens a draft and removes it atomically on completed turn',async()=>{
+ const authority={current:()=>true,allows:()=>true},repo=new KnowledgeRepository(db,authority);
+ const created=await createThread(repo,context(profile,await readEpoch(db)),'synthetic');
+ const drafts=new ChatDrafts(db,repo,authority.current);
+ await drafts.save(context(profile,await readEpoch(db)),created.id,1,'pending');
+ expect(await drafts.load(context(profile,await readEpoch(db)),created.id,1)).toBe('pending');
+ await appendTurn(repo,context(profile,await readEpoch(db)),created.id,1,{id:crypto.randomUUID(),parentId:null,branchId:crypto.randomUUID(),role:'user',text:'pending',status:'complete',evidence:[]});
+ expect(await drafts.load(context(profile,await readEpoch(db)),created.id,2)).toBeNull();
+});
+it('leaves fenced content inaccessible until cleanup participants acknowledge',async()=>{
+ const authority={current:()=>true,allows:()=>true},repo=new KnowledgeRepository(db,authority);
+ const root=captureValue(profile,{kind:'note',title:'synthetic',tags:[],fields:{text:'erase-me'}});
+ await repo.save(context(profile,await readEpoch(db)),root,null);
+ const deleted=await repo.fenceDelete(context(profile,await readEpoch(db)),root.metadata.id,1);
+ const ctx=context(profile,await readEpoch(db));
+ expect(await resumeLocalDeletion(db,ctx,deleted.operationId,{current:authority.current,purgeExternal:async()=>false})).toBe('pending');
+ expect(await repo.read(ctx,root.metadata.id)).toBeNull();
+ expect(await resumeLocalDeletion(db,ctx,deleted.operationId,{current:authority.current,purgeExternal:async()=>true})).toBe('cleaned');
+ expect(await db.normalRecords.get([profile,root.metadata.id])).toBeUndefined();
+ expect(await db.revisions.where('[profileId+id]').equals([profile,root.metadata.id]).count()).toBe(0);
 });
