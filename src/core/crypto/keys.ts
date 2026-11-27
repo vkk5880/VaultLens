@@ -1,7 +1,7 @@
 import { identity, revision } from '../contracts/domain';
 import type { KnowledgeDb } from '../storage/db';
-import { readEpoch } from '../storage/transactions';
-import { withWriter } from '../storage/writer-lock';
+import { readEpoch, bumpEpoch } from '../storage/transactions';
+import { withWriter, notifyPolicyEpoch } from '../storage/writer-lock';
 import { createKeyEnvelope, keyEnvelope, rewrapKeyEnvelope, unlockKeyEnvelope } from './key-envelope';
 import type { KeyEnvelope } from './key-envelope';
 
@@ -12,6 +12,7 @@ export const keyBudgetId = (keyId: string) => 'crypto:invocations:' + identity.p
 export const MAX_KEY_INVOCATIONS = 2 ** 24;
 
 export class VaultKeys {
+  #authenticated = new WeakMap<CryptoKey, { profileId:string; namespace:string; keyId:string }>();
   constructor(private readonly db: KnowledgeDb) {}
   async setup(profileId: string, namespace: string, password: string, epoch: number, signal: AbortSignal): Promise<void> {
     identity.parse(profileId); identity.parse(namespace);
@@ -34,6 +35,12 @@ export class VaultKeys {
     if (envelope.namespace !== namespace || envelope.keyId !== row.keyId) throw new Error('POLICY_DENIED');
     return { row, envelope };
   }
+  async authenticate(profileId:string, namespace:string, password:string) {
+    const {row,envelope}=await this.read(profileId,namespace);
+    const key=await unlockKeyEnvelope(password,envelope,namespace,row.keyId);
+    this.#authenticated.set(key,{profileId,namespace,keyId:row.keyId});
+    return {row,key};
+  }
   async changePassword(profileId: string, namespace: string, oldPassword: string, newPassword: string,
       epoch: number, signal: AbortSignal): Promise<void> {
     const { row, envelope } = await this.read(profileId, namespace);
@@ -43,9 +50,13 @@ export class VaultKeys {
       if (signal.aborted || await readEpoch(this.db) !== epoch || current?.revision !== row.revision || current.keyId !== row.keyId)
         throw new Error('STALE_OPERATION');
       await this.db.keyEnvelopes.put({ ...row, revision: revision.parse(row.revision + 1), value });
+      await bumpEpoch(this.db,epoch);
     }));
+    notifyPolicyEpoch();
   }
-  async reserve(profileId: string, namespace: string, keyId: string, epoch: number, signal: AbortSignal, count = 1): Promise<void> {
+  async reserve(profileId: string, namespace: string, keyId: string, keyObject:CryptoKey, epoch: number, signal: AbortSignal, count = 1): Promise<void> {
+    const bound=this.#authenticated.get(keyObject);
+    if(!bound||bound.profileId!==profileId||bound.namespace!==namespace||bound.keyId!==keyId)throw new Error('POLICY_DENIED');
     if (!Number.isSafeInteger(count) || count < 1 || count > MAX_KEY_INVOCATIONS) throw new Error('INVALID_INPUT');
     await withWriter(profileId, signal, () => this.db.transaction('rw', [this.db.settings, this.db.keyEnvelopes], async () => {
       if (signal.aborted || await readEpoch(this.db) !== epoch ||

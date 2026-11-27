@@ -2,12 +2,13 @@ import {identity,revision} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
 import type {KnowledgeDb} from '../storage/db';
 import {normalRecord} from '../storage/schema';
+import type {NormalRecord} from '../storage/schema';
 import {readEpoch,bumpEpoch,nextSequence} from '../storage/transactions';
 import {withWriter,notifyPolicyEpoch} from '../storage/writer-lock';
 import {descendants,currentLineage} from '../knowledge/lineage';
 import {logicalBytes,reserveCanonicalBytes} from '../storage/canonical-budget';
 import type {VaultSession,VaultAccess} from './vault-session';
-import {VaultCipher} from './envelope';
+import {VaultCipher,MAX_ENVELOPE_BYTES} from './envelope';
 import {vaultPackage,sealPackage,openPackage,reserveVaultBytes} from './vault-repository';
 
 /** Text-only transition slice. Attachment/lineage/sync closure must be implemented before broad activation. */
@@ -18,6 +19,12 @@ export class VaultTransition{
   private check(ctx:OperationContext,access:VaultAccess){
     if(ctx.purpose!=='mutate'||!this.current(ctx)||!this.session.isCurrent(access)||ctx.profileId!==access.profileId||
       ctx.policyEpoch!==access.policyEpoch||ctx.signal.aborted||performance.now()>=ctx.deadline)throw new Error('POLICY_DENIED');
+  }
+  private prepare(value:NormalRecord,history:NormalRecord[]){
+    const m=value.metadata;
+    const candidate=vaultPackage.parse({value:{metadata:{...m,state:'active',policy:{storage:'VAULT',egress:'NEVER',sync:'NEVER',version:revision.parse(m.policy.version+1)}},payload:value.payload},history});
+    if(new TextEncoder().encode(JSON.stringify(candidate)).length>MAX_ENVELOPE_BYTES)throw new Error('QUOTA');
+    return candidate;
   }
   async fence(ctx:OperationContext,id:string,expected:number,confirmed:boolean){
     if(!confirmed)throw new Error('POLICY_DENIED');
@@ -37,8 +44,12 @@ export class VaultTransition{
         await this.db.vaultEnvelopes.get([ctx.profileId,id])||
         await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first())
         throw new Error('POLICY_DENIED');
-      const rev=revision.parse(expected+1),policyEpoch=await bumpEpoch(this.db,ctx.policyEpoch);
+      const rev=revision.parse(expected+1);
       const value=normalRecord.parse({...row.value,metadata:{...m,state:'superseded',revision:rev,updatedAt:new Date().toISOString()}});
+      const history=await this.db.revisions.where('[profileId+id]').equals([ctx.profileId,id]).limit(257).toArray();
+      if(history.length>256)throw new Error('QUOTA');
+      this.prepare(value,history.map(h=>h.value));
+      const policyEpoch=await bumpEpoch(this.db,ctx.policyEpoch);
       await reserveCanonicalBytes(this.db,ctx.profileId,logicalBytes(value)-logicalBytes(row.value),true);
       await this.db.normalRecords.put({...row,value,policyEpoch});
       await this.db.dirty.put({profileId:ctx.profileId,id,revision:rev,policyEpoch,sequence:await nextSequence(this.db,ctx.profileId)});
@@ -64,11 +75,10 @@ export class VaultTransition{
       if(history.length>256)throw new Error('QUOTA');
       return {j,row,history:history.map(h=>h.value),sealed:await this.db.vaultEnvelopes.get([ctx.profileId,j.id])};
     }));
-    const {j,row}=snapshot,m=row.value.metadata;
+    const {j,row}=snapshot;
     if(j.state==='COMMITTED')return this.handoff(ctx,j.id,j.revision,operationId);
     if(j.state==='FENCED'){
-      const value=vaultPackage.parse({value:{metadata:{...m,state:'active',policy:{storage:'VAULT',egress:'NEVER',sync:'NEVER',version:revision.parse(m.policy.version+1)}},
-        payload:row.value.payload},history:snapshot.history});
+      const value=this.prepare(row.value,snapshot.history);
       const ciphertext=await sealPackage(this.cipher,access,value);
       await openPackage(access,j.id,j.revision,ciphertext);
       await this.writeStage(ctx,access,operationId,j.id,j.revision,ciphertext);

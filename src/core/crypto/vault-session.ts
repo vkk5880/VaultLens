@@ -3,7 +3,6 @@ import type { KnowledgeDb } from '../storage/db';
 import { readEpoch } from '../storage/transactions';
 import { withWriter } from '../storage/writer-lock';
 import { VaultKeys } from './keys';
-import { unlockKeyEnvelope } from './key-envelope';
 
 export interface VaultAccess {
   readonly profileId:string; readonly namespace:string; readonly keyId:string;
@@ -42,8 +41,7 @@ export class VaultSession {
       const epoch=await readEpoch(this.db);check();
       if(setup)await this.keys.setup(this.profileId,this.namespace,password,epoch,controller.signal);
       check();
-      const {row,envelope}=await this.keys.read(this.profileId,this.namespace);
-      const key=await unlockKeyEnvelope(password,envelope,this.namespace,row.keyId);
+      const {row,key}=await this.keys.authenticate(this.profileId,this.namespace,password);
       await withWriter(this.profileId,controller.signal,()=>this.db.transaction('r',[this.db.settings,this.db.keyEnvelopes],async()=>{
         check();
         if(await readEpoch(this.db)!==epoch||(await this.db.keyEnvelopes.get([this.profileId,this.namespace]))?.revision!==row.revision)

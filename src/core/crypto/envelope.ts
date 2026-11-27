@@ -25,7 +25,7 @@ export class VaultCipher {
     if (identity.tier !== 'VAULT' || bytes.byteLength > MAX_ENVELOPE_BYTES || ctx.signal.aborted) throw new Error('POLICY_DENIED');
     const data = new Uint8Array(bytes);
     try {
-      await this.keys.reserve(ctx.profileId, identity.namespace, identity.keyId, ctx.policyEpoch, ctx.signal);
+      await this.keys.reserve(ctx.profileId, identity.namespace, identity.keyId, key, ctx.policyEpoch, ctx.signal);
       if (ctx.signal.aborted) throw new Error('STALE_OPERATION');
       const iv = webCrypto().getRandomValues(new Uint8Array(12));
       const result = await webCrypto().subtle.encrypt({ name: 'AES-GCM', iv,
