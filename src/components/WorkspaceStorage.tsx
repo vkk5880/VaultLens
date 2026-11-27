@@ -1,10 +1,12 @@
 import {useEffect,useState} from 'react';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
+import {BackupPanel} from './BackupPanel';
 import {StorageDashboard} from './StorageDashboard';
 
 export function WorkspaceStorage({workspace,onChanged}:{workspace:LocalWorkspace;onChanged:()=>Promise<void>}){
  const [usage,setUsage]=useState<number|null>(null),[quota,setQuota]=useState<number|null>(null);
  const [persisted,setPersisted]=useState(false),[status,setStatus]=useState('');
+ const [showBackup,setShowBackup]=useState(false);
  const [file,setFile]=useState<File|null>(null),[busy,setBusy]=useState(false);
  useEffect(()=>{
   let active=true;
@@ -15,7 +17,9 @@ export function WorkspaceStorage({workspace,onChanged}:{workspace:LocalWorkspace
  return <>
   <StorageDashboard usage={usage} quota={quota} persisted={persisted} recoveryEnabled={workspace.recoveryEnabled&&!busy}
    onRequestPersistence={async()=>{try{setPersisted(await navigator.storage.persist());}catch{setStatus('Persistence request unavailable.');}}}
+   onBackup={async()=>{setShowBackup(true);setStatus('');}}
    onRestore={async selected=>{setFile(selected);setStatus('');}}/>
+  {showBackup&&<BackupPanel workspace={workspace} onClose={()=>setShowBackup(false)}/>}
   {file&&<form onSubmit={event=>{
    event.preventDefault();if(busy)return;
    const data=new FormData(event.currentTarget),password=String(data.get('backup-password')??''),source=String(data.get('source-password')??'');

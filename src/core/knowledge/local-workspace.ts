@@ -165,6 +165,11 @@ export class LocalWorkspace {
   }
   return this.online.sync.exportBackup(ids,password,{tier:'NORMAL',namespace:crypto.randomUUID(),includeHistory},confirmed,this.lifetime.signal);
  }
+ async backupCandidates(tier:Tier){
+  if(tier==='VAULT'){const vault=await this.openVault();return vault.list();}
+  const result=await this.list();if(result.partial)throw new Error('QUOTA');
+  return result.records.map(record=>({id:record.metadata.id,revision:record.metadata.revision,kind:record.metadata.kind,title:record.payload.title}));
+ }
  get recoveryEnabled(){return this.recoveryVerified();}
  async restoreBackup(file:File,password:string,sourcePassword:string,approve:(count:number,conflicts:number)=>Promise<boolean>){
   if(!this.recoveryVerified())throw new Error('POLICY_DENIED');

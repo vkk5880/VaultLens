@@ -3,7 +3,7 @@ import type {VaultWorkspace} from '../core/knowledge/vault-workspace';
 import type {VaultRecord} from '../core/crypto/vault-repository';
 
 type Item=Awaited<ReturnType<VaultWorkspace['list']>>[number];
-export function VaultRecords({vault,moveEnabled,onReverse,onResume}:{vault:VaultWorkspace;moveEnabled:boolean;onReverse:(id:string,rev:number)=>Promise<void>;onResume:()=>Promise<void>}){
+export function VaultRecords({vault,moveEnabled,onReverse,onResume,syncEnabled,onSync}:{vault:VaultWorkspace;moveEnabled:boolean;onReverse:(id:string,rev:number)=>Promise<void>;onResume:()=>Promise<void>;syncEnabled:boolean;onSync:(id:string,rev:number)=>Promise<void>}){
  const [items,setItems]=useState<Item[]>([]),[selected,setSelected]=useState<VaultRecord|null>(null);
  const [kind,setKind]=useState<'note'|'chat'|'secret'>('note'),[title,setTitle]=useState(''),[text,setText]=useState('');
  const [oldPassword,setOld]=useState(''),[nextPassword,setNext]=useState('');
@@ -59,6 +59,10 @@ export function VaultRecords({vault,moveEnabled,onReverse,onResume}:{vault:Vault
      void execute(async()=>{const ticket=generation.current,result=await vault.previewAttachment(recordId,id,true);if(current(ticket))setPreview(result);});
     }}>Preview text attachment</button>)}
    {preview&&<pre>{preview}</pre>}
+   {selected&&['note','chat'].includes(selected.metadata.kind)&&<button type="button" disabled={busy||!syncEnabled} onClick={()=>{
+    if(!window.confirm('Approve this exact revision for encrypted Vault sync? No secret or attachment is uploaded.'))return;
+    const {id,revision}=selected.metadata;clear();void execute(()=>onSync(id,revision));
+   }}>Stage encrypted sync</button>}
    {selected&&selected.metadata.policy.sync==='NEVER'&&<button type="button" disabled={busy} onClick={()=>{
     const enabled=selected.metadata.policy.egress==='NEVER';
     if(!window.confirm(enabled?(selected.metadata.kind==='secret'?'Permit this exact secret revision in a separately approved encrypted backup?':'Permit this exact revision in an encrypted backup?'):'Revoke future encrypted backup permission?'))return;

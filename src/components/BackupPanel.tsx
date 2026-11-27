@@ -1,0 +1,36 @@
+import {useState} from 'react';
+import type {LocalWorkspace} from '../core/knowledge/local-workspace';
+type Tier='NORMAL'|'VAULT';
+type Item=Awaited<ReturnType<LocalWorkspace['backupCandidates']>>[number];
+export function BackupPanel({workspace,onClose}:{workspace:LocalWorkspace;onClose:()=>void}){
+ const [tier,setTier]=useState<Tier>('NORMAL'),[items,setItems]=useState<Item[]>([]),[selected,setSelected]=useState<string[]>([]);
+ const [history,setHistory]=useState(false),[secrets,setSecrets]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
+ const run=async(action:()=>Promise<void>)=>{setBusy(true);setStatus('');try{await action();}catch{setStatus('Backup unavailable, locked, or permission denied.');}finally{setBusy(false);}};
+ return <section aria-label="Encrypted backup selection">
+  <h3>Portable encrypted backup</h3>
+  <p>Only explicitly permitted records are eligible. History and secrets require separate approval. Device Only must be explicitly paused for export.</p>
+  <button type="button" disabled={busy} onClick={()=>void run(async()=>{
+   if(!window.confirm('Pause Device Only for this explicitly authorized backup session? No account is required.'))return;
+   await workspace.beginBackupSession(true);setItems([]);setSelected([]);setStatus('Backup session ready. Unlock Vault again if needed.');
+  })}>Start backup session</button>
+  <label>Storage tier<select value={tier} disabled={busy} onChange={e=>{setTier(e.target.value==='VAULT'?'VAULT':'NORMAL');setItems([]);setSelected([]);setSecrets(false);}}>
+   <option value="NORMAL">Normal</option><option value="VAULT">Vault</option>
+  </select></label>
+  <button type="button" disabled={busy} onClick={()=>void run(async()=>{setItems(await workspace.backupCandidates(tier));setSelected([]);})}>Load eligible selection</button>
+  {items.map(item=><label key={item.id}><input type="checkbox" checked={selected.includes(item.id)} disabled={busy||(item.kind==='secret'&&!secrets)}
+   onChange={e=>setSelected(before=>e.target.checked?[...before,item.id]:before.filter(id=>id!==item.id))}/>{item.title||'Untitled'} ({item.kind})</label>)}
+  <label><input type="checkbox" checked={history} disabled={busy} onChange={e=>setHistory(e.target.checked)}/>Include authorized revision history</label>
+  {tier==='VAULT'&&<label><input type="checkbox" checked={secrets} disabled={busy} onChange={e=>{setSecrets(e.target.checked);if(!e.target.checked)setSelected(before=>before.filter(id=>items.find(item=>item.id===id)?.kind!=='secret'));}}/>Separately authorize encrypted secret backup</label>}
+  <form onSubmit={e=>{
+   e.preventDefault();if(busy||!selected.length)return;
+   const form=e.currentTarget,data=new FormData(form),password=String(data.get('password')??'');form.reset();
+   if(!window.confirm('Export the selected exact encrypted records? Keep this password and the backup safely.'))return;
+   void run(async()=>{await workspace.exportBackup(tier,selected,password,secrets,history,true);setStatus('Encrypted backup export requested.');});
+  }}>
+   <label>Backup password<input name="password" type="password" autoComplete="new-password" required disabled={busy}/></label>
+   <button disabled={busy||!selected.length}>Export selected records</button>
+  </form>
+  <button type="button" disabled={busy} onClick={()=>void run(async()=>{await workspace.disconnectSync();onClose();})}>Close and return to Device Only</button>
+  <p role="status">{status}</p>
+ </section>;
+}

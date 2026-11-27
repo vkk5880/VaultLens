@@ -1,0 +1,67 @@
+import {useEffect,useRef,useState} from 'react';
+import type {LocalWorkspace} from '../core/knowledge/local-workspace';
+import type {NormalRecord} from '../core/storage/schema';
+import {SyncAccount} from './SyncAccount';
+import {SyncSettings} from './SyncSettings';
+type Queue=Awaited<ReturnType<LocalWorkspace['syncQueue']>>;
+export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;selected:NormalRecord|null}){
+ const [busy,setBusy]=useState(false),[outcome,setOutcome]=useState<'selected'|'cancelled'|'collision'|'unavailable'|null>(null),[status,setStatus]=useState('');
+ const [queue,setQueue]=useState<Queue>([]),[retention,setRetention]=useState<{secret:string;envelope:string}|null>(null);
+ const retain=useRef<((value:boolean)=>void)|null>(null);
+ useEffect(()=>()=>{retain.current?.(false);retain.current=null;},[]);
+ const run=async(action:()=>Promise<void>)=>{setBusy(true);setStatus('');try{await action();}catch{setStatus('Sync refused or unavailable. Local records were preserved.');}finally{setBusy(false);}};
+ const tiers=workspace.syncTiers;
+ return <>
+  <SyncAccount enabled={workspace.syncEnabled} selected={workspace.syncSelected} pending={busy} outcome={outcome}
+   onSelect={()=>run(async()=>{setOutcome(await workspace.connectSync(true));setQueue(await workspace.syncQueue());})}
+   onDisconnect={()=>run(async()=>{retain.current?.(false);setRetention(null);await workspace.disconnectSync();setQueue([]);setOutcome(null);})}/>
+  <SyncSettings releaseVerified={workspace.syncEnabled&&workspace.syncSelected} normal={tiers.normal} vault={tiers.vault} busy={busy}
+   onChange={(tier,enabled)=>void run(async()=>{if(!window.confirm(enabled?'Explicitly enable encrypted sync for this tier?':'Revoke this tier locally? Remote copies require a separate confirmed action.'))return;
+    await workspace.optInSync(tier,enabled,true);setQueue(await workspace.syncQueue());})}/>
+  {workspace.syncSelected&&<section aria-label="Sync operations">
+   <button type="button" disabled={busy||!tiers.normal} onClick={()=>void run(async()=>{
+    await workspace.setupNormalSync(material=>new Promise<boolean>(resolve=>{
+     retain.current=resolve;setRetention({secret:material.secret,envelope:JSON.stringify(material.envelope)});
+    }));setStatus('Recovery material retained and local key initialized.');
+   })}>Create Normal recovery key</button>
+   {retention&&<div role="dialog" aria-label="Retain recovery material">
+    <p>Save both values securely and separately from this device. Do not share them or upload them. Losing the recovery material may make remote ciphertext unrecoverable.</p>
+    <label>Recovery secret<textarea readOnly value={retention.secret}/></label><label>Local wrapped key<textarea readOnly value={retention.envelope}/></label>
+    <button type="button" onClick={()=>{retain.current?.(true);retain.current=null;setRetention(null);}}>I retained both values</button>
+    <button type="button" onClick={()=>{retain.current?.(false);retain.current=null;setRetention(null);}}>Cancel key creation</button>
+   </div>}
+   {selected&&['note','chat'].includes(selected.metadata.kind)&&<form onSubmit={e=>{
+    e.preventDefault();const data=new FormData(e.currentTarget),secret=String(data.get('secret')??'');e.currentTarget.reset();
+    if(!window.confirm('Stage this exact revision for encrypted sync? A new account review is required before upload.'))return;
+    void run(async()=>{await workspace.stageNormalSync(selected.metadata.id,selected.metadata.revision,secret,true);setStatus('Encrypted revision staged. Reconnect and opt in before dispatch.');setQueue(await workspace.syncQueue());});
+   }}><label>Normal recovery secret<input type="password" name="secret" autoComplete="off" required disabled={busy||!tiers.normal}/></label>
+    <button disabled={busy||!tiers.normal}>Stage selected Normal record</button></form>}
+   <button type="button" disabled={busy} onClick={()=>void run(async()=>setQueue(await workspace.syncQueue()))}>Refresh encrypted queue</button>
+   <ul>{queue.map(row=><li key={row.id}>{row.tier} revision {row.revision}: {row.state}
+    {(row.state==='pending'||row.state==='uncertain')&&<button type="button" disabled={busy||!(row.tier==='NORMAL'?tiers.normal:tiers.vault)} onClick={()=>void run(async()=>{
+     if(!window.confirm(row.state==='uncertain'?'Check the existing server receipt without replay?':'Send this exact encrypted operation?'))return;
+     await workspace.dispatchSync(row.id,true);setQueue(await workspace.syncQueue());
+    })}>{row.state==='uncertain'?'Check receipt':'Send encrypted revision'}</button>}</li>)}</ul>
+   <form onSubmit={e=>{
+    e.preventDefault();const data=new FormData(e.currentTarget),id=String(data.get('cleanup')??'');
+    if(!window.confirm('Authorize remote cleanup for this pending intent? Previous copies outside this service cannot be erased.'))return;
+    void run(async()=>{setStatus(await workspace.cleanupRemote(id,true)==='complete'?'Remote deletion acknowledged.':'Remote cleanup remains pending.');});
+   }}><label>Remote cleanup intent ID<input name="cleanup" required disabled={busy}/></label><button disabled={busy}>Run bounded cleanup</button></form>
+   <form onSubmit={e=>{
+    e.preventDefault();const data=new FormData(e.currentTarget),tier=data.get('tier')==='VAULT'?'VAULT':'NORMAL',
+     wrapper=String(data.get('envelope')??''),password=String(data.get('password')??''),after=String(data.get('after')??'')||null;e.currentTarget.reset();
+    void run(async()=>{
+     const result=await workspace.recoverRemoteSync(tier,JSON.parse(wrapper),password,after,true,async(records,tombstones,conflicts)=>
+      conflicts===0&&window.confirm('Recover '+records+' records and '+tombstones+' tombstones locally? Existing records are preserved.'));
+     setStatus('Recovered '+result.count+' records. '+(result.next?'Next page cursor: '+result.next:'No more records in this page.'));
+    });
+   }}><h3>Read-only remote recovery</h3><p>Use your local wrapped key and its secret/password. Vault recovery requires an unlocked destination Vault. Imported writer keys are never installed.</p>
+    <label>Tier<select name="tier"><option value="NORMAL">Normal</option><option value="VAULT">Vault</option></select></label>
+    <label>Local wrapped key<textarea name="envelope" required maxLength={8192} disabled={busy}/></label>
+    <label>Recovery secret or Vault password<input type="password" name="password" autoComplete="off" required disabled={busy}/></label>
+    <label>Next page cursor (optional)<input name="after" disabled={busy}/></label><button disabled={busy}>Recover confirmed server page</button>
+   </form>
+  </section>}
+  {status&&<p role="status">{status}</p>}
+ </>;
+}
