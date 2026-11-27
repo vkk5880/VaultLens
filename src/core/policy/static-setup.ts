@@ -13,3 +13,18 @@ export function staticSetupDestination(value:string,origin:string):boolean{
 }
 
 export const STATIC_SETUP_KEY='origin:staticSetupLease';
+
+/** Bound a crashed setup's durable worker permission to the existing two-minute setup budget. */
+export const STATIC_SETUP_LEASE_MS=120000;
+export function createStaticSetupLease(now=Date.now()):string{
+ if(!Number.isSafeInteger(now)||now<=0)throw new Error('POLICY_DENIED');
+ return crypto.randomUUID()+':'+now;
+}
+export function staticSetupLeaseRemaining(lease:unknown,now=Date.now()):number{
+ if(typeof lease!=='string'||!Number.isSafeInteger(now))return 0;
+ const match=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}:([1-9][0-9]{0,15})$/.exec(lease);
+ if(!match)return 0;
+ const issued=Number(match[1]);
+ if(!Number.isSafeInteger(issued)||now<issued)return 0;
+ return Math.max(0,STATIC_SETUP_LEASE_MS-(now-issued));
+}

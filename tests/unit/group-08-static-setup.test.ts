@@ -1,5 +1,5 @@
 import {describe,expect,it} from 'vitest';
-import {staticSetupDestination} from '../../src/core/policy/static-setup';
+import {staticSetupDestination,createStaticSetupLease,staticSetupLeaseRemaining,STATIC_SETUP_LEASE_MS} from '../../src/core/policy/static-setup';
 import {freezePayload,readPayload} from '../../src/core/policy/payload';
 import {staticPayload} from '../../src/sw/static-transport';
 describe('static-only setup',()=>{
@@ -16,5 +16,17 @@ describe('static-only setup',()=>{
   expect(readPayload(freezePayload(payload,4096)).purpose).toBe('asset-setup');
   expect(()=>freezePayload({...payload,purpose:'inference'},4096)).toThrow();
   expect(()=>freezePayload({...payload,destination:'http://other.example/offline-manifest.json'},4096)).toThrow();
+ });
+});
+
+describe('bounded static setup leases',()=>{
+ it('rejects expired, legacy, malformed and future-issued leases',()=>{
+  const now=1700000000000,lease=createStaticSetupLease(now);
+  expect(staticSetupLeaseRemaining(lease,now)).toBe(STATIC_SETUP_LEASE_MS);
+  expect(staticSetupLeaseRemaining(lease,now+STATIC_SETUP_LEASE_MS-1)).toBe(1);
+  for(const value of [lease.split(':')[0],null,'malformed',lease+':1'])
+   expect(staticSetupLeaseRemaining(value,now)).toBe(0);
+  expect(staticSetupLeaseRemaining(lease,now-1)).toBe(0);
+  expect(staticSetupLeaseRemaining(lease,now+STATIC_SETUP_LEASE_MS)).toBe(0);
  });
 });

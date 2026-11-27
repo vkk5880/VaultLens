@@ -14,7 +14,7 @@ import type {ProtectedEffectAuthority} from './effect-authority';
 import type {LiveRequest} from './live-consent';
 import {abortable} from './stream';
 import {configKilled} from './config-kill';
-import {staticSetupDestination,STATIC_SETUP_KEY} from './static-setup';
+import {staticSetupDestination,STATIC_SETUP_KEY,createStaticSetupLease,staticSetupLeaseRemaining} from './static-setup';
 import {readPayload} from './payload';
 
 export type TeardownReceipt=Readonly<{epoch:number;allContextsClosed:boolean;strictShellReady:boolean}>;
@@ -79,8 +79,8 @@ export class StrictMode implements AdmissionCoordinator {
    document.addEventListener('visibilitychange',this.#wake);
   }
  }
- get staticSetupLease():string|null{return this.#staticSetup?this.#setupLease:null;}
- get staticSetupActive():boolean{return !this.#disposed&&this.#staticSetup&&this.#tabs.supported;}
+ get staticSetupLease():string|null{return this.staticSetupActive?this.#setupLease:null;}
+ get staticSetupActive():boolean{return !this.#disposed&&this.#staticSetup&&this.#tabs.supported&&staticSetupLeaseRemaining(this.#setupLease)>0;}
  get state():StrictState{return this.#state;}
  get requestedDeviceOnly():boolean|null{return this.#requested;}
  get blockedReason(){return this.#reason;}
@@ -137,15 +137,15 @@ export class StrictMode implements AdmissionCoordinator {
   if(!explicit||signal.aborted||this.#disposed||this.#staticSetup||!this.#tabs.supported||this.#state==='ONLINE_ALLOWED')return null;
   this.#invalidate();const generation=this.#generation;
   try{
-   const lease=crypto.randomUUID();
+   const lease=createStaticSetupLease();
    const pref=await this.#tabs.setPreference(false,signal,true,lease);
    await this.run(signal,async()=>{
     const latest=await this.#tabs.read();
-    if(!this.#disposed&&this.#generation===generation&&!latest.deviceOnly&&latest.epoch===pref.epoch){
+    if(!this.#disposed&&this.#generation===generation&&!latest.deviceOnly&&latest.epoch===pref.epoch&&staticSetupLeaseRemaining(lease)>0){
      this.#epoch=pref.epoch;this.#staticSetup=true;this.#setupLease=lease;this.#requested=false;
     }
    });
-   return this.#staticSetup?this.#epoch:null;
+   return this.staticSetupActive?this.#epoch:null;
   }catch{return null;}
  }
  /** Account/profile/Vault lock revokes the runtime without changing the global preference. */
@@ -156,7 +156,7 @@ export class StrictMode implements AdmissionCoordinator {
  private currentBinding(request:Pick<AdmissionRequest,'context'|'binding'>,staticOnly=false):boolean{
   try{
    const host=this.host(),binding=request.binding;
-   return !this.#disposed&&this.#tabs.supported&&(staticOnly?this.#staticSetup:(this.#state==='ONLINE_ALLOWED'&&host.transportVerified===true&&this.lifecycle.canEnable()))&&this.#epoch===binding.fence.policyEpoch&&
+   return !this.#disposed&&this.#tabs.supported&&(staticOnly?this.staticSetupActive:(this.#state==='ONLINE_ALLOWED'&&host.transportVerified===true&&this.lifecycle.canEnable()))&&this.#epoch===binding.fence.policyEpoch&&
     activeOperation(request.context,host.fence)&&(host.activeOperation?.(request.context)??false)&&sameFence(binding.fence,host.fence)&&
     host.sessionId===binding.sessionId&&host.chatId===binding.chatId&&host.configVersion===binding.configVersion&&
     host.capabilityVersion===binding.capabilityVersion&&request.context.configVersion===binding.configVersion&&
