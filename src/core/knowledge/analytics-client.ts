@@ -1,49 +1,62 @@
-import {z} from 'zod';
 import type {OperationContext,OperationSnapshot} from '../contracts/runtime';
 import type {KnowledgeRepository} from './repository';
 import type {NormalBlobStore} from '../storage/blob-store';
+import type {DatasetStore} from '../storage/dataset-store';
 import {attachmentSource} from './attachment-source';
-import {manifestSchema} from './dataset';
-import type {DatasetColumn,DatasetManifest} from './dataset';
+import type {DatasetColumn,DatasetManifest,DatasetPreview} from './dataset';
+import {validateDataset} from './dataset-batches';
 import {compileAnalytics} from '../tools/analytics-query';
 import {resultSchema} from '../tools/analytics-result';
 import {packLocal,decodeResult,runLocalProcessing} from './local-processing';
 
-type Options={columns:readonly Omit<DatasetColumn,'id'|'label'>[];timezone:string;delimiter:','|';'|'\t';confirmPartial:boolean};
-const previewSchema=z.object({manifest:manifestSchema,rows:z.array(z.unknown()).max(100000)}).strict();
+export type DatasetOptions={columns:readonly Omit<DatasetColumn,'id'|'label'>[];timezone:string;delimiter:','|';'|'\t';confirmPartial:boolean};
 const same=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
-/** A preview is operation-local; no parallel persistent dataset store. */
 export class AnalyticsClient{
- #previews=new WeakMap<DatasetManifest,DatasetManifest>();
+ #previews=new WeakMap<DatasetManifest,{data:DatasetPreview;epoch:number}>();
  constructor(private readonly repo:KnowledgeRepository,private readonly blobs:NormalBlobStore,
-  private readonly current:()=>OperationSnapshot,private readonly verified:()=>boolean){}
+  private readonly current:(ctx:OperationContext)=>OperationSnapshot,private readonly verified:()=>boolean,
+  private readonly store:DatasetStore){}
  private async original(ctx:OperationContext,id:string,revision:number){
   if(!this.verified())throw new Error('MODEL_UNAVAILABLE');
   return attachmentSource(this.repo,ctx,id,revision,'text/csv');
  }
- async preview(ctx:OperationContext,id:string,revision:number,options:Options):Promise<DatasetManifest>{
+ async preview(ctx:OperationContext,id:string,revision:number,options:DatasetOptions):Promise<DatasetManifest>{
   const original=await this.original(ctx,id,revision);
   const input={...structuredClone(options),source:original.source,hash:original.hash};
   const authorized=async()=>same(original,await this.original(ctx,id,revision));
-  const buffer=await runLocalProcessing(ctx,this.current,authorized,
+  const buffer=await runLocalProcessing(ctx,()=>this.current(ctx),authorized,
    ()=>new Worker(new URL('../../workers/csv.worker.ts',import.meta.url),{type:'module'}),
    async()=>packLocal(input,await this.blobs.read(ctx,original.attachment)),30000);
-  const parsed=previewSchema.parse(decodeResult(buffer)),m=parsed.manifest;
-  if(!same(m.source,original.source)||m.hash!==original.hash||m.rowCount!==parsed.rows.length||
-   m.partial&&!input.confirmPartial)throw new Error('INVALID_INPUT');
-  this.#previews.set(m,structuredClone(m));return m;
+  const data=validateDataset(decodeResult(buffer)),m=data.manifest;
+  if(!same(m.source,original.source)||m.hash!==original.hash||m.partial&&!input.confirmPartial)throw new Error('INVALID_INPUT');
+  const view=structuredClone(m);
+  this.#previews.set(view,{data,epoch:ctx.policyEpoch});return view;
+ }
+ async confirm(ctx:OperationContext,preview:DatasetManifest,confirmed:boolean,partialConfirmed:boolean){
+  const entry=this.#previews.get(preview);
+  if(!confirmed||!entry||entry.epoch!==ctx.policyEpoch||!same(entry.data.manifest,preview)||
+   (preview.partial&&!partialConfirmed))throw new Error('POLICY_DENIED');
+  await this.original(ctx,preview.source.id,preview.source.revision);
+  const result=await this.store.publish(ctx,entry.data,true);
+  this.#previews.delete(preview);return result;
+ }
+ async load(ctx:OperationContext,id:string,revision:number){
+  await this.original(ctx,id,revision);
+  return (await this.store.read(ctx,id,revision))?.manifest??null;
  }
  async query(ctx:OperationContext,preview:DatasetManifest,request:unknown){
-  const approved=this.#previews.get(preview);
-  if(!approved||!same(approved,preview))throw new Error('POLICY_DENIED');
-  const manifest=structuredClone(approved),query=compileAnalytics(request,manifest).query;
-  const {id,revision}=manifest.source,original=await this.original(ctx,id,revision);
-  if(!same(original.source,manifest.source)||original.hash!==manifest.hash)throw new Error('STALE_OPERATION');
-  const buffer=await runLocalProcessing(ctx,this.current,async()=>same(original,await this.original(ctx,id,revision)),
-   ()=>new Worker(new URL('../../workers/analytics.worker.ts',import.meta.url),{type:'module'}),
-   async()=>packLocal({manifest,query},await this.blobs.read(ctx,original.attachment)),10000);
+  const {id,revision}=preview.source;
+  const original=await this.original(ctx,id,revision);
+  const authorized=async()=>same(original,await this.original(ctx,id,revision));
+  const query=compileAnalytics(request,preview).query;
+  const buffer=await runLocalProcessing(ctx,()=>this.current(ctx),authorized,
+   ()=>new Worker(new URL('../../workers/analytics.worker.ts',import.meta.url),{type:'module'}),async()=>{
+    const approved=await this.store.read(ctx,id,revision);
+    if(!approved||!same(approved.manifest,preview)||!same(original.source,approved.manifest.source))throw new Error('POLICY_DENIED');
+    return packLocal(query,new TextEncoder().encode(JSON.stringify(approved)));
+   },10000);
   const result=resultSchema.parse(decodeResult(buffer));
-  if(!same(result.manifest,manifest)||!same(result.query,query))throw new Error('INVALID_INPUT');
+  if(!same(result.manifest,preview)||!same(result.query,query))throw new Error('INVALID_INPUT');
   return result;
  }
  clear(){this.#previews=new WeakMap();}

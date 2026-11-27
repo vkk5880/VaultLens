@@ -52,6 +52,8 @@ export async function runLocalProcessing(
   const budget=Math.min(timeout,remainingMs(ctx));
   if(budget<=0||ctx.signal.aborted){ctx.signal.removeEventListener('abort',abort);throw new Error('CANCELLED');}
   const timer=setTimeout(abort,budget);
+  const channel=typeof BroadcastChannel==='function'?new BroadcastChannel('vaultlens:policy-invalidated'):undefined;
+  if(channel)channel.onmessage=abort;
   const job={...ctx,signal:controller.signal,deadline:Math.min(ctx.deadline,performance.now()+budget)};
   try{
    const packet=await prepare();
@@ -60,6 +62,6 @@ export async function runLocalProcessing(
    if(!result.ok)throw new Error(result.error.code);
    if(!await authorize()||!isCurrent(job,current()))throw new Error('STALE_OPERATION');
    return result.value;
-  }finally{clearTimeout(timer);ctx.signal.removeEventListener('abort',abort);controller.abort();}
+  }finally{channel?.close();clearTimeout(timer);ctx.signal.removeEventListener('abort',abort);controller.abort();}
  });
 }

@@ -69,9 +69,8 @@ export function compileAnalytics(input:unknown,rawManifest:DatasetManifest){
  const outputs=new Set([...q.groups,...q.aggregates.map((_,i)=>'a'+(i+1))]);
  for(const order of q.order){
   if(!outputs.has(order.output))throw new Error('INVALID_INPUT');
-  // Average ordering requires exact rational comparison in the result stage, not SQL SUM order.
-  if(q.aggregates[Number(order.output.slice(1))-1]?.op==='avg'&&order.output.startsWith('a'))throw new Error('INVALID_INPUT');
  }
+ const exactOrder=q.order.some(o=>o.output.startsWith('a')&&q.aggregates[Number(o.output.slice(1))-1]?.op==='avg');
  const where=filters.length?' WHERE '+filters.join(' AND '):'';
  const group=q.groups.length?' GROUP BY '+q.groups.map(quoted).join(', '):'';
  const ordering=[...q.order.map(o=>quoted(o.output)+' '+o.direction.toUpperCase()+' NULLS LAST'),
@@ -86,8 +85,8 @@ export function compileAnalytics(input:unknown,rawManifest:DatasetManifest){
   const value=display(alias,numeric||!('column' in a)?undefined:get(a.column));
   return a.op==='countRows'||a.op==='countNonNull'?[value]:[value,display(alias+'_count')];
  }),display('filtered_count')];
- return {query:q,params,sql:'SELECT '+projection.join(', ')+' FROM ('+inner+') AS "exact_groups"'+
-  (ordering.length?' ORDER BY '+ordering.map(s=>'"exact_groups".'+s).join(', '):'')+' LIMIT '+q.limit,
+ return {query:q,params,exactOrder,sql:'SELECT '+projection.join(', ')+' FROM ('+inner+') AS "exact_groups"'+
+  (!exactOrder&&ordering.length?' ORDER BY '+ordering.map(s=>'"exact_groups".'+s).join(', '):'')+' LIMIT '+(exactOrder?10000:q.limit),
   cardinalitySql:q.groups.length?'SELECT CAST(COUNT(*) AS VARCHAR) AS "group_count" FROM (SELECT 1'+from+group+' LIMIT 10001) AS "groups"':null,
   countSql:'SELECT CAST(COUNT(*) AS VARCHAR) AS "row_count"'+from};
 }
