@@ -41,7 +41,8 @@ type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudg
  original:string;mode:PublicMode;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession};
 export class CloudWorkspace{
  #pending:Pending|undefined;
-
+ #opening:AbortController|undefined;
+ #sending:Pending|undefined;
  #device:DeviceHost|undefined;
  constructor(private readonly db:KnowledgeDb,private readonly runtime:PrivacyRuntime,
   private readonly release:CloudModelRelease,private readonly adapters:Map<string,TransportAdapter>,
@@ -62,35 +63,43 @@ export class CloudWorkspace{
    adapterVerified:true,dualEligible:dual,groundingVerified:false,mediaVerified:false};
  }
  async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal):Promise<CloudPreview>{
-  if(this.#pending||!this.release.current()||!this.release.providerTerms()||!question.trim()||question.length>4000)throw new Error('POLICY_DENIED');
-  const ctx=await this.runtime.operation('infer',120000,signal),binding=this.runtime.binding(ctx,[]);
-  const p:Pending={context:ctx,binding,budget:new InferenceBudget(ctx),thread,revision,original:question,mode};
-  this.#pending=p;
+  if(this.#pending||this.#opening||signal.aborted||!this.release.current()||!this.release.providerTerms()||!question.trim()||question.length>4000)throw new Error('POLICY_DENIED');
+  const opening=new AbortController();this.#opening=opening;
+  let context:OperationContext|undefined,p:Pending|undefined;
   try{
+   const ctx=await this.runtime.operation('infer',120000,AbortSignal.any([signal,opening.signal]));context=ctx;
+   if(this.#opening!==opening||opening.signal.aborted||ctx.signal.aborted)throw new Error('CANCELLED');
+   const binding=this.runtime.binding(ctx,[]);
+   p={context:ctx,binding,budget:new InferenceBudget(ctx),thread,revision,original:question,mode};
+   this.#pending=p;
+   const active=p;
    if(!await this.current(p)||binding.chatId!==thread)throw new Error('POLICY_DENIED');
    if(mode==='sanitize-cloud'){
-    const redaction=new RedactionReviewSession(ctx,()=>this.current(p),()=>this.runtime.review.close());
+    const redaction=new RedactionReviewSession(ctx,()=>this.current(active),()=>this.runtime.review.close());
     p.redaction=redaction;
     try{
      if(!this.#device?.enabled||this.#device.state!=='ready')throw new Error('MODEL_UNAVAILABLE');
      p.budget.dispatch();
      const value=await redaction.rewrite({text:question,secret:false,omissions:[]},
-      (c,text)=>this.#device!.runStructured(c,'rewrite',text,c.signal,p.budget.stepTimeout(false)));
+      (c,text)=>this.#device!.runStructured(c,'rewrite',text,c.signal,active.budget.stepTimeout(false)));
      if(value)return {kind:'redaction',value};
     }catch{if(!await this.current(p))throw new Error('STALE_OPERATION');}
     return {kind:'redaction',value:{original:question,question:'',warning:'Local rewrite unavailable. Write an independent public question manually or cancel.'}};
    }
    return await this.review(p,question);
-  }catch(error){this.close();throw error;}
+  }catch(error){
+   if(p&&this.#pending===p)this.close();else if(context)this.runtime.finish(context);
+   throw error;
+  }finally{if(this.#opening===opening)this.#opening=undefined;}
  }
  async editPublic(question:string):Promise<CloudPreview>{
-  const p=this.#pending;if(!p?.redaction||!await this.current(p))throw new Error('POLICY_DENIED');
+  const p=this.#pending;if(!p?.redaction||this.#sending===p||!await this.current(p))throw new Error('POLICY_DENIED');
   const value=await p.redaction.edit(question);if(!value)throw new Error('INVALID_INPUT');
   return {kind:'redaction',value};
  }
  async reviewPublic():Promise<CloudPreview>{
   const p=this.#pending,value=p?.redaction?.preview();
-  if(!p||!value||!await this.current(p))throw new Error('POLICY_DENIED');
+  if(!p||!value||this.#sending===p||!await this.current(p))throw new Error('POLICY_DENIED');
   return this.review(p,value.question);
  }
  private async review(p:Pending,question:string):Promise<CloudPreview>{
@@ -113,7 +122,7 @@ export class CloudWorkspace{
   if(!await this.current(p))throw new Error('STALE_OPERATION');
   const adapter=onlineCloudAdapter(this.controller,{destination:payload.destination,backend:payload.backend,
    project:payload.project,model:payload.model,mode,maxBytes:16384,temperature:payload.config.temperature,
-   maxOutputTokens:payload.config.maxOutputTokens,verified:()=>this.release.current()&&this.release.providerTerms(),
+   maxOutputTokens:payload.config.maxOutputTokens,stepTimeoutMs:()=>p.budget.stepTimeout(true),verified:()=>this.release.current()&&this.release.providerTerms(),
    fallbackVerified:()=>this.release.fallbackVerified(mode),onFailure:status=>this.circuit.trip(payload.project,payload.backend,payload.model,status)});
   this.adapters.set(adapterId,adapter);p.adapter=adapter;
   p.payload=payload;p.adapterId=adapterId;
@@ -123,7 +132,7 @@ export class CloudWorkspace{
  }
  async preparePreferred(){
   const p=this.#pending,destination=this.release.hybridSetupDestination;
-  if(!p?.adapter||!destination||p.adapter.prepared()||!await this.current(p)||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+  if(!p?.adapter||this.#sending===p||!destination||p.adapter.prepared()||!await this.current(p)||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
   const ctx=await this.runtime.operation('probe',Math.max(1,Math.min(30000,p.context.deadline-performance.now())),p.context.signal);
   try{
    const binding=this.runtime.binding(ctx,[]);
@@ -131,13 +140,15 @@ export class CloudWorkspace{
    if(!await this.current(p)||!p.adapter.prepared())throw new Error('MODEL_UNAVAILABLE');return true;
   }finally{this.runtime.finish(ctx);}
  }
- async approve(id:string){const p=this.#pending;return !!p&&p.adapter?.prepared()===true&&p.reviewId===id&&await this.current(p)&&await this.runtime.review.approve(id,true);}
+ async approve(id:string){const p=this.#pending;return !!p&&this.#sending!==p&&p.adapter?.prepared()===true&&p.reviewId===id&&await this.current(p)&&await this.runtime.review.approve(id,true);}
  async send(id:string,onChunk?:(value:string)=>void):Promise<ReceiptRow>{
   const p=this.#pending;
-  if(!p||p.reviewId!==id||!p.adapterId||!p.payload||!await this.current(p))throw new Error('POLICY_DENIED');
-  const request=this.runtime.review.request(id);if(!request)throw new Error('POLICY_DENIED');
+  if(!p||this.#sending||p.reviewId!==id||!p.adapterId||!p.payload)throw new Error('POLICY_DENIED');
+  this.#sending=p;
   let receipt:ReceiptRow|undefined;
   try{
+   if(!await this.current(p))throw new Error('POLICY_DENIED');
+   const request=this.runtime.review.request(id);if(!request)throw new Error('POLICY_DENIED');
    p.budget.dispatch();
    let bytes=0;
    const outcome=await this.runtime.broker.stream(request,p.adapterId,event=>{
@@ -170,9 +181,13 @@ export class CloudWorkspace{
    });
    if(outcome.status!=='applied'||!receipt)throw new Error('MODEL_UNAVAILABLE');
    return receipt;
-  }finally{this.close();}
+  }finally{
+   if(this.#pending===p)this.close();
+   if(this.#sending===p)this.#sending=undefined;
+  }
  }
  close(){
+  this.#opening?.abort();this.#opening=undefined;
   const p=this.#pending;this.#pending=undefined;if(!p)return;
   this.runtime.review.close();p.redaction?.clear();p.budget.clear();
   if(p.adapterId)this.adapters.delete(p.adapterId);this.runtime.finish(p.context);

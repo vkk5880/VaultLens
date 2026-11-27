@@ -22,3 +22,19 @@ describe('deferred intent',()=>{
   expect(cloudIntentSchema.safeParse({...intent,mode:'cloud-only'}).success).toBe(false);
  });
 });
+
+// Test-only runtime doubles: closing before operation creation must not admit a review.
+import {CloudWorkspace} from '../../src/core/ai/cloud-workspace';
+import {QuotaCircuit} from '../../src/core/ai/retry';
+it('serializes cloud review opening and cancels a late operation',async()=>{
+ const ctx=createOperation({operationId:crypto.randomUUID(),profileId:crypto.randomUUID(),policyEpoch:0,configVersion:1,capabilityVersion:1,purpose:'infer'},120000,new AbortController().signal);
+ let resolve!:(value:typeof ctx)=>void;
+ const operation=vi.fn(()=>new Promise<typeof ctx>(r=>{resolve=r;})),finish=vi.fn(),binding=vi.fn();
+ const args=[{}, {operation,finish,binding}, {current:()=>true,providerTerms:()=>true}, new Map(), {}, new QuotaCircuit()] as unknown as ConstructorParameters<typeof CloudWorkspace>;
+ const workspace=new CloudWorkspace(...args);
+ const first=workspace.prepare('thread',1,'Public question','cloud-only',new AbortController().signal);
+ await expect(workspace.prepare('thread',1,'Other question','cloud-only',new AbortController().signal)).rejects.toThrow('POLICY_DENIED');
+ workspace.close();resolve(ctx);
+ await expect(first).rejects.toThrow('CANCELLED');
+ expect(operation).toHaveBeenCalledTimes(1);expect(finish).toHaveBeenCalledWith(ctx);expect(binding).not.toHaveBeenCalled();
+});

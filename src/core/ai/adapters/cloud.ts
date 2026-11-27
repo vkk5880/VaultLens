@@ -18,6 +18,8 @@ export interface CloudAdapterOptions{
  mode:Payload['config']['mode'];maxBytes:number;temperature:number;maxOutputTokens:number;
  verified:()=>boolean;fallbackVerified:()=>boolean;
  onFailure?:(status:number)=>void;
+ /** Evaluated at actual admission; reserves time for the remaining operation. */
+ stepTimeoutMs?:()=>number;
  outputConstraint?:keyof typeof deviceConstraints;
 }
 /** Ordinary reviewed text only. Grounding, media and tool follow-up have separate gates. */
@@ -31,12 +33,17 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
    ...(config.outputConstraint&&config.mode!=='ONLY_IN_CLOUD'?{onDeviceParams:{promptOptions:{responseConstraint:deviceConstraints[config.outputConstraint]}}}:{})});
  let ready=config.mode==='ONLY_IN_CLOUD';
  let preparing=false;
+ const stepTimeout=()=>{
+  const value=config.stepTimeoutMs?.()??45000;
+  if(!Number.isFinite(value)||value<1)throw new Error('TIMEOUT');
+  return Math.floor(Math.min(45000,value));
+ };
  const failed=(error:unknown):never=>{
   if(error instanceof Error&&['CANCELLED','TIMEOUT','POLICY_DENIED','QUOTA','INVALID_INPUT'].includes(error.message))throw error;
   const raw=error&&typeof error==='object'?error as {status?:unknown;httpStatus?:unknown}:{};
   const status=typeof raw.status==='number'?raw.status:typeof raw.httpStatus==='number'?raw.httpStatus:0;
   config.onFailure?.(status);
-  throw new Error(status===429?'QUOTA':[401,403].includes(status)?'POLICY_DENIED':'MODEL_UNAVAILABLE');
+  throw new Error(status===429?'QUOTA':[401,403].includes(status)?'POLICY_DENIED':status===400?'INVALID_INPUT':status===408?'TIMEOUT':'MODEL_UNAVAILABLE');
  };
  registry.add('group04-ai-'+config.mode+'-'+config.model,()=>{ready=false;});
  function prompt(payload:Payload,signal:AbortSignal){
@@ -59,27 +66,27 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
    preparing=true;
    const combined=AbortSignal.any([signal,registry.signal]);
    try{
-    await model.initializeDeviceModel(()=>{});checkSignal(combined);
+    await abortable(model.initializeDeviceModel(()=>{}),combined);checkSignal(combined);
     if(!config.verified()||!config.fallbackVerified())throw new Error('POLICY_DENIED');ready=true;
    }finally{preparing=false;}
   },
   begin(payload:Payload,signal:AbortSignal){
    const text=prompt(payload,signal);
-   return generate(model,config.mode,text,AbortSignal.any([signal,registry.signal]),45000).catch(failed);
+   return generate(model,config.mode,text,AbortSignal.any([signal,registry.signal]),stepTimeout()).catch(failed);
   },
   beginStream(payload:Payload,signal:AbortSignal):AsyncIterable<TransportEvent>{
-   const text=prompt(payload,signal),timer=AbortSignal.timeout(45000);
+   const text=prompt(payload,signal),timeout=stepTimeout(),timer=AbortSignal.timeout(timeout);
    const combined=AbortSignal.any([signal,registry.signal,timer]),started=performance.now();
    if(config.outputConstraint)throw new Error('POLICY_DENIED'); // structured responses are complete-only
    // Start SDK handoff synchronously while the existing broker holds admission.
-   const pending=model.generateContentStream(text,{signal:combined,timeout:45000});
+   const pending=model.generateContentStream(text,{signal:combined,timeout});
    void pending.catch(()=>{});
    return (async function*(){
     let iterator:ReturnType<Awaited<ReturnType<typeof model.generateContentStream>>['stream'][typeof Symbol.asyncIterator]>|undefined;
     try{
      const stream=await abortable(pending,combined);void stream.response.catch(()=>{});
      iterator=stream.stream[Symbol.asyncIterator]();let sequence=0,bytes=0;
-     let observed:ReturnType<typeof responseSource>='UNKNOWN';
+     let observed:ReturnType<typeof responseSource>='UNKNOWN',visible=true;
      for(;;){
       const next=await abortable(iterator.next(),combined);if(next.done)break;
       checkSignal(combined);
@@ -90,7 +97,8 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
       }
       const value=next.value.text();bytes+=new TextEncoder().encode(value).length;
       if(bytes>49152)throw new Error('QUOTA');
-      if(value&&source!=='UNKNOWN')yield {sequence:sequence++,kind:'chunk',data:value};
+      if(source==='UNKNOWN')visible=false;
+      if(value&&visible)yield {sequence:sequence++,kind:'chunk',data:value};
      }
      const response=await abortable(stream.response,combined);checkSignal(combined);
      const result=normalizeResponse(response,config.mode,started);
@@ -108,7 +116,7 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
 
 /** Register this inert facade with the existing broker. Firebase handles and SDK
  * model construction are acquired only during admitted synchronous handoff. */
-export function onlineCloudAdapter(controller:FirebaseOnlineController,options:CloudAdapterOptions):TransportAdapter{
+export function onlineCloudAdapter(controller:FirebaseOnlineController,options:CloudAdapterOptions):PreparedCloudTransport{
  const config=Object.freeze({...options});
  const sessions=new WeakMap<ServiceRegistry,PreparedCloudTransport>();
  let preparedAdapter:PreparedCloudTransport|undefined;
