@@ -1,10 +1,18 @@
-import {useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 type Tier='NORMAL'|'VAULT';
 type Item=Awaited<ReturnType<LocalWorkspace['backupCandidates']>>[number];
 export function BackupPanel({workspace,onClose}:{workspace:LocalWorkspace;onClose:()=>void}){
  const [tier,setTier]=useState<Tier>('NORMAL'),[items,setItems]=useState<Item[]>([]),[selected,setSelected]=useState<string[]>([]);
  const [history,setHistory]=useState(false),[secrets,setSecrets]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
+ const generation=useRef(0);
+ useEffect(()=>{
+  let disposed=false,unsubscribe:(()=>void)|undefined;
+  const clear=()=>{generation.current++;setItems([]);setSelected([]);setSecrets(false);};
+  const unsubSync=workspace.syncSubscribe(clear);
+  void workspace.openVault().then(vault=>{if(!disposed)unsubscribe=vault.subscribe(clear);}).catch(()=>{});
+  return()=>{disposed=true;generation.current++;unsubscribe?.();unsubSync();};
+ },[workspace]);
  const run=async(action:()=>Promise<void>)=>{setBusy(true);setStatus('');try{await action();}catch{setStatus('Backup unavailable, locked, or permission denied.');}finally{setBusy(false);}};
  return <section aria-label="Encrypted backup selection">
   <h3>Portable encrypted backup</h3>
@@ -16,7 +24,7 @@ export function BackupPanel({workspace,onClose}:{workspace:LocalWorkspace;onClos
   <label>Storage tier<select value={tier} disabled={busy} onChange={e=>{setTier(e.target.value==='VAULT'?'VAULT':'NORMAL');setItems([]);setSelected([]);setSecrets(false);}}>
    <option value="NORMAL">Normal</option><option value="VAULT">Vault</option>
   </select></label>
-  <button type="button" disabled={busy} onClick={()=>void run(async()=>{setItems(await workspace.backupCandidates(tier));setSelected([]);})}>Load eligible selection</button>
+  <button type="button" disabled={busy} onClick={()=>void run(async()=>{const ticket=++generation.current,rows=await workspace.backupCandidates(tier);if(ticket===generation.current){setItems(rows);setSelected([]);}})}>Load eligible selection</button>
   {items.map(item=><label key={item.id}><input type="checkbox" checked={selected.includes(item.id)} disabled={busy||(item.kind==='secret'&&!secrets)}
    onChange={e=>setSelected(before=>e.target.checked?[...before,item.id]:before.filter(id=>id!==item.id))}/>{item.title||'Untitled'} ({item.kind})</label>)}
   <label><input type="checkbox" checked={history} disabled={busy} onChange={e=>setHistory(e.target.checked)}/>Include authorized revision history</label>

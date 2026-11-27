@@ -8,7 +8,14 @@ export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;sel
  const [busy,setBusy]=useState(false),[outcome,setOutcome]=useState<'selected'|'cancelled'|'collision'|'unavailable'|null>(null),[status,setStatus]=useState('');
  const [queue,setQueue]=useState<Queue>([]),[retention,setRetention]=useState<{secret:string;envelope:string}|null>(null);
  const retain=useRef<((value:boolean)=>void)|null>(null);
- useEffect(()=>()=>{retain.current?.(false);retain.current=null;},[]);
+ const [,refresh]=useState(0);
+ useEffect(()=>{
+  const unsubscribe=workspace.syncSubscribe(()=>{
+   if(!workspace.syncSelected){retain.current?.(false);retain.current=null;setRetention(null);setQueue([]);}
+   refresh(n=>n+1);
+  });
+  return()=>{unsubscribe();retain.current?.(false);retain.current=null;};
+ },[workspace]);
  const run=async(action:()=>Promise<void>)=>{setBusy(true);setStatus('');try{await action();}catch{setStatus('Sync refused or unavailable. Local records were preserved.');}finally{setBusy(false);}};
  const tiers=workspace.syncTiers;
  return <>

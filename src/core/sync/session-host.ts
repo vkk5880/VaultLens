@@ -57,6 +57,7 @@ export class SyncSessionHost{
  readonly accounts=new AccountScope(()=>{this.#selection=null;this.#proof=null;});
  readonly keys:NormalKeyStore;
  readonly backups:BackupExports;
+ #listeners=new Set<()=>void>();
  #selection:AccountSelection|null=null;
  #proof:VaultQueueProof|null=null;
  #intent:Approved|null=null;
@@ -70,6 +71,8 @@ export class SyncSessionHost{
  }
  attach(runtime:PrivacyRuntime){if(this.#runtime)throw new Error('CONFLICT');this.#runtime=runtime;}
  attachController(controller:FirebaseOnlineController){if(this.#controller)throw new Error('CONFLICT');this.#controller=controller;}
+ subscribe=(listener:()=>void)=>{this.#listeners.add(listener);return ()=>{this.#listeners.delete(listener);};};
+ private changed(){for(const listener of this.#listeners)try{listener();}catch{/* UI cannot authorize an effect */}}
  get selection(){return this.#selection;}
  get enabled(){return this.release.current();}
  private get runtime(){if(!this.#runtime)throw new Error('POLICY_DENIED');return this.#runtime;}
@@ -108,7 +111,7 @@ export class SyncSessionHost{
  };
  invalidate(){
   this.#intent=null;this.#proof=null;this.backups.clear();this.adapters.clear();this.#auth=null;this.#firestore=null;
-  if(this.#selection)this.accounts.clear();this.#selection=null;
+  if(this.#selection)this.accounts.clear();this.#selection=null;this.changed();
  }
  async invoke(effect:ScopedEffect,adapterId:string,binding:GrantBinding,ctx:Parameters<PrivacyRuntime['finish']>[0],check:()=>boolean){
   if(this.#intent||!check()||!this.adapters.has(adapterId))throw new Error('POLICY_DENIED');
@@ -154,7 +157,7 @@ export class SyncSessionHost{
     if(!user||user.uid!==result.identity.uid||await readEpoch(this.db)!==ctx.policyEpoch||!check())throw new Error('STALE_OPERATION');
     this.#selection=this.accounts.select(this.profileId,user,ctx.policyEpoch,true);
     if(this.#selection.generation!==binding.fence.accountGeneration)throw new Error('STALE_OPERATION');
-    return 'selected';
+    this.changed();return 'selected';
    }finally{this.adapters.delete('sync:account');this.runtime.finish(ctx);}
   }catch{await this.disconnect(signal).catch(()=>{});throw new Error('POLICY_DENIED');}
  }
@@ -187,7 +190,7 @@ export class SyncSessionHost{
   try{return await this.invoke(input,'sync:control',binding,ctx,check);}
   finally{this.adapters.delete('sync:control');this.runtime.finish(ctx);}
  }
- optIn(tier:Tier,confirmed:boolean){const s=this.#selection;if(!s||!this.selected(s))throw new Error('POLICY_DENIED');this.accounts.optIn(s,tier,true,confirmed,this.enabled);}
+ optIn(tier:Tier,confirmed:boolean){const s=this.#selection;if(!s||!this.selected(s))throw new Error('POLICY_DENIED');this.accounts.optIn(s,tier,true,confirmed,this.enabled);this.changed();}
  async inspect(tier:Tier,confirmed:boolean,signal:AbortSignal):Promise<TierInspection>{
   const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
   const ctx=await this.runtime.operation('sync',30000,signal),binding=this.runtime.binding(ctx,[]);

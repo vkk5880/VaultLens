@@ -1,5 +1,6 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
 import type {NormalRecord} from '../core/storage/schema';
+import type {WorkspaceRelease} from '../core/knowledge/local-workspace';
 import {LocalWorkspace} from '../core/knowledge/local-workspace';
 import {ChatPrivacyAction} from './ChatPrivacyAction';
 import {WorkspaceSync} from './WorkspaceSync';
@@ -11,7 +12,7 @@ import {LocalRecordEditor} from './LocalRecordEditor';
 import {LocalChat} from './LocalChat';
 import {LocalRecordPolicy} from './LocalRecordPolicy';
 
-export function LocalKnowledge(){
+export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{release?:WorkspaceRelease;transitionVerified?:()=>boolean;recoveryVerified?:()=>boolean}={}){
  const [workspace,setWorkspace]=useState<LocalWorkspace|null>(null);
  const [records,setRecords]=useState<NormalRecord[]>([]);
  const [selected,setSelected]=useState<string|null>(null),[status,setStatus]=useState('Opening local storage…');
@@ -25,12 +26,12 @@ export function LocalKnowledge(){
  },[]);
  useEffect(()=>{
   let disposed=false;let opened:LocalWorkspace|null=null;
-  void LocalWorkspace.open(()=>{if(!disposed){setSelected(null);void refresh();}},()=>{if(!disposed)setStatus('Close other VaultLens tabs to finish the database upgrade.');},async(from,to)=>!disposed&&window.confirm('Upgrade local database from version '+from+' to '+to+'? Device Only is on; a recovery export is not authorized in this mode. Cancel to keep the existing database.'))
+  void LocalWorkspace.open(()=>{if(!disposed){setSelected(null);void refresh();}},()=>{if(!disposed)setStatus('Close other VaultLens tabs to finish the database upgrade.');},async(from,to)=>!disposed&&window.confirm('Upgrade local database from version '+from+' to '+to+'? Device Only is on; a recovery export is not authorized in this mode. Cancel to keep the existing database.'),undefined,transitionVerified,recoveryVerified,release)
    .then(w=>{if(disposed){w.close();return;}opened=w;current.current=w;setWorkspace(w);void refresh();
     void w.recoverStartup().then(result=>{if(!disposed&&(result.cleanupPending||result.blobPending||result.indexPartial))setStatus('Local recovery has pending work.');}).catch(()=>{if(!disposed)setStatus('Some local recovery work is pending.');});})
    .catch(()=>{if(!disposed)setStatus('Local storage unavailable. No records were changed.');});
   return()=>{disposed=true;generation.current++;opened?.close();if(current.current===opened)current.current=null;};
- },[refresh]);
+ },[refresh,release,transitionVerified,recoveryVerified]);
  const item=records.find(r=>r.metadata.id===selected);
  async function search(){
   if(!workspace)return;

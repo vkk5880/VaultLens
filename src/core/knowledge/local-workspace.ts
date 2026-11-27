@@ -5,6 +5,7 @@ import type {CommittedTransition} from './policy-transition';
 import { VaultWorkspace } from './vault-workspace';
 import { recoverStaticSetup } from '../policy/static-recovery';
 import type {WorkspaceRelease} from '../../sw/offline-setup';
+export type {WorkspaceRelease} from '../../sw/offline-setup';
 import type {PreparedSync} from '../sync/sync-crypto';
 import {parseOperation} from '../sync/sync-envelope';
 import {restoreRemoteNormal} from '../sync/recovery-read';
@@ -103,6 +104,7 @@ export class LocalWorkspace {
   }).finally(()=>{this.vaultOpening=undefined;});
   return this.vaultOpening;
  }
+ syncSubscribe=(listener:()=>void)=>this.online.sync.subscribe(listener);
  get syncEnabled(){return this.online.sync.enabled;}
  get onlineAllowed(){return this.online.onlineAllowed;}
  get syncSelected(){return this.online.sync.selection!==null;}
