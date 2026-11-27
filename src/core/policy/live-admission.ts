@@ -28,7 +28,9 @@ export class LiveAdmission {
     await this.audit.record(request.binding.fence,'live');
     if(!await this.runtime.authorize(request)||!this.runtime.current(request)||
      this.runtime.adapters.get(adapterId)!==adapter||!matchesLiveAdapter(adapter,request.spec))throw new Error('POLICY_DENIED');
-    ticket=this.revocation.start(request.context,request.binding.fence);this.#opening=ticket;this.#openingToken=request.token;
+    const expires=this.runtime.grants.expiresAt(request);
+    if(expires===null)throw new Error('POLICY_DENIED');
+    ticket=this.revocation.start(request.context,request.binding.fence,expires);this.#opening=ticket;this.#openingToken=request.token;
     this.runtime.grants.reserveOpen(request);
     const pending=Promise.resolve(adapter.open(request.spec,ticket.signal));
     // A channel arriving after cancellation is disposed, not installed.
