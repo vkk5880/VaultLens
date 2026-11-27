@@ -23,11 +23,23 @@ export function boundedData(input: unknown, maxBytes = defaultWireLimits.jsonByt
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > defaultWireLimits.jsonBytes) return false;
   let budget = maxBytes;
   const seen = new WeakSet<object>();
+  // Conservative UTF-8 JSON bound, without allocating an encoded copy.
+  const chargeString = (value: string): boolean => {
+    if (value.length > budget) return false;
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      const bytes = code < 0x20 || (code >= 0xd800 && code <= 0xdfff) ? 6
+        : code === 0x22 || code === 0x5c ? 2
+        : code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+      if ((budget -= bytes) < 0) return false;
+    }
+    return true;
+  };
   const visit = (value: unknown, depth: number): boolean => {
-    if (depth > 16 || (budget -= 16) < 0) return false;
+    if (depth > 16 || (budget -= 32) < 0) return false;
     if (value === null || typeof value === 'boolean') return true;
     if (typeof value === 'number') return Number.isFinite(value);
-    if (typeof value === 'string') return (budget -= value.length * 2) >= 0;
+    if (typeof value === 'string') return chargeString(value);
     if (typeof value !== 'object' || seen.has(value)) return false;
     seen.add(value);
     if (Array.isArray(value)) {
@@ -43,7 +55,7 @@ export function boundedData(input: unknown, maxBytes = defaultWireLimits.jsonByt
     const keys = Reflect.ownKeys(value);
     if (keys.length > 256) return false;
     return keys.every(key => {
-      if (typeof key !== 'string' || ['__proto__','constructor','prototype'].includes(key) || (budget -= key.length * 2) < 0) return false;
+      if (typeof key !== 'string' || ['__proto__','constructor','prototype'].includes(key) || !chargeString(key)) return false;
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       return !!descriptor?.enumerable && 'value' in descriptor && visit(descriptor.value, depth + 1);
     });
