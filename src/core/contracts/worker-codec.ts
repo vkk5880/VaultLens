@@ -15,11 +15,8 @@ export function runTypedWorker<Request, Result>(
   create: () => Worker, context: OperationContext, current: () => OperationSnapshot,
   input: Request, codec: WorkerCodec<Request, Result>,
 ): Promise<WorkerOutcome<Result>> {
-  return runWorker(create, context, current, input, codec.result, codec.request, codec.limits)
-    .then(outcome => {
-      if (!outcome.ok) return outcome;
-      return codec.result(outcome.value) ? { ok: true, value: outcome.value } : { ok: false, error: failure('INVALID_INPUT') };
-    });
+  // The host checks the result guard before resolving success; do not re-run it after the freshness fence.
+  return runWorker(create, context, current, input, codec.result, codec.request, codec.limits) as Promise<WorkerOutcome<Result>>;
 }
 
 type Endpoint = {
@@ -44,7 +41,9 @@ export function serveWorker<Request, Result>(
   };
   const send = (value: unknown, transfer: Transferable[] = []) => {
     if (stopped) return;
-    try { endpoint.postMessage(value, transfer); } finally { stop(); }
+    try { endpoint.postMessage(value, transfer); }
+    catch { /* host deadline or messageerror owns the final failure */ }
+    finally { stop(); }
   };
   const receive = (event: MessageEvent<unknown>) => {
     if (stopped) return;

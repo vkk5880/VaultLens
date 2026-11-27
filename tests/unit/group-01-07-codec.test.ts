@@ -8,9 +8,12 @@ const identity = { version: 1, requestId: '123e4567-e89b-42d3-a456-426614174000'
 const request = (payload: unknown) => ({ ...identity, type: 'REQUEST', remainingMs: 1000, payload });
 const number = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 const codec: WorkerCodec<number, number> = { request: number, result: number, limits: defaultWireLimits };
-class Endpoint extends EventTarget {
+class Endpoint {
+  private target = new EventTarget();
   postMessage = vi.fn();
-  receive(data: unknown) { this.dispatchEvent(new MessageEvent('message', { data })); }
+  addEventListener(type: 'message', listener: (event: MessageEvent<unknown>) => void) { this.target.addEventListener(type, listener as EventListener); }
+  removeEventListener(type: 'message', listener: (event: MessageEvent<unknown>) => void) { this.target.removeEventListener(type, listener as EventListener); }
+  receive(data: unknown) { this.target.dispatchEvent(new MessageEvent('message', { data })); }
 }
 
 describe('typed worker transport', () => {
@@ -21,6 +24,7 @@ describe('typed worker transport', () => {
     expect(parseWire(request(buffer), limits)?.type).toBe('REQUEST');
     expect(payloadTransfer(buffer, limits)).toEqual([buffer]);
     expect(parseWire(request(new ArrayBuffer(9)), limits)).toBeNull();
+    expect(payloadTransfer(new ArrayBuffer(9), limits)).toEqual([]);
     expect(parseWire(request({ nested: buffer }), limits)).toBeNull();
     expect(parseWire(request(new Uint8Array(buffer)), limits)).toBeNull();
     expect(parseWire(request(buffer), { ...limits, binaryBytes: Infinity })).toBeNull();

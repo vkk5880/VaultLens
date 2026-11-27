@@ -6,6 +6,7 @@ import { parseWire, sameWireIdentity, defaultWireLimits, payloadTransfer } from 
 import type { WireIdentity, WireLimits } from './worker-wire';
 
 const MAX_ACTIVE_WORKERS = 8;
+const CANCEL_GRACE_MS = 25;
 const activeOperations = new Set<string>();
 export type WorkerOutcome<Result = unknown> = { ok: true; value: Result } | { ok: false; error: SafeError };
 type Outcome = WorkerOutcome;
@@ -55,9 +56,13 @@ export function runWorker(
       if (cancel) {
         try { worker.postMessage({ ...identity, type: 'CANCEL' }); } catch { /* disposable */ }
       }
-      try { worker.terminate(); } catch { /* no result from disposed worker */ }
-      activeOperations.delete(context.operationId);
-      resolve(outcome);
+      const release = () => {
+        try { worker.terminate(); } catch { /* no result from disposed worker */ }
+        activeOperations.delete(context.operationId);
+        resolve(outcome);
+      };
+      if (cancel) setTimeout(release, CANCEL_GRACE_MS);
+      else release();
     };
     const onAbort = () => finish(denied('CANCELLED'), true);
     const onError = () => finish(denied('INTERNAL'), true);

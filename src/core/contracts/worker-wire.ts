@@ -54,9 +54,13 @@ export function boundedData(input: unknown, maxBytes = defaultWireLimits.jsonByt
 /** Only a direct, explicitly budgeted ArrayBuffer payload may be transferred.
  * Nested buffers, views, shared memory, ports and other transferable objects are denied.
  */
+function validBuffer(payload: unknown, limits: WireLimits): payload is ArrayBuffer {
+  return payload instanceof ArrayBuffer && Object.getPrototypeOf(payload) === ArrayBuffer.prototype &&
+    payload.byteLength >= 1 && payload.byteLength <= limits.binaryBytes &&
+    Reflect.ownKeys(payload).length === 0 && !('resizable' in payload && payload.resizable);
+}
 export function payloadTransfer(payload: unknown, limits: WireLimits): ArrayBuffer[] {
-  if (!(payload instanceof ArrayBuffer) || !limits.binaryBytes) return [];
-  return [payload];
+  return validWireLimits(limits) && validBuffer(payload, limits) ? [payload] : [];
 }
 export function parseWire(input: unknown, limits = defaultWireLimits): WireMessage | null {
   try {
@@ -65,11 +69,7 @@ export function parseWire(input: unknown, limits = defaultWireLimits): WireMessa
       if (!limits.binaryBytes || !input || typeof input !== 'object' ||
           Object.getPrototypeOf(input) !== Object.prototype) return null;
       const payload = Object.getOwnPropertyDescriptor(input, 'payload');
-      if (!payload?.enumerable || !('value' in payload) || !(payload.value instanceof ArrayBuffer) ||
-          Object.getPrototypeOf(payload.value) !== ArrayBuffer.prototype ||
-          payload.value.byteLength < 1 || payload.value.byteLength > limits.binaryBytes ||
-          Reflect.ownKeys(payload.value).length !== 0 ||
-          ('resizable' in payload.value && payload.value.resizable)) return null;
+      if (!payload?.enumerable || !('value' in payload) || !validBuffer(payload.value, limits)) return null;
       const control: Record<string, unknown> = {};
       for (const key of Reflect.ownKeys(input)) {
         if (typeof key !== 'string' || ['__proto__','constructor','prototype'].includes(key)) return null;
