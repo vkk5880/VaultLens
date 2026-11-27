@@ -29,3 +29,5 @@ export const v2Stores = {
  localSummaries: '[profileId+id],[profileId+recordId],profileId',
  indexDocuments: '[profileId+id],profileId',
 };
+
+export const v3Stores={...v2Stores,normalVectors:'[profileId+id],[profileId+recordId],profileId'};

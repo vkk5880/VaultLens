@@ -1,7 +1,7 @@
 import Dexie from 'dexie';
 import type { Table } from 'dexie';
-import { v1Stores, v2Stores } from './migrations';
-import type { StoredRecord, RevisionRow, DirtyRow, ReceiptRow, LineageRow, JournalRow, SettingRow, ScopedRow, ChunkRow, BlobManifest, BlobChunk, JobRow, VaultEnvelope, DraftRow, ProposalRow, SummaryRow, IndexDocument, IndexGeneration } from './schema';
+import { v1Stores, v2Stores, v3Stores } from './migrations';
+import type { StoredRecord, RevisionRow, DirtyRow, ReceiptRow, LineageRow, JournalRow, SettingRow, ScopedRow, ChunkRow, BlobManifest, BlobChunk, JobRow, VaultEnvelope, DraftRow, ProposalRow, SummaryRow, IndexDocument, IndexGeneration, VectorRow } from './schema';
 
 export class KnowledgeDb extends Dexie {
   normalRecords!: Table<StoredRecord, [string,string]>;
@@ -27,10 +27,12 @@ export class KnowledgeDb extends Dexie {
   proposals!: Table<ProposalRow,[string,string]>;
   localSummaries!: Table<SummaryRow,[string,string]>;
   indexDocuments!: Table<IndexDocument,[string,string]>;
+  normalVectors!: Table<VectorRow,[string,string]>;
   constructor() {
     super('vaultlens-knowledge');
     this.version(1).stores(v1Stores);
     this.version(2).stores(v2Stores);
+    this.version(3).stores(v3Stores);
     this.on('versionchange', () => this.close());
   }
 }
