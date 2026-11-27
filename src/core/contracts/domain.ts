@@ -49,6 +49,9 @@ export const record = z.object({
   if (v.kind === 'secret' && (v.policy.storage !== 'VAULT' || v.policy.egress !== 'NEVER' || v.policy.sync !== 'NEVER')) invalid('Invalid secret policy');
   if (v.origin === 'derived' && v.lineage.length === 0) invalid('Missing lineage');
   if (v.lineage.some(s => s.profileId !== v.profileId || s.id === v.id)) invalid('Invalid source scope');
+  const handles = v.lineage.map(s => JSON.stringify([s.id, s.revision, s.policyVersion, s.extractionVersion, s.chunkVersion,
+    s.contentHash, s.page, s.offsets?.start, s.offsets?.end]));
+  if (new Set(handles).size !== handles.length) invalid('Duplicate source handle');
 });
 export type RecordMetadata = z.infer<typeof record>;
 export type Source = z.infer<typeof source>;
