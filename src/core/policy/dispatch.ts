@@ -44,6 +44,7 @@ export class EgressBroker {
   // Writer obtains admission then profile lock; no recursive admission lock acquisition.
   const guard=new ResultCommitGuard(request,payload,ticket,this.revocation,this.admission);
   await commit(data,guard);
+  if(!guard.committed)throw new Error('POLICY_DENIED');
  }
  private async apply(request:AdmissionRequest,payload:Payload,ticket:RequestTicket,sequence:number,effect:()=>void){
   await this.admission.run(ticket.signal,async()=>{

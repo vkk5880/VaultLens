@@ -1,6 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import {record} from '../../src/core/contracts/domain';
-import {allowsNormalPolicyChange} from '../../src/core/policy/policy-change';
+import {allowsNormalPolicyChange,privateOnContentChange} from '../../src/core/policy/policy-change';
 import {permits,operations} from '../../src/core/policy/classification';
 import type {PolicyScope} from '../../src/core/policy/classification';
 
@@ -30,4 +30,10 @@ describe('03.01 reviewed policy changes',()=>{
    }
   }
  });
+});
+
+it('new bytes revoke an older approved record permission',()=>{
+ expect(privateOnContentChange({storage:'NORMAL',egress:'APPROVED_CLOUD',sync:'CIPHERTEXT_OPT_IN',version:2}))
+  .toEqual({storage:'NORMAL',egress:'NEVER',sync:'NEVER',version:3});
+ expect(privateOnContentChange(before.policy)).toEqual(before.policy);
 });

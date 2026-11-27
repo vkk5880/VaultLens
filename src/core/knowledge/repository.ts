@@ -8,6 +8,7 @@ import { readEpoch, bumpEpoch, nextSequence, digestBytes } from '../storage/tran
 import { withWriter,notifyPolicyEpoch } from '../storage/writer-lock';
 import { currentLineage } from './lineage';
 import {eligibleSourcesCurrent} from '../policy/eligible-retrieval';
+import {privateOnContentChange} from '../policy/policy-change';
 import type {ResultCommitGuard} from '../policy/result-commit';
 import {logicalBytes,reserveCanonicalBytes} from '../storage/canonical-budget';
 import { normalizedSourceText,validateSourceLocator } from './provenance';
@@ -154,15 +155,16 @@ export class KnowledgeRepository {
     return this.saveInternal(ctx,input,expected,reviewed,attachment,parsedOriginalHash,false);
   }
   async saveResult(ctx:OperationContext,input:unknown,expected:number|null,guard:ResultCommitGuard):Promise<ReceiptRow>{
-    return this.saveInternal(ctx,input,expected,undefined,undefined,undefined,false,guard);
+    const receipt=await this.saveInternal(ctx,input,expected,undefined,undefined,undefined,false,guard);
+    guard.markCommitted(receipt);return receipt;
   }
   private async saveInternal(ctx:OperationContext,input:unknown,expected:number|null,reviewed:Readonly<{id:string;factIndex:number}>|undefined,
     attachment:Readonly<{id:string;checksum:string}>|undefined,parsedOriginalHash:string|undefined,policyEdit:boolean,resultGuard?:ResultCommitGuard):Promise<ReceiptRow>{
     // Zod's unknown payload field retains references; snapshot before the first asynchronous digest.
-    const value = normalRecord.parse(structuredClone(normalRecord.parse(input)));
+    let value = normalRecord.parse(structuredClone(normalRecord.parse(input)));
     reviewed=reviewed?Object.freeze({...reviewed}):undefined;
     attachment=attachment?Object.freeze({...attachment}):undefined;
-    const meta = value.metadata;
+    let meta = value.metadata;
     if (meta.profileId !== ctx.profileId || meta.state !== 'active' || meta.revision !== (expected === null ? 1 : revision.parse(expected + 1))) throw new Error('INVALID_INPUT');
     if (expected !== null) revision.parse(expected);
     const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(parsedOriginalHash===undefined?[expected,value,reviewed??null,attachment??null]:[expected,value,reviewed??null,attachment??null,parsedOriginalHash])));
@@ -174,6 +176,18 @@ export class KnowledgeRepository {
       const current = await readEpoch(this.db);
       if (current !== ctx.policyEpoch) throw new Error('STALE_OPERATION');
       const old = await this.db.normalRecords.get([ctx.profileId,meta.id]);
+      let automaticTightening=false;
+      if(old&&!policyEdit&&(JSON.stringify(old.value.payload)!==JSON.stringify(value.payload)||
+        JSON.stringify(old.value.metadata.lineage)!==JSON.stringify(meta.lineage))){
+        const previous=old.value.metadata.policy;
+        const reset=privateOnContentChange(previous);
+        if(JSON.stringify(reset)!==JSON.stringify(previous)){
+          // The only implicit policy change is tightening when new content is written.
+          if(JSON.stringify(meta.policy)!==JSON.stringify(previous)&&JSON.stringify(meta.policy)!==JSON.stringify(reset))
+            throw new Error('POLICY_DENIED');
+          value=normalRecord.parse({...value,metadata:{...meta,policy:reset}});meta=value.metadata;automaticTightening=true;
+        }
+      }
       if (!await this.allowed(ctx,meta,'write') || (old && !await this.allowed(ctx,old.value.metadata,'write'))) throw new Error('POLICY_DENIED');
       const prior = await this.db.receipts.get([ctx.profileId,ctx.operationId]);
       if (prior) { if (prior.digest !== digest || prior.id !== meta.id || old?.value.metadata.revision !== prior.revision) throw new Error('CONFLICT'); this.assertCurrent(ctx); return prior; }
@@ -223,10 +237,10 @@ export class KnowledgeRepository {
       // Vault storage transitions remain exclusively Group 06's encrypted path.
       if(old&&JSON.stringify(old.value.metadata.policy)!==JSON.stringify(meta.policy)){
         const before=old.value.metadata;
-        if(!policyEdit||ctx.purpose!=='mutate'||meta.policy.storage!=='NORMAL'||before.policy.storage!=='NORMAL'||
+        if(!automaticTightening&&(!policyEdit||ctx.purpose!=='mutate'||meta.policy.storage!=='NORMAL'||before.policy.storage!=='NORMAL'||
           meta.policy.version!==before.policy.version+1||JSON.stringify(old.value.payload)!==JSON.stringify(value.payload)||
           JSON.stringify(before.lineage)!==JSON.stringify(meta.lineage)||before.origin!==meta.origin||
-          !this.authority.allowsPolicyChange?.(ctx,before,meta))throw new Error('POLICY_DENIED');
+          !this.authority.allowsPolicyChange?.(ctx,before,meta)))throw new Error('POLICY_DENIED');
       }else if(policyEdit)throw new Error('POLICY_DENIED');
       if (old && (old.value.metadata.kind !== meta.kind || old.value.metadata.createdAt !== meta.createdAt)) throw new Error('INVALID_INPUT');
       if(old&&(old.value.metadata.origin==='derived'&&meta.origin!=='derived'||

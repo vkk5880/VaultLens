@@ -4,6 +4,7 @@ import {matchesSource} from '../contracts/domain';
 import type {AdmissionRequest,AdmissionCoordinator} from './egress';
 import type {Payload} from './payload';
 import type {RequestTicket,Revocation} from './revocation';
+import type {ReceiptRow} from '../storage/schema';
 import type {KnowledgeDb} from '../storage/db';
 import {readEpoch} from '../storage/transactions';
 
@@ -12,6 +13,9 @@ import {readEpoch} from '../storage/transactions';
  */
 export class ResultCommitGuard {
  #used=false;
+ #claim:Readonly<{id:string;revision:number;operationId:string;profileId:string;epoch:number}>|undefined;
+ #committed=false;
+ get committed():boolean{return this.#committed;}
  constructor(private readonly request:AdmissionRequest,private readonly payload:Payload,
   private readonly ticket:RequestTicket,private readonly revocation:Revocation,
   private readonly coordinator:AdmissionCoordinator){}
@@ -29,7 +33,16 @@ export class ResultCommitGuard {
    !this.request.binding.sources.every(ref=>metadata.lineage.some(ancestor=>matchesSource(ref,ancestor))))return false;
   try{
    if(await readEpoch(db)!==ctx.policyEpoch||!await this.coordinator.authorize(this.request,this.payload)||!this.current(ctx))return false;
-   this.#used=true;return true;
+   this.#used=true;this.#claim={id:metadata.id,revision:metadata.revision,operationId:ctx.operationId,
+    profileId:ctx.profileId,epoch:ctx.policyEpoch};return true;
   }catch{return false;}
+ }
+ /** The canonical repository calls this only after its transaction has committed. */
+ markCommitted(receipt:ReceiptRow):void{
+  const claim=this.#claim;
+  if(!claim||this.#committed||receipt.id!==claim.id||receipt.revision!==claim.revision||
+   receipt.operationId!==claim.operationId||receipt.profileId!==claim.profileId||receipt.policyEpoch!==claim.epoch+1)
+   throw new Error('POLICY_DENIED');
+  this.#committed=true;
  }
 }
