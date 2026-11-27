@@ -9,6 +9,8 @@ export interface LocalModelRelease{
  preparedOffline():boolean;
  current():boolean;
  structured():boolean;
+ /** Independently authorized synthetic model download, not an inference grant. */
+ onlinePreparation?:Readonly<{destination:string;current():boolean}>;
 }
 export class DeviceHost{
  #device:DeviceAdapter|undefined;
@@ -18,19 +20,21 @@ export class DeviceHost{
  #generation=0;
  constructor(private readonly release:LocalModelRelease,private readonly current:(ctx:OperationContext)=>Promise<boolean>){}
  get state():DeviceState{return this.#device?.state??(this.release.preparedOffline()?'downloadable':'unavailable');}
+ get downloadAvailable(){return this.release.current()&&this.release.onlinePreparation?.current()===true;}
  get enabled(){return this.release.current()&&this.release.preparedOffline();}
- async prepare(signal:AbortSignal,progress:(n:number)=>void){
-  if(!this.enabled||!navigator.userActivation?.isActive||signal.aborted||this.#preparing)throw new Error('POLICY_DENIED');
+ async prepare(signal:AbortSignal,progress:(n:number)=>void,onlineSetup=false){
+  const allowed=()=>this.enabled||(onlineSetup&&this.downloadAvailable&&!signal.aborted);
+  if(!allowed()||!navigator.userActivation?.isActive||signal.aborted||this.#preparing)throw new Error('POLICY_DENIED');
   if(this.#device?.state==='ready')return;
   this.#preparing=true;const generation=this.#generation;
   try{
    const [{initializeApp,deleteApp},{getAI,GoogleAIBackend},{DeviceAdapter,deviceConstraints}]=await Promise.all([
     import('firebase/app'),import('firebase/ai'),import('./adapters/device')]);
-   if(signal.aborted||generation!==this.#generation||!this.enabled||this.release.config.state!=='configured')throw new Error('POLICY_DENIED');
+   if(signal.aborted||generation!==this.#generation||!allowed()||this.release.config.state!=='configured')throw new Error('POLICY_DENIED');
    const app=initializeApp(this.release.config.config,'vaultlens-device-'+crypto.randomUUID());
    this.#dispose=()=>deleteApp(app);
    const ai=getAI(app,{backend:new GoogleAIBackend()});
-   const authority={current:this.current,verified:()=>this.enabled,prepareAllowed:()=>this.enabled};
+   const authority={current:this.current,verified:()=>this.enabled,prepareAllowed:allowed};
    const device=new DeviceAdapter(ai,authority);
    this.#device=device;
    const preparing=[device.prepare(signal,progress)];
@@ -39,7 +43,7 @@ export class DeviceHost{
     this.#structured.set(kind,constrained);preparing.push(constrained.prepare(signal,()=>{}));
    }
    await Promise.all(preparing);
-   if(generation!==this.#generation||signal.aborted||!this.enabled)throw new Error('CANCELLED');
+   if(generation!==this.#generation||signal.aborted||!allowed())throw new Error('CANCELLED');
   }catch(error){await this.close();throw error;}
   finally{this.#preparing=false;}
  }

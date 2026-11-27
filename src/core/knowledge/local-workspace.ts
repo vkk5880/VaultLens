@@ -406,6 +406,15 @@ export class LocalWorkspace {
  approveCloudAI(id:string){return this.online.approveInference(id);}
  async sendCloudAI(id:string,onChunk?:(value:string)=>void){const receipt=await this.online.sendInference(id,onChunk);this.changed();await this.indexSaved(receipt.id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
  cancelCloudAI(){void this.online.endInference().catch(()=>{});}
+ get modelDownloadAvailable(){return this.online.modelSetupAvailable;}
+ async openModelSetup(signal:AbortSignal){
+  if(this.vault?.snapshot().unlocked)await this.vault.lock();
+  return this.online.openModelSetup(AbortSignal.any([signal,this.lifetime.signal]));
+ }
+ async downloadDevice(signal:AbortSignal,progress:(n:number)=>void){
+  if(!this.inference)throw new Error('MODEL_UNAVAILABLE');
+  return this.online.downloadDevice(this.inference.device,AbortSignal.any([signal,this.lifetime.signal]),progress);
+ }
  get aiAvailable(){return this.inference?.device.enabled===true;}
  get aiState(){return this.inference?.device.state??'unavailable';}
  async prepareAI(signal:AbortSignal,progress:(n:number)=>void){

@@ -14,6 +14,7 @@ import { workerManifest,workerAsset } from './worker-transport';
 import { schemaCompatible } from '../core/storage/migration-gate';
 import { KNOWLEDGE_SCHEMA_VERSION } from '../core/storage/migrations';
 import { cacheReady } from './cache-stage';
+import {dispatchControl} from '../firebase/control-adapter';
 import {QuotaCircuit} from '../core/ai/retry';
 import {CloudWorkspace} from '../core/ai/cloud-workspace';
 import {loadConfigSnapshot} from '../core/policy/config-controller';
@@ -40,6 +41,7 @@ export class WorkspaceOnlineRuntime{
  #cloud:CloudWorkspace|undefined;
  #quota=new QuotaCircuit();
  #inferenceLease:AbortController|undefined;
+ #modelSetup=false;
  #inferenceClosing:Promise<void>|undefined;
  #connecting=false;
  #backupSession:AbortController|null=null;
@@ -58,6 +60,30 @@ export class WorkspaceOnlineRuntime{
    effects:{adapters:this.sync.adapters,authority:this.sync.authority,verify:(effect,binding)=>this.sync.verify(effect,binding)},
   });
   this.sync.attach(this.#runtime);
+ }
+ get modelSetupAvailable(){return this.release?.inference?.device.onlinePreparation?.current()===true;}
+ async openModelSetup(signal:AbortSignal){
+  if(!this.modelSetupAvailable||!this.release||this.#closed||this.#running||this.#connecting||this.#backupSession||this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.sync.selection||this.onlineAllowed||signal.aborted||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+  const lease=new AbortController();this.#inferenceLease=lease;this.#modelSetup=true;
+  const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(120000)]);
+  try{
+   await this.#runtime.selectInferenceChat(null,true,1,combined);
+   if(await this.#runtime.boot(combined)!=='STRICT_READY'||await this.#runtime.allowOnline(true,combined)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+   if(combined.aborted||this.#inferenceLease!==lease)throw new Error('CANCELLED');
+   combined.addEventListener('abort',()=>{if(this.#inferenceLease===lease)void this.endInference().catch(()=>{});},{once:true});
+  }catch(error){await this.endInference().catch(()=>{});throw error;}
+ }
+ async downloadDevice(device:DeviceHost,signal:AbortSignal,progress:(n:number)=>void){
+  const lease=this.#inferenceLease,setup=this.release?.inference?.device.onlinePreparation;
+  if(!lease||!this.#modelSetup||!setup?.current()||!this.release||!this.onlineAllowed||!navigator.userActivation?.isActive||signal.aborted)throw new Error('POLICY_DENIED');
+  const ctx=await this.#runtime.operation('probe',120000,AbortSignal.any([lease.signal,signal]));
+  try{
+   const binding=this.#runtime.binding(ctx,[]);
+   await dispatchControl(this.#runtime,this.#adapters,{id:'firebase:model-setup',destination:setup.destination,project:this.release.target.project.projectId,purpose:'model-setup'},ctx,binding,true,async ticket=>{
+    if(!setup.current()||ticket.aborted)throw new Error('POLICY_DENIED');
+    await device.prepare(ticket,progress,true);return true;
+   });
+  }finally{this.#runtime.finish(ctx);await this.endInference().catch(()=>{});}
  }
  get cloudAvailable(){return this.release?.inference?.cloud?.current()===true&&this.release?.inference?.cloud?.providerTerms()===true;}
  async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost){
@@ -95,7 +121,7 @@ export class WorkspaceOnlineRuntime{
  async endInference(){
   if(this.#inferenceClosing)return this.#inferenceClosing;
   const lease=this.#inferenceLease;if(!lease)return;
-  this.#inferenceLease=undefined;lease.abort();this.#cloud?.close();this.#cloud=undefined;
+  this.#inferenceLease=undefined;this.#modelSetup=false;lease.abort();this.#cloud?.close();this.#cloud=undefined;
   const close=this.#runtime.enterStrict(AbortSignal.timeout(12000)).then(state=>{
    if(state!=='STRICT_READY')throw new Error('POLICY_DENIED');
   }).finally(()=>{this.#inferenceClosing=undefined;});

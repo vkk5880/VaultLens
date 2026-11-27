@@ -5,7 +5,7 @@ import type {PrivacyRuntime} from '../core/policy/host-runtime';
 import type {OperationContext} from '../core/contracts/runtime';
 import type {GrantBinding} from '../core/policy/consent';
 
-export type ControlTarget=Readonly<{id:string;destination:string;project:string;purpose:'sdk-setup'|'config'|'token-refresh'}>;
+export type ControlTarget=Readonly<{id:string;destination:string;project:string;purpose:'sdk-setup'|'config'|'token-refresh'|'model-setup'}>;
 const maxBytes=4096;
 export function controlPayload(target:ControlTarget):Payload{
  if(!safeHttps(target.destination))throw new Error('POLICY_DENIED');
