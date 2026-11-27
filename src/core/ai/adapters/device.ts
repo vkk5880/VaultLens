@@ -6,7 +6,8 @@ import {abortable} from '../../policy/stream';
 import {generate,checkSignal} from './hybrid';
 import type {Model} from './hybrid';
 
-type DeviceOptions=Parameters<typeof getGenerativeModel>[1];
+type DeviceOptions=Extract<Parameters<typeof getGenerativeModel>[1],{mode:unknown}>;
+import {Schema} from 'firebase/ai';
 export type DevicePrompt=string|{text:string;image:{mimeType:'image/png'|'image/jpeg';data:string}};
 export type DeviceState='unavailable'|'downloadable'|'downloading'|'ready'|'error';
 export interface DeviceAuthority{
@@ -33,9 +34,9 @@ export class DeviceAdapter{
    this.#state='ready';
   }catch{if(generation===this.#generation)this.#state='error';throw new Error(signal.aborted?'CANCELLED':'MODEL_UNAVAILABLE');}
  }
- async run(ctx:OperationContext,prompt:DevicePrompt){
+ async run(ctx:OperationContext,prompt:DevicePrompt,signal:AbortSignal=ctx.signal,stepTimeout=60000){
   if(!this.authority.verified()||this.#state!=='ready'||!await this.authority.current(ctx))throw new Error('MODEL_UNAVAILABLE');
-  checkSignal(ctx.signal);const generation=this.#generation;
+  const combined=AbortSignal.any([ctx.signal,signal]);checkSignal(combined);const generation=this.#generation;
   const text=typeof prompt==='string'?prompt:prompt.text;
   if(typeof text!=='string'||!text.trim()||new TextEncoder().encode(text).length>32768)throw new Error('INVALID_INPUT');
   let input:Parameters<Model['generateContent']>[0]=text;
@@ -46,10 +47,19 @@ export class DeviceAdapter{
    if(btoa(bytes)!==data||(mimeType==='image/png'?!bytes.startsWith('\x89PNG\r\n\x1a\n'):!bytes.startsWith('\xff\xd8\xff')))throw new Error('INVALID_INPUT');
    input=[{text},{inlineData:{mimeType,data}}];
   }
-  const timeout=Math.min(60000,remainingMs(ctx));if(timeout<=0)throw new Error('TIMEOUT');
-  const result=await abortable(generate(this.#model,'ONLY_ON_DEVICE',input,ctx.signal,timeout),ctx.signal);
-  if(generation!==this.#generation||!await this.authority.current(ctx)||ctx.signal.aborted)throw new Error('STALE_OPERATION');
+  const timeout=Math.min(60000,stepTimeout,remainingMs(ctx));if(timeout<=0)throw new Error('TIMEOUT');
+  const result=await abortable(generate(this.#model,'ONLY_ON_DEVICE',input,combined,timeout),combined);
+  if(generation!==this.#generation||!await this.authority.current(ctx)||combined.aborted)throw new Error('STALE_OPERATION');
   return result;
  }
  invalidate(){this.#generation++;this.#state='unavailable';}
 }
+
+/** Provider constraints are deliberately narrower than the authoritative host Zod schema. */
+export const deviceConstraints={
+ assessment:Schema.object({properties:{intent:Schema.string(),searchTerms:Schema.array({items:Schema.string()}),
+ filters:Schema.array({items:Schema.object({properties:{field:Schema.string(),value:Schema.string()}})}),
+ needsCurrentInfo:Schema.boolean(),needsTool:Schema.boolean(),sensitivity:Schema.string(),advisoryConfidence:Schema.integer(),rationale:Schema.string()}}),
+ rewrite:Schema.object({properties:{question:Schema.string(),independent:Schema.boolean(),uncertain:Schema.boolean()}}),
+ enum:Schema.enumString({enum:['chat','retrieve','calculate','extract','current-info','clarify']}),
+};

@@ -14,14 +14,15 @@ export function normalizeTool(name:string):ToolName|null{
 const row=z.object({handle:z.string().uuid(),revision:z.number().int().positive().safe(),title:z.string().max(256),snippet:z.string().max(2048),complete:z.boolean()}).strict();
 const rows=z.object({rows:z.array(row).max(50),complete:z.boolean()}).strict();
 const scalar=z.union([z.string().max(2048),z.number().finite(),z.array(z.string().max(64)).max(32),z.null()]);
-const output=z.union([rows,z.object({handle:z.string().uuid(),revision:z.number().int().positive().safe(),fields:z.record(scalar)}).strict(),
+const aggregate=z.object({handle:z.string().uuid(),revision:z.number().int().positive().safe(),complete:z.boolean(),filteredRows:z.string().regex(/^\d{1,6}$/),rows:z.array(z.object({groups:z.array(z.string().max(1024).nullable()).max(2),value:z.string().max(128).nullable(),denominator:z.string().regex(/^\d{1,6}$/)}).strict()).max(50)}).strict();
+const output=z.union([aggregate,rows,z.object({handle:z.string().uuid(),revision:z.number().int().positive().safe(),fields:z.record(scalar)}).strict(),
  z.object({decimal:z.string().max(128),rounded:z.boolean()}).strict(),
  z.object({proposal:z.literal(true),action:z.enum(['propose_save','propose_update','propose_delete'])}).strict()]);
 export type ToolResult=Readonly<{status:'ok';value:z.infer<typeof output>}|{status:'denied'|'unavailable'|'invalid'|'cancelled'}>;
 export type AnalyticsArgs=z.infer<typeof toolArguments.aggregate_dataset>;
 export interface AnalyticsDelegate{
  verified():boolean;
- run(ctx:OperationContext,args:AnalyticsArgs):Promise<unknown>;
+ run(ctx:OperationContext,args:AnalyticsArgs,source:import('../contracts/domain').Source,signal:AbortSignal):Promise<unknown>;
  validate(value:unknown):boolean;
 }
 export interface ToolAuthority{
@@ -46,23 +47,33 @@ export class ToolRegistry{
   try{
    const work=async():Promise<unknown>=>{
     switch(tool){
-     case 'search_memory':return this.#knowledge.search(toolArguments.search_memory.parse(input));
+     case 'search_memory':return this.#knowledge.search(toolArguments.search_memory.parse(parsed.data));
      case 'get_record':return this.#knowledge.get(toolArguments.get_record.parse(input));
      case 'list_related':return this.#knowledge.related(toolArguments.list_related.parse(input));
      case 'query_records':return this.#knowledge.query(toolArguments.query_records.parse(input));
      case 'calculate':return calculate(toolArguments.calculate.parse(input));
      case 'aggregate_dataset':throw new Error('MODEL_UNAVAILABLE');
      case 'propose_save':case 'propose_update':case 'propose_delete':
+      if(tool!=='propose_save'){
+       const args=toolArguments[tool].parse(parsed.data);const record=await this.#knowledge.record(args.handle);
+       if(record.metadata.revision!==args.expectedRevision)throw new Error('STALE_OPERATION');
+      }
       await this.authority.propose(this.ctx,tool,parsed.data);return {proposal:true,action:tool};
     }
    };
    // Group 05 owns analytics result types; no unverified delegate or unchecked output.
    if(tool==='aggregate_dataset'){
     if(!this.analytics?.verified())return {status:'unavailable'};
-    const value=await abortable(this.analytics.run(this.ctx,toolArguments.aggregate_dataset.parse(input)),signal);
-    if(!this.analytics.validate(value))return {status:'invalid'};
-    // Until the shared typed result contract is registered, do not disclose arbitrary delegate data.
-    return {status:'unavailable'};
+    const args=toolArguments.aggregate_dataset.parse(parsed.data);
+    const evidence=await this.#knowledge.evidence.resolve(args.handle);
+    if(!evidence||(await this.#knowledge.record(args.handle)).metadata.kind!=='dataset')return {status:'denied'};
+    const value=await abortable(this.analytics.run(this.ctx,args,evidence.source,signal),signal);
+    const result=aggregate.safeParse(value);
+    if(!this.analytics.validate(value)||!result.success||result.data.handle!==args.handle||
+     result.data.revision!==evidence.source.revision)return {status:'invalid'};
+    if(signal.aborted||!await this.current()||!await this.#knowledge.evidence.resolve(args.handle))return {status:'cancelled'};
+    if(new TextEncoder().encode(JSON.stringify(result.data)).length>32768)return {status:'invalid'};
+    return {status:'ok',value:result.data};
    }
    const value=output.parse(await abortable(work(),signal));
    if(signal.aborted||!await this.current())return {status:'cancelled'};
