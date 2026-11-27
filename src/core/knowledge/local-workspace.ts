@@ -73,6 +73,8 @@ export class LocalWorkspace {
  private readonly online:WorkspaceOnlineRuntime;
  private readonly inference:WorkspaceInference|undefined;
  private preparingOffline=false;
+ private localAILease:AbortController|undefined;
+ private get inferenceBusy(){return !!this.localAILease||!!this.inference?.busy||!!this.inference?.device.busy;}
  private setupTask:Promise<void>|undefined;
  private readonly active=new Map<string,OperationContext>();
  private readonly syncReviews=new Map<string,{prepared:PreparedSync;current:()=>boolean}>();
@@ -108,7 +110,7 @@ export class LocalWorkspace {
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);
   this.changes=new BroadcastChannel('vaultlens:knowledge-changed');
-  this.changes.onmessage=()=>{this.trace=undefined;this.attachments.close();onChange();};
+  this.changes.onmessage=()=>{this.trace=undefined;this.attachments.close();this.cancelAI();onChange();};
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
   ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false,recoveryVerified:()=>boolean=()=>false,release?:WorkspaceRelease){
@@ -120,7 +122,7 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.trace=undefined;this.attachments.close();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
+ close(){this.trace=undefined;this.attachments.close();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async openVault(){
   if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
@@ -295,7 +297,7 @@ export class LocalWorkspace {
  }
  /** Advisory update report: no data, identifiers or update/egress authorization. */
  async updateReport():Promise<UpdateReport>{
-  const busy=()=>this.active.size+Number(this.preparingOffline)+Number(!!this.vaultOpening)+Number(!!this.vault?.snapshot().unlocked);
+  const busy=()=>this.active.size+Number(this.inferenceBusy)+Number(this.online.busy)+Number(this.preparingOffline)+Number(!!this.vaultOpening)+Number(!!this.vault?.snapshot().unlocked);
   const before=busy();
   const state=await this.db.transaction('r',[this.db.settings,this.db.mutationJournal,this.db.blobManifest],async()=>({
    epoch:await readEpoch(this.db),strict:(await this.db.settings.get(DEVICE_ONLY))?.value===true,
@@ -305,7 +307,7 @@ export class LocalWorkspace {
    activeJobs:Math.max(before,busy()),pendingWrites:state.pendingWrites});
  }
  async prepareOffline(explicit:boolean,signal:AbortSignal){
-  if(this.active.size||this.preparingOffline||this.vaultOpening||this.lifetime.signal.aborted)throw new Error('BUSY');
+  if(this.active.size||this.inferenceBusy||this.online.busy||this.preparingOffline||this.vaultOpening||this.lifetime.signal.aborted)throw new Error('BUSY');
   this.preparingOffline=true;
   if(this.vault?.snapshot().unlocked)try{await this.vault.lock();}catch{this.preparingOffline=false;throw new Error('POLICY_DENIED');}
   this.setupTask=this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));
@@ -451,7 +453,7 @@ export class LocalWorkspace {
   if(this.vault?.snapshot().unlocked)await this.vault.lock();
   const row=await this.read(thread);
   if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected||signal.aborted)throw new Error('STALE_OPERATION');
-  this.inference?.stop();
+  if(this.inferenceBusy||this.preparingOffline)throw new Error('BUSY');
   return this.online.prepareInference(thread,expected,text,mode,AbortSignal.any([this.lifetime.signal,signal]),this.inference?.device,media,aggregate);
  }
  aggregateProposal(id:string){return this.online.aggregateProposal(id);}
@@ -461,9 +463,10 @@ export class LocalWorkspace {
  preparePreferredAI(){return this.online.preparePreferredInference();}
  approveCloudAI(id:string){return this.online.approveInference(id);}
  async sendCloudAI(id:string,onChunk?:(value:string)=>void){let trace:ExecutionTrace|undefined;const receipt=await this.online.sendInference(id,onChunk,value=>{trace=value;});this.trace=trace?{id:receipt.id,revision:receipt.revision,value:trace}:undefined;this.changed();await this.indexSaved(receipt.id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
- cancelCloudAI(){void this.online.endInference().catch(()=>{});}
+ cancelCloudAI(){return this.online.endInference().catch(()=>{});}
  get modelDownloadAvailable(){return this.online.modelSetupAvailable;}
  async openModelSetup(signal:AbortSignal){
+  if(this.inferenceBusy||this.preparingOffline)throw new Error('BUSY');
   if(this.vault?.snapshot().unlocked)await this.vault.lock();
   return this.online.openModelSetup(AbortSignal.any([signal,this.lifetime.signal]));
  }
@@ -474,29 +477,34 @@ export class LocalWorkspace {
  get aiAvailable(){return this.inference?.device.enabled===true;}
  get aiState(){return this.inference?.device.state??'unavailable';}
  async prepareAI(signal:AbortSignal,progress:(n:number)=>void){
-  if(!this.inference||this.online.onlineAllowed||this.preparingOffline)throw new Error('POLICY_DENIED');
-  return this.inference.device.prepare(AbortSignal.any([signal,this.lifetime.signal]),progress);
+  if(!this.inference||this.online.onlineAllowed||this.online.busy||this.inferenceBusy||this.preparingOffline)throw new Error('POLICY_DENIED');
+  const lease=new AbortController();this.localAILease=lease;
+  try{return await this.inference.device.prepare(AbortSignal.any([signal,this.lifetime.signal,lease.signal]),progress);}
+  finally{if(this.localAILease===lease)this.localAILease=undefined;}
  }
- async answerChat(thread:string,expected:number,text:string,signal:AbortSignal,tools:boolean,onChunk?:(value:string)=>void):Promise<LocalAnswer>{
-  if(!this.inference||this.preparingOffline)throw new Error('MODEL_UNAVAILABLE');
-  const combined=AbortSignal.any([signal,this.lifetime.signal]);
-  const answer=await this.inference.answer(thread,expected,text,combined,tools,onChunk);
+ async answerChat(thread:string,expected:number,text:string,signal:AbortSignal,tools:boolean,onChunk?:(value:string)=>void,parentId?:string|null):Promise<LocalAnswer>{
+  if(!this.inference||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline)throw new Error('MODEL_UNAVAILABLE');
+  const lease=new AbortController();this.localAILease=lease;
+  const combined=AbortSignal.any([signal,this.lifetime.signal,lease.signal]);
+  try{
+  const answer=await this.inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
   if(combined.aborted||await readEpoch(this.db)!==answer.epoch)throw new Error('STALE_OPERATION');
   // A pending mutation remains inert; saving the conversation would advance its epoch.
   if(answer.proposal)return answer;
   const receipt=await this.run('mutate',async ctx=>{
    if(ctx.policyEpoch!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
-   return appendExchange(this.repo,ctx,thread,expected,text,answer);
+   return appendExchange(this.repo,ctx,thread,expected,text,answer,undefined,parentId);
   },combined);
   this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
   this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
   return answer;
+  }finally{if(this.localAILease===lease)this.localAILease=undefined;}
  }
  async confirmAI(id:string,digest:string){
   if(!this.inference)throw new Error('POLICY_DENIED');
   const result=await this.inference.confirm(id,digest);this.changed();return result;
  }
- cancelAI(){this.inference?.stop();this.cancelCloudAI();}
+ cancelAI(){this.localAILease?.abort();this.inference?.stop();this.cancelCloudAI();}
  get localSpeechAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localSpeech?.current()===true&&!this.vault?.snapshot().unlocked;}
  get localLanguageAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localLanguage?.current()===true&&!this.vault?.snapshot().unlocked;}
  private async localTool<T>(id:string,revision:number,signal:AbortSignal,work:(current:()=>boolean,signal:AbortSignal,row:NormalRecord)=>Promise<T>){
