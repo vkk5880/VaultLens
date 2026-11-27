@@ -19,6 +19,20 @@ export const threadSchema = z.object({text:z.string().max(131072),turns:z.array(
    }
  });
 
+export const pageLocator=z.object({page:z.number().int().min(1).max(100),start:epoch,end:epoch}).strict().refine(v=>v.start<v.end);
+export const documentFields=z.object({text,attachmentIds:z.array(identity).max(10),
+ parser:z.object({version:z.number().int().positive().safe(),pages:z.array(pageLocator).max(100),
+  partial:z.boolean(),originalPages:z.number().int().min(1).max(100000)}).strict().optional(),
+}).strict().superRefine((v,ctx)=>{
+ if(!v.parser)return;
+ const normalized=v.text.normalize('NFC').replace(/\r\n?/g,'\n');
+ let previousEnd=0,previousPage=0;
+ for(const page of v.parser.pages){
+  if(page.page<=previousPage||page.start<previousEnd||page.end>normalized.length||page.page>v.parser.originalPages)ctx.addIssue({code:'custom',message:'Invalid page map'});
+  previousEnd=page.end;previousPage=page.page;
+ }
+ if(!v.parser.partial&&v.parser.pages.length!==v.parser.originalPages)ctx.addIssue({code:'custom',message:'Incomplete page coverage'});
+});
 const fields = {
   note: z.object({ text }).strict(),
   fact: z.object({ text, subject: short, predicate: short, value: text }).strict(),
@@ -27,7 +41,7 @@ const fields = {
   task: z.object({ text, done: z.boolean(), due: dateOnly.optional() }).strict(),
   receipt: z.object({ text, vendor: short, total: money, date: dateOnly.optional() }).strict(),
   project: z.object({ text, status: short }).strict(),
-  document: z.object({ text, attachmentIds: z.array(identity).max(10) }).strict(),
+  document: documentFields,
   dataset: z.object({ text, attachmentId: identity, rows: z.number().int().min(0).max(100000) }).strict(),
   chat: threadSchema,
 } as const;

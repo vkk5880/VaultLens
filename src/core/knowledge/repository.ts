@@ -1,5 +1,5 @@
 import type { OperationContext } from '../contracts/runtime';
-import type { Policy, RecordMetadata } from '../contracts/domain';
+import type { Policy, RecordMetadata, Source } from '../contracts/domain';
 import { identity, revision } from '../contracts/domain';
 import { normalRecord } from '../storage/schema';
 import type { NormalRecord, ReceiptRow } from '../storage/schema';
@@ -12,6 +12,8 @@ import { currentLineage } from './lineage';
 export interface RepositoryAuthority {
   current(ctx: OperationContext): boolean;
   allows(ctx: OperationContext, metadata: RecordMetadata, operation: 'read'|'write', effective: Policy): boolean;
+  /** Group 03 alone validates the frozen exact cloud retrieval scope. Default is deny. */
+  allowsCloudScope?(ctx:OperationContext,sources:readonly Source[]):boolean;
 }
 export class KnowledgeRepository {
   constructor(private readonly db: KnowledgeDb, private readonly authority: RepositoryAuthority) {}
@@ -54,6 +56,28 @@ export class KnowledgeRepository {
       }
       this.assertCurrent(ctx);
       return {records,partial:budgetExceeded||rows.length>limit};
+    }));
+  }
+  async readExactApproved(ctx:OperationContext,sources:readonly Source[]):Promise<NormalRecord[]> {
+    if(!sources.length||sources.length>20||!this.authority.allowsCloudScope?.(ctx,sources))throw new Error('POLICY_DENIED');
+    this.assertCurrent(ctx);
+    return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.normalRecords,this.db.settings],async()=>{
+      if(await readEpoch(this.db)!==ctx.policyEpoch||!this.authority.allowsCloudScope?.(ctx,sources))throw new Error('POLICY_DENIED');
+      const records:NormalRecord[]=[];
+      for(const ref of sources){
+        if(ref.profileId!==ctx.profileId)throw new Error('POLICY_DENIED');
+        const row=await this.db.normalRecords.get([ctx.profileId,ref.id]);
+        if(!row||row.value.metadata.revision!==ref.revision||row.value.metadata.policy.version!==ref.policyVersion)throw new Error('POLICY_DENIED');
+        const meta=row.value.metadata,effective=await currentLineage(this.db,meta);
+        if(!effective||effective.storage!=='NORMAL'||effective.egress!=='APPROVED_CLOUD'||meta.policy.egress!=='APPROVED_CLOUD'||
+          !this.authority.allows(ctx,meta,'read',effective))throw new Error('POLICY_DENIED');
+        // Scope is the complete approved record, never a wider source inferred from an approved snippet.
+        if(ref.page!==undefined||ref.offsets!==undefined||ref.extractionVersion!==undefined||ref.chunkVersion!==undefined||ref.contentHash!==undefined)throw new Error('POLICY_DENIED');
+        if(!records.some(r=>r.metadata.id===ref.id))records.push(normalRecord.parse(row.value));
+      }
+      this.assertCurrent(ctx);
+      if(!this.authority.allowsCloudScope?.(ctx,sources))throw new Error('POLICY_DENIED');
+      return records;
     }));
   }
   async assertEpoch(ctx: OperationContext): Promise<void> {
