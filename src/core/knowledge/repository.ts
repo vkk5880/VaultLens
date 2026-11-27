@@ -1,8 +1,8 @@
 import type { OperationContext } from '../contracts/runtime';
 import type { Policy, RecordMetadata, Source } from '../contracts/domain';
 import { identity, revision } from '../contracts/domain';
-import { normalRecord } from '../storage/schema';
-import type { NormalRecord, ReceiptRow } from '../storage/schema';
+import { normalRecord,documentFields } from '../storage/schema';
+import type { NormalRecord, ReceiptRow, ProposalRow, BlobManifest } from '../storage/schema';
 import type { KnowledgeDb } from '../storage/db';
 import { readEpoch, bumpEpoch, nextSequence, digestBytes } from '../storage/transactions';
 import { withWriter } from '../storage/writer-lock';
@@ -122,15 +122,15 @@ export class KnowledgeRepository {
       return receipt;
     }));
   }
-  async save(ctx: OperationContext, input: unknown, expected: number | null, reviewed?:Readonly<{id:string;factIndex:number}>): Promise<ReceiptRow> {
+  async save(ctx: OperationContext, input: unknown, expected: number | null, reviewed?:Readonly<{id:string;factIndex:number}>,attachment?:Readonly<{id:string;checksum:string}>): Promise<ReceiptRow> {
     const value = normalRecord.parse(input);
     const meta = value.metadata;
     if (meta.profileId !== ctx.profileId || meta.state !== 'active' || meta.revision !== (expected === null ? 1 : revision.parse(expected + 1))) throw new Error('INVALID_INPUT');
     if (expected !== null) revision.parse(expected);
-    const digest = await digestBytes(new TextEncoder().encode(JSON.stringify([expected,value,reviewed??null])));
+    const digest = await digestBytes(new TextEncoder().encode(JSON.stringify([expected,value,reviewed??null,attachment??null])));
     this.assertCurrent(ctx);
     return withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('rw',[
-      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors
+      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors,this.db.blobManifest
     ],async () => {
       this.assertCurrent(ctx);
       const current = await readEpoch(this.db);
@@ -139,7 +139,7 @@ export class KnowledgeRepository {
       if (!await this.allowed(ctx,meta,'write') || (old && !await this.allowed(ctx,old.value.metadata,'write'))) throw new Error('POLICY_DENIED');
       const prior = await this.db.receipts.get([ctx.profileId,ctx.operationId]);
       if (prior) { if (prior.digest !== digest || prior.id !== meta.id || old?.value.metadata.revision !== prior.revision) throw new Error('CONFLICT'); this.assertCurrent(ctx); return prior; }
-      let accepted:Awaited<ReturnType<typeof this.db.proposals.get>>|undefined;
+      let accepted:ProposalRow|undefined;
       if(reviewed){
         identity.parse(reviewed.id);
         if(expected!==null||meta.kind!=='fact'||!Number.isInteger(reviewed.factIndex))throw new Error('INVALID_INPUT');
@@ -153,6 +153,25 @@ export class KnowledgeRepository {
       }
       if (!old && await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,meta.id]).filter(j => j.kind === 'delete' || j.kind === 'transition').first()) throw new Error('POLICY_DENIED');
       if ((old?.value.metadata.revision ?? null) !== expected) throw new Error('CONFLICT');
+      let linked:BlobManifest|undefined;
+      if(meta.kind==='document'){
+        const fields=documentFields.parse(value.payload.fields);
+        const before=old?documentFields.parse(old.value.payload.fields):null;
+        if(attachment){
+          if(expected===null||!before||before.attachmentIds.length||before.parser||old?.value.payload.hash!==null||
+            fields.attachmentIds.length!==1||fields.attachmentIds[0]!==attachment.id||fields.parser||
+            value.payload.hash!==attachment.checksum||!value.payload.mime)throw new Error('INVALID_INPUT');
+          const manifest=await this.db.blobManifest.get([ctx.profileId,attachment.id]);
+          const journal=await this.db.mutationJournal.get([ctx.profileId,attachment.id]);
+          if(!manifest||manifest.partition!=='NORMAL'||manifest.state!=='STAGED'||manifest.recordId!==meta.id||
+            manifest.revision!==expected||manifest.checksum!==attachment.checksum||!journal||journal.kind!=='blob'||journal.state!=='STAGED')throw new Error('STALE_OPERATION');
+          linked={...manifest,revision:meta.revision,state:'COMMITTED'};
+          await this.db.mutationJournal.put({...journal,state:'COMMITTED'});
+        }else if(before){
+          if(JSON.stringify(before.attachmentIds)!==JSON.stringify(fields.attachmentIds)||old?.value.payload.hash!==value.payload.hash||
+            old?.value.payload.mime!==value.payload.mime)throw new Error('POLICY_DENIED');
+        }else if(fields.attachmentIds.length||fields.parser||value.payload.hash!==null)throw new Error('POLICY_DENIED');
+      }else if(attachment)throw new Error('INVALID_INPUT');
       // Policy transitions require the dedicated fence/encryption path, never ordinary edit.
       if (old && JSON.stringify(old.value.metadata.policy) !== JSON.stringify(meta.policy)) throw new Error('POLICY_DENIED');
       if (old && (old.value.metadata.kind !== meta.kind || old.value.metadata.createdAt !== meta.createdAt)) throw new Error('INVALID_INPUT');
@@ -172,6 +191,7 @@ export class KnowledgeRepository {
         await this.db.normalVectors.where('[profileId+recordId]').equals([ctx.profileId,meta.id]).delete();
       }
       if(accepted)await this.db.proposals.put(accepted);
+      if(linked)await this.db.blobManifest.put(linked);
       if (old) await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id:meta.id,state:'FENCED',kind:'edit',revision:meta.revision});
       const receipt = {profileId:ctx.profileId,operationId:ctx.operationId,digest,id:meta.id,revision:meta.revision,policyEpoch};
       await this.db.receipts.add(receipt);

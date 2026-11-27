@@ -19,7 +19,6 @@ export async function commitParsedDocument(repo:KnowledgeRepository,ctx:Operatio
  let text='';const pages:{page:number;start:number;end:number}[]=[];
  for(const page of parsed.pages){
   const normalized=normalizeWithSpans(page.text).text;
-  if(!normalized.length)continue;
   if(text.length)text+='\n\n';
   const start=text.length;text+=normalized;
   if(text.length>131072)throw new Error('QUOTA');

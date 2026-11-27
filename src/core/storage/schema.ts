@@ -19,7 +19,7 @@ export const threadSchema = z.object({text:z.string().max(131072),turns:z.array(
    }
  });
 
-export const pageLocator=z.object({page:z.number().int().min(1).max(100),start:epoch,end:epoch}).strict().refine(v=>v.start<v.end);
+export const pageLocator=z.object({page:z.number().int().min(1).max(100),start:epoch,end:epoch}).strict().refine(v=>v.start<=v.end);
 export const documentFields=z.object({text,attachmentIds:z.array(identity).max(10),
  parser:z.object({version:z.number().int().positive().safe(),pages:z.array(pageLocator).max(100),
   partial:z.boolean(),originalPages:z.number().int().min(1).max(100000)}).strict().optional(),
