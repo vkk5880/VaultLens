@@ -1,0 +1,189 @@
+import type {Auth} from 'firebase/auth';
+import type {Firestore} from 'firebase/firestore';
+import type {KnowledgeDb} from '../storage/db';
+import {DEVICE_ONLY} from '../storage/db';
+import type {PrivacyRuntime} from '../policy/host-runtime';
+import type {EffectAdapter,EffectRequest,ScopedEffect,EffectApproval} from '../policy/scoped-effect';
+import type {GrantBinding} from '../policy/consent';
+import type {FirebaseOnlineController} from '../../firebase/online-controller';
+import {prepareSessionServices} from '../../firebase/session-services';
+import {prepareAccountSelectionAdapter,selectedGoogleIdentity} from '../../firebase/auth';
+import type {SelectionOutcome} from '../../firebase/auth';
+import {AccountScope} from './account-scope';
+import type {AccountSelection,Tier} from './account-scope';
+import {NormalKeyStore} from './normal-key-store';
+import {prepareSyncAdapter,prepareReceiptAdapter} from './firestore-store';
+import {prepareSyncControlAdapter} from './control-adapter';
+import {prepareCleanupAdapter,cleanupIntent} from './cleanup-adapter';
+import {verifyQueuedNormalSync,verifyQueuedVaultSync} from './authority';
+import type {VaultQueueProof} from './authority';
+import {parseBrokerEnvelope} from './sync-envelope';
+import {readEpoch} from '../storage/transactions';
+import {rowSchema} from './outbox';
+import {parseOperation} from './sync-envelope';
+import {withWriter} from '../storage/writer-lock';
+import {SyncEngine} from './engine';
+import {BackupExports} from '../storage/backup-export';
+
+type Control=Extract<ScopedEffect,{purpose:'sync-control'}>;
+type Approved={effect:ScopedEffect;binding:GrantBinding;check:()=>boolean;adapter:string};
+export interface SyncRelease {
+ current():boolean;
+ authDestination:string;
+ firestoreDestination:string;
+}
+/** Trusted host composition. UI sees only outcomes, not Firebase handles, grants or keys.
+ * All actual SDK initialization and network methods run inside an admitted effect.
+ */
+export class SyncSessionHost{
+ readonly adapters=new Map<string,EffectAdapter>();
+ readonly accounts=new AccountScope(()=>{this.#selection=null;this.#proof=null;});
+ readonly keys:NormalKeyStore;
+ readonly backups:BackupExports;
+ #selection:AccountSelection|null=null;
+ #proof:VaultQueueProof|null=null;
+ #intent:Approved|null=null;
+ #auth:Auth|null=null;
+ #firestore:Firestore|null=null;
+ #runtime:PrivacyRuntime|null=null;
+ #controller:FirebaseOnlineController|null=null;
+ #services:Awaited<ReturnType<typeof prepareSessionServices>>|null=null;
+ constructor(private readonly db:KnowledgeDb,private readonly profileId:string,private readonly release:SyncRelease){
+  this.keys=new NormalKeyStore(db,this.accounts);this.backups=new BackupExports(db);
+ }
+ attach(runtime:PrivacyRuntime,controller:FirebaseOnlineController){if(this.#runtime)throw new Error('CONFLICT');this.#runtime=runtime;this.#controller=controller;}
+ get selection(){return this.#selection;}
+ get enabled(){return this.release.current();}
+ private get runtime(){if(!this.#runtime)throw new Error('POLICY_DENIED');return this.#runtime;}
+ private selected(s:AccountSelection){return this.release.current()&&this.accounts.current(s)&&selectedGoogleIdentity(this.#auth?.currentUser??null)?.uid===s.uid;}
+ private exact(effect:ScopedEffect,binding:GrantBinding){
+  const intent=this.#intent;
+  return !!intent&&intent.check()&&this.release.current()&&JSON.stringify(intent.effect)===JSON.stringify(effect)&&
+   JSON.stringify(intent.binding)===JSON.stringify(binding);
+ }
+ async verify(effect:ScopedEffect,binding:GrantBinding):Promise<Omit<EffectApproval,'humanConfirmed'>|null>{
+  if(!this.exact(effect,binding))return null;
+  return {purposeVerified:true,providerVerified:true,encryptionVerified:effect.purpose==='sync'||effect.purpose==='backup-export',separateOptIn:true};
+ }
+ readonly authority={
+  verifyAccountSelection:async(request:EffectRequest,effect:ScopedEffect)=>effect.purpose==='account-select'&&this.exact(effect,request.binding),
+  verifySyncControl:async(request:EffectRequest,effect:ScopedEffect)=>effect.purpose==='sync-control'&&this.exact(effect,request.binding)&&
+   !!this.#selection&&this.selected(this.#selection)&&effect.uid===this.#selection.uid,
+  verifyCleanup:async(request:EffectRequest,effect:ScopedEffect)=>{
+   const s=this.#selection;if(!s||effect.purpose!=='remote-cleanup'||!this.selected(s)||!this.exact(effect,request.binding))return false;
+   const row=await this.db.settings.get('sync:cleanup:'+s.profileId+':'+effect.receipt);
+   if(typeof row?.value!=='string')return false;
+   const value=cleanupIntent.parse(JSON.parse(row.value));return value.uid===s.uid&&value.namespace===effect.namespace;
+  },
+  verifyTelemetry:async()=>false,
+  verifyBackupExport:async(request:EffectRequest,effect:ScopedEffect)=>this.exact(effect,request.binding)&&await this.backups.verify(request,effect),
+  verifyCiphertext:async(request:EffectRequest,effect:ScopedEffect)=>{
+   const s=this.#selection;if(!s||!this.selected(s)||effect.purpose!=='sync')return false;
+   const op=parseBrokerEnvelope(effect.envelope);
+   if(op.tier==='NORMAL')return verifyQueuedNormalSync(this.db,this.accounts,s,request,effect,this.release.firestoreDestination,this.release.current);
+   return !!this.#proof&&await verifyQueuedVaultSync(this.db,this.accounts,s,request,effect,this.release.firestoreDestination,this.release.current,this.#proof);
+  }
+ };
+ invalidate(){
+  this.#intent=null;this.#proof=null;this.backups.clear();this.adapters.clear();this.#auth=null;this.#firestore=null;
+  if(this.#selection)this.accounts.clear();this.#selection=null;
+ }
+ async invoke(effect:ScopedEffect,adapterId:string,binding:GrantBinding,ctx:Parameters<PrivacyRuntime['finish']>[0],check:()=>boolean){
+  if(this.#intent||!check()||!this.adapters.has(adapterId))throw new Error('POLICY_DENIED');
+  const intent={effect,binding,check,adapter:adapterId};this.#intent=intent;
+  try{
+   const grant=await this.runtime.approveEffect(ctx,binding,effect,4096,true);
+   if(!grant)throw new Error('POLICY_DENIED');
+   let result:unknown;
+   const outcome=await this.runtime.broker.dispatchEffect(grant,adapterId,value=>{result=value;});
+   if(outcome.status!=='applied'||!check())throw new Error('POLICY_DENIED');
+   return result;
+  }finally{if(this.#intent===intent)this.#intent=null;}
+ }
+ async connect(confirmed:boolean,signal:AbortSignal):Promise<SelectionOutcome['status']>{
+  if(!confirmed||!this.enabled||this.#selection||!this.#controller||signal.aborted)throw new Error('POLICY_DENIED');
+  await this.runtime.boot(signal);
+  if(this.runtime.strict.state!=='STRICT_READY')throw new Error('POLICY_DENIED');
+  this.runtime.prepareAccountGeneration(this.accounts.nextGeneration);
+  if(await this.runtime.allowOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+  try{
+   await this.#controller.start(true,signal);
+   this.#services=await prepareSessionServices();
+   const ctx=await this.runtime.operation('sync',60000,signal),binding=this.runtime.binding(ctx,[]);
+   let selected:SelectionOutcome|undefined;
+   const check=()=>this.enabled&&this.runtime.current(ctx,binding)&&!signal.aborted;
+   this.adapters.set('sync:account',{purpose:'account-select',destination:this.release.authDestination,maxBytes:4096,
+    begin:async(effect,ticket)=>this.#controller!.withApp(ticket,async(app,registry)=>{
+     if(!check()||ticket.aborted||!this.#services)throw new Error('POLICY_DENIED');
+     this.#auth=this.#services.auth(app,registry);
+     const adapter=await prepareAccountSelectionAdapter(this.#auth,registry,this.release.authDestination,outcome=>{selected=outcome;});
+     return adapter.begin(effect,ticket);
+    })});
+   try{
+    await this.invoke({purpose:'account-select',destination:this.release.authDestination,provider:'google.com'},'sync:account',binding,ctx,check);
+    const result=selected as SelectionOutcome|undefined;
+    if(result?.status!=='selected'){await this.disconnect(signal);return result?.status??'unavailable';}
+    const user=selectedGoogleIdentity(this.#auth?.currentUser??null);
+    if(!user||user.uid!==result.identity.uid||await readEpoch(this.db)!==ctx.policyEpoch||!check())throw new Error('STALE_OPERATION');
+    this.#selection=this.accounts.select(this.profileId,user,ctx.policyEpoch,true);
+    if(this.#selection.generation!==binding.fence.accountGeneration)throw new Error('STALE_OPERATION');
+    return 'selected';
+   }finally{this.adapters.delete('sync:account');this.runtime.finish(ctx);}
+  }catch{await this.disconnect(signal).catch(()=>{});throw new Error('POLICY_DENIED');}
+ }
+ async disconnect(signal:AbortSignal){
+  const old=this.#selection;
+  this.invalidate();this.#controller?.close();
+  await this.runtime.enterStrict(signal.aborted?AbortSignal.timeout(12000):signal);
+  if(old)await withWriter(old.profileId,AbortSignal.timeout(10000),()=>this.db.transaction('rw',this.db.outbox,async()=>{
+   const rows=await this.db.outbox.where('profileId').equals(old.profileId).limit(1001).toArray();
+   if(rows.length>1000)throw new Error('QUOTA');
+   for(const raw of rows){const row=rowSchema.parse(raw);if(parseOperation(row.wire).uid===old.uid&&row.state!=='confirmed')await this.db.outbox.put({...row,state:'quarantined'});}
+  }));
+ }
+ private async firestore(s:AccountSelection,ticket:AbortSignal){
+  if(!this.selected(s)||ticket.aborted||!this.#controller||!this.#services)throw new Error('POLICY_DENIED');
+  return this.#controller.withApp(ticket,(app,registry)=>{
+   this.#firestore??=this.#services!.firestore(app,registry,true);
+   return this.#firestore;
+  });
+ }
+ async control(input:Control,confirmed:boolean,signal:AbortSignal){
+  const s=this.#selection;if(!s||!confirmed||!this.selected(s)||input.uid!==s.uid||input.destination!==this.release.firestoreDestination)throw new Error('POLICY_DENIED');
+  if(input.action!=='revoke'&&!this.accounts.enabled(s,input.tier))throw new Error('POLICY_DENIED');
+  const ctx=await this.runtime.operation('sync',60000,signal),binding=this.runtime.binding(ctx,[]);
+  const check=()=>this.selected(s)&&this.runtime.current(ctx,binding);
+  this.adapters.set('sync:control',{purpose:'sync-control',destination:input.destination,maxBytes:4096,begin:async(effect,ticket)=>{
+   const db=await this.firestore(s,ticket),adapter=await prepareSyncControlAdapter(db,input.destination,s.uid,control=>check()&&JSON.stringify(control)===JSON.stringify(input));
+   return adapter.begin(effect,ticket);
+  }});
+  try{return await this.invoke(input,'sync:control',binding,ctx,check);}
+  finally{this.adapters.delete('sync:control');this.runtime.finish(ctx);}
+ }
+ optIn(tier:Tier,confirmed:boolean){const s=this.#selection;if(!s||!this.selected(s))throw new Error('POLICY_DENIED');this.accounts.optIn(s,tier,true,confirmed,this.enabled);}
+ async registerSyncAdapters(s:AccountSelection,proof?:VaultQueueProof){
+  if(!this.selected(s))throw new Error('POLICY_DENIED');
+  this.#proof=proof??null;
+  for(const receipt of [false,true]){
+   this.adapters.set(receipt?'sync:receipt':'sync:write',{purpose:'sync',destination:this.release.firestoreDestination,maxBytes:180000,
+    begin:async(effect,ticket)=>{
+     const db=await this.firestore(s,ticket),factory=receipt?prepareReceiptAdapter:prepareSyncAdapter;
+     return (await factory(db,this.release.firestoreDestination,s.uid,op=>this.selected(s)&&this.accounts.enabled(s,op.tier)&&op.policyEpoch===s.policyEpoch)).begin(effect,ticket);
+    }});
+  }
+  this.adapters.set('sync:cleanup',{purpose:'remote-cleanup',destination:this.release.firestoreDestination,maxBytes:4096,begin:async(effect,ticket)=>{
+   const db=await this.firestore(s,ticket);
+   return (await prepareCleanupAdapter(db,this.release.firestoreDestination,s.uid,id=>this.engine().resolveCleanup(s,id),()=>this.selected(s))).begin(effect,ticket);
+  }});
+ }
+ engine(){return new SyncEngine(this.db,this.runtime,this.accounts,this.release.firestoreDestination,'sync:write','sync:receipt',this.release.current);}
+ async cleanup(id:string,confirmed:boolean){
+  const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
+  const engine=this.engine(),intent=await engine.resolveCleanup(s,id);
+  if(!intent)throw new Error('POLICY_DENIED');
+  await this.registerSyncAdapters(s);
+  // The engine creates its own context. A separate exact-intent admission is provided below.
+  return engine.cleanupRemote(s,id,'sync:cleanup',confirmed);
+ }
+ async durableEpochCurrent(s:AccountSelection){return this.selected(s)&&await readEpoch(this.db)===s.policyEpoch&&(await this.db.settings.get(DEVICE_ONLY))?.value===false;}
+}

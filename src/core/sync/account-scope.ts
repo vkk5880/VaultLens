@@ -25,6 +25,7 @@ export class AccountScope{
       policyEpoch:policyVersion,signal:controller.signal});
     return this.#selection;
   }
+  get nextGeneration(){return epoch.parse(this.#generation+1);}
   current(selection:AccountSelection):boolean{
     return selection===this.#selection&&!selection.signal.aborted;
   }

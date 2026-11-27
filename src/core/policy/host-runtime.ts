@@ -98,6 +98,12 @@ export class PrivacyRuntime {
   this.review?.close();this.broker?.revoke();
   try{this.deps.onInvalidate();}catch{/* broker and grants are already closed */}
  }
+ /** Set the expected next account generation only while no online session or operation is admitted. */
+ prepareAccountGeneration(generation:number){
+  if(this.#closed||this.#active.size||this.strict.state==='ONLINE_ALLOWED'||this.strict.staticSetupActive||
+   generation<=this.#identity.accountGeneration||!Number.isSafeInteger(generation))throw new Error('POLICY_DENIED');
+  this.#identity=this.validateIdentity({...this.#identity,accountGeneration:generation});
+ }
  async boot(signal:AbortSignal){return this.strict.boot(signal);}
  async enterStrict(signal:AbortSignal){return this.strict.enter(signal);}
  async beginStaticSetup(explicit:boolean,signal:AbortSignal):Promise<boolean>{

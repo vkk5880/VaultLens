@@ -42,7 +42,7 @@ export async function prepareGoogleSelection(auth:Auth,registry:ServiceRegistry)
 }
 
 /** Account-only broker adapter. The host supplies an exact approved auth destination and registers it only after G08 proof. */
-export async function prepareAccountSelectionAdapter(auth:Auth,registry:ServiceRegistry,destination:string):Promise<EffectAdapter>{
+export async function prepareAccountSelectionAdapter(auth:Auth,registry:ServiceRegistry,destination:string,onOutcome?:(outcome:SelectionOutcome)=>void):Promise<EffectAdapter>{
  const selection=await prepareGoogleSelection(auth,registry);
  return {purpose:'account-select',destination,maxBytes:4096,
   begin(effect,signal){
@@ -50,6 +50,7 @@ export async function prepareAccountSelectionAdapter(auth:Auth,registry:ServiceR
     signal.aborted||registry.signal.aborted)throw new Error('POLICY_DENIED');
    return selection.begin(signal).then(result=>{
     if(signal.aborted||registry.signal.aborted)throw new Error('CANCELLED');
+    onOutcome?.(result);
     return {status:result.status==='selected'?'complete':'denied'};
    });
   }};
