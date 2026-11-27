@@ -11,13 +11,13 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
 }){
  const [mode,setMode]=useState<ComposerMode>('cloud-only'),[preview,setPreview]=useState<CloudPreview|null>(null);
  const [approved,setApproved]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
- const [publicText,setPublicText]=useState('');
+ const [publicText,setPublicText]=useState(''),[partial,setPartial]=useState('');
  const controller=useRef<AbortController|null>(null);
  const generation=useRef(0);
  useEffect(()=>()=>{generation.current++;controller.current?.abort();workspace.cancelCloudAI();},[workspace]);
  function cancel(){
   generation.current++;controller.current?.abort();controller.current=null;workspace.cancelCloudAI();
-  setPreview(null);setApproved(false);setPublicText('');setBusy(false);onActive(false);
+  setPreview(null);setPartial('');setApproved(false);setPublicText('');setBusy(false);onActive(false);
  }
  async function prepare(){
   if(disabled||busy||!question.trim()||controller.current)return;
@@ -47,7 +47,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  }
  async function send(id:string){
   const ticket=generation.current;setBusy(true);
-  try{await workspace.sendCloudAI(id);if(ticket===generation.current){cancel();setStatus('Response saved locally.');await onChanged();}}
+  try{await workspace.sendCloudAI(id,value=>{if(ticket===generation.current)setPartial(old=>(old+value).slice(0,49152));});if(ticket===generation.current){cancel();setStatus('Response saved locally.');await onChanged();}}
   catch{if(ticket===generation.current){cancel();setStatus('Request did not complete. It may have reached the provider. Review again before retrying.');}}
   finally{if(ticket===generation.current)setBusy(false);}
  }
@@ -67,6 +67,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
    onApprove={()=>{if(!busy)void approve(preview.value.id);}} onEdit={cancel} onCancel={cancel}/></div>}
   {preview?.kind==='review'&&approved&&<button type="button" disabled={busy} onClick={()=>void send(preview.value.id)}>Send approved request</button>}
   {(busy||preview)&&<button type="button" onClick={cancel}>Stop and return to device only</button>}
+  {partial&&<section aria-label="Uncommitted cloud response"><p>Generating — not yet saved</p><pre>{partial}</pre></section>}
   <p role="status">{status}</p>
  </section>;
 }

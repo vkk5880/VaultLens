@@ -49,7 +49,9 @@ export function VaultRecords({vault,moveEnabled,onReverse,onResume,syncEnabled,o
   }}>
    {!selected&&<label>Kind<select value={kind} onChange={e=>{const value=e.target.value;if(value==='note'||value==='chat'||value==='secret')setKind(value);}}><option value="note">Note</option><option value="chat">Chat</option><option value="secret">Secret</option></select></label>}
    <label>Title<input value={title} maxLength={256} disabled={busy||selected?.metadata.kind==='chat'} onChange={e=>setTitle(e.target.value)}/></label>
-   {selected?.metadata.kind==='chat'&&<pre>{selected.payload.fields.text}</pre>}
+   {selected?.metadata.kind==='chat'&&<><pre>{selected.payload.fields.text}</pre>
+    <button type="button" disabled={busy} onClick={()=>{const value=selected;clear();void execute(async()=>{await vault.deferCloudReview(value,[]);});}}>Store encrypted public-review reminder</button>
+    <button type="button" disabled={busy} onClick={()=>void execute(async()=>{const intent=await vault.loadCloudReview(selected.metadata.id,selected.metadata.revision);setPreview(intent?'Encrypted review intent saved. No outbound request exists.':'No review intent.');})}>Inspect encrypted review reminder</button></>}
    <label>{selected?.metadata.kind==='chat'?'New message':'Content'}<textarea value={text} maxLength={selected?.metadata.kind==='chat'||kind==='chat'?32768:131072} disabled={busy} onChange={e=>setText(e.target.value)}/></label>
    <button disabled={busy||!!selected&&!['note','chat','secret'].includes(selected.metadata.kind)} type="submit">{selected?'Save revision':'Save encrypted record'}</button>
    {selected?.metadata.kind==='document'&&selected.payload.mime?.startsWith('text/')&&Array.isArray(selected.payload.fields.attachmentIds)&&

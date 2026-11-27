@@ -9,7 +9,7 @@ import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;workspace:LocalWorkspace;onChanged:()=>Promise<void>}){
  const {turns}=threadSchema.parse(record.payload.fields);
  const [draft,setDraft]=useState(''),[ready,setReady]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
- const [cloudActive,setCloudActive]=useState(false),[partial,setPartial]=useState('');
+ const [cloudActive,setCloudActive]=useState(false),[partial,setPartial]=useState(''),[setup,setSetup]=useState(false);
  const [deviceState,setDeviceState]=useState(workspace.aiState),[tools,setTools]=useState(false),[proposal,setProposal]=useState<MutationPreview|null>(null);
  const active=useRef<AbortController|null>(null);
  useEffect(()=>()=>{active.current?.abort();workspace.cancelAI();},[workspace]);
@@ -21,15 +21,27 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
   {turns.map(turn=><p key={turn.id}><strong>{turn.role}: </strong>{turn.text}</p>)}
   <label>Draft<textarea value={draft} onChange={e=>setDraft(e.target.value)} maxLength={32768} disabled={!ready||busy||cloudActive}/></label>
   <button type="button" disabled={!ready||busy||cloudActive} onClick={()=>{setBusy(true);void workspace.draft(id,revision,draft).then(()=>setStatus('Draft saved.')).catch(()=>setStatus('Draft not saved.')).finally(()=>setBusy(false));}}>Save draft</button>
-  <button type="button" disabled={!ready||busy||cloudActive||!draft.trim()} onClick={()=>{setBusy(true);void workspace.addUserTurn(id,revision,draft,last?.id??null,last?.branchId??crypto.randomUUID()).then(()=>onChanged()).catch(()=>setStatus('Message not saved.')).finally(()=>setBusy(false));}}>Save message</button>
+  <button type="button" disabled={!ready||busy||cloudActive||setup||!draft.trim()} onClick={()=>{setBusy(true);void workspace.addUserTurn(id,revision,draft,last?.id??null,last?.branchId??crypto.randomUUID()).then(()=>onChanged()).catch(()=>setStatus('Message not saved.')).finally(()=>setBusy(false));}}>Save message</button>
+  {workspace.modelDownloadAvailable&&deviceState!=='ready'&&<section aria-label="Model download">
+   {!setup?<button type="button" disabled={busy||cloudActive} onClick={()=>{
+    const controller=new AbortController();active.current=controller;setBusy(true);
+    void workspace.openModelSetup(controller.signal).then(()=>{setSetup(true);setStatus('Model download permission opened. No prompt was sent.');}).catch(()=>setStatus('Model setup unavailable.')).finally(()=>setBusy(false));
+   }}>Authorize model download setup</button>:<>
+    <button type="button" disabled={busy} onClick={()=>{
+     const controller=active.current;if(!controller)return;setBusy(true);
+     void workspace.downloadDevice(controller.signal,n=>setStatus('Preparing model: '+Math.round(n*100)+'%')).then(()=>setStatus('Preparation finished. Offline verification is still required.')).catch(()=>setStatus('Preparation unavailable.')).finally(()=>{setSetup(false);setDeviceState(workspace.aiState);setBusy(false);});
+    }}>Start authorized download</button>
+    <button type="button" onClick={()=>{active.current?.abort();workspace.cancelCloudAI();setSetup(false);}}>Cancel download setup</button>
+   </>}
+  </section>}
   {workspace.aiAvailable&&<>
-   <button type="button" disabled={busy||cloudActive||deviceState==='ready'} onClick={()=>{
+   <button type="button" disabled={busy||cloudActive||setup||deviceState==='ready'} onClick={()=>{
     const controller=new AbortController();active.current=controller;setBusy(true);
     void workspace.prepareAI(controller.signal,n=>setStatus('Preparing local model: '+Math.round(n*100)+'%'))
      .then(()=>setStatus('Local model ready.')).catch(()=>setStatus('Model preparation unavailable.')).finally(()=>{setDeviceState(workspace.aiState);setBusy(false);});
    }}>Prepare on-device model</button>
    <label><input type="checkbox" checked={tools} disabled={busy||cloudActive} onChange={e=>setTools(e.target.checked)}/>Use local knowledge tools</label>
-   <button type="button" disabled={busy||cloudActive||!ready||!draft.trim()||deviceState!=='ready'||!!proposal} onClick={()=>{
+   <button type="button" disabled={busy||cloudActive||setup||!ready||!draft.trim()||deviceState!=='ready'||!!proposal} onClick={()=>{
     const controller=new AbortController();active.current=controller;setBusy(true);setPartial('');
     void workspace.answerChat(id,revision,draft,controller.signal,tools,value=>{if(!controller.signal.aborted)setPartial(old=>(old+value).slice(0,49152));}).then(async answer=>{
      if(controller.signal.aborted)return;
@@ -42,8 +54,8 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
     onCancel={()=>{workspace.cancelAI();setProposal(null);}}/>}
   </>}
   {partial&&<section aria-label="Uncommitted partial response"><p>Generating locally — not yet saved</p><pre>{partial}</pre></section>}
-  <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} disabled={busy||!!proposal||!ready} onActive={setCloudActive} onChanged={onChanged}/>
-  <button type="button" disabled={busy||cloudActive||!turns.length} onClick={()=>{
+  <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} disabled={busy||setup||!!proposal||!ready} onActive={setCloudActive} onChanged={onChanged}/>
+  <button type="button" disabled={busy||cloudActive||setup||!turns.length} onClick={()=>{
    if(!window.confirm('Replace the current draft with a deferred review intent referencing the latest saved turns? Nothing will be sent.'))return;
    void workspace.deferCloudReview(id,revision,'sanitize-cloud',turns.slice(-8).map(t=>t.id)).then(()=>{setDraft('');setStatus('Review intent saved locally. Reconnect does not send it.');}).catch(()=>setStatus('Unable to save review intent.'));
   }}>Defer public review</button>
