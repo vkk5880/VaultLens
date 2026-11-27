@@ -10,21 +10,25 @@ import type {AggregateSelection as Selection} from '../core/ai/cloud-aggregate-s
 import {CloudReview} from './CloudReview';
 import {RedactionReview} from './RedactionReview';
 
-export function CloudComposer({workspace,thread,revision,question,disabled,onActive,onChanged}:{
- workspace:LocalWorkspace;thread:string;revision:number;question:string;disabled:boolean;
+export function CloudComposer({workspace,thread,revision,question,disabled,onActive,onChanged,mode:controlledMode}:{
+ workspace:LocalWorkspace;thread:string;revision:number;question:string;disabled:boolean;mode?:ComposerMode;
  onActive:(value:boolean)=>void;onChanged:()=>Promise<void>;
 }){
- const [mode,setMode]=useState<ComposerMode>('auto'),[preview,setPreview]=useState<CloudPreview|null>(null);
+ const [internalMode,setMode]=useState<ComposerMode>('auto'),[preview,setPreview]=useState<CloudPreview|null>(null);
+ const mode=controlledMode??internalMode;
  const [approved,setApproved]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
  const [aggregateMode,setAggregateMode]=useState(false),[aggregate,setAggregate]=useState<Selection|null>(null);
  const [media,setMedia]=useState<File[]>([]),[mediaConfirmed,setMediaConfirmed]=useState(false);
  const [publicText,setPublicText]=useState(''),[partial,setPartial]=useState(''),[completedAggregate,setCompletedAggregate]=useState('');
  const controller=useRef<AbortController|null>(null);
  const generation=useRef(0);
- useEffect(()=>()=>{generation.current++;controller.current?.abort();workspace.cancelCloudAI();},[workspace]);
+ useEffect(()=>()=>{generation.current++;controller.current?.abort();void workspace.cancelCloudAI();},[workspace,thread,revision]);
+ useEffect(()=>{setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');},[mode]);
  function cancel(){
-  generation.current++;controller.current?.abort();controller.current=null;workspace.cancelCloudAI();
-  setPreview(null);setCompletedAggregate('');setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setPartial('');setApproved(false);setPublicText('');setBusy(false);onActive(false);
+  const ticket=++generation.current;controller.current?.abort();controller.current=null;
+  setBusy(true);
+  void workspace.cancelCloudAI().finally(()=>{if(ticket===generation.current){setBusy(false);onActive(false);}});
+  setPreview(null);setCompletedAggregate('');setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setPartial('');setApproved(false);setPublicText('');
  }
  async function prepare(){
   if(disabled||busy||!question.trim()||question.length>4000||controller.current||preferLocal(mode,workspace.aiState==='ready'))return;
@@ -69,7 +73,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  if(!workspace.cloudAIAvailable)return null;
  return <section aria-label="Optional reviewed cloud inference">
   <p>Cloud is optional. Only independently public information may leave this device. History is excluded. Public media requires a separate capability gate and exact review.</p>
-  {!preview&&<><ChatControls mode={mode} disabled={disabled||busy} onChange={value=>{setMode(value);setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');}}/>
+  {!preview&&<>{controlledMode===undefined&&<ChatControls mode={mode} disabled={disabled||busy} onChange={value=>{setMode(value);setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');}}/>}
   {preferLocal(mode,workspace.aiState==='ready')&&<p>On-device model ready. Use Ask on device; no cloud review is needed.</p>}
   {workspace.cloudAggregateAvailable&&mode==='cloud-only'&&<><label><input type="checkbox" checked={aggregateMode} disabled={disabled||busy} onChange={e=>{setAggregateMode(e.target.checked);setAggregate(null);setMedia([]);setMediaConfirmed(false);}}/>Use reviewed public aggregate</label>
   {aggregateMode&&<AggregateSelection workspace={workspace} onChange={setAggregate} disabled={disabled||busy}/>}</>}
