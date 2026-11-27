@@ -4,6 +4,8 @@ import {finishTransition} from './policy-transition';
 import type {CommittedTransition} from './policy-transition';
 import { VaultWorkspace } from './vault-workspace';
 import { recoverStaticSetup } from '../policy/static-recovery';
+import type {WorkspaceRelease} from '../../sw/offline-setup';
+import type {Tier} from '../sync/account-scope';
 import { WorkspaceOnlineRuntime } from '../../sw/offline-setup';
 import { createOperation } from '../contracts/runtime';
 import type { OperationContext } from '../contracts/runtime';
@@ -51,11 +53,11 @@ export class LocalWorkspace {
  private readonly changes:BroadcastChannel;
  private readonly isCurrent:(ctx:OperationContext)=>boolean;
  private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void,
-  private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean,private readonly recoveryVerified:()=>boolean){
+  private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean,private readonly recoveryVerified:()=>boolean,release?:WorkspaceRelease){
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
    ctx.signal===this.lifetime.signal&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
-  this.online=new WorkspaceOnlineRuntime(db,profileId);
+  this.online=new WorkspaceOnlineRuntime(db,profileId,release);
   this.repo=new KnowledgeRepository(db,{current,allowsReceipt:(ctx,receipt)=>current(ctx)&&ctx.profileId===receipt.profileId&&ctx.operationId===receipt.operationId&&ctx.purpose==='mutate',allows:(ctx,meta,op,effective)=>
    current(ctx)&&meta.profileId===profileId&&meta.policy.storage==='NORMAL'&&effective.storage==='NORMAL'&&
    (op==='read'||ctx.purpose==='capture'||ctx.purpose==='mutate')&&authorizeResolved(ctx,{
@@ -74,10 +76,10 @@ export class LocalWorkspace {
   this.changes.onmessage=()=>onChange();
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
-  ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false,recoveryVerified:()=>boolean=()=>false){
+  ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false,recoveryVerified:()=>boolean=()=>false,release?:WorkspaceRelease){
   const db=await openKnowledgeDb(onBlocked,beforeUpgrade);
   try{await recoverStaticSetup(db,AbortSignal.timeout(10000));
-   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability,transitionVerified,recoveryVerified);
+   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability,transitionVerified,recoveryVerified,release);
    try{await workspace.run('mutate',ctx=>repairCanonicalBudget(db,workspace.repo,ctx));return workspace;}
    catch(error){workspace.close();throw error;}
   }
@@ -93,6 +95,26 @@ export class LocalWorkspace {
    this.vault=vault;return vault;
   }).finally(()=>{this.vaultOpening=undefined;});
   return this.vaultOpening;
+ }
+ get syncEnabled(){return this.online.sync.enabled;}
+ get onlineAllowed(){return this.online.onlineAllowed;}
+ get syncSelected(){return this.online.sync.selection!==null;}
+ get syncTiers(){const s=this.online.sync.selection;return {normal:!!s&&this.online.sync.accounts.enabled(s,'NORMAL'),vault:!!s&&this.online.sync.accounts.enabled(s,'VAULT')};}
+ async connectSync(confirmed:boolean){if(this.vault?.snapshot().unlocked)await this.vault.lock();return this.online.connectSync(confirmed,this.lifetime.signal);}
+ async disconnectSync(){await this.online.endOnline(this.lifetime.signal);this.changed();}
+ async optInSync(tier:Tier,enabled:boolean,confirmed:boolean){
+  const host=this.online.sync,s=host.selection;if(!s||!confirmed)throw new Error('POLICY_DENIED');
+  if(enabled)host.optIn(tier,true);
+  else{await host.engine().revoke(s,tier,true);await this.disconnectSync();}
+ }
+ async beginBackupSession(confirmed:boolean){if(this.vault?.snapshot().unlocked)await this.vault.lock();await this.online.beginBackupSession(confirmed,this.lifetime.signal);}
+ async exportBackup(tier:Tier,ids:readonly string[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean){
+  if(!this.recoveryVerified()||!confirmed)throw new Error('POLICY_DENIED');
+  if(tier==='VAULT'){
+   const vault=await this.openVault();
+   return vault.exportBackup(this.online.sync,ids,password,includeSecrets,includeHistory,confirmed,this.lifetime.signal);
+  }
+  return this.online.sync.exportBackup(ids,password,{tier:'NORMAL',namespace:crypto.randomUUID()},confirmed,this.lifetime.signal);
  }
  get recoveryEnabled(){return this.recoveryVerified();}
  async restoreBackup(file:File,password:string,sourcePassword:string,approve:(count:number,conflicts:number)=>Promise<boolean>){

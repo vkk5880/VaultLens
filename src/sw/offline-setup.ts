@@ -1,5 +1,9 @@
 import type { KnowledgeDb } from '../core/storage/db';
 import { PrivacyRuntime } from '../core/policy/host-runtime';
+import {SyncSessionHost} from '../core/sync/session-host';
+import type {SyncRelease} from '../core/sync/session-host';
+import {FirebaseOnlineController} from '../firebase/online-controller';
+import type {VerifiedOnlineTarget} from '../firebase/online-controller';
 import { OnlineSession } from '../firebase/online-session';
 import { strictShellBarrier } from './context-barrier';
 import { freezePayload } from '../core/policy/payload';
@@ -12,21 +16,55 @@ import { KNOWLEDGE_SCHEMA_VERSION } from '../core/storage/migrations';
 import { cacheReady } from './cache-stage';
 import type { OfflineManifest } from './cache-manifest';
 
+/** Verified evidence is supplied by the release host, never inferred from configuration. */
+export interface WorkspaceRelease extends SyncRelease {
+ target:VerifiedOnlineTarget;
+ transportCurrent():boolean;
+ teardownCurrent():boolean;
+}
 export class WorkspaceOnlineRuntime{
  #adapters=new Map<string,TransportAdapter>();
  #runtime:PrivacyRuntime;
+ #session:OnlineSession;
+ readonly sync:SyncSessionHost;
+ #controllerReady=false;
+ #connecting=false;
  #running=false;
  #closed=false;
- constructor(db:KnowledgeDb,profileId:string){
-  const lifecycle=new OnlineSession(undefined,strictShellBarrier(db,()=>false));
+ constructor(private readonly db:KnowledgeDb,profileId:string,private readonly release?:WorkspaceRelease){
+  const verified=()=>release?.transportCurrent()===true&&release.target.current();
+  const lifecycle=new OnlineSession({permits:()=>verified()},strictShellBarrier(db,()=>release?.teardownCurrent()===true));
+  this.#session=lifecycle;
+  this.sync=new SyncSessionHost(db,profileId,release??{current:()=>false,authDestination:'',firestoreDestination:''});
   this.#runtime=new PrivacyRuntime(db,{profileId,accountGeneration:0,unlockGeneration:0,
    configVersion:1,capabilityVersion:1,chatId:null,chatLocalOnly:true},{
-   lifecycle,adapters:this.#adapters,transportVerified:()=>false,
-   verifyPublic:async()=>null,onInvalidate:()=>this.#adapters.clear(),
+   lifecycle,adapters:this.#adapters,transportVerified:verified,
+   verifyPublic:async()=>null,onInvalidate:()=>{this.#adapters.clear();this.sync.invalidate();},
+   effects:{adapters:this.sync.adapters,authority:this.sync.authority,verify:(effect,binding)=>this.sync.verify(effect,binding)},
   });
+  this.sync.attach(this.#runtime);
  }
+ get onlineAllowed(){return this.#runtime.strict.state==='ONLINE_ALLOWED';}
+ async connectSync(confirmed:boolean,signal:AbortSignal){
+  if(!confirmed||!this.release?.current()||this.#running||this.#closed||this.#connecting)throw new Error('POLICY_DENIED');
+  this.#connecting=true;
+  try{
+   if(!this.#controllerReady){
+    const target=this.release.target,prepared=await FirebaseOnlineController.prepare(target);
+    if(signal.aborted||this.#closed)throw new Error('CANCELLED');
+    this.sync.attachController(new FirebaseOnlineController(this.db,this.#runtime,this.#session,this.#adapters,target,prepared));this.#controllerReady=true;
+   }
+   return await this.sync.connect(true,signal);
+  }finally{this.#connecting=false;}
+ }
+ async beginBackupSession(confirmed:boolean,signal:AbortSignal){
+  if(!confirmed||!this.release?.backupCurrent?.()||this.#running||this.#closed||this.#connecting||this.sync.selection)throw new Error('POLICY_DENIED');
+  await this.#runtime.boot(signal);
+  if(await this.#runtime.allowOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+ }
+ async endOnline(signal:AbortSignal){await this.sync.disconnect(signal);}
  async prepare(explicit:boolean,signal:AbortSignal):Promise<void>{
-  if(!explicit||this.#closed||this.#running||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
+  if(!explicit||this.#closed||this.#running||this.#connecting||this.onlineAllowed||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
   this.#running=true;
   const timeout=AbortSignal.timeout(120000),combined=AbortSignal.any([signal,timeout]);
   try{

@@ -1,3 +1,4 @@
+import type {SyncSessionHost} from '../sync/session-host';
 import {restoreVaultBackup} from '../storage/restore-vault';
 import {identity,revision} from '../contracts/domain';
 import {createOperation} from '../contracts/runtime';
@@ -87,6 +88,10 @@ export class VaultWorkspace{
    if(!invalidates&&(!this.#active.has(ctx)||await readEpoch(this.db)!==ctx.policyEpoch||!this.#session.isCurrent(access)))throw new Error('STALE_OPERATION');
    return result;
   }finally{this.#active.delete(ctx);}
+ }
+ async exportBackup(host:SyncSessionHost,ids:readonly string[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean,signal:AbortSignal){
+  const access=await this.#session.access();
+  return host.exportBackup(ids,password,{tier:'VAULT',session:this.#session,includeSecrets,includeHistory},confirmed,AbortSignal.any([signal,access.signal]));
  }
  async restoreBackup(file:File,password:string,namespace:string,sourcePassword:string,
   approve:(count:number,conflicts:number)=>Promise<boolean>,verified:()=>boolean){
