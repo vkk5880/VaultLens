@@ -33,7 +33,7 @@ export class LocalWorkspace {
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
    ctx.signal===this.lifetime.signal&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
-  this.repo=new KnowledgeRepository(db,{current,allows:(ctx,meta,op,effective)=>
+  this.repo=new KnowledgeRepository(db,{current,allowsReceipt:(ctx,receipt)=>current(ctx)&&ctx.profileId===receipt.profileId&&ctx.operationId===receipt.operationId&&ctx.purpose==='mutate',allows:(ctx,meta,op,effective)=>
    current(ctx)&&meta.profileId===profileId&&meta.policy.storage==='NORMAL'&&effective.storage==='NORMAL'&&
    meta.policy.egress==='NEVER'&&meta.policy.sync==='NEVER'&&effective.egress==='NEVER'&&effective.sync==='NEVER'&&
    (op==='read'||ctx.purpose==='capture'||ctx.purpose==='mutate')});
@@ -114,6 +114,7 @@ export class LocalWorkspace {
  async addUserTurn(threadId:string,revision:number,text:string,parentId:string|null,branchId:string){
   const receipt=await this.run('mutate',ctx=>appendTurn(this.repo,ctx,threadId,revision,
    {id:crypto.randomUUID(),parentId,branchId,role:'user',text,status:'complete',evidence:[]}));
-  this.changed();return {receipt,index:await this.indexSaved(threadId,receipt.revision)};
+  this.changed();const index=await this.indexSaved(threadId,receipt.revision);
+  return {receipt,index,cleanup:await this.cleanup(receipt.operationId)};
  }
 }

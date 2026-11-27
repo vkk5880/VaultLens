@@ -5,6 +5,7 @@ import {proposalSchema,reviewProposal} from './extraction';
 import {withWriter} from '../storage/writer-lock';
 import {readEpoch} from '../storage/transactions';
 import {captureValue} from './capture';
+import {normalRecord} from '../storage/schema';
 import type {Source} from '../contracts/domain';
 
 export class MemoryProposals {
@@ -40,7 +41,12 @@ export class MemoryProposals {
    const row=await this.db.proposals.get([ctx.profileId,id]);if(!row)throw new Error('POLICY_DENIED');
    const proposal=proposalSchema.parse(row.value);await this.check(ctx,proposal.source);
    if(proposal.status!=='pending'||Date.parse(proposal.expiresAt)<=Date.now()||!Number.isInteger(factIndex)||!proposal.proposed.facts[factIndex])throw new Error('STALE_OPERATION');
-   return captureValue(ctx.profileId,{kind:'fact',title:approved.subject,tags:[],fields:{...approved,text:approved.subject+' '+approved.predicate+' '+approved.value},lineage:[proposal.source]});
+   const fact=captureValue(ctx.profileId,{kind:'fact',title:approved.subject,tags:[],fields:{...approved,text:approved.subject+' '+approved.predicate+' '+approved.value},lineage:[proposal.source]});
+   return normalRecord.parse({...fact,metadata:{...fact.metadata,id:proposal.id}});
   }));
+ }
+ async acceptFact(ctx:OperationContext,id:string,factIndex:number,prepared:unknown){
+  // The host obtains explicit confirmation of the exact prepared diff before invoking this method.
+  return this.repo.save(ctx,prepared,null,{id,factIndex});
  }
 }

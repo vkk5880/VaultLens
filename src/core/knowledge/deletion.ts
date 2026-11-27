@@ -44,7 +44,7 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
  ],async()=>{
    await check();
    const journal=await db.mutationJournal.get([ctx.profileId,operationId]);
-   if(!journal||journal.kind!=='delete'||journal.state!=='FENCED')throw new Error('STALE_OPERATION');
+   if(!journal||(journal.kind!=='delete'&&journal.kind!=='edit')||journal.state!=='FENCED')throw new Error('STALE_OPERATION');
    const now=await collect(journal.id,journal.kind);
    if(now.length!==targets.length||now.some(id=>!targets.includes(id)))return 'pending' as const;
    for(const id of targets){

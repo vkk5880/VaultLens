@@ -14,7 +14,7 @@ export const searchIntent=z.object({
  ids:z.array(identity).max(20).default([]),tags:z.array(z.string().max(64)).max(32).default([]),
  aliases:z.array(z.string().min(1).max(256)).max(20).default([]),
  filters:z.array(filter).max(16).default([]),updatedFrom:instant.optional(),updatedBefore:instant.optional(),
- effectiveAt:instant.optional(),sort:z.enum(['relevance','updated']).default('relevance'),
+ effectiveAt:instant.optional(),expandLinked:z.boolean().default(false),sort:z.enum(['relevance','updated']).default('relevance'),
  limit:z.number().int().min(1).max(20).default(8),
  cursor:z.object({epoch:z.number().int().min(0).safe(),scope:z.string().regex(/^[a-f0-9]{64}$/),id:identity}).strict().optional(),
 }).strict().refine(v=>!v.updatedFrom||!v.updatedBefore||Date.parse(v.updatedFrom)<Date.parse(v.updatedBefore));

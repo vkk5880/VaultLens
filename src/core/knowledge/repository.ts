@@ -7,12 +7,15 @@ import type { KnowledgeDb } from '../storage/db';
 import { readEpoch, bumpEpoch, nextSequence, digestBytes } from '../storage/transactions';
 import { withWriter } from '../storage/writer-lock';
 import { currentLineage } from './lineage';
+import {proposalSchema,reviewProposal} from './extraction';
+import {matchesSource} from '../contracts/domain';
 
 /** Internal host boundary; only the policy coordinator may construct this adapter. */
 export interface RepositoryAuthority {
   current(ctx: OperationContext): boolean;
   allows(ctx: OperationContext, metadata: RecordMetadata, operation: 'read'|'write', effective: Policy): boolean;
   /** Group 03 alone validates the frozen exact cloud retrieval scope. Default is deny. */
+  allowsReceipt?(ctx:OperationContext,receipt:Readonly<ReceiptRow>):boolean;
   allowsCloudScope?(ctx:OperationContext,sources:readonly Source[],publicQuery:string):boolean;
 }
 export class KnowledgeRepository {
@@ -99,9 +102,8 @@ export class KnowledgeRepository {
         if(prior.digest!==digest||prior.id!==id)throw new Error('CONFLICT');
         const journal=await this.db.mutationJournal.get([ctx.profileId,ctx.operationId]);
         if(!journal||journal.kind!=='delete'||journal.id!==id||journal.revision!==prior.revision)throw new Error('POLICY_DENIED');
-        // A deleted record has no readable metadata; do not disclose a historical receipt to a new session.
-        this.assertCurrent(ctx);
-        throw new Error('CONFLICT');
+        if(!this.authority.allowsReceipt?.(ctx,prior))throw new Error('POLICY_DENIED');
+        this.assertCurrent(ctx);return prior;
       }
       const old=await this.db.normalRecords.get([ctx.profileId,id]);
       if(!old||!await this.allowed(ctx,old.value.metadata,'write'))throw new Error('POLICY_DENIED');
@@ -120,15 +122,15 @@ export class KnowledgeRepository {
       return receipt;
     }));
   }
-  async save(ctx: OperationContext, input: unknown, expected: number | null): Promise<ReceiptRow> {
+  async save(ctx: OperationContext, input: unknown, expected: number | null, reviewed?:Readonly<{id:string;factIndex:number}>): Promise<ReceiptRow> {
     const value = normalRecord.parse(input);
     const meta = value.metadata;
     if (meta.profileId !== ctx.profileId || meta.state !== 'active' || meta.revision !== (expected === null ? 1 : revision.parse(expected + 1))) throw new Error('INVALID_INPUT');
     if (expected !== null) revision.parse(expected);
-    const digest = await digestBytes(new TextEncoder().encode(JSON.stringify([expected,value])));
+    const digest = await digestBytes(new TextEncoder().encode(JSON.stringify([expected,value,reviewed??null])));
     this.assertCurrent(ctx);
     return withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('rw',[
-      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts
+      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors
     ],async () => {
       this.assertCurrent(ctx);
       const current = await readEpoch(this.db);
@@ -137,6 +139,18 @@ export class KnowledgeRepository {
       if (!await this.allowed(ctx,meta,'write') || (old && !await this.allowed(ctx,old.value.metadata,'write'))) throw new Error('POLICY_DENIED');
       const prior = await this.db.receipts.get([ctx.profileId,ctx.operationId]);
       if (prior) { if (prior.digest !== digest || prior.id !== meta.id || old?.value.metadata.revision !== prior.revision) throw new Error('CONFLICT'); this.assertCurrent(ctx); return prior; }
+      let accepted:Awaited<ReturnType<typeof this.db.proposals.get>>|undefined;
+      if(reviewed){
+        identity.parse(reviewed.id);
+        if(expected!==null||meta.kind!=='fact'||!Number.isInteger(reviewed.factIndex))throw new Error('INVALID_INPUT');
+        const row=await this.db.proposals.get([ctx.profileId,reviewed.id]);
+        if(!row)throw new Error('POLICY_DENIED');
+        const proposal=proposalSchema.parse(row.value);
+        if(proposal.status!=='pending'||!proposal.proposed.facts[reviewed.factIndex]||meta.id!==proposal.id||
+          meta.lineage.length!==1||!meta.lineage.some(ref=>matchesSource(ref,proposal.source))||
+          proposal.expectedRevision!==proposal.source.revision)throw new Error('STALE_OPERATION');
+        accepted={...row,value:reviewProposal(proposal,row.revision,Date.now(),'accepted')};
+      }
       if (!old && await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,meta.id]).filter(j => j.kind === 'delete' || j.kind === 'transition').first()) throw new Error('POLICY_DENIED');
       if ((old?.value.metadata.revision ?? null) !== expected) throw new Error('CONFLICT');
       // Policy transitions require the dedicated fence/encryption path, never ordinary edit.
@@ -152,7 +166,12 @@ export class KnowledgeRepository {
       await this.db.reverseLineage.where('[profileId+targetId]').equals([ctx.profileId,meta.id]).delete();
       for (const source of meta.lineage) await this.db.reverseLineage.put({profileId:ctx.profileId,sourceId:source.id,sourceRevision:source.revision,targetId:meta.id});
       await this.db.dirty.put({profileId:ctx.profileId,id:meta.id,revision:meta.revision,sequence,policyEpoch});
-      if (old && meta.kind === 'chat') await this.db.drafts.delete([ctx.profileId,meta.id]);
+      if (old) {
+        if(meta.kind==='chat')await this.db.drafts.delete([ctx.profileId,meta.id]);
+        await this.db.localSummaries.where('[profileId+recordId]').equals([ctx.profileId,meta.id]).delete();
+        await this.db.normalVectors.where('[profileId+recordId]').equals([ctx.profileId,meta.id]).delete();
+      }
+      if(accepted)await this.db.proposals.put(accepted);
       if (old) await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id:meta.id,state:'FENCED',kind:'edit',revision:meta.revision});
       const receipt = {profileId:ctx.profileId,operationId:ctx.operationId,digest,id:meta.id,revision:meta.revision,policyEpoch};
       await this.db.receipts.add(receipt);
