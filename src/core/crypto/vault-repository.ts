@@ -252,6 +252,7 @@ export class VaultRepository{
     const before=await this.db.vaultEnvelopes.get([ctx.profileId,identity.parse(id)]);
     if(!before||before.revision!==revision.parse(expected)||before.envelopeVersion!==1)throw new Error('CONFLICT');
     const old=await openPackage(access,id,expected,before.ciphertext);
+    await assertNoVaultDependents(this.db,access,id);
     const value=vaultRecord.parse(structuredClone(input)),m=value.metadata,p=old.value.metadata;
     if(m.id!==id||m.profileId!==ctx.profileId||m.revision!==expected+1||m.kind!==p.kind||
       m.createdAt!==p.createdAt||!['note','chat'].includes(m.kind)||m.lineage.length||m.origin!=='captured'||

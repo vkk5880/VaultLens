@@ -51,9 +51,16 @@ export async function prepareCleanupAdapter(db:Firestore,destination:string,uid:
    const query=sdk.query(sdk.collection(record,name),sdk.limit(10));
    const children=await sdk.getDocsFromServer(query);check();
    if(!children.empty){
-    const batch=sdk.writeBatch(db);
-    for(const child of children.docs){check();batch.delete(child.ref);}
-    await batch.commit();check();
+    await sdk.runTransaction(db,async tx=>{
+     check();const g=matching((await tx.get(grant)).data());check();
+     const s=remoteSettings.parse((await tx.get(settings)).data());check();
+     if(g.state!=='active'||g.generation!==s.generation||(intent.tier==='NORMAL'?s.normal:s.vault))
+      throw new Error('CONFLICT');
+     const snapshots=[];
+     for(const child of children.docs){snapshots.push(await tx.get(child.ref));check();}
+     for(const child of snapshots){if(child.exists())tx.delete(child.ref);}
+     check();
+    },{maxAttempts:1});check();
     return {status:'pending',receipt:effect.receipt};
    }
   }
