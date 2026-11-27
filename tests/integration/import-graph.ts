@@ -1,7 +1,7 @@
 import ts from 'typescript';
 import { relative, resolve } from 'node:path';
 
-type Edge = { from: string; to: string; typeOnly: boolean };
+export type Edge = { from: string; to: string; typeOnly: boolean };
 const root = process.cwd();
 const rel = (file: string) => relative(root, file).replaceAll('\\', '/');
 export function readImportGraph() {
@@ -27,8 +27,18 @@ export function readImportGraph() {
       edges.push({ from, to, typeOnly });
     }
     function visit(node: ts.Node) {
-      if (ts.isImportDeclaration(node)) add(node.moduleSpecifier, node.importClause?.isTypeOnly ?? false);
-      else if (ts.isExportDeclaration(node) && node.moduleSpecifier) add(node.moduleSpecifier, node.isTypeOnly);
+      if (ts.isImportDeclaration(node)) {
+        const clause = node.importClause;
+        const named = clause?.namedBindings;
+        const typeOnly = clause?.isTypeOnly === true || (!!clause && !clause.name && !!named &&
+          ts.isNamedImports(named) && named.elements.length > 0 && named.elements.every(element => element.isTypeOnly));
+        add(node.moduleSpecifier, typeOnly);
+      }
+      else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+        const named = node.exportClause;
+        add(node.moduleSpecifier, node.isTypeOnly || (!!named && ts.isNamedExports(named) &&
+          named.elements.length > 0 && named.elements.every(element => element.isTypeOnly)));
+      }
       else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) add(node.moduleReference.expression, node.isTypeOnly);
       else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
         (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) add(node.arguments[0]);
@@ -59,5 +69,33 @@ export function cycles(edges: readonly Edge[]): string[] {
     active.delete(node); done.add(node);
   }
   for (const node of adjacency.keys()) visit(node, []);
+  return failures;
+}
+
+/** Traverse runtime edges through barrels and helpers, stopping only at explicit reviewed facades. */
+export function forbiddenPaths(edges: readonly Edge[], roots: (path: string) => boolean,
+  forbidden: (path: string) => boolean, boundary: (path: string) => boolean): string[] {
+  const adjacency = new Map<string, string[]>();
+  for (const edge of edges) {
+    if (edge.typeOnly) continue;
+    const targets = adjacency.get(edge.from) ?? [];
+    targets.push(edge.to);
+    adjacency.set(edge.from, targets);
+  }
+  const failures: string[] = [];
+  for (const root of adjacency.keys()) {
+    if (!roots(root)) continue;
+    const visited = new Set<string>([root]), queue: string[][] = [[root]];
+    for (let i = 0; i < queue.length; i++) {
+      const path = queue[i]!;
+      for (const next of adjacency.get(path[path.length - 1]!) ?? []) {
+        if (visited.has(next)) continue;
+        visited.add(next);
+        const chain = [...path, next];
+        if (forbidden(next)) { failures.push(chain.join(' -> ')); continue; }
+        if (next.startsWith('src/') && !boundary(next)) queue.push(chain);
+      }
+    }
+  }
   return failures;
 }
