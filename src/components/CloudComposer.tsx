@@ -18,18 +18,18 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  const [approved,setApproved]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
  const [aggregateMode,setAggregateMode]=useState(false),[aggregate,setAggregate]=useState<Selection|null>(null);
  const [media,setMedia]=useState<File[]>([]),[mediaConfirmed,setMediaConfirmed]=useState(false);
- const [publicText,setPublicText]=useState(''),[partial,setPartial]=useState('');
+ const [publicText,setPublicText]=useState(''),[partial,setPartial]=useState(''),[completedAggregate,setCompletedAggregate]=useState('');
  const controller=useRef<AbortController|null>(null);
  const generation=useRef(0);
  useEffect(()=>()=>{generation.current++;controller.current?.abort();workspace.cancelCloudAI();},[workspace]);
  function cancel(){
   generation.current++;controller.current?.abort();controller.current=null;workspace.cancelCloudAI();
-  setPreview(null);setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setPartial('');setApproved(false);setPublicText('');setBusy(false);onActive(false);
+  setPreview(null);setCompletedAggregate('');setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setPartial('');setApproved(false);setPublicText('');setBusy(false);onActive(false);
  }
  async function prepare(){
-  if(disabled||busy||!question.trim()||controller.current||preferLocal(mode,workspace.aiState==='ready'))return;
+  if(disabled||busy||!question.trim()||question.length>4000||controller.current||preferLocal(mode,workspace.aiState==='ready'))return;
   const lease=new AbortController(),ticket=++generation.current;controller.current=lease;
-  setBusy(true);onActive(true);setStatus('');
+  setBusy(true);onActive(true);setStatus('');setCompletedAggregate('');
   try{
    const value=await workspace.prepareCloudAI(thread,revision,question,mode,lease.signal,media.length?{files:media,publicConfirmed:mediaConfirmed}:undefined,aggregateMode?aggregate??undefined:undefined);
    if(ticket!==generation.current||lease.signal.aborted)return;
@@ -56,7 +56,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   const ticket=generation.current;setBusy(true);
   try{
    if(phase==='proposal'){const value=await workspace.aggregateProposal(id);if(ticket===generation.current){setApproved(false);setPreview(value);}}
-   else{const answer=await workspace.aggregateSend(id);if(ticket===generation.current){cancel();setPartial(answer.text);setStatus('Provider commentary only; the exact reviewed aggregate is authoritative.');}}
+   else{const answer=await workspace.aggregateSend(id);if(ticket===generation.current){cancel();setCompletedAggregate(answer.text);setStatus('Provider commentary only; the exact reviewed aggregate is authoritative.');}}
   }catch{if(ticket===generation.current){cancel();setStatus('Aggregate unavailable or disclosure denied. No automatic retry.');}}
   finally{if(ticket===generation.current)setBusy(false);}
  }
@@ -69,13 +69,13 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  if(!workspace.cloudAIAvailable)return null;
  return <section aria-label="Optional reviewed cloud inference">
   <p>Cloud is optional. Only independently public information may leave this device. History is excluded. Public media requires a separate capability gate and exact review.</p>
-  {!preview&&<><ChatControls mode={mode} disabled={disabled||busy} onChange={value=>{setMode(value);setMedia([]);setMediaConfirmed(false);}}/>
+  {!preview&&<><ChatControls mode={mode} disabled={disabled||busy} onChange={value=>{setMode(value);setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');}}/>
   {preferLocal(mode,workspace.aiState==='ready')&&<p>On-device model ready. Use Ask on device; no cloud review is needed.</p>}
   {workspace.cloudAggregateAvailable&&mode==='cloud-only'&&<><label><input type="checkbox" checked={aggregateMode} disabled={disabled||busy} onChange={e=>{setAggregateMode(e.target.checked);setAggregate(null);setMedia([]);setMediaConfirmed(false);}}/>Use reviewed public aggregate</label>
   {aggregateMode&&<AggregateSelection workspace={workspace} onChange={setAggregate} disabled={disabled||busy}/>}</>}
   {workspace.cloudMediaAvailable&&mode==='cloud-only'&&!aggregateMode&&<><label>Public media (optional)<input type="file" multiple accept="image/jpeg,image/png,application/pdf,audio/wav,video/mp4" disabled={disabled||busy} onChange={e=>{setMedia(Array.from(e.currentTarget.files??[]));setMediaConfirmed(false);}}/></label>
-   {media.length>0&&<label><input type="checkbox" checked={mediaConfirmed} onChange={e=>setMediaConfirmed(e.target.checked)}/>Selected files are independently public or synthetic, nonpersonal and nonconfidential.</label>}</>}
-  <button type="button" disabled={disabled||busy||!question.trim()||(media.length>0&&!mediaConfirmed)||(aggregateMode&&!aggregate)} onClick={()=>void prepare()}>Open explicit online review</button></>}
+   {media.length>0&&<label><input type="checkbox" checked={mediaConfirmed} disabled={disabled||busy} onChange={e=>setMediaConfirmed(e.target.checked)}/>Selected files are independently public or synthetic, nonpersonal and nonconfidential.</label>}</>}
+  <button type="button" disabled={disabled||busy||!question.trim()||question.length>4000||preferLocal(mode,workspace.aiState==='ready')||(media.length>0&&!mediaConfirmed)||(aggregateMode&&!aggregate)} onClick={()=>void prepare()}>Open explicit online review</button></>}
   {preview?.kind==='redaction'&&<RedactionReview original={preview.value.original} question={publicText}
    onEdit={setPublicText} onReview={()=>{if(!busy)void reviewPublic();}} onCancel={cancel}/>}
   {preview?.kind==='review'&&preview.prepareRequired&&<button type="button" disabled={busy} onClick={()=>{
@@ -92,6 +92,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   {preview?.kind==='aggregate-review'&&approved&&<button type="button" disabled={busy} onClick={()=>void sendAggregate(preview.value.id,preview.phase)}>{preview.phase==='proposal'?'Request public proposal':'Send separately approved aggregate'}</button>}
   {(busy||preview)&&<button type="button" onClick={cancel}>Stop and return to device only</button>}
   {partial&&<section aria-label="Uncommitted cloud response"><p>Generating — not yet saved</p><SafeMarkdown text={partial}/></section>}
+  {completedAggregate&&<section aria-label="Completed aggregate commentary"><SafeMarkdown text={completedAggregate}/></section>}
   <p role="status">{status}</p>
  </section>;
 }
