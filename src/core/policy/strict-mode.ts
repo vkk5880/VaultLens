@@ -132,6 +132,25 @@ export class StrictMode implements AdmissionCoordinator {
   }catch{if(this.#generation===generation)this.#invalidate();}
   return this.#state;
  }
+ /** Fresh foreground admission at the existing durable epoch after an invalidation.
+  * Never changes Device Only, reuses a consent grant, or admits a static setup lease.
+  * Only available in an already-running tab after the previous lifecycle reconciled.
+  */
+ async resumeOnline(explicit:boolean,signal:AbortSignal):Promise<StrictState>{
+  if(explicit!==true||signal.aborted||this.#disposed||this.#state!=='STRICT_PENDING'||
+    this.#requested!==false||this.#reason!=='FRESH_SESSION_REQUIRED'||!this.lifecycle.canEnable())return this.#state;
+  const generation=this.#generation;
+  try{
+   await this.run(signal,()=>this.db.transaction('r',this.db.settings,async()=>{
+    const latest=await this.#tabs.read();
+    if(this.#disposed||signal.aborted||this.#generation!==generation||latest.deviceOnly||
+      await this.db.settings.get(STATIC_SETUP_KEY)||await configKilled(this.db)||
+      !this.lifecycle.canEnable()||this.#reason!=='FRESH_SESSION_REQUIRED')throw new Error('POLICY_DENIED');
+    this.#epoch=latest.epoch;this.#state='ONLINE_ALLOWED';this.#requested=false;this.#reason=null;
+   }));
+  }catch{if(this.#generation===generation)this.#invalidate();}
+  return this.#state;
+ }
  /** Explicit first-install setup only: no online SDK, inference, sync, or transfer admission. */
  async beginStaticSetup(explicit:boolean,signal:AbortSignal):Promise<number|null>{
   if(!explicit||signal.aborted||this.#disposed||this.#staticSetup||!this.#tabs.supported||this.#state==='ONLINE_ALLOWED')return null;

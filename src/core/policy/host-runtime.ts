@@ -120,6 +120,14 @@ export class PrivacyRuntime {
   }
   return state;
  }
+ async resumeOnline(explicit:boolean,signal:AbortSignal){
+  const state=await this.strict.resumeOnline(explicit,signal);
+  if(state==='ONLINE_ALLOWED'){
+   const epoch=this.strict.admittedEpoch;if(epoch===null)throw new Error('POLICY_DENIED');
+   this.#epoch=epoch;
+  }
+  return state;
+ }
  /** Changes to profile, lock, chat, config or capability close all previous operations. */
  async changeContext(next:RuntimeIdentity,signal:AbortSignal){
   const value=this.validateIdentity(next);

@@ -106,10 +106,15 @@ export class SyncSessionHost{
  }
  async connect(confirmed:boolean,signal:AbortSignal):Promise<SelectionOutcome['status']>{
   if(!confirmed||!this.enabled||this.#selection||!this.#controller||signal.aborted)throw new Error('POLICY_DENIED');
-  await this.runtime.boot(signal);
-  if(this.runtime.strict.state!=='STRICT_READY')throw new Error('POLICY_DENIED');
-  this.runtime.prepareAccountGeneration(this.accounts.nextGeneration);
-  if(await this.runtime.allowOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+  if(this.runtime.strict.requestedDeviceOnly===false&&this.runtime.strict.blockedReason==='FRESH_SESSION_REQUIRED'){
+   this.runtime.prepareAccountGeneration(this.accounts.nextGeneration);
+   if(await this.runtime.resumeOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+  }else{
+   await this.runtime.boot(signal);
+   if(this.runtime.strict.state!=='STRICT_READY')throw new Error('POLICY_DENIED');
+   this.runtime.prepareAccountGeneration(this.accounts.nextGeneration);
+   if(await this.runtime.allowOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+  }
   try{
    await this.#controller.start(true,signal);
    this.#services=await prepareSessionServices();
