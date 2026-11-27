@@ -532,6 +532,7 @@ export class LocalWorkspace {
   const result=await this.inference.confirm(id,digest);this.changed();return result;
  }
  cancelAI(){this.localAILease?.abort();this.inference?.stop();this.cancelCloudAI();}
+ get markdownEditorNonce(){const editor=this.release?.markdownEditor;return editor?.current()===true?editor.styleNonce()||null:null;}
  get localSpeechAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localSpeech?.current()===true&&!this.vault?.snapshot().unlocked;}
  get localLanguageAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localLanguage?.current()===true&&!this.vault?.snapshot().unlocked;}
  private async localTool<T>(id:string,revision:number,signal:AbortSignal,work:(current:()=>boolean,signal:AbortSignal,row:NormalRecord)=>Promise<T>){
