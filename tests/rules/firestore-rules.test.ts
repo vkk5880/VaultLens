@@ -20,9 +20,13 @@ describe('baseline deny-all Firestore Rules', () => {
   const root = emulator('FIRESTORE_EMULATOR_HOST') + '/v1/projects/' + project + '/databases/(default)/documents';
   for (const [token, uid] of [[null, first.localId], [first.idToken, first.localId], [first.idToken, second.localId]] as const) {
    const headers = { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) };
-   const url = root + '/users/' + uid + '/records/test';
-   expect((await fetch(url, { headers })).status).toBe(403);
-   expect((await fetch(url, { method: 'PATCH', headers, body: JSON.stringify({ fields: { value: { stringValue: 'synthetic' } } }) })).status).toBe(403);
+   for (const path of ['settings/sync','keys/test','devices/test','operations/test','records/test',
+     'records/test/conflicts/test','records/test/chunks/test']) {
+    const url = root + '/users/' + uid + '/' + path;
+    expect((await fetch(url, { headers })).status).toBe(403);
+    expect((await fetch(url, { method: 'PATCH', headers, body: JSON.stringify({ fields: { value: { stringValue: 'synthetic' } } }) })).status).toBe(403);
+    expect((await fetch(url, { method: 'DELETE', headers })).status).toBe(403);
+   }
   }
  });
 });
