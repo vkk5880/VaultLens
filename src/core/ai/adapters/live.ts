@@ -16,12 +16,15 @@ export function onlineLiveAdapter(controller:FirebaseOnlineController,options:Op
   open(spec:LiveSpec,signal:AbortSignal):Promise<LiveChannel>{
    if(opening||session||closing||signal.aborted||!config.verified()||spec.tools.length||spec.model!==config.model||spec.project!==config.project||spec.backend!==config.backend||spec.destination!==config.destination||spec.automaticResume||spec.camera)throw new Error('POLICY_DENIED');
    opening=true;
-   return controller.withApp(signal,(app,registry)=>{
+   try{return controller.withApp(signal,(app,registry)=>{
     if(app.options.projectId!==config.project)throw new Error('POLICY_DENIED');
     const lease=AbortSignal.any([signal,registry.signal,AbortSignal.timeout(15000)]);
     const model=getLiveGenerativeModel(getAI(app,{backend:new GoogleAIBackend()}),{model:config.model,generationConfig:{responseModalities:[ResponseModality.AUDIO]}});
     let pending:Promise<LiveSession>|undefined;
-    registry.add('group07-live',async()=>{if(pending)try{const value=await pending;await value.close();}catch{/* failed connect */}await close();});
+    registry.add('group07-live',async()=>{
+     if(pending){const value=await abortable(pending,AbortSignal.timeout(15000));await abortable(value.close(),AbortSignal.timeout(15000));}
+     await abortable(close(),AbortSignal.timeout(15000));
+    });
     pending=model.connect();
     void pending.then(value=>{if(lease.aborted||!config.verified())void value.close().catch(()=>{});},()=>{});
     return abortable(pending,lease).then(value=>{
@@ -35,7 +38,7 @@ export function onlineLiveAdapter(controller:FirebaseOnlineController,options:Op
       return value.sendAudioRealtime({mimeType:'audio/pcm;rate=16000',data:btoa(raw)});
      },close:terminate};
     }).finally(()=>{opening=false;});
-   });
+   });}catch(error){opening=false;throw error;}
   }
  };
  async function read(signal:AbortSignal,apply:(event:TransportEvent)=>Promise<boolean>){

@@ -1,3 +1,4 @@
+import {LivePanel} from './LivePanel';
 import {ConfigStatus} from './ConfigStatus';
 import {useEffect,useState} from 'react';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
@@ -24,6 +25,7 @@ export function Settings({workspace}:{workspace:LocalWorkspace}){
   <p>Online access requires a separate explicit review or setup. Vault locking is independent. Free quota: not verified here.</p>
   <label>Appearance<select value={theme} onChange={event=>setTheme(event.target.value as typeof theme)}><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
   {config&&<ConfigStatus status={config}/>}
+  <LivePanel/>
   <p>Language: English. Motion follows the system preference.</p>
  </section>;
 }

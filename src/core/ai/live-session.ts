@@ -11,7 +11,7 @@ export class LiveSessionController{
  get state(){return this.#state;}
  private set(state:LiveState){this.#state=state;this.update(state);}
  async start(spec:LiveSpec,confirmed:boolean,signal:AbortSignal){
-  if(this.#lease||!confirmed||!isSecureContext||!navigator.userActivation?.isActive||document.visibilityState!=='visible'||!navigator.locks||signal.aborted||this.runtime.strict.state!=='ONLINE_ALLOWED'||spec.tools.length)throw new Error('POLICY_DENIED');
+  if(!Number.isSafeInteger(spec.durationMs)||spec.durationMs<1||spec.durationMs>300000||this.#lease||!confirmed||!isSecureContext||!navigator.userActivation?.isActive||document.visibilityState!=='visible'||!navigator.locks||signal.aborted||this.runtime.strict.state!=='ONLINE_ALLOWED'||spec.tools.length)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#lease=lease;this.#sequence=0;this.set('CONSENT');
   const timeout=AbortSignal.timeout(Math.min(spec.durationMs,300000));
   const combined=AbortSignal.any([lease.signal,signal,timeout]);
@@ -51,5 +51,5 @@ export class LiveSessionController{
   try{const ok=await this.runtime.broker.sendLiveAudio(request,this.#sequence++,bytes);if(!ok)this.stop();return ok;}finally{this.#sending=false;}
  }
  private dispose(){const request=this.#request;this.#request=undefined;if(request)this.runtime.broker.closeLive(request.token);const ctx=this.#ctx;this.#ctx=undefined;if(ctx)this.runtime.finish(ctx);}
- stop(){if(!this.#lease)return;this.set('STOPPING');this.dispose();if(!this.#lease.signal.aborted)this.#lease.abort();}
+ stop(){if(!this.#lease||this.#state==='STOPPING')return;this.set('STOPPING');this.dispose();if(!this.#lease.signal.aborted)this.#lease.abort();}
 }
