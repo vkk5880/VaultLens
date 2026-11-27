@@ -6,7 +6,7 @@ type Observation = { target: TargetKind; method: string; category: ReturnType<ty
 type Pending = { resolve: (value: Record<string, unknown>) => void; reject: () => void; timer: ReturnType<typeof setTimeout> };
 type Session = { kind: TargetKind; requests: Map<string, { entry: Observation; started: number }> };
 
-export async function openNetworkRecorder(endpoint: string, origin: string) {
+export async function openNetworkRecorder(endpoint: string, origin: string, containsCanary?: (value: string) => boolean) {
   const url = new URL(endpoint);
   if (url.protocol !== 'ws:' || url.hostname !== '127.0.0.1' || !url.pathname.startsWith('/devtools/browser/'))
     throw new Error('Only disposable loopback browser endpoints permitted');
@@ -17,6 +17,15 @@ export async function openNetworkRecorder(endpoint: string, origin: string) {
   const coverage = new Set<TargetKind>();
   let id = 0;
   let gaps = 0;
+  let canaryHits = 0;
+  const inspect = (value: unknown) => {
+    if (!containsCanary) return;
+    try {
+      const text = JSON.stringify(value);
+      if (text === undefined || text.length > 2_000_000) { gaps++; return; }
+      if (containsCanary(text)) canaryHits++;
+    } catch { gaps++; }
+  };
   let disposed = false;
   const closePending = () => {
     for (const task of pending.values()) { clearTimeout(task.timer); task.reject(); }
@@ -36,7 +45,7 @@ export async function openNetworkRecorder(endpoint: string, origin: string) {
       if (targetKinds.has(type)) {
         const kind = type as TargetKind;
         sessions.set(sessionId, { kind, requests: new Map() });
-        await send('Network.enable', {}, sessionId);
+        await send('Network.enable', { maxPostDataSize: 1_000_000 }, sessionId);
         coverage.add(kind);
       } else if (type !== 'tab') { gaps++; }
       await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId);
@@ -44,6 +53,13 @@ export async function openNetworkRecorder(endpoint: string, origin: string) {
     finally { try { await send('Runtime.runIfWaitingForDebugger', {}, sessionId); } catch { gaps++; } }
   };
   const observe = (session: Session, method: string, params: Record<string, unknown>) => {
+    if (['Network.requestWillBeSent', 'Network.requestWillBeSentExtraInfo', 'Network.webSocketCreated',
+      'Network.webSocketWillSendHandshakeRequest', 'Network.webSocketFrameSent'].includes(method)) inspect(params);
+    if (containsCanary && method === 'Network.requestWillBeSent') {
+      const request = params.request as { hasPostData?: boolean; postData?: string; postDataEntries?: unknown[] } | undefined;
+      if (request?.hasPostData && request.postData === undefined && !request.postDataEntries?.length) gaps++;
+    }
+    if (containsCanary && method.startsWith('Network.webTransport')) gaps++;
     const requestId = params.requestId;
     if (typeof requestId !== 'string') return;
     const previous = session.requests.get(requestId);
@@ -101,6 +117,7 @@ export async function openNetworkRecorder(endpoint: string, origin: string) {
   return {
     observations, coverage,
     get gaps() { return gaps; },
+    get canaryHits() { return canaryHits; },
     async dispose() {
       if (disposed) return;
       try { await send('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }); }

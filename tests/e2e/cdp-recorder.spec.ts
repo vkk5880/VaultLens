@@ -24,7 +24,7 @@ test('all-context CDP capture records synthetic worker and service-worker traffi
     const origin = 'http://127.0.0.1:' + address.port;
     const launched = await launchCaptureBrowser();
     try {
-      const capture = await openNetworkRecorder(launched.endpoint, origin);
+      const capture = await openNetworkRecorder(launched.endpoint, origin, value => /worker-secret|sw-secret/.test(value));
       try {
         const browser = await chromium.connectOverCDP(launched.endpoint);
         try {
@@ -44,6 +44,7 @@ test('all-context CDP capture records synthetic worker and service-worker traffi
           await expect.poll(() => capture.observations.some(e => e.target === 'worker' && e.category === 'same-origin-other')).toBe(true);
           await expect.poll(() => capture.observations.some(e => e.target === 'service_worker' && e.category === 'same-origin-other')).toBe(true);
           expect(capture.gaps).toBe(0);
+          expect(capture.canaryHits).toBeGreaterThanOrEqual(2);
           expect(JSON.stringify(capture.observations)).not.toMatch(/worker-secret|sw-secret|127\.0\.0\.1/);
           await info.attach('redacted-cdp', { body: JSON.stringify({ observations: capture.observations, coverage: [...capture.coverage], gaps: capture.gaps }), contentType: 'application/json' });
         } finally { await browser.close(); }
