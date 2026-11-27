@@ -86,3 +86,5 @@ export interface IndexDocument extends ScopedRow { revision:number; policyVersio
 export interface IndexGeneration extends ScopedRow { generation:string; scopeHash:string; policyEpoch:number; rows:number; state:'STAGED'|'ACTIVE'|'RETIRED'; version:number }
 
 export interface VectorRow extends ScopedRow {recordId:string;revision:number;policyVersion:number;policyEpoch:number;modelVersion:string;vector:number[]}
+
+export interface AuditRow extends ScopedRow {category:string;outcome:'approved'|'denied'|'cancelled'|'failed';timestamp:number;policyEpoch:number;reason:'CONSENT'|'POLICY_DENIED'|'CANCELLED'|'INTERNAL'}

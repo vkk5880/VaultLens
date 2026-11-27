@@ -1,8 +1,6 @@
 import type {KnowledgeDb} from '../storage/db';
-import {source} from '../contracts/domain';
 import {bumpEpoch} from '../storage/transactions';
-import {currentLineage} from '../knowledge/lineage';
-import {validateSourceLocator} from '../knowledge/provenance';
+import {eligibleSourcesCurrent} from './eligible-retrieval';
 import {activeOperation,sameFence} from './epoch';
 import type {RuntimeFence} from './epoch';
 import type {StrictState} from './classification';
@@ -108,20 +106,7 @@ export class StrictMode implements AdmissionCoordinator {
    return await this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.mutationJournal],async()=>{
     const state=await this.#tabs.read();
     if(state.deviceOnly||state.epoch!==request.binding.fence.policyEpoch)return false;
-    const parsed=source.array().max(20).safeParse(request.binding.sources);
-    if(!parsed.success)return false;
-    for(const ref of parsed.data){
-     if(ref.profileId!==request.context.profileId)return false;
-     const row=await this.db.normalRecords.get([ref.profileId,ref.id]);
-     if(!row||row.value.metadata.revision!==ref.revision||row.value.metadata.policy.version!==ref.policyVersion||
-      !validateSourceLocator(row.value,ref))return false;
-     const blocked=await this.db.mutationJournal.where('[profileId+id]').equals([ref.profileId,ref.id])
-      .filter(j=>j.kind==='transition'&&j.state!=='CLEANED').first();
-     if(blocked)return false;
-     const policy=await currentLineage(this.db,row.value.metadata);
-     if(!policy||policy.storage!=='NORMAL'||policy.egress!=='APPROVED_CLOUD')return false;
-    }
-    return this.current(request);
+    return await eligibleSourcesCurrent(this.db,request.context,request.binding.sources)&&this.current(request);
    });
   }catch{return false;}
  }
