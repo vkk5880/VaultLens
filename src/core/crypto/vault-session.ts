@@ -26,6 +26,7 @@ export class VaultSession {
     if(!Number.isSafeInteger(idleMs)||idleMs<1000||idleMs>3_600_000)throw new Error('INVALID_INPUT');
     this.keys=new VaultKeys(db);
   }
+  get locking(){return this.#locking;}
   get hasSession(){return this.#access!==null;}
   get unlocked(){return !this.#disposed&&!this.#locking&&!!this.#access&&!this.expired();}
   private expired(){return performance.now()-this.#lastActivity>=this.idleMs;}
