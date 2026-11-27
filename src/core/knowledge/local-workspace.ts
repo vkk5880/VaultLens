@@ -434,15 +434,18 @@ export class LocalWorkspace {
    return {...repair,partial:repair.partial||remaining>0||ingestionPending>0||persistentPending};
   });
  }
+ get cloudAggregateAvailable(){return this.online.cloudAggregateAvailable;}
  get cloudMediaAvailable(){return this.online.cloudMediaAvailable;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
- async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection){
+ async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection){
   if(this.vault?.snapshot().unlocked)await this.vault.lock();
   const row=await this.read(thread);
   if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected||signal.aborted)throw new Error('STALE_OPERATION');
   this.inference?.stop();
-  return this.online.prepareInference(thread,expected,text,mode,AbortSignal.any([this.lifetime.signal,signal]),this.inference?.device,media);
+  return this.online.prepareInference(thread,expected,text,mode,AbortSignal.any([this.lifetime.signal,signal]),this.inference?.device,media,aggregate);
  }
+ aggregateProposal(id:string){return this.online.aggregateProposal(id);}
+ aggregateSend(id:string){return this.online.aggregateSend(id);}
  editPublicQuestion(text:string){return this.online.editPublicQuestion(text);}
  reviewPublicQuestion(){return this.online.reviewPublicQuestion();}
  preparePreferredAI(){return this.online.preparePreferredInference();}

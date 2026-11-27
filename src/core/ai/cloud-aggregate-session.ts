@@ -68,7 +68,8 @@ export class CloudAggregateSession{
      capabilityVerified:true,ciphertextVerified:false,ciphertextOptIn:false}},m,effective,'local-read').allowed};
    const repo=new KnowledgeRepository(this.db,authority),store=new DatasetStore(this.db,repo);
    const data=await store.read(ctx,chosen.id,chosen.revision);
-   if(!data||!await this.release.publicSource(data.manifest,chosen.columns,chosen.contributor))throw new Error('POLICY_DENIED');
+   if(ctx.signal.aborted||!data||!await this.release.publicSource(data.manifest,chosen.columns,chosen.contributor))throw new Error('POLICY_DENIED');
+   if(ctx.signal.aborted||!active())throw new Error('CANCELLED');
    const manifest=data.manifest,binding=this.runtime.binding(ctx,[manifest.source]);
    const payload:Payload={...base,purpose:'tool-followup',tools:[publicAggregateTool(chosen.columns)],toolResults:[],
     system:'',history:[],snippets:[],attachments:[],urls:[],config:{...base.config,mode:'ONLY_IN_CLOUD',grounding:'none'}};

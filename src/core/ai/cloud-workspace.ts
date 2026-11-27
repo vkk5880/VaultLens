@@ -1,4 +1,6 @@
 import {z} from 'zod';
+import {CloudAggregateSession} from './cloud-aggregate-session';
+import type {AggregateRelease,AggregateSelection} from './cloud-aggregate-session';
 import {executionTrace} from './execution-trace';
 import type {ExecutionTrace} from './execution-trace';
 import {prepareCloudMedia,MAX_INLINE} from './media-capability';
@@ -35,17 +37,19 @@ export interface CloudModelRelease{
  providerHandling:string;
  hybridSetupDestination?:string;
  media?:CloudMediaCapability;
+ aggregate?:AggregateRelease;
 }
 type PublicMode=ComposerMode;
 type Review=Extract<ReviewState,{status:'review'}>;
 type Redaction=NonNullable<ReturnType<RedactionReviewSession['preview']>>;
-export type CloudPreview={kind:'redaction';value:Redaction}|{kind:'review';value:Review;providerHandling:string;prepareRequired:boolean};
+export type CloudPreview={kind:'aggregate-review';value:Review;providerHandling:string;phase:'proposal'|'result'}|{kind:'redaction';value:Redaction}|{kind:'review';value:Review;providerHandling:string;prepareRequired:boolean};
 const normalized=z.object({text:z.string().min(1).max(32768),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.literal('STOP'),blocked:z.literal(false),elapsedMs:z.number().nonnegative()}).strict();
 type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudget;thread:string;revision:number;
  original:string;mode:PublicMode;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession};
 export class CloudWorkspace{
  #pending:Pending|undefined;
+ #aggregate:CloudAggregateSession|undefined;
  #opening:AbortController|undefined;
  #sending:Pending|undefined;
  #device:DeviceHost|undefined;
@@ -59,6 +63,7 @@ export class CloudWorkspace{
    this.runtime.current(p.context,p.binding)&&await readEpoch(this.db)===p.context.policyEpoch&&!await configKilled(this.db);
  }
  async verify(payload:Payload,binding:GrantBinding):Promise<Omit<ReviewApproval,'humanConfirmed'>|null>{
+  if(payload.purpose==='tool-followup')return this.#aggregate?.verify(payload,binding)??null;
   const p=this.#pending;
   if(!p?.payload||!await this.current(p)||binding.sessionId!==p.binding.sessionId||binding.sources.length||
    JSON.stringify(payload)!==JSON.stringify(p.payload)&&!samePayload(payload,p.payload))return null;
@@ -68,8 +73,9 @@ export class CloudWorkspace{
   return {independentPublic:true,nonPersonal:true,nonConfidential:true,providerTermsVerified:true,
    adapterVerified:true,dualEligible:dual,groundingVerified:false,mediaVerified:payload.attachments.length>0&&payload.config.mode==='ONLY_IN_CLOUD'&&payload.attachments.every(a=>this.release.media?.current(payload.model,a.mime)===true)};
  }
- async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal,media?:CloudMediaSelection):Promise<CloudPreview>{
-  if(this.#pending||this.#opening||signal.aborted||!this.release.current()||!this.release.providerTerms()||!question.trim()||question.length>4000)throw new Error('POLICY_DENIED');
+ async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal,media?:CloudMediaSelection,aggregate?:AggregateSelection):Promise<CloudPreview>{
+  if(aggregate){if(media||mode!=='cloud-only')throw new Error('POLICY_DENIED');return this.prepareAggregate(question,aggregate,signal);}
+  if(this.#aggregate||this.#pending||this.#opening||signal.aborted||!this.release.current()||!this.release.providerTerms()||!question.trim()||question.length>4000)throw new Error('POLICY_DENIED');
   if(media&&(!this.release.media||mode!=='cloud-only'||!media.publicConfirmed||media.files.length<1||media.files.length>8))throw new Error('POLICY_DENIED');
   const opening=new AbortController();this.#opening=opening;
   let context:OperationContext|undefined,p:Pending|undefined;
@@ -99,6 +105,34 @@ export class CloudWorkspace{
    throw error;
   }finally{if(this.#opening===opening)this.#opening=undefined;}
  }
+ private async prepareAggregate(question:string,selection:AggregateSelection,signal:AbortSignal):Promise<CloudPreview>{
+  const release=this.release.aggregate;
+  if(!release||this.#pending||this.#opening||this.#aggregate||signal.aborted||!this.release.current()||!this.release.providerTerms()||!publicQuestion(question,[]))throw new Error('POLICY_DENIED');
+  const opening=new AbortController();this.#opening=opening;
+  const combined=AbortSignal.any([signal,opening.signal]);
+  try{
+   const snapshot=await loadConfigSnapshot(this.db,this.release.project);
+   const config=effectiveConfig(snapshot,this.release.project,Date.now(),{models:this.release.models,cloud:true,search:false,urlContext:false,live:false,sync:false},false,await configKilled(this.db));
+   const model=config.config.cloud_model;
+   if(!config.cloud||!snapshot||combined.aborted||!release.current(model)||this.circuit.blocked(this.release.project,this.release.backend,model))throw new Error('MODEL_UNAVAILABLE');
+   const {onlineAggregateAdapter}=await import('./adapters/cloud-aggregate');
+   if(combined.aborted)throw new Error('CANCELLED');
+   const gated:AggregateRelease={minimumContributors:release.minimumContributors,publicSource:(...args)=>release.publicSource(...args),
+    current:m=>this.release.current()&&this.release.providerTerms()&&release.current(m)};
+   const session=new CloudAggregateSession(this.db,this.runtime,gated,this.adapters,payload=>onlineAggregateAdapter(this.controller,{destination:payload.destination,backend:payload.backend,project:payload.project,model:payload.model,current:()=>gated.current(payload.model)}));
+   this.#aggregate=session;
+   const base:Payload={purpose:'tool-followup',destination:this.release.destination,backend:this.release.backend,project:this.release.project,model,query:question,system:'',history:[],snippets:[],attachments:[],tools:[],toolResults:[],urls:[],headers:{},config:{mode:'ONLY_IN_CLOUD',temperature:0,maxOutputTokens:1024,grounding:'none'}};
+   const value=await session.prepare(base,selection,combined);
+   if(combined.aborted||this.#aggregate!==session)throw new Error('CANCELLED');
+   return {kind:'aggregate-review',value,providerHandling:this.release.providerHandling,phase:'proposal'};
+  }catch(error){this.close();throw error;}finally{if(this.#opening===opening)this.#opening=undefined;}
+ }
+ async aggregateProposal(id:string):Promise<CloudPreview>{
+  const session=this.#aggregate;if(!session)throw new Error('POLICY_DENIED');
+  const next=await session.proposal(id);
+  return {kind:'aggregate-review',value:next.review,providerHandling:this.release.providerHandling,phase:'result'};
+ }
+ async aggregateSend(id:string){const session=this.#aggregate;if(!session)throw new Error('POLICY_DENIED');try{return await session.sendResult(id);}finally{this.close();}}
  async editPublic(question:string):Promise<CloudPreview>{
   const p=this.#pending;if(!p?.redaction||this.#sending===p||!await this.current(p))throw new Error('POLICY_DENIED');
   const value=await p.redaction.edit(question);if(!value)throw new Error('INVALID_INPUT');
@@ -165,7 +199,7 @@ export class CloudWorkspace{
    if(!await this.current(p)||!p.adapter.prepared())throw new Error('MODEL_UNAVAILABLE');return true;
   }finally{this.runtime.finish(ctx);}
  }
- async approve(id:string){const p=this.#pending;return !!p&&this.#sending!==p&&p.adapter?.prepared()===true&&p.reviewId===id&&await this.current(p)&&await this.runtime.review.approve(id,true);}
+ async approve(id:string){if(this.#aggregate)return this.#aggregate.approve(id);const p=this.#pending;return !!p&&this.#sending!==p&&p.adapter?.prepared()===true&&p.reviewId===id&&await this.current(p)&&await this.runtime.review.approve(id,true);}
  async send(id:string,onChunk?:(value:string)=>void,onTrace?:(value:ExecutionTrace)=>void):Promise<ReceiptRow>{
   const p=this.#pending;
   if(!p||this.#sending||p.reviewId!==id||!p.adapterId||!p.payload)throw new Error('POLICY_DENIED');
@@ -216,6 +250,7 @@ export class CloudWorkspace{
  }
  close(){
   this.#opening?.abort();this.#opening=undefined;
+  this.#aggregate?.close();this.#aggregate=undefined;
   const p=this.#pending;this.#pending=undefined;if(!p)return;
   this.runtime.review.close();p.redaction?.clear();p.budget.clear();
   if(p.adapterId)this.adapters.delete(p.adapterId);this.runtime.finish(p.context);

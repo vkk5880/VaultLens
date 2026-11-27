@@ -91,10 +91,12 @@ export class WorkspaceOnlineRuntime{
    });
   }finally{this.#runtime.finish(ctx);await this.endInference().catch(()=>{});}
  }
+ get cloudAggregateAvailable(){return this.cloudAvailable&&!!this.release?.inference?.cloud?.aggregate&&this.release?.attachments?.current('analytics')===true;}
  get cloudMediaAvailable(){return this.cloudAvailable&&!!this.release?.inference?.cloud?.media;}
  get cloudAvailable(){return this.release?.inference?.cloud?.current()===true&&this.release?.inference?.cloud?.providerTerms()===true;}
- async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection){
+ async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection){
   const target=this.release?.target,release=this.release?.inference?.cloud;
+  if(aggregate&&!this.cloudAggregateAvailable)throw new Error('POLICY_DENIED');
   if(!target||!release||!this.cloudAvailable||this.#closed||this.#running||this.#connecting||this.#backupSession||
    this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.sync.selection||this.onlineAllowed||
    signal.aborted||!navigator.userActivation?.isActive||release.project!==target.project.projectId)throw new Error('POLICY_DENIED');
@@ -115,13 +117,15 @@ export class WorkspaceOnlineRuntime{
    await controller.start(true,combined);
    this.#cloud=new CloudWorkspace(this.db,this.#runtime,release,this.#adapters,controller,this.#quota);
    if(device)this.#cloud.attachDevice(device);
-   return await this.#cloud.prepare(thread,revision,question,mode,combined,media);
+   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate);
   }catch(error){await this.endInference().catch(()=>{});throw error;}
  }
  editPublicQuestion(question:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.editPublic(question);}
  reviewPublicQuestion(){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.reviewPublic();}
  preparePreferredInference(){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.preparePreferred();}
  approveInference(id:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.approve(id);}
+ async aggregateProposal(id:string){if(!this.#cloud)throw new Error('POLICY_DENIED');try{return await this.#cloud.aggregateProposal(id);}catch(error){await this.endInference().catch(()=>{});throw error;}}
+ async aggregateSend(id:string){if(!this.#cloud)throw new Error('POLICY_DENIED');try{return await this.#cloud.aggregateSend(id);}finally{await this.endInference().catch(()=>{});}}
  async sendInference(id:string,onChunk?:(value:string)=>void,onTrace?:(value:ExecutionTrace)=>void){
   if(!this.#cloud)throw new Error('POLICY_DENIED');
   try{return await this.#cloud.send(id,onChunk,onTrace);}finally{await this.endInference().catch(()=>{});}
