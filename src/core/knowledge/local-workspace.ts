@@ -299,9 +299,9 @@ export class LocalWorkspace {
  async updateReport():Promise<UpdateReport>{
   const busy=()=>this.active.size+Number(this.inferenceBusy)+Number(this.online.busy)+Number(this.preparingOffline)+Number(!!this.vaultOpening)+Number(!!this.vault?.snapshot().unlocked);
   const before=busy();
-  const state=await this.db.transaction('r',[this.db.settings,this.db.mutationJournal,this.db.blobManifest],async()=>({
+  const state=await this.db.transaction('r',[this.db.settings,this.db.mutationJournal,this.db.blobManifest,this.db.outbox],async()=>({
    epoch:await readEpoch(this.db),strict:(await this.db.settings.get(DEVICE_ONLY))?.value===true,
-   pendingWrites:await this.db.mutationJournal.where('profileId').equals(this.profileId).filter(row=>row.state!=='CLEANED').count()+await this.db.blobManifest.where('profileId').equals(this.profileId).filter(row=>row.state==='STAGED').count(),
+   pendingWrites:await this.db.mutationJournal.where('profileId').equals(this.profileId).filter(row=>row.state!=='CLEANED').count()+await this.db.blobManifest.where('profileId').equals(this.profileId).filter(row=>row.state==='STAGED').count()+await this.db.outbox.where('profileId').equals(this.profileId).filter(row=>row.state==='pending'||row.state==='uncertain').count(),
   }));
   return Object.freeze({epoch:state.epoch,dbVersion:this.db.verno,acknowledged:state.strict&&!this.lifetime.signal.aborted,
    activeJobs:Math.max(before,busy()),pendingWrites:state.pendingWrites});
