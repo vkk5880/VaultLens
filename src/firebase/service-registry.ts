@@ -12,18 +12,19 @@ export class ServiceRegistry {
  }
  closeAdmission(): void { this.#controller.abort(); }
  dispose(): Promise<boolean> {
-  this.closeAdmission();
   if (!this.#closing) {
    const services = [...this.#services.values()].reverse();
    this.#services.clear();
-   this.#closing = (async () => {
+   // Publish the single disposal promise before abort listeners or disposers can reenter.
+   this.#closing = Promise.resolve().then(async () => {
     let clean = true;
     for (const close of services) {
      try { await close(); } catch { clean = false; }
     }
     return clean;
-   })();
+   });
   }
+  this.closeAdmission();
   return this.#closing;
  }
 }
