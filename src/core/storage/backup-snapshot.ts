@@ -1,25 +1,38 @@
 import {z} from 'zod';
-import {identity} from '../contracts/domain';
+import {identity,revision} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
 import type {PolicyScope} from '../policy/classification';
 import {permits} from '../policy/classification';
-import {normalRecord} from './schema';
+import {normalRecord,documentFields} from './schema';
 import {DEVICE_ONLY} from './db';
 import type {KnowledgeDb} from './db';
-import {readEpoch} from './transactions';
+import {readEpoch,digestBytes} from './transactions';
+import {readBlob} from './blob-backend';
+import type {BlobManifest,NormalRecord} from './schema';
 import {withWriter} from './writer-lock';
 import {createBackup} from './backup';
 import type {BackupInput} from './backup';
 import {MAX_BACKUP_BYTES,MAX_BACKUP_ENTRIES,MAX_BACKUP_ENTRY} from './backup-format';
 
-export const normalArchive=z.object({value:normalRecord,history:z.array(normalRecord).max(64)}).strict().superRefine((v,ctx)=>{
+export function attachmentRefs(value:NormalRecord):string[]{
+ if(value.metadata.kind==='document')return documentFields.parse(value.payload.fields).attachmentIds;
+ if(value.metadata.kind==='dataset')return [identity.parse((value.payload.fields as {attachmentId:unknown}).attachmentId)];
+ return [];
+}
+const archiveBlob=z.object({id:identity,revision,checksum:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
+export const normalArchive=z.object({value:normalRecord,history:z.array(normalRecord).max(64),blobs:z.array(archiveBlob).max(10).optional()}).strict().superRefine((v,ctx)=>{
  const m=v.value.metadata;
- if(m.state!=='active'||m.lineage.length||m.origin!=='captured'||['document','dataset'].includes(m.kind)||
-  v.value.payload.mime!==null||v.value.payload.hash!==null||
+ if(m.state!=='active'||m.lineage.length||m.origin!=='captured'||
   v.history.some(h=>h.metadata.id!==m.id||h.metadata.profileId!==m.profileId||h.metadata.kind!==m.kind||
-   h.metadata.revision>m.revision||h.metadata.lineage.length||h.payload.mime!==null||h.payload.hash!==null)||
-  new Set(v.history.map(h=>h.metadata.revision)).size!==v.history.length)
+   h.metadata.revision>m.revision||h.metadata.lineage.length)||
+  new Set(v.history.map(h=>h.metadata.revision)).size!==v.history.length||
+  new Set((v.blobs??[]).map(b=>b.id)).size!==(v.blobs??[]).length)
   ctx.addIssue({code:'custom',message:'Unsupported archive record'});
+ const refs=new Set([v.value,...v.history].flatMap(attachmentRefs)),blobs=v.blobs??[];
+ if(refs.size!==blobs.length||blobs.some(b=>!refs.has(b.id)||b.revision>m.revision)||
+  [v.value,...v.history].some(row=>row.metadata.kind==='document'&&attachmentRefs(row).length>0&&
+   !attachmentRefs(row).every(id=>blobs.some(b=>b.id===id&&b.checksum===row.payload.hash))))
+  ctx.addIssue({code:'custom',message:'Missing or inconsistent attachment'});
 });
 export interface BackupAuthority{
  current(ctx:OperationContext):boolean;
@@ -39,29 +52,41 @@ export async function snapshotNormalBackup(db:KnowledgeDb,ctx:OperationContext,i
  const selected=ids.map(id=>identity.parse(id));
  if(!selected.length||selected.length>MAX_BACKUP_ENTRIES||new Set(selected).size!==selected.length)throw new Error('INVALID_INPUT');
  checkBackupContext(ctx,authority);
- const entries=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',[
+ const snapshot=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',[
   db.settings,db.normalRecords,db.revisions,db.mutationJournal,db.blobManifest],async()=>{
   checkBackupContext(ctx,authority);
   if(await readEpoch(db)!==ctx.policyEpoch||(await db.settings.get(DEVICE_ONLY))?.value!==false)throw new Error('POLICY_DENIED');
-  const items:BackupInput[]=[];let total=0;
+  const items:BackupInput[]=[],originals:{manifest:BlobManifest;policy:BackupInput['policy']}[]=[];let total=0;
   try{
    for(const id of selected){
     const row=await db.normalRecords.get([ctx.profileId,id]);
-    if(!row||await db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first()||
-      await db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).first())throw new Error('POLICY_DENIED');
+    if(!row||await db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first())throw new Error('POLICY_DENIED');
     const history=await db.revisions.where('[profileId+id]').equals([ctx.profileId,id]).limit(65).toArray();
-    const value=normalArchive.parse({value:row.value,history:history.map(h=>h.value)});
+    const manifests=await db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).toArray();
+    if(manifests.some(b=>b.partition!=='NORMAL'||b.state!=='COMMITTED'))throw new Error('POLICY_DENIED');
+    const value=normalArchive.parse({value:row.value,history:history.map(h=>h.value),
+     blobs:manifests.map(b=>({id:b.id,revision:b.revision,checksum:b.checksum}))});
     const policy=value.value.metadata.policy,scope=authority.scope(ctx);
     if(!permits(policy,false,'ciphertext-backup',scope)||
      value.history.some(h=>!permits(h.metadata.policy,false,'ciphertext-backup',scope)))throw new Error('POLICY_DENIED');
     const bytes=new TextEncoder().encode(JSON.stringify(value));total+=bytes.length;
     if(bytes.length>MAX_BACKUP_ENTRY||total>MAX_BACKUP_BYTES-1024*1024){bytes.fill(0);throw new Error('QUOTA');}
     items.push({id,revision:value.value.metadata.revision,kind:'record',bytes,policy,secret:false});
+    for(const manifest of manifests){total+=manifest.bytes;if(total>MAX_BACKUP_BYTES-1024*1024||items.length+originals.length>=MAX_BACKUP_ENTRIES)throw new Error('QUOTA');originals.push({manifest,policy});}
    }
-   checkBackupContext(ctx,authority);return items;
+   checkBackupContext(ctx,authority);return {items,originals};
   }catch(e){for(const item of items)item.bytes.fill(0);throw e;}
  }));
+ const entries=snapshot.items;
  try{
+  for(const {manifest,policy} of snapshot.originals){
+   checkBackupContext(ctx,authority);
+   const bytes=await readBlob(db,manifest.backend,ctx.profileId,manifest.id,manifest.bytes);
+   try{
+    if(await digestBytes(bytes)!==manifest.checksum)throw new Error('BLOB_DAMAGED');
+    entries.push({id:manifest.id,revision:manifest.revision,kind:'blob',bytes,policy,secret:false});
+   }catch(e){bytes.fill(0);throw e;}
+  }
   const blob=await createBackup({namespace,tier:'NORMAL',password,entries,vaultRecovery:null,
    scope:authority.scope(ctx),current:()=>!ctx.signal.aborted&&authority.current(ctx)&&performance.now()<ctx.deadline,
    allowSecretBackup:false});

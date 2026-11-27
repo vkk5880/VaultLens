@@ -5,8 +5,10 @@ import type {OperationContext} from '../contracts/runtime';
 import {verifyBackup} from './restore';
 import {normalArchive} from './backup-snapshot';
 import {logicalBytes,reserveCanonicalBytes} from './canonical-budget';
-import {readEpoch,bumpEpoch,nextSequence} from './transactions';
+import {readEpoch,bumpEpoch,nextSequence,digestBytes} from './transactions';
 import {withWriter,notifyPolicyEpoch} from './writer-lock';
+import {reserveBlob,CHUNK_BYTES} from './blob-journal';
+import type {BlobManifest} from './schema';
 import {parseCanonicalJson} from './backup-format';
 
 interface RestoreAuthority{
@@ -26,25 +28,38 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
  if(!current())throw new Error('POLICY_DENIED');
  const backup=await verifyBackup(file,password,namespace,'NORMAL',current);
  try{
-  const staged=backup.entries.map(entry=>{
-   if(entry.metadata.kind!=='record')throw new Error('INVALID_INPUT');
+  const entries=new Map(backup.entries.map(e=>[e.metadata.id,e])),used=new Set<string>();
+  const staged=[];
+  for(const entry of backup.entries){
+   if(entry.metadata.kind!=='record')continue;
    const archive=normalArchive.parse(parseCanonicalJson(entry.bytes)),m=archive.value.metadata;
    if(m.id!==entry.metadata.id||m.revision!==entry.metadata.revision)throw new Error('POLICY_DENIED');
    const value=rebind(archive.value,ctx.profileId),history=archive.history.map(h=>rebind(h,ctx.profileId));
    if(!history.some(h=>h.metadata.revision===value.metadata.revision))history.push(value);
    else if(!history.some(h=>h.metadata.revision===value.metadata.revision&&JSON.stringify(h)===JSON.stringify(value)))throw new Error('INVALID_INPUT');
    if(history.length>64)throw new Error('QUOTA');
-   return {value,history};
-  });
-  const tables=[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal,db.revisions,db.dirty];
+   const blobs:{manifest:BlobManifest;bytes:Uint8Array}[]=[];
+   for(const pointer of archive.blobs??[]){
+    const blob=entries.get(pointer.id);
+    if(!blob||blob.metadata.kind!=='blob'||blob.metadata.revision!==pointer.revision||used.has(pointer.id)||
+     await digestBytes(blob.bytes)!==pointer.checksum)throw new Error('INVALID_INPUT');
+    used.add(pointer.id);
+    blobs.push({bytes:blob.bytes,manifest:{id:pointer.id,profileId:ctx.profileId,recordId:value.metadata.id,
+     revision:pointer.revision,backend:'idb',bytes:blob.bytes.length,checksum:pointer.checksum,state:'COMMITTED',partition:'NORMAL'}});
+   }
+   used.add(entry.metadata.id);staged.push({value,history,blobs});
+  }
+  if(!staged.length||used.size!==backup.entries.length)throw new Error('INVALID_INPUT');
+  const tables=[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal,db.revisions,db.dirty,db.blobManifest,db.blobChunks];
   const check=async()=>{
    if(!current()||await readEpoch(db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
    let conflicts=0;
-   for(const {value} of staged){
+   for(const {value,blobs} of staged){
     const key:[string,string]=[ctx.profileId,value.metadata.id];
     if(await db.normalRecords.get(key)||await db.vaultEnvelopes.get(key)||
       await db.mutationJournal.where('[profileId+id]').equals(key).first()||
       await db.revisions.where('[profileId+id]').equals(key).first())conflicts++;
+    for(const {manifest} of blobs)if(await db.blobManifest.get([ctx.profileId,manifest.id]))conflicts++;
    }
    return conflicts;
   };
@@ -56,8 +71,15 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
    const size=staged.reduce((sum,{value,history})=>sum+logicalBytes(value)+history.reduce((n,h)=>n+logicalBytes(h),0),0);
    await reserveCanonicalBytes(db,ctx.profileId,size);
    const policyEpoch=await bumpEpoch(db,ctx.policyEpoch);
-   for(const {value,history} of staged){
+   for(const {value,history,blobs} of staged){
     const id=value.metadata.id;
+    for(const {manifest,bytes} of blobs){
+     await reserveBlob(db,manifest,64*1024*1024);
+     const chunks=[];
+     for(let offset=0;offset<bytes.length;offset+=CHUNK_BYTES)
+      chunks.push({profileId:ctx.profileId,id:manifest.id,offset,bytes:bytes.slice(offset,offset+CHUNK_BYTES)});
+     await db.blobChunks.bulkAdd(chunks);
+    }
     await db.normalRecords.add({profileId:ctx.profileId,id,value,policyEpoch});
     for(const h of history)await db.revisions.add({profileId:ctx.profileId,id,revision:h.metadata.revision,value:h});
     await db.dirty.put({profileId:ctx.profileId,id,revision:value.metadata.revision,sequence:await nextSequence(db,ctx.profileId),policyEpoch});
