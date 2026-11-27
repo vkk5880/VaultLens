@@ -12,15 +12,33 @@ export const keyBudgetId = (keyId: string) => 'crypto:invocations:' + identity.p
 export const MAX_KEY_INVOCATIONS = 2 ** 24;
 
 export class VaultKeys {
+  #newEnvelopes=new WeakSet<KeyEnvelope>();
   #authenticated = new WeakMap<CryptoKey, { profileId:string; namespace:string; keyId:string }>();
   constructor(private readonly db: KnowledgeDb) {}
   async setup(profileId: string, namespace: string, password: string, epoch: number, signal: AbortSignal): Promise<void> {
     identity.parse(profileId); identity.parse(namespace);
-    const candidate = await createKeyEnvelope(password, namespace);
-    await unlockKeyEnvelope(password, candidate, namespace, candidate.keyId);
+    const candidate=await this.prepareNew(namespace,password);
+    await this.commitNew(profileId,candidate,epoch,signal);
+  }
+  /** Only fresh locally generated keys can obtain a new writer invocation ledger. */
+  async prepareNew(namespace:string,password:string):Promise<KeyEnvelope>{
+    const candidate=await createKeyEnvelope(password,identity.parse(namespace));
+    await unlockKeyEnvelope(password,candidate,namespace,candidate.keyId);
+    Object.freeze(candidate.kdf);Object.freeze(candidate.wrapped);Object.freeze(candidate.canary);Object.freeze(candidate);
+    this.#newEnvelopes.add(candidate);return candidate;
+  }
+  async commitNew(profileId:string,candidate:KeyEnvelope,epoch:number,signal:AbortSignal,
+      bind?:()=>Promise<void>){
+    identity.parse(profileId);
+    if(!this.#newEnvelopes.has(candidate))throw new Error('POLICY_DENIED');
+    const namespace=candidate.namespace;
+    // Consume the capability even on a failed transaction. An imported recovery envelope can never use it.
+    this.#newEnvelopes.delete(candidate);
     await withWriter(profileId, signal, () => this.db.transaction('rw', [this.db.keyEnvelopes, this.db.settings], async () => {
       if (signal.aborted || await readEpoch(this.db) !== epoch) throw new Error('STALE_OPERATION');
       if (await this.db.keyEnvelopes.get([profileId, namespace]) || await this.db.settings.get(keyBudgetId(candidate.keyId))) throw new Error('CONFLICT');
+      await bind?.();
+      if(signal.aborted||await readEpoch(this.db)!==epoch)throw new Error('STALE_OPERATION');
       await this.db.keyEnvelopes.add({ profileId, id: namespace, revision: 1, keyId: candidate.keyId, value: candidate });
       // The initial canary consumed one DEK invocation. The new key is not exposed before this transaction.
       await this.db.settings.add({ key: keyBudgetId(candidate.keyId), value: 1 });

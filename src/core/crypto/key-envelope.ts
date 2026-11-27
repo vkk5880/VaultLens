@@ -61,6 +61,14 @@ export async function unlockKeyEnvelope(password: string, input: unknown, namesp
     return key;
   } catch { throw new Error('POLICY_DENIED'); }
 }
+/** Imported recovery keys are decrypt-only and can never reserve a new local writer budget. */
+export async function unlockReadOnlyKey(password:string,input:unknown,namespace:string,keyId:string):Promise<CryptoKey>{
+  try{
+    const {raw}=await authenticatedMaterial(password,input,namespace,keyId);
+    try{return await webCrypto().subtle.importKey('raw',raw,'AES-GCM',false,['decrypt']);}
+    finally{raw.fill(0);}
+  }catch{throw new Error('POLICY_DENIED');}
+}
 export async function rewrapKeyEnvelope(oldPassword: string, newPassword: string, input: KeyEnvelope): Promise<KeyEnvelope> {
   const e = keyEnvelope.parse(input);
   const { raw } = await authenticatedMaterial(oldPassword, e, e.namespace, e.keyId);

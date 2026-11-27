@@ -1,5 +1,5 @@
 import {identity} from '../contracts/domain';
-import {createKeyEnvelope,keyEnvelope,unlockKeyEnvelope} from '../crypto/key-envelope';
+import {createKeyEnvelope,keyEnvelope,unlockReadOnlyKey} from '../crypto/key-envelope';
 import type {KeyEnvelope} from '../crypto/key-envelope';
 import {decodeBytes,encodeBytes,webCrypto} from '../crypto/kdf';
 
@@ -16,8 +16,8 @@ export async function openNormalRecovery(secret:string,namespace:string,keyId:st
   const bytes=decodeBytes(secret,32,32);
   bytes.fill(0);
   const envelope=keyEnvelope.parse(input);
-  return unlockKeyEnvelope(secret,envelope,namespace,keyId);
+  return unlockReadOnlyKey(secret,envelope,namespace,keyId);
 }
 export async function openVaultRecovery(password:string,namespace:string,keyId:string,input:unknown):Promise<CryptoKey>{
-  return unlockKeyEnvelope(password,keyEnvelope.parse(input),namespace,keyId);
+  return unlockReadOnlyKey(password,keyEnvelope.parse(input),namespace,keyId);
 }
