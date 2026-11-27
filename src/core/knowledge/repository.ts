@@ -1,0 +1,71 @@
+import type { OperationContext } from '../contracts/runtime';
+import type { Policy, RecordMetadata } from '../contracts/domain';
+import { identity, revision } from '../contracts/domain';
+import { normalRecord } from '../storage/schema';
+import type { NormalRecord, ReceiptRow } from '../storage/schema';
+import type { KnowledgeDb } from '../storage/db';
+import { readEpoch, bumpEpoch, nextSequence, digestBytes } from '../storage/transactions';
+import { withWriter } from '../storage/writer-lock';
+import { currentLineage } from './lineage';
+
+/** Internal host boundary; only the policy coordinator may construct this adapter. */
+export interface RepositoryAuthority {
+  current(ctx: OperationContext): boolean;
+  allows(ctx: OperationContext, metadata: RecordMetadata, operation: 'read'|'write', effective: Policy): boolean;
+}
+export class KnowledgeRepository {
+  constructor(private readonly db: KnowledgeDb, private readonly authority: RepositoryAuthority) {}
+  private assertCurrent(ctx: OperationContext) {
+    if (ctx.signal.aborted || performance.now() >= ctx.deadline || !this.authority.current(ctx)) throw new Error('STALE_OPERATION');
+  }
+  private async allowed(ctx: OperationContext, metadata: RecordMetadata, operation: 'read'|'write') {
+    if (metadata.profileId !== ctx.profileId || metadata.policy.storage !== 'NORMAL' || metadata.kind === 'secret') return false;
+    const effective = await currentLineage(this.db,metadata);
+    return effective !== null && this.authority.allows(ctx,metadata,operation,effective);
+  }
+  async read(ctx: OperationContext, id: string): Promise<NormalRecord | null> {
+    identity.parse(id); this.assertCurrent(ctx);
+    return withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('r',[this.db.normalRecords,this.db.settings],async () => {
+      if (await readEpoch(this.db) !== ctx.policyEpoch) throw new Error('STALE_OPERATION');
+      const row = await this.db.normalRecords.get([ctx.profileId,id]);
+      const result = row && await this.allowed(ctx,row.value.metadata,'read') ? normalRecord.parse(row.value) : null;
+      this.assertCurrent(ctx); return result;
+    }));
+  }
+  async save(ctx: OperationContext, input: unknown, expected: number | null): Promise<ReceiptRow> {
+    const value = normalRecord.parse(input);
+    const meta = value.metadata;
+    if (meta.profileId !== ctx.profileId || meta.state !== 'active' || meta.revision !== (expected === null ? 1 : revision.parse(expected + 1))) throw new Error('INVALID_INPUT');
+    if (expected !== null) revision.parse(expected);
+    const digest = await digestBytes(new TextEncoder().encode(JSON.stringify([expected,value])));
+    this.assertCurrent(ctx);
+    return withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('rw',[
+      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal
+    ],async () => {
+      this.assertCurrent(ctx);
+      const current = await readEpoch(this.db);
+      if (current !== ctx.policyEpoch) throw new Error('STALE_OPERATION');
+      const old = await this.db.normalRecords.get([ctx.profileId,meta.id]);
+      if (!await this.allowed(ctx,meta,'write') || (old && !await this.allowed(ctx,old.value.metadata,'write'))) throw new Error('POLICY_DENIED');
+      const prior = await this.db.receipts.get([ctx.profileId,ctx.operationId]);
+      if (prior) { if (prior.digest !== digest) throw new Error('CONFLICT'); return prior; }
+      if ((old?.value.metadata.revision ?? null) !== expected) throw new Error('CONFLICT');
+      // Policy transitions require the dedicated fence/encryption path, never ordinary edit.
+      if (old && JSON.stringify(old.value.metadata.policy) !== JSON.stringify(meta.policy)) throw new Error('POLICY_DENIED');
+      if (old && (old.value.metadata.kind !== meta.kind || old.value.metadata.createdAt !== meta.createdAt)) throw new Error('INVALID_INPUT');
+      this.assertCurrent(ctx);
+      const policyEpoch = old ? await bumpEpoch(this.db,current) : current;
+      const sequence = await nextSequence(this.db,ctx.profileId);
+      await this.db.normalRecords.put({profileId:ctx.profileId,id:meta.id,value,policyEpoch});
+      await this.db.revisions.add({profileId:ctx.profileId,id:meta.id,revision:meta.revision,value});
+      await this.db.reverseLineage.where('[profileId+targetId]').equals([ctx.profileId,meta.id]).delete();
+      for (const source of meta.lineage) await this.db.reverseLineage.put({profileId:ctx.profileId,sourceId:source.id,sourceRevision:source.revision,targetId:meta.id});
+      await this.db.dirty.put({profileId:ctx.profileId,id:meta.id,revision:meta.revision,sequence,policyEpoch});
+      if (old) await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id:meta.id,state:'FENCED',kind:'edit',revision:meta.revision});
+      const receipt = {profileId:ctx.profileId,operationId:ctx.operationId,digest,id:meta.id,revision:meta.revision,policyEpoch};
+      await this.db.receipts.add(receipt);
+      this.assertCurrent(ctx);
+      return receipt;
+    }));
+  }
+}

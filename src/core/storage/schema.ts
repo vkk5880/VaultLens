@@ -1,0 +1,43 @@
+import { z } from 'zod';
+import { dateOnly, instant, record, epoch, identity } from '../contracts/domain';
+
+const text = z.string().max(131072);
+const short = z.string().max(256);
+const money = z.object({ minor: z.number().int().safe(), currency: z.string().regex(/^[A-Z]{3}$/) }).strict();
+const fields = {
+  note: z.object({ text }).strict(),
+  fact: z.object({ text, subject: short, predicate: short, value: text }).strict(),
+  contact: z.object({ text, name: short, email: short.optional(), phone: short.optional() }).strict(),
+  event: z.object({ text, date: dateOnly, end: dateOnly.optional() }).strict(),
+  task: z.object({ text, done: z.boolean(), due: dateOnly.optional() }).strict(),
+  receipt: z.object({ text, vendor: short, total: money, date: dateOnly.optional() }).strict(),
+  project: z.object({ text, status: short }).strict(),
+  document: z.object({ text, attachmentIds: z.array(identity).max(10) }).strict(),
+  dataset: z.object({ text, attachmentId: identity, rows: z.number().int().min(0).max(100000) }).strict(),
+  chat: z.object({ text }).strict(),
+} as const;
+const payload = z.object({ title: short, tags: z.array(z.string().max(64)).max(32), capturedAt: instant,
+  mime: z.string().max(128).nullable(), hash: z.string().regex(/^[a-f0-9]{64}$/).nullable(), fields: z.unknown() }).strict();
+export const normalRecord = z.object({ metadata: record, payload }).strict().superRefine((v, ctx) => {
+  const reject = () => ctx.addIssue({code:'custom', message:'Invalid Normal record'});
+  if (v.metadata.policy.storage !== 'NORMAL' || v.metadata.kind === 'secret') { reject(); return; }
+  if (!fields[v.metadata.kind].safeParse(v.payload.fields).success) reject();
+  if (new TextEncoder().encode(JSON.stringify(v.payload)).length > 256 * 1024) reject();
+});
+export type NormalRecord = z.infer<typeof normalRecord>;
+export const storedRecord = z.object({ profileId: identity, id: identity, value: normalRecord, policyEpoch: epoch }).strict()
+  .refine(v => v.profileId === v.value.metadata.profileId && v.id === v.value.metadata.id);
+export type StoredRecord = z.infer<typeof storedRecord>;
+
+export interface RevisionRow { profileId: string; id: string; revision: number; value: NormalRecord }
+export interface DirtyRow { profileId: string; id: string; revision: number; sequence: number; policyEpoch: number }
+export interface ReceiptRow { profileId: string; operationId: string; digest: string; id: string; revision: number; policyEpoch: number }
+export interface LineageRow { profileId: string; sourceId: string; sourceRevision: number; targetId: string }
+export interface JournalRow { profileId: string; operationId: string; id: string; state: 'FENCED'|'STAGED'|'COMMITTED'|'CLEANED'; kind: 'delete'|'edit'|'transition'|'blob'; revision: number }
+export interface SettingRow { key: string; value: number | boolean | string }
+export interface ScopedRow { profileId: string; id: string }
+export interface ChunkRow extends ScopedRow { recordId: string; revision: number; parserVersion: number; text: string; start: number; end: number; page?: number }
+export interface BlobManifest extends ScopedRow { recordId: string; revision: number; backend: 'idb'|'opfs'; bytes: number; checksum: string; state: 'STAGED'|'COMMITTED'|'DAMAGED'; partition: 'NORMAL'|'VAULT' }
+export interface BlobChunk { profileId: string; id: string; offset: number; bytes: Uint8Array }
+export interface JobRow extends ScopedRow { recordId: string; revision: number; policyEpoch: number; stage: string; attempts: number; leaseUntil: number; claim: string }
+export interface VaultEnvelope extends ScopedRow { revision: number; envelopeVersion: number; ciphertext: Uint8Array }

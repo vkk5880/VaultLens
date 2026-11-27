@@ -21,7 +21,9 @@
     "firebase": "13.4.0",
     "react": "19.1.1",
     "react-dom": "19.1.1",
-    "zod": "3.25.76"
+    "zod": "3.25.76",
+    "dexie": "4.0.11",
+    "minisearch": "7.1.2"
   },
   "devDependencies": {
     "@playwright/test": "1.55.0",
