@@ -8,7 +8,7 @@ import type {GrantBinding} from '../policy/consent';
 import {effectAcknowledgement} from '../policy/scoped-effect';
 import type {Source} from '../contracts/domain';
 import type {AccountScope,AccountSelection,Tier} from './account-scope';
-import {readQueued,nextAttempt,rowSchema,reviewedWire} from './outbox';
+import {readQueued,nextAttempt,rowSchema,reviewedWire,retryNotBefore} from './outbox';
 import type {OutboxRow} from './outbox';
 import {identity} from '../contracts/domain';
 import {cleanupIntent} from './cleanup-adapter';
@@ -69,9 +69,10 @@ export class SyncEngine{
    return withWriter(s.profileId,s.signal,()=>this.db.transaction('rw',[this.db.settings,this.db.outbox],async()=>{
     await this.check(s,op.tier);
     const existing=await readQueued(this.db,s.profileId,id);
-    if(!existing||existing.wire!==row.wire||existing.state!=='uncertain'||existing.attempts!==row.attempts||existing.reviewEpoch!==row.reviewEpoch)
+    if(!existing||existing.wire!==row.wire||existing.state!=='uncertain'||existing.attempts!==row.attempts||existing.reviewEpoch!==row.reviewEpoch||existing.retryAt!==row.retryAt)
      throw new Error('STALE_OPERATION');
-    await this.db.outbox.put({...existing,state:next});return next;
+    const retryAt=next==='pending'?retryNotBefore(existing.attempts,Date.now(),crypto.getRandomValues(new Uint32Array(1))[0]!/2**32):0;
+    await this.db.outbox.put({...existing,state:next,retryAt});return next;
    }));
   });
  }

@@ -11,7 +11,7 @@ import {readEpoch} from '../storage/transactions';
 import {parseOperation,canonicalOperation,MAX_SYNC_WIRE_BYTES} from './sync-envelope';
 
 export const rowSchema=z.object({profileId:identity,id:identity,wire:z.string().max(MAX_SYNC_WIRE_BYTES),
- state:z.enum(['pending','uncertain','confirmed','quarantined','conflict','resolved']),attempts:z.number().int().min(0).max(5),reviewEpoch:z.number().int().nonnegative().safe().optional()}).strict();
+ state:z.enum(['pending','uncertain','confirmed','quarantined','conflict','resolved']),attempts:z.number().int().min(0).max(5),reviewEpoch:z.number().int().nonnegative().safe().optional(),retryAt:z.number().int().nonnegative().safe().optional()}).strict();
 export type OutboxRow=z.infer<typeof rowSchema>;
 export const MAX_OUTBOX_OPERATIONS=1000;
 export const MAX_OUTBOX_BYTES=32*1024*1024;
@@ -60,12 +60,21 @@ export function reviewedWire(row:OutboxRow,epoch:number):string{
  if(row.reviewEpoch!==epoch||op.policyEpoch>epoch)throw new Error('STALE_OPERATION');
  return canonicalOperation({...op,policyEpoch:epoch});
 }
-export function nextAttempt(row:OutboxRow,explicitSession:boolean):OutboxRow{
- if(!explicitSession||row.state!=='pending'||row.attempts>=5)throw new Error('POLICY_DENIED');
+export function nextAttempt(row:OutboxRow,explicitSession:boolean,now=Date.now()):OutboxRow{
+ if(!explicitSession||row.state!=='pending'||row.attempts>=5||!Number.isSafeInteger(now)||now<(row.retryAt??0))throw new Error('POLICY_DENIED');
  // Persist uncertain before dispatch. An uncertain outcome requires a receipt check, not replay.
  return {...row,state:'uncertain',attempts:row.attempts+1};
 }
 export function retryDelay(attempt:number):number{
  if(!Number.isInteger(attempt)||attempt<1||attempt>5)throw new Error('INVALID_INPUT');
  return Math.min(60_000,1000*2**(attempt-1));
+}
+
+/** Only a proven non-send is eligible for an explicitly requested retry. */
+export function retryNotBefore(attempt:number,now:number,random:number):number{
+ if(!Number.isSafeInteger(now)||now<0||!Number.isFinite(random)||random<0||random>=1)throw new Error('INVALID_INPUT');
+ const base=retryDelay(attempt);
+ const at=now+Math.min(60_000,base+Math.floor(base*random));
+ if(!Number.isSafeInteger(at))throw new Error('INVALID_INPUT');
+ return at;
 }

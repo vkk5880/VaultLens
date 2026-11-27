@@ -17,7 +17,7 @@ export function reviewQueueRow(row:OutboxRow,s:AccountSelection,remote:TierInspe
  const checked=rowSchema.parse(row),op=parseOperation(checked.wire);
  if(s.signal.aborted||checked.profileId!==s.profileId||checked.id!==op.operationId||
   op.uid!==s.uid||op.policyEpoch>s.policyEpoch||op.tombstone||
-  !['pending','uncertain'].includes(checked.state)||(checked.state==='pending'&&checked.attempts>=5)||
+  !['pending','uncertain'].includes(checked.state)||(checked.state==='pending'&&(checked.attempts>=5||Date.now()<(checked.retryAt??0)))||
   !remote.enabled||remote.generation!==op.generation||!remote.key||
   remote.key.namespace!==op.namespace||remote.key.keyId!==op.sealed.identity.keyId||
   remote.key.writerDeviceId!==op.deviceId)throw new Error('POLICY_DENIED');
@@ -50,7 +50,7 @@ export async function commitQueueReview(db:KnowledgeDb,s:AccountSelection,before
   db.settings,db.outbox,db.normalRecords,db.vaultEnvelopes,db.mutationJournal],async()=>{
   const stored=await readQueued(db,s.profileId,before.id);
   if(!check()||await readEpoch(db)!==s.policyEpoch||(await db.settings.get(DEVICE_ONLY))?.value!==false||
-   !stored||stored.wire!==before.wire||stored.state!==before.state||stored.attempts!==before.attempts||stored.reviewEpoch!==before.reviewEpoch||
+   !stored||stored.wire!==before.wire||stored.state!==before.state||stored.attempts!==before.attempts||stored.reviewEpoch!==before.reviewEpoch||stored.retryAt!==before.retryAt||
    await db.mutationJournal.where('[profileId+id]').equals([s.profileId,op.recordId]).filter(j=>j.state!=='CLEANED').first())
    throw new Error('STALE_OPERATION');
   if(proof.tier==='NORMAL'){

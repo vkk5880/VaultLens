@@ -352,7 +352,7 @@ export class SyncSessionHost{
    const row=rowSchema.parse(raw),op=parseOperation(row.wire);
    if(op.uid!==s.uid)return [];
    return [{id:row.id,recordId:op.recordId,tier:op.tier,revision:op.localRevision,state:row.state,
-    needsReview:row.reviewEpoch!==s.policyEpoch,attempts:row.attempts}];
+    needsReview:row.reviewEpoch!==s.policyEpoch,attempts:row.attempts,retryAt:row.retryAt??0}];
   });
  }
  async dispatchQueued(id:string,confirmed:boolean,secret:string,
