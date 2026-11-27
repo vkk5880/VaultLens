@@ -16,6 +16,9 @@ import {resumeLocalDeletion} from '../../src/core/knowledge/cleanup';
 import {createOperation} from '../../src/core/contracts/runtime';
 import {LocalEvidence} from '../../src/core/knowledge/evidence';
 import {SummaryStore} from '../../src/core/knowledge/summary-store';
+import {commitParsedDocument} from '../../src/core/knowledge/parser-handoff';
+import {indexRecord} from '../../src/core/knowledge/indexing';
+import {reconcileIndex} from '../../src/core/knowledge/index-recovery';
 import {retrieveApprovedPublic} from '../../src/core/knowledge/cloud-retrieval';
 import type {Source} from '../../src/core/contracts/domain';
 
@@ -144,4 +147,24 @@ it('rejects protected summary metadata and invalid source spans in Normal storag
  await expect(summaries.save(ctx,thread.id,1,{...summary,policy:{...summary.policy,storage:'VAULT'}})).rejects.toThrow('POLICY_DENIED');
  await expect(summaries.save(ctx,thread.id,1,{...summary,sources:[{...ref,offsets:{start:0,end:100}}]})).rejects.toThrow('STALE_OPERATION');
  expect(await db.localSummaries.count()).toBe(0);
+});
+
+it('publishes normalized page-relative chunks and rejects forged provenance',async()=>{
+ const authority={current:()=>true,allows:()=>true},repo=new KnowledgeRepository(db,authority);
+ const value=captureValue(profile,{kind:'document',title:'synthetic',tags:[],fields:{text:'',attachmentIds:[]}});
+ await repo.save(context(profile,await readEpoch(db)),value,null);
+ const blobs=new NormalBlobStore(db,authority,'idb',32*1024*1024);
+ await blobs.attachDocument(repo,context(profile,await readEpoch(db)),value.metadata.id,1,'application/pdf',new TextEncoder().encode('synthetic'));
+ const document=await repo.read(context(profile,await readEpoch(db)),value.metadata.id);
+ await commitParsedDocument(repo,context(profile,await readEpoch(db)),{recordId:value.metadata.id,revision:2,parserVersion:7,
+  originalHash:document!.payload.hash,originalPages:3,partial:false,pages:[{page:1,text:'e\u0301 test'},{page:2,text:''},{page:3,text:'second page'}]},false);
+ const ctx=context(profile,await readEpoch(db)),jobs=new IndexJobs(db,authority.current,repo);
+ expect(await indexRecord(repo,jobs,ctx,value.metadata.id)).toBe('ready');
+ const chunks=await db.normalChunks.where('[profileId+recordId]').equals([profile,value.metadata.id]).toArray();
+ expect(chunks.sort((a,b)=>a.page!-b.page!).map(c=>[c.page,c.parserVersion,c.start,c.end,c.text])).toEqual([[1,7,0,6,'é test'],[3,7,0,11,'second page']]);
+ await db.indexDocuments.delete([profile,value.metadata.id]);
+ await reconcileIndex(db,repo,ctx);
+ const claim=await jobs.claim(ctx,value.metadata.id);
+ expect(claim).not.toBeNull();
+ await expect(jobs.publish(ctx,claim!,[{...chunks[0]!,text:'forged'}])).rejects.toThrow('INVALID_INPUT');
 });

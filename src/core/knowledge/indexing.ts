@@ -2,7 +2,35 @@ import type { OperationContext } from '../contracts/runtime';
 import type { KnowledgeRepository } from './repository';
 import type { IndexJobs } from './index-jobs';
 import { chunkText } from './chunking';
-import { recordText } from './fallback-index';
+import { normalizedSourceText } from './provenance';
+import { documentFields } from '../storage/schema';
+import type { NormalRecord,ChunkRow } from '../storage/schema';
+
+/** Use normalized UTF-16 offsets, relative to the cited page when present. */
+async function recordChunks(record:NormalRecord):Promise<ChunkRow[]>{
+ const meta=record.metadata;
+ const parser=meta.kind==='document'?documentFields.parse(record.payload.fields).parser:undefined;
+ const locators=parser?parser.pages.map(p=>({page:p.page,extractionVersion:parser.version})):[{}];
+ const rows:ChunkRow[]=[];
+ for(const locator of locators){
+  const text=normalizedSourceText(record,locator);
+  // Empty PDF pages are valid, but produce no evidence chunks.
+  if(text===null){
+   if(parser?.pages.some(p=>p.page===('page' in locator?locator.page:undefined)&&p.start===p.end))continue;
+   throw new Error('INVALID_INPUT');
+  }
+  const page='page' in locator?locator.page:undefined;
+  const parserVersion=parser?.version??1;
+  const key=JSON.stringify([meta.profileId,meta.id,meta.revision,parserVersion,page??null]);
+  for(const chunk of await chunkText(text,key)){
+   rows.push({profileId:meta.profileId,id:chunk.id,recordId:meta.id,revision:meta.revision,
+    parserVersion,text:chunk.text,start:chunk.normalizedStart,end:chunk.normalizedEnd,
+    ...(page===undefined?{}:{page})});
+   if(rows.length>1000)throw new Error('INDEX_BUDGET');
+  }
+ }
+ return rows;
+}
 
 /** Durable per-record materialization. The canonical repository is always the read authority. */
 export async function indexRecord(repo:KnowledgeRepository,jobs:IndexJobs,ctx:OperationContext,id:string){
@@ -11,9 +39,8 @@ export async function indexRecord(repo:KnowledgeRepository,jobs:IndexJobs,ctx:Op
  const job=await jobs.claim(ctx,id);
  if(!job)return 'not-claimed' as const;
  try{
-  const chunks=await chunkText(recordText(record),JSON.stringify([ctx.profileId,id,job.revision,1]));
-  await jobs.publish(ctx,job,chunks.map(chunk=>({profileId:ctx.profileId,id:chunk.id,recordId:id,
-   revision:job.revision,parserVersion:1,text:chunk.text,start:chunk.start,end:chunk.end})));
+  if(job.revision!==record.metadata.revision)throw new Error('STALE_OPERATION');
+  await jobs.publish(ctx,job,await recordChunks(record));
   return 'ready' as const;
  }catch(error){
   if(!ctx.signal.aborted)await jobs.fail(ctx,job,error instanceof DOMException&&error.name==='QuotaExceededError').catch(()=>{});
