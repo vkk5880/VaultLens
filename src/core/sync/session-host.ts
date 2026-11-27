@@ -20,7 +20,7 @@ import {verifyQueuedNormalSync,verifyQueuedVaultSync} from './authority';
 import type {VaultQueueProof} from './authority';
 import {parseBrokerEnvelope} from './sync-envelope';
 import {readEpoch} from '../storage/transactions';
-import {readQueued,rowSchema} from './outbox';
+import {readQueued,rowSchema,reviewedWire} from './outbox';
 import {reviewQueueRow,verifyNormalQueue,commitQueueReview} from './queue-review';
 import {parseOperation} from './sync-envelope';
 import {withWriter} from '../storage/writer-lock';
@@ -168,17 +168,17 @@ export class SyncSessionHost{
   }catch{await this.disconnect(signal).catch(()=>{});throw new Error('POLICY_DENIED');}
  }
  async disconnect(signal:AbortSignal){
-  // Epoch invalidation pauses work. Preserve the pending/uncertain distinction for
-  // explicit same-account review; revocation still quarantines work durably.
+  const old=this.#selection;
   this.invalidate();this.#controller?.close();
   await this.runtime.enterStrict(signal.aborted?AbortSignal.timeout(12000):signal);
- }
- private async firestore(s:AccountSelection,ticket:AbortSignal){
-  if(!this.selected(s)||ticket.aborted||!this.#controller||!this.#services)throw new Error('POLICY_DENIED');
-  return this.#controller.withApp(ticket,(app,registry)=>{
-   this.#firestore??=this.#services!.firestore(app,registry,true);
-   return this.#firestore;
-  });
+  if(old)await withWriter(old.profileId,AbortSignal.timeout(10000),()=>this.db.transaction('rw',this.db.outbox,async()=>{
+   const rows=await this.db.outbox.where('profileId').equals(old.profileId).limit(1001).toArray();
+   if(rows.length>1000)throw new Error('QUOTA');
+   for(const raw of rows){
+    const row=rowSchema.parse(raw);
+    if(parseOperation(row.wire).uid===old.uid&&row.state!=='confirmed')await this.db.outbox.put({...row,state:'quarantined'});
+   }
+  }));
  }
  async control(input:Control,confirmed:boolean,signal:AbortSignal){
   const s=this.#selection;if(!s||!confirmed||!this.selected(s)||input.uid!==s.uid||input.destination!==this.release.firestoreDestination)throw new Error('POLICY_DENIED');
@@ -308,7 +308,7 @@ export class SyncSessionHost{
    const row=rowSchema.parse(raw),op=parseOperation(row.wire);
    if(op.uid!==s.uid)return [];
    return [{id:row.id,recordId:op.recordId,tier:op.tier,revision:op.localRevision,state:row.state,
-    needsReview:op.policyEpoch!==s.policyEpoch,attempts:row.attempts}];
+    needsReview:row.reviewEpoch!==s.policyEpoch,attempts:row.attempts}];
   });
  }
  async dispatchQueued(id:string,confirmed:boolean,secret:string,
@@ -332,7 +332,7 @@ export class SyncSessionHost{
     if(!record||record.value.metadata.revision!==op.localRevision)throw new Error('CONFLICT');
     source={id:op.recordId,profileId:s.profileId,revision:op.localRevision,policyVersion:record.value.metadata.policy.version};
    }else{
-    proof=await proveVault(next.wire,current);
+    proof=await proveVault(reviewedWire(next,s.policyEpoch),current);
     await commitQueueReview(this.db,s,row,remote,{tier:'VAULT',proof},current);
     this.runtime.prepareUnlockGeneration(proof.unlockGeneration);
     source={id:op.recordId,profileId:s.profileId,revision:op.localRevision,policyVersion:proof.policyVersion};

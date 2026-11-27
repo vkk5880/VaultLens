@@ -6,9 +6,9 @@ import {withWriter} from '../storage/writer-lock';
 import type {AccountSelection} from './account-scope';
 import type {TierInspection} from './inspect-adapter';
 import type {VaultQueueProof} from './authority';
-import {readQueued,rowSchema} from './outbox';
+import {readQueued,rowSchema,reviewedWire} from './outbox';
 import type {OutboxRow} from './outbox';
-import {canonicalOperation,parseOperation,syncHeader} from './sync-envelope';
+import {parseOperation,syncHeader} from './sync-envelope';
 import {openSyncOperation} from './sync-crypto';
 import type {SyncEncryptionAccess} from './sync-crypto';
 
@@ -21,11 +21,11 @@ export function reviewQueueRow(row:OutboxRow,s:AccountSelection,remote:TierInspe
   !remote.enabled||remote.generation!==op.generation||!remote.key||
   remote.key.namespace!==op.namespace||remote.key.keyId!==op.sealed.identity.keyId||
   remote.key.writerDeviceId!==op.deviceId)throw new Error('POLICY_DENIED');
- return {...checked,wire:canonicalOperation({...op,policyEpoch:s.policyEpoch})};
+ return {...checked,reviewEpoch:s.policyEpoch};
 }
 type Proof={tier:'NORMAL';access:SyncEncryptionAccess;serialized:string}|{tier:'VAULT';proof:VaultQueueProof};
 export async function verifyNormalQueue(row:OutboxRow,access:SyncEncryptionAccess):Promise<Proof>{
- const op=parseOperation(row.wire);
+ const op=parseOperation(reviewedWire(row,access.policyEpoch));
  if(op.tier!=='NORMAL'||access.profileId!==row.profileId||access.namespace!==op.namespace||
   access.keyId!==op.sealed.identity.keyId||access.policyEpoch!==op.policyEpoch||!access.current())throw new Error('POLICY_DENIED');
  const header=syncHeader.parse(Object.fromEntries(Object.entries(op).filter(([k])=>k!=='sealed')));
@@ -50,7 +50,7 @@ export async function commitQueueReview(db:KnowledgeDb,s:AccountSelection,before
   db.settings,db.outbox,db.normalRecords,db.vaultEnvelopes,db.mutationJournal],async()=>{
   const stored=await readQueued(db,s.profileId,before.id);
   if(!check()||await readEpoch(db)!==s.policyEpoch||(await db.settings.get(DEVICE_ONLY))?.value!==false||
-   !stored||stored.wire!==before.wire||stored.state!==before.state||stored.attempts!==before.attempts||
+   !stored||stored.wire!==before.wire||stored.state!==before.state||stored.attempts!==before.attempts||stored.reviewEpoch!==before.reviewEpoch||
    await db.mutationJournal.where('[profileId+id]').equals([s.profileId,op.recordId]).filter(j=>j.state!=='CLEANED').first())
    throw new Error('STALE_OPERATION');
   if(proof.tier==='NORMAL'){
@@ -58,7 +58,7 @@ export async function commitQueueReview(db:KnowledgeDb,s:AccountSelection,before
    if(!row||JSON.stringify(normalRecord.parse(row.value))!==proof.serialized)throw new Error('CONFLICT');
   }else{
    const p=proof.proof,row=await db.vaultEnvelopes.get([s.profileId,op.recordId]);
-   if(p.wire!==next.wire||p.profileId!==s.profileId||p.recordId!==op.recordId||
+   if(p.wire!==reviewedWire(next,s.policyEpoch)||p.profileId!==s.profileId||p.recordId!==op.recordId||
     p.revision!==op.localRevision||p.policyEpoch!==s.policyEpoch||
     !row||row.revision!==p.revision||row.envelopeVersion!==1||row.ciphertext.length!==p.ciphertext.length||
     row.ciphertext.some((b,i)=>b!==p.ciphertext[i]))throw new Error('CONFLICT');

@@ -4,7 +4,7 @@ import {normalRecord} from '../storage/schema';
 import type {EffectRequest,ScopedEffect} from '../policy/scoped-effect';
 import type {AccountScope,AccountSelection} from './account-scope';
 import {canonicalOperation,parseBrokerEnvelope} from './sync-envelope';
-import {readQueued} from './outbox';
+import {readQueued,reviewedWire} from './outbox';
 
 /** Called inside Group 03's canonical read transaction; never decrypts or sends bytes. */
 export async function verifyQueuedNormalSync(db:KnowledgeDb,accounts:AccountScope,selection:AccountSelection,
@@ -17,7 +17,7 @@ export async function verifyQueuedNormalSync(db:KnowledgeDb,accounts:AccountScop
   if(op.uid!==selection.uid||op.tier!=='NORMAL'||op.tombstone||op.policyEpoch!==selection.policyEpoch||
     op.namespace!==effect.namespace||op.localRevision!==effect.revision)return false;
   const queued=await readQueued(db,selection.profileId,op.operationId);
-  if(!queued||queued.state!=='uncertain'||queued.wire!==canonicalOperation(op))return false;
+  if(!queued||queued.state!=='uncertain'||reviewedWire(queued,selection.policyEpoch)!==canonicalOperation(op))return false;
   const refs=request.binding.sources;
   if(refs.length!==1)return false;
   const ref=refs[0];
@@ -55,7 +55,7 @@ export async function verifyQueuedVaultSync(db:KnowledgeDb,accounts:AccountScope
     proof.profileId!==selection.profileId||proof.recordId!==op.recordId||proof.revision!==op.localRevision||
     proof.policyEpoch!==selection.policyEpoch)return false;
   const queued=await readQueued(db,selection.profileId,op.operationId),refs=request.binding.sources,ref=refs[0];
-  if(!queued||queued.state!=='uncertain'||queued.wire!==proof.wire||refs.length!==1||!ref||
+  if(!queued||queued.state!=='uncertain'||reviewedWire(queued,selection.policyEpoch)!==proof.wire||refs.length!==1||!ref||
    ref.profileId!==proof.profileId||ref.id!==proof.recordId||ref.revision!==proof.revision||
    ref.policyVersion!==proof.policyVersion||ref.offsets||ref.page!==undefined||ref.contentHash!==undefined||
    ref.extractionVersion!==undefined||ref.chunkVersion!==undefined)return false;

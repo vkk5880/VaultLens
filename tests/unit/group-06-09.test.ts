@@ -1,7 +1,7 @@
 import {describe,it,expect} from 'vitest';
 import {canonicalOperation,parseOperation,brokerEnvelope,parseBrokerEnvelope} from '../../src/core/sync/sync-envelope';
 import {decideTransaction,remoteValue} from '../../src/core/sync/remote-transaction';
-import {nextAttempt,retryDelay} from '../../src/core/sync/outbox';
+import {nextAttempt,retryDelay,reviewedWire} from '../../src/core/sync/outbox';
 import {reviewQueueRow} from '../../src/core/sync/queue-review';
 import {operationDigest} from '../../src/core/sync/sync-envelope';
 function fixture(){
@@ -46,7 +46,9 @@ describe('explicit queued revision review',()=>{
   const remote={enabled:true,generation:op.generation,key:{namespace:op.namespace,keyId:op.sealed.identity.keyId,writerDeviceId:op.deviceId}};
   const row={profileId,id:op.operationId,wire:canonicalOperation(op),state:'uncertain' as const,attempts:1};
   const reviewed=reviewQueueRow(row,selection,remote);
-  expect(parseOperation(reviewed.wire)).toEqual({...op,policyEpoch:5});
+  expect(reviewed.wire).toBe(row.wire);
+  expect(parseOperation(reviewedWire(reviewed,5))).toEqual({...op,policyEpoch:5});
+  expect(()=>reviewedWire(reviewed,6)).toThrow();
   expect(await operationDigest(reviewed.wire)).toBe(await operationDigest(row.wire));
   expect(reviewed.state).toBe('uncertain');expect(reviewed.attempts).toBe(1);
   expect(()=>nextAttempt(reviewed,true)).toThrow();

@@ -8,7 +8,7 @@ import type {GrantBinding} from '../policy/consent';
 import {effectAcknowledgement} from '../policy/scoped-effect';
 import type {Source} from '../contracts/domain';
 import type {AccountScope,AccountSelection,Tier} from './account-scope';
-import {readQueued,nextAttempt,rowSchema} from './outbox';
+import {readQueued,nextAttempt,rowSchema,reviewedWire} from './outbox';
 import type {OutboxRow} from './outbox';
 import {identity} from '../contracts/domain';
 import {cleanupIntent} from './cleanup-adapter';
@@ -33,14 +33,14 @@ export class SyncEngine{
    const row=await withWriter(s.profileId,s.signal,()=>this.db.transaction('rw',[this.db.settings,this.db.outbox],async()=>{
     const queued=await readQueued(this.db,s.profileId,id);
     if(!queued)throw new Error('POLICY_DENIED');
-    const op=parseOperation(queued.wire);await this.check(s,op.tier);
+    const op=parseOperation(reviewedWire(queued,s.policyEpoch));await this.check(s,op.tier);
     if(op.uid!==s.uid||op.policyEpoch!==s.policyEpoch||
      source.profileId!==s.profileId||source.id!==op.recordId||source.revision!==op.localRevision)
      throw new Error('POLICY_DENIED');
     if(receiptOnly){if(queued.state!=='uncertain')throw new Error('POLICY_DENIED');return queued;}
     const attempted=nextAttempt(queued,true);await this.db.outbox.put(attempted);return attempted;
    }));
-   const op=parseOperation(row.wire);
+   const wire=reviewedWire(row,s.policyEpoch),op=parseOperation(wire);
    let next:OutboxRow['state']='uncertain',ctx:Awaited<ReturnType<PrivacyRuntime['operation']>>|undefined;
    let mayHaveSent=false,release:undefined|(()=>void);
    try{
@@ -48,7 +48,7 @@ export class SyncEngine{
     const binding=this.runtime.binding(ctx,[source]);
     if(binding.fence.accountGeneration!==s.generation)throw new Error('POLICY_DENIED');
     const effect:ScopedEffect={purpose:'sync',destination:this.destination,namespace:op.namespace,
-     envelope:brokerEnvelope(row.wire),revision:op.localRevision};
+     envelope:brokerEnvelope(wire),revision:op.localRevision};
     release=this.admit?.(effect,binding);
     const request=await this.runtime.approveEffect(ctx,binding,effect,180000,true);
     if(!request)throw new Error('POLICY_DENIED');
@@ -69,7 +69,7 @@ export class SyncEngine{
    return withWriter(s.profileId,s.signal,()=>this.db.transaction('rw',[this.db.settings,this.db.outbox],async()=>{
     await this.check(s,op.tier);
     const existing=await readQueued(this.db,s.profileId,id);
-    if(!existing||existing.wire!==row.wire||existing.state!=='uncertain'||existing.attempts!==row.attempts)
+    if(!existing||existing.wire!==row.wire||existing.state!=='uncertain'||existing.attempts!==row.attempts||existing.reviewEpoch!==row.reviewEpoch)
      throw new Error('STALE_OPERATION');
     await this.db.outbox.put({...existing,state:next});return next;
    }));
@@ -121,7 +121,7 @@ export class SyncEngine{
    if(rows.length>1000)throw new Error('QUOTA');
    for(const raw of rows){
     const row=rowSchema.parse(raw),op=parseOperation(row.wire);
-    if(op.uid===s.uid&&row.state!=='confirmed')await this.db.outbox.put({...row,state:'quarantined'});
+    if(op.uid===s.uid&&op.tier===tier&&row.state!=='confirmed')await this.db.outbox.put({...row,state:'quarantined'});
    }
    const epoch=await bumpEpoch(this.db,s.policyEpoch);
    const intentId=crypto.randomUUID();

@@ -8,10 +8,10 @@ import type {VaultRecord} from '../crypto/vault-repository';
 import {exactPreparedSync} from './sync-crypto';
 import type {PreparedSync} from './sync-crypto';
 import {readEpoch} from '../storage/transactions';
-import {parseOperation,MAX_SYNC_WIRE_BYTES} from './sync-envelope';
+import {parseOperation,canonicalOperation,MAX_SYNC_WIRE_BYTES} from './sync-envelope';
 
 export const rowSchema=z.object({profileId:identity,id:identity,wire:z.string().max(MAX_SYNC_WIRE_BYTES),
- state:z.enum(['pending','uncertain','confirmed','quarantined','conflict']),attempts:z.number().int().min(0).max(5)}).strict();
+ state:z.enum(['pending','uncertain','confirmed','quarantined','conflict']),attempts:z.number().int().min(0).max(5),reviewEpoch:z.number().int().nonnegative().safe().optional()}).strict();
 export type OutboxRow=z.infer<typeof rowSchema>;
 export const MAX_OUTBOX_OPERATIONS=1000;
 export const MAX_OUTBOX_BYTES=32*1024*1024;
@@ -42,6 +42,13 @@ export async function readQueued(db:KnowledgeDb,profileId:string,id:string):Prom
  const row=rowSchema.parse(raw);
  if(parseOperation(row.wire).operationId!==id)throw new Error('INVALID_INPUT');
  return row;
+}
+/** The original wire and creation epoch are immutable. This projection is only
+ * for the newly approved broker request; remote ciphertext/digest are unchanged. */
+export function reviewedWire(row:OutboxRow,epoch:number):string{
+ const op=parseOperation(row.wire);
+ if(row.reviewEpoch!==epoch||op.policyEpoch>epoch)throw new Error('STALE_OPERATION');
+ return canonicalOperation({...op,policyEpoch:epoch});
 }
 export function nextAttempt(row:OutboxRow,explicitSession:boolean):OutboxRow{
  if(!explicitSession||row.state!=='pending'||row.attempts>=5)throw new Error('POLICY_DENIED');
