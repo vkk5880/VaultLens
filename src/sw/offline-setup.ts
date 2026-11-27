@@ -95,7 +95,7 @@ export class WorkspaceOnlineRuntime{
  get cloudAggregateAvailable(){return this.cloudAvailable&&!!this.release?.inference?.cloud?.aggregate&&this.release?.attachments?.current('analytics')===true;}
  get cloudMediaAvailable(){return this.cloudAvailable&&!!this.release?.inference?.cloud?.media;}
  get cloudAvailable(){return this.release?.inference?.cloud?.current()===true&&this.release?.inference?.cloud?.providerTerms()===true;}
- async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection){
+ async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null){
   const target=this.release?.target,release=this.release?.inference?.cloud;
   if(aggregate&&!this.cloudAggregateAvailable)throw new Error('POLICY_DENIED');
   if(!target||!release||!this.cloudAvailable||this.#closed||this.#running||this.#connecting||this.#backupSession||
@@ -118,7 +118,7 @@ export class WorkspaceOnlineRuntime{
    await controller.start(true,combined);
    this.#cloud=new CloudWorkspace(this.db,this.#runtime,release,this.#adapters,controller,this.#quota);
    if(device)this.#cloud.attachDevice(device);
-   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate);
+   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate,parentId);
   }catch(error){await this.endInference().catch(()=>{});throw error;}
  }
  editPublicQuestion(question:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.editPublic(question);}
