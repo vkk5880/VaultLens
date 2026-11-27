@@ -31,6 +31,8 @@ import type { OfflineManifest } from './cache-manifest';
 export interface WorkspaceRelease extends SyncRelease {
  target:VerifiedOnlineTarget;
  inference?:InferenceRelease;
+ localSpeech?:import('../core/tools/local-speech').LocalSpeechAuthority;
+ localLanguage?:import('../core/tools/local-language').LocalLanguageAuthority;
  attachments?:import('../core/knowledge/attachment-workspace').AttachmentRelease;
  transportCurrent():boolean;
  teardownCurrent():boolean;

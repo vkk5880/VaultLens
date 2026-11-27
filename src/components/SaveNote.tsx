@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 import type {Turn} from '../core/storage/schema';
+import {LocalDraftActions} from './LocalDraftActions';
 import {MarkdownEditor} from './MarkdownEditor';
 export function SaveNote({workspace,thread,revision,turn,onSaved,disabled}:{workspace:LocalWorkspace;thread:string;revision:number;turn:Turn;onSaved:()=>Promise<void>;disabled:boolean}){
  const [open,setOpen]=useState(false),[title,setTitle]=useState(''),[text,setText]=useState(''),[status,setStatus]=useState(''),[busy,setBusy]=useState(false);
@@ -22,6 +23,7 @@ export function SaveNote({workspace,thread,revision,turn,onSaved,disabled}:{work
     <p>Destination: Normal local storage (not encrypted Vault). The original chat revision remains linked.</p>
     <label>Note title<input value={title} onChange={e=>setTitle(e.target.value)} maxLength={256} required disabled={busy||disabled}/></label>
     <MarkdownEditor value={text} onChange={setText} disabled={busy||disabled}/>
+    <LocalDraftActions workspace={workspace} id={thread} revision={revision} text={text} disabled={busy||disabled} onApply={setText}/>
     <button type="submit" disabled={busy||disabled||!text.trim()||!title.trim()}>Save reviewed note</button>
     <button type="button" onClick={close}>Cancel note draft</button>
     <p role="status">{status}</p>

@@ -1,6 +1,7 @@
 import {useEffect,useState,useRef} from 'react';
 import type {NormalRecord} from '../core/storage/schema';
 import {threadSchema} from '../core/storage/schema';
+import {VoiceControls} from './VoiceControls';
 import {ExecutionInspector} from './ExecutionInspector';
 import {CloudDrafts} from './CloudDrafts';
 import {CloudComposer} from './CloudComposer';
@@ -31,6 +32,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
    <SaveNote workspace={workspace} thread={id} revision={revision} turn={turn} onSaved={onChanged} disabled={busy||cloudActive||setup||!!proposal}/>
    {turn.role==='user'&&<button type="button" disabled={busy||cloudActive||setup||!!proposal} onClick={()=>setDraft(turn.text)}>Reuse as new draft</button>}
   </article>)}
+  <VoiceControls workspace={workspace} id={id} revision={revision} lastResponse={turns.filter(t=>t.role==='assistant'&&t.status==='complete').at(-1)?.id} disabled={!ready||busy||cloudActive||setup||!!proposal} onTranscript={text=>setDraft(old=>[old,text].filter(Boolean).join(' ').slice(0,32768))}/>
   <label>Draft<textarea value={draft} onChange={e=>setDraft(e.target.value)} maxLength={32768} disabled={!ready||busy||cloudActive}/></label>
   <button type="button" disabled={!ready||busy||cloudActive} onClick={()=>{setBusy(true);void workspace.draft(id,revision,draft).then(()=>setStatus('Draft saved.')).catch(()=>setStatus('Draft not saved.')).finally(()=>setBusy(false));}}>Save draft</button>
   <button type="button" disabled={!ready||busy||cloudActive||setup||!draft.trim()} onClick={()=>{setBusy(true);void workspace.addUserTurn(id,revision,draft,last?.id??null,last?.branchId??crypto.randomUUID()).then(()=>onChanged()).catch(()=>setStatus('Message not saved.')).finally(()=>setBusy(false));}}>Save message</button>

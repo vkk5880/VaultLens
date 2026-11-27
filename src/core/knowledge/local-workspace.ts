@@ -1,3 +1,6 @@
+import {dictateLocal,readLocal} from '../tools/local-speech';
+import {runLocalLanguage} from '../tools/local-language';
+import type {LanguageAction} from '../tools/local-language';
 import {AttachmentWorkspace} from './attachment-workspace';
 import type {AttachmentFeature} from './attachment-workspace';
 import type {TextMime} from './text-import';
@@ -82,7 +85,7 @@ export class LocalWorkspace {
  private readonly changes:BroadcastChannel;
  private readonly isCurrent:(ctx:OperationContext)=>boolean;
  private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void,
-  private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean,private readonly recoveryVerified:()=>boolean,release?:WorkspaceRelease){
+  private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean,private readonly recoveryVerified:()=>boolean,private readonly release?:WorkspaceRelease){
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
    !ctx.signal.aborted&&this.active.get(ctx.operationId)===ctx&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
@@ -481,6 +484,36 @@ export class LocalWorkspace {
   const result=await this.inference.confirm(id,digest);this.changed();return result;
  }
  cancelAI(){this.inference?.stop();this.cancelCloudAI();}
+ get localSpeechAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localSpeech?.current()===true&&!this.vault?.snapshot().unlocked;}
+ get localLanguageAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localLanguage?.current()===true&&!this.vault?.snapshot().unlocked;}
+ private async localTool<T>(id:string,revision:number,signal:AbortSignal,work:(current:()=>boolean,signal:AbortSignal,row:NormalRecord)=>Promise<T>){
+  return this.run('retrieve',async ctx=>{
+   const row=await this.repo.read(ctx,id);if(!row||row.metadata.revision!==revision||row.metadata.kind!=='chat')throw new Error('STALE_OPERATION');
+   const lease=new AbortController(),combined=AbortSignal.any([ctx.signal,signal,lease.signal]);
+   const current=()=>this.isCurrent(ctx)&&!combined.aborted&&this.strictState==='STRICT_READY'&&!this.vault?.snapshot().unlocked;
+   const channel=new BroadcastChannel('vaultlens:policy-invalidated');channel.onmessage=()=>lease.abort();
+   const timer=setInterval(()=>{if(!current())lease.abort();else void this.repo.assertEpoch(ctx).catch(()=>lease.abort());},100);
+   try{await this.repo.assertEpoch(ctx);if(!current())throw new Error('POLICY_DENIED');const result=await work(current,combined,row);await this.repo.assertEpoch(ctx);if(!current())throw new Error('STALE_OPERATION');return result;}
+   finally{clearInterval(timer);channel.close();lease.abort();}
+  },signal);
+ }
+ async dictateDraft(id:string,revision:number,locale:string,signal:AbortSignal){
+  const authority=this.release?.localSpeech;if(!authority||!this.localSpeechAvailable)throw new Error('MODEL_UNAVAILABLE');
+  return this.localTool(id,revision,signal,async(current,lease)=>{
+   const parts:string[]=[];await dictateLocal(locale,{...authority,current:()=>current()&&authority.current()},lease,text=>parts.push(text));return parts.join(' ');
+  });
+ }
+ async readResponse(id:string,revision:number,turnId:string,locale:string,signal:AbortSignal){
+  const authority=this.release?.localSpeech;if(!authority||!this.localSpeechAvailable)throw new Error('MODEL_UNAVAILABLE');
+  return this.localTool(id,revision,signal,async(current,lease,row)=>{
+   const turn=threadSchema.parse(row.payload.fields).turns.find(t=>t.id===turnId&&t.role==='assistant'&&t.status==='complete');if(!turn)throw new Error('STALE_OPERATION');
+   await readLocal(turn.text,locale,{...authority,current:()=>current()&&authority.current()},lease);
+  });
+ }
+ async languageDraft(id:string,revision:number,action:LanguageAction,text:string,signal:AbortSignal){
+  const authority=this.release?.localLanguage;if(!authority||!this.localLanguageAvailable)throw new Error('MODEL_UNAVAILABLE');
+  return this.localTool(id,revision,signal,(current,lease)=>runLocalLanguage(action,text,{...authority,current:()=>current()&&authority.current()},lease));
+ }
  async resolveChatSource(thread:string,revision:number,turn:string,ref:unknown,signal:AbortSignal){
   return this.run('retrieve',ctx=>resolveChatSource(this.repo,ctx,thread,revision,turn,ref),signal);
  }
