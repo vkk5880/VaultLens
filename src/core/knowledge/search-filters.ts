@@ -25,7 +25,7 @@ export function matchesTyped(record:NormalRecord,query:SearchIntent){
  const m=record.metadata,fields=record.payload.fields as Record<string,unknown>;
  if(m.kind==='secret'||m.state!=='active'||(query.kinds.length&&!query.kinds.some(k=>k===m.kind))||
   (query.ids.length&&!query.ids.includes(m.id))||!query.tags.every(tag=>record.payload.tags.includes(tag))||
-  (query.updatedFrom&&m.updatedAt<query.updatedFrom)||(query.updatedBefore&&m.updatedAt>=query.updatedBefore))return false;
+  (query.updatedFrom&&Date.parse(m.updatedAt)<Date.parse(query.updatedFrom))||(query.updatedBefore&&Date.parse(m.updatedAt)>=Date.parse(query.updatedBefore)))return false;
  if(query.effectiveAt){
   const time=Date.parse(query.effectiveAt);
   if(!m.effective||Date.parse(m.effective.from)>time||(m.effective.to&&time>=Date.parse(m.effective.to)))return false;

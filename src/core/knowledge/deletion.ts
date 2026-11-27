@@ -14,15 +14,26 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
  const check=async()=>{
    if(!participants.current(ctx)||ctx.signal.aborted||performance.now()>=ctx.deadline||await readEpoch(db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
  };
+ const collect=async(rootId:string,kind:'delete'|'edit')=>{
+   const ids=await descendants(db,ctx.profileId,rootId),inaccessible:string[]=[];
+   for(const id of ids){
+    if(kind==='edit'&&id===rootId)continue;
+    const row=await db.normalRecords.get([ctx.profileId,id]);
+    if(!row||!await currentLineage(db,row.value.metadata))inaccessible.push(id);
+   }
+   return inaccessible;
+ };
  const targets=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',[db.settings,db.mutationJournal,db.normalRecords,db.reverseLineage],async()=>{
    await check();
    const journal=await db.mutationJournal.get([ctx.profileId,operationId]);
-   if(!journal||journal.kind!=='delete')throw new Error('POLICY_DENIED');
+   if(!journal||(journal.kind!=='delete'&&journal.kind!=='edit'))throw new Error('POLICY_DENIED');
    if(journal.state==='CLEANED')return null;
    if(journal.state!=='FENCED')throw new Error('CLEANUP_PENDING');
    const root=await db.normalRecords.get([ctx.profileId,journal.id]);
-   if(!root||root.value.metadata.state!=='deleted'||root.value.metadata.revision!==journal.revision)throw new Error('STALE_OPERATION');
-   return descendants(db,ctx.profileId,journal.id);
+   if(!root||root.value.metadata.revision<journal.revision||
+    (journal.kind==='delete'&&root.value.metadata.state!=='deleted')||
+    (journal.kind==='edit'&&root.value.metadata.state!=='active'))throw new Error('STALE_OPERATION');
+   return collect(journal.id,journal.kind);
  }));
  if(targets===null)return 'cleaned' as const;
  // Close workers, purge blob/index/cache copies, and verify that the lifecycle participants actually completed.
@@ -34,7 +45,7 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
    await check();
    const journal=await db.mutationJournal.get([ctx.profileId,operationId]);
    if(!journal||journal.kind!=='delete'||journal.state!=='FENCED')throw new Error('STALE_OPERATION');
-   const now=await descendants(db,ctx.profileId,journal.id);
+   const now=await collect(journal.id,journal.kind);
    if(now.length!==targets.length||now.some(id=>!targets.includes(id)))return 'pending' as const;
    for(const id of targets){
      const record=await db.normalRecords.get([ctx.profileId,id]);

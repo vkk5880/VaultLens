@@ -57,6 +57,12 @@ export class LocalWorkspace {
   try{return await work(ctx);}finally{this.active.delete(ctx.operationId);}
  }
  private changed(){this.changes.postMessage({type:'invalidate'});}
+ private async cleanup(operationId:string){
+  return this.run('mutate',ctx=>resumeLocalDeletion(this.db,ctx,operationId,{
+   current:this.isCurrent,
+   purgeExternal:async context=>await this.db.indexState.where('profileId').equals(context.profileId).count()===0,
+  })).catch(()=> 'pending' as const);
+ }
  private async indexSaved(id:string,revision:number){
   try{return await this.run('retrieve',ctx=>ingestSavedText(this.repo,this.ingestion,this.index,ctx,id,revision));}
   catch{return 'PARTIAL';}
@@ -77,18 +83,19 @@ export class LocalWorkspace {
     payload:{...current.payload,...input}});
    return this.repo.save(ctx,next,expected);
   });
-  this.changed();return {receipt,index:await this.indexSaved(id,receipt.revision)};
+  this.changed();const index=await this.indexSaved(id,receipt.revision);
+  return {receipt,index,cleanup:await this.cleanup(receipt.operationId)};
  }
  async delete(id:string,expected:number){
   const receipt=await this.run('mutate',ctx=>this.repo.fenceDelete(ctx,id,expected));
   this.changed();
-  // This shell does not activate external caches or persistent SQLite. If a future owner has
-  // produced persistent index files, defer cleanup to that owner instead of acknowledging them.
-  const cleanup=await this.run('mutate',ctx=>resumeLocalDeletion(this.db,ctx,receipt.operationId,{
-   current:this.isCurrent,
-   purgeExternal:async context=>await this.db.indexState.where('profileId').equals(context.profileId).count()===0,
-  })).catch(()=> 'pending' as const);
-  return {...receipt,cleanup};
+  return {...receipt,cleanup:await this.cleanup(receipt.operationId)};
+ }
+ async recoverCleanup(){
+  const journals=await this.db.mutationJournal.where('profileId').equals(this.profileId).filter(row=>(row.kind==='delete'||row.kind==='edit')&&row.state==='FENCED').limit(32).toArray();
+  let pending=0;
+  for(const row of journals)if(await this.cleanup(row.operationId)!=='cleaned')pending++;
+  return {pending};
  }
  async repairIndex(){
   return this.run('retrieve',async ctx=>{

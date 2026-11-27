@@ -13,7 +13,7 @@ export interface RepositoryAuthority {
   current(ctx: OperationContext): boolean;
   allows(ctx: OperationContext, metadata: RecordMetadata, operation: 'read'|'write', effective: Policy): boolean;
   /** Group 03 alone validates the frozen exact cloud retrieval scope. Default is deny. */
-  allowsCloudScope?(ctx:OperationContext,sources:readonly Source[]):boolean;
+  allowsCloudScope?(ctx:OperationContext,sources:readonly Source[],publicQuery:string):boolean;
 }
 export class KnowledgeRepository {
   constructor(private readonly db: KnowledgeDb, private readonly authority: RepositoryAuthority) {}
@@ -58,11 +58,11 @@ export class KnowledgeRepository {
       return {records,partial:budgetExceeded||rows.length>limit};
     }));
   }
-  async readExactApproved(ctx:OperationContext,sources:readonly Source[]):Promise<NormalRecord[]> {
-    if(!sources.length||sources.length>20||!this.authority.allowsCloudScope?.(ctx,sources))throw new Error('POLICY_DENIED');
+  async readExactApproved(ctx:OperationContext,sources:readonly Source[],publicQuery:string):Promise<NormalRecord[]> {
+    if(typeof publicQuery!=='string'||publicQuery.length>512||!sources.length||sources.length>20||!this.authority.allowsCloudScope?.(ctx,sources,publicQuery))throw new Error('POLICY_DENIED');
     this.assertCurrent(ctx);
     return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.normalRecords,this.db.settings],async()=>{
-      if(await readEpoch(this.db)!==ctx.policyEpoch||!this.authority.allowsCloudScope?.(ctx,sources))throw new Error('POLICY_DENIED');
+      if(await readEpoch(this.db)!==ctx.policyEpoch||!this.authority.allowsCloudScope?.(ctx,sources,publicQuery))throw new Error('POLICY_DENIED');
       const records:NormalRecord[]=[];
       for(const ref of sources){
         if(ref.profileId!==ctx.profileId)throw new Error('POLICY_DENIED');
@@ -76,7 +76,7 @@ export class KnowledgeRepository {
         if(!records.some(r=>r.metadata.id===ref.id))records.push(normalRecord.parse(row.value));
       }
       this.assertCurrent(ctx);
-      if(!this.authority.allowsCloudScope?.(ctx,sources))throw new Error('POLICY_DENIED');
+      if(!this.authority.allowsCloudScope?.(ctx,sources,publicQuery))throw new Error('POLICY_DENIED');
       return records;
     }));
   }
