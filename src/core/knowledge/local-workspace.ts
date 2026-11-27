@@ -297,11 +297,12 @@ export class LocalWorkspace {
  async updateReport():Promise<UpdateReport>{
   const busy=()=>this.active.size+Number(this.preparingOffline)+Number(!!this.vaultOpening)+Number(!!this.vault?.snapshot().unlocked);
   const before=busy();
-  const state=await this.db.transaction('r',this.db.settings,async()=>({
+  const state=await this.db.transaction('r',[this.db.settings,this.db.mutationJournal,this.db.blobManifest],async()=>({
    epoch:await readEpoch(this.db),strict:(await this.db.settings.get(DEVICE_ONLY))?.value===true,
+   pendingWrites:await this.db.mutationJournal.where('profileId').equals(this.profileId).filter(row=>row.state!=='CLEANED').count()+await this.db.blobManifest.where('profileId').equals(this.profileId).filter(row=>row.state==='STAGED').count(),
   }));
   return Object.freeze({epoch:state.epoch,dbVersion:this.db.verno,acknowledged:state.strict&&!this.lifetime.signal.aborted,
-   activeJobs:Math.max(before,busy()),pendingWrites:0});
+   activeJobs:Math.max(before,busy()),pendingWrites:state.pendingWrites});
  }
  async prepareOffline(explicit:boolean,signal:AbortSignal){
   if(this.active.size||this.preparingOffline||this.vaultOpening||this.lifetime.signal.aborted)throw new Error('BUSY');
@@ -563,9 +564,7 @@ export class LocalWorkspace {
  });}
  async draft(threadId:string,revision:number,text:string){return this.run('mutate',ctx=>this.drafts.save(ctx,threadId,revision,text));}
  async loadDraft(threadId:string,revision:number){return this.run('retrieve',async ctx=>{
-  const raw=await this.drafts.load(ctx,threadId,revision);
-  if(raw)try{if(cloudIntentSchema.safeParse(JSON.parse(raw)).success)return null;}catch{/* ordinary text draft */}
-  return raw;
+  return this.drafts.load(ctx,threadId,revision);
  });}
  async addUserTurn(threadId:string,revision:number,text:string,parentId:string|null,branchId:string){
   const receipt=await this.run('mutate',ctx=>appendTurn(this.repo,ctx,threadId,revision,
