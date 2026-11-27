@@ -53,3 +53,35 @@ it('rejects duplicate in-flight operation IDs and settles after a worker crash',
   expect(await first).toMatchObject({ error: { code: 'INTERNAL' } });
   expect(worker.terminate).toHaveBeenCalledTimes(1);
 });
+
+it('rejects foreign replies, clone failures and timed-out requests', async () => {
+  const worker = new TestWorker();
+  const context = createOperation(snapshot, 1000, new AbortController().signal);
+  const result = runWorker(() => worker as unknown as Worker, context, () => snapshot, 1, () => true, () => true);
+  const sent = worker.sent[0]!;
+  worker.dispatchEvent(new MessageEvent('message', { data: {
+    version: sent.version, requestId: sent.requestId, operationId: sent.operationId,
+    profileId: '123e4567-e89b-42d3-a456-426614174099', policyEpoch: sent.policyEpoch, type: 'RESULT', payload: 1,
+  } }));
+  expect(await result).toMatchObject({ error: { code: 'INVALID_INPUT' } });
+  const cloneFailure = new TestWorker();
+  vi.spyOn(cloneFailure, 'postMessage').mockImplementation(() => { throw new DOMException('Synthetic clone failure', 'DataCloneError'); });
+  expect(await runWorker(() => cloneFailure as unknown as Worker, createOperation(snapshot, 1000, new AbortController().signal), () => snapshot, 1, () => true, () => true)).toMatchObject({ error: { code: 'INTERNAL' } });
+  const late = new TestWorker();
+  const timed = runWorker(() => late as unknown as Worker, createOperation(snapshot, 50, new AbortController().signal), () => snapshot, 1, () => true, () => true);
+  expect(await timed).toMatchObject({ error: { code: 'TIMEOUT' } });
+  expect(late.terminate).toHaveBeenCalledTimes(1);
+});
+it('bounds simultaneous operations and releases capacity after cancellation', async () => {
+  const controllers = Array.from({ length: 8 }, () => new AbortController());
+  const runs = controllers.map((controller, index) => {
+    const current = { ...snapshot, operationId: '123e4567-e89b-42d3-a456-' + String(100 + index).padStart(12, '0') };
+    const worker = new TestWorker();
+    return runWorker(() => worker as unknown as Worker, createOperation(current, 1000, controller.signal), () => current, 1, () => true, () => true);
+  });
+  const extra = vi.fn(() => new TestWorker() as unknown as Worker);
+  try {
+    expect(await runWorker(extra, createOperation(snapshot, 1000, new AbortController().signal), () => snapshot, 1, () => true, () => true)).toMatchObject({ error: { code: 'QUOTA' } });
+    expect(extra).not.toHaveBeenCalled();
+  } finally { controllers.forEach(controller => controller.abort()); await Promise.all(runs); }
+});

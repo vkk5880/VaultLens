@@ -18,6 +18,7 @@ export function runWorker(
   current: () => OperationSnapshot, payload: unknown,
   validateResult: Validator, validateRequest: Validator, limits: WireLimits = defaultWireLimits,
 ): Promise<Outcome> {
+  limits = Object.freeze({ ...limits });
   const denied = (code: SafeError['code']): Outcome => ({ ok: false, error: failure(code) });
   const invalidation = (): SafeError['code'] | null => {
     if (context.signal.aborted) return 'CANCELLED';

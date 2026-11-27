@@ -3,8 +3,8 @@ import { chromium, expect, test } from '@playwright/test';
 import { launchCaptureBrowser } from './cdp-browser';
 import { openNetworkRecorder } from './cdp-recorder';
 
-test('all-context CDP capture records synthetic worker and service-worker traffic without raw URLs', async ({}, info) => {
-  test.skip(info.project.name !== 'chromium', 'Disposable local browser only');
+test('all-context CDP capture records synthetic worker and service-worker traffic without raw URLs', async ({ browserName }, info) => {
+  test.skip(browserName !== 'chromium' || info.project.name !== 'chromium', 'Disposable local browser only');
   test.setTimeout(60_000);
   const server = createServer((request, response) => {
     const path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
