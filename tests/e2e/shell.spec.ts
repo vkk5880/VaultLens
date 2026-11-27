@@ -45,3 +45,15 @@ test('production build manifest references real assets and excludes probe harnes
   const excluded = await request.get('/tests/capability/index.html');
   expect(await excluded.text()).not.toContain('Disposable synthetic capability probe');
 });
+
+test('physical cached shell interactive timing', async ({ page }, info) => {
+  test.skip(info.project.name !== 'physical-chrome' || process.env.VAULTLENS_PERFORMANCE !== '1', 'Opt-in physical hardware observation');
+  await page.goto('/');
+  await expect(page.getByRole('main')).toBeVisible();
+  const start = performance.now();
+  await page.reload();
+  await expect(page.getByRole('main', { name: 'VaultLens workspace' })).toBeVisible();
+  const elapsedMs = Math.round(performance.now() - start);
+  await info.attach('cached-shell-observation', { body: JSON.stringify({ elapsedMs, provisionalTargetMs: 3000 }), contentType: 'application/json' });
+  expect(elapsedMs).toBeLessThanOrEqual(3000);
+});

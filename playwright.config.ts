@@ -20,7 +20,7 @@ export default defineConfig({
   use: { trace: 'off', screenshot: 'off', video: 'off' },
   projects: capability ? [{
     name: probeHosted ? 'capability-hosted' : 'capability', testDir: './tests/capability', timeout: 660_000,
-    ...(probeHosted ? { testMatch: /(?:^|\/)(probe|feature-probe)\.spec\.ts$/ } : {}),
+    ...(probeHosted ? { testMatch: /(?:^|\/)(probe|feature-probe|performance-probe)\.spec\.ts$/ } : {}),
     use: { ...devices['Desktop Chrome'], channel: 'chrome', headless: false, baseURL: probeHosted ?? probeOrigin },
   }] : [
     { name: 'chromium', use: { ...devices['Desktop Chrome'], baseURL: origin } },
