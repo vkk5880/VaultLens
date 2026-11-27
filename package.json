@@ -34,7 +34,10 @@
     "apache-arrow": "17.0.0",
     "fflate": "0.8.3",
     "saxes": "6.0.0",
-    "tesseract.js": "7.0.0"
+    "tesseract.js": "7.0.0",
+    "@codemirror/state": "6.5.2",
+    "@codemirror/view": "6.38.1",
+    "@codemirror/lang-markdown": "6.3.3"
   },
   "devDependencies": {
     "@playwright/test": "1.55.0",
