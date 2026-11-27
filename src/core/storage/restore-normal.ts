@@ -33,6 +33,7 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
    const value=rebind(archive.value,ctx.profileId),history=archive.history.map(h=>rebind(h,ctx.profileId));
    if(!history.some(h=>h.metadata.revision===value.metadata.revision))history.push(value);
    else if(!history.some(h=>h.metadata.revision===value.metadata.revision&&JSON.stringify(h)===JSON.stringify(value)))throw new Error('INVALID_INPUT');
+   if(history.length>64)throw new Error('QUOTA');
    return {value,history};
   });
   const tables=[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal,db.revisions,db.dirty];

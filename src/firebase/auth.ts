@@ -2,6 +2,7 @@ import type {Auth,User,UserCredential} from 'firebase/auth';
 import type {ServiceRegistry} from './service-registry';
 import {googleIdentity} from '../core/sync/account-scope';
 import type {GoogleIdentity} from '../core/sync/account-scope';
+import type {EffectAdapter} from '../core/policy/scoped-effect';
 
 export function selectedGoogleIdentity(user:User|null):GoogleIdentity|null{
   if(!user||user.isAnonymous||!user.providerData.some(p=>p.providerId==='google.com'))return null;
@@ -38,4 +39,18 @@ export async function prepareGoogleSelection(auth:Auth,registry:ServiceRegistry)
       });
     },
   };
+}
+
+/** Account-only broker adapter. The host supplies an exact approved auth destination and registers it only after G08 proof. */
+export async function prepareAccountSelectionAdapter(auth:Auth,registry:ServiceRegistry,destination:string):Promise<EffectAdapter>{
+ const selection=await prepareGoogleSelection(auth,registry);
+ return {purpose:'account-select',destination,maxBytes:4096,
+  begin(effect,signal){
+   if(effect.purpose!=='account-select'||effect.destination!==destination||effect.provider!=='google.com'||
+    signal.aborted||registry.signal.aborted)throw new Error('POLICY_DENIED');
+   return selection.begin(signal).then(result=>{
+    if(signal.aborted||registry.signal.aborted)throw new Error('CANCELLED');
+    return {status:result.status==='selected'?'complete':'denied'};
+   });
+  }};
 }

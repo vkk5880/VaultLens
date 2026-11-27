@@ -27,9 +27,14 @@ export class VaultWorkspace{
   this.#repo=new VaultRepository(db,this.#session,ctx=>!this.#closed&&this.#active.has(ctx));
  }
  static async open(db:KnowledgeDb,profileId:string,signal:AbortSignal){
-  const namespace=await withWriter(profileId,signal,()=>db.transaction('rw',db.settings,async()=>{
+  const namespace=await withWriter(profileId,signal,()=>db.transaction('rw',[db.settings,db.vaultEnvelopes,db.keyEnvelopes],async()=>{
    const key='profile:'+identity.parse(profileId)+':vaultNamespace',row=await db.settings.get(key);
-   if(row)return identity.parse(row.value);
+   if(row){
+    const namespace=identity.parse(row.value);
+    if(!await db.keyEnvelopes.get([profileId,namespace])&&await db.vaultEnvelopes.where('profileId').equals(profileId).count())throw new Error('STORAGE_UNAVAILABLE');
+    return namespace;
+   }
+   if(await db.vaultEnvelopes.where('profileId').equals(profileId).count())throw new Error('STORAGE_UNAVAILABLE');
    const value=crypto.randomUUID();await db.settings.add({key,value});return value;
   }));
   if(signal.aborted)throw new Error('CANCELLED');

@@ -27,6 +27,7 @@ export async function reverseVaultRecord(db:KnowledgeDb,ctx:OperationContext,ses
    version:revision.parse(value.metadata.policy.version+1)},...(now?{updatedAt:now}:{})}});
  const next=toNormal(packageValue.value,revision.parse(expected+1),new Date().toISOString());
  const history=[...packageValue.history.map(h=>toNormal(h,h.metadata.revision)),toNormal(packageValue.value,expected),next];
+ if(history.length>64)throw new Error('QUOTA');
  const result=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('rw',[
   db.settings,db.normalRecords,db.revisions,db.vaultEnvelopes,db.mutationJournal,db.blobManifest,db.dirty,db.outbox],async()=>{
   check();

@@ -88,7 +88,7 @@ export class VaultRepository{
     if(!confirmed||ctx.purpose!=='capture')throw new Error('POLICY_DENIED');
     const access=await this.session.access();this.check(ctx,access);
     const value=vaultRecord.parse(structuredClone(input)),m=value.metadata;
-    if(m.profileId!==ctx.profileId||m.revision!==1||m.policy.egress!=='NEVER'||m.policy.sync!=='NEVER')throw new Error('INVALID_INPUT');
+    if(m.profileId!==ctx.profileId||m.revision!==1||m.lineage.length||m.origin!=='captured'||m.policy.egress!=='NEVER'||m.policy.sync!=='NEVER')throw new Error('INVALID_INPUT');
     const ciphertext=await sealPackage(this.cipher,access,{value,history:[]});
     await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
       this.db.settings,this.db.vaultEnvelopes,this.db.normalRecords,this.db.mutationJournal],async()=>{
@@ -205,7 +205,7 @@ export class VaultRepository{
     const old=await openPackage(access,id,expected,before.ciphertext);
     const value=vaultRecord.parse(structuredClone(input)),m=value.metadata,previous=old.value.metadata;
     if(m.id!==id||m.profileId!==ctx.profileId||m.revision!==revision.parse(expected+1)||
-      m.kind!==previous.kind||m.createdAt!==previous.createdAt||JSON.stringify(m.policy)!==JSON.stringify(previous.policy)||
+      m.kind!==previous.kind||m.createdAt!==previous.createdAt||m.lineage.length||m.origin!=='captured'||previous.policy.egress!=='NEVER'||previous.policy.sync!=='NEVER'||JSON.stringify(m.policy)!==JSON.stringify(previous.policy)||
       (old.attachments?.length&&JSON.stringify(value.payload.fields)!==JSON.stringify(old.value.payload.fields)))
       throw new Error('INVALID_INPUT');
     const ciphertext=await sealPackage(this.cipher,access,{value,history:[...old.history,old.value],...(old.attachments?{attachments:old.attachments}:{})});

@@ -11,6 +11,7 @@ const destination=z.string().max(2048).refine(safeHttps);
 const opaque=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const ciphertext=z.string().min(4).max(180000).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/);
 const schema=z.union([
+ z.object({purpose:z.literal('account-select'),destination,provider:z.literal('google.com')}).strict(),
  z.object({purpose:z.literal('sync'),destination,namespace:opaque,envelope:ciphertext,revision:z.number().int().positive().safe()}).strict(),
  z.object({purpose:z.literal('remote-cleanup'),destination,namespace:opaque,receipt:opaque}).strict(),
  z.object({purpose:z.literal('telemetry'),destination,metric:z.enum(['request-count','latency-bucket','failure-count']),
@@ -46,7 +47,7 @@ export function sameEffectBinding(a:GrantBinding,b:GrantBinding):boolean{
   a.configVersion===b.configVersion&&a.capabilityVersion===b.capabilityVersion&&JSON.stringify(a.sources)===JSON.stringify(b.sources);
 }
 export function effectPurposeMatches(context:OperationContext,effect:ScopedEffect):boolean{
- if(effect.purpose==='sync'||effect.purpose==='remote-cleanup')return context.purpose==='sync';
+ if(effect.purpose==='sync'||effect.purpose==='remote-cleanup'||effect.purpose==='account-select')return context.purpose==='sync';
  if(effect.purpose==='telemetry')return context.purpose==='probe';
  return context.purpose==='export';
 }
@@ -63,7 +64,7 @@ export class EffectConsent {
    throw new Error('POLICY_DENIED');
   if((effect.purpose==='sync'||(effect.purpose==='user-transfer'&&'encoding' in effect&&effect.encoding==='ciphertext'))&&
    (approval.encryptionVerified!==true||approval.separateOptIn!==true))throw new Error('POLICY_DENIED');
-  if(effect.purpose==='telemetry'&&scope.sources.length)throw new Error('POLICY_DENIED');
+  if((effect.purpose==='telemetry'||effect.purpose==='account-select')&&scope.sources.length)throw new Error('POLICY_DENIED');
   if(effect.purpose==='user-transfer'&&'content' in effect&&!scope.sources.length)throw new Error('POLICY_DENIED');
   if(effect.purpose==='sync'&&!scope.sources.length)throw new Error('POLICY_DENIED');
   for(const [id,entry] of this.#entries)if(performance.now()>=entry.expires)this.#entries.delete(id);

@@ -1,0 +1,36 @@
+import {expect,test} from '@playwright/test';
+const password='Synthetic-Vault-passphrase-2026!';
+const title='G06 private note fixture';
+const content='G06-local-only-canary-8e31';
+
+test('Vault persists a note but hides its title and plaintext after lock and reload',async({page})=>{
+ await page.goto('/');
+ const vault=page.getByRole('region',{name:'Vault',exact:true});
+ await expect(vault.getByRole('button',{name:'Create Vault'})).toBeVisible();
+ await vault.getByLabel('Password',{exact:true}).fill(password);
+ await vault.getByLabel('Confirm password',{exact:true}).fill(password);
+ await vault.getByRole('button',{name:'Create Vault'}).click();
+ await expect(vault.getByRole('button',{name:'Lock Vault'})).toBeVisible({timeout:30000});
+ await vault.getByLabel('Title',{exact:true}).fill(title);
+ await vault.getByLabel('Content',{exact:true}).fill(content);
+ await vault.getByRole('button',{name:'Save encrypted record'}).click();
+ await expect(vault.getByRole('button',{name:title+' (note)'})).toBeVisible();
+ await vault.getByRole('button',{name:'Lock Vault'}).click();
+ await expect(vault.getByRole('button',{name:'Unlock',exact:true})).toBeVisible();
+ await expect(page.getByText(title,{exact:false})).toHaveCount(0);
+ await expect(vault.getByLabel('Content',{exact:true})).toHaveCount(0);
+ await page.reload();
+ await expect(vault.getByRole('button',{name:'Unlock',exact:true})).toBeVisible();
+ await vault.getByLabel('Password',{exact:true}).fill(password);
+ await vault.getByRole('button',{name:'Unlock',exact:true}).click();
+ await expect(vault.getByRole('button',{name:title+' (note)'})).toBeVisible({timeout:30000});
+ await vault.getByRole('button',{name:title+' (note)'}).click();
+ await expect(vault.getByLabel('Content',{exact:true})).toHaveValue(content);
+ await vault.getByLabel('Content',{exact:true}).fill(content+' updated');
+ await vault.getByRole('button',{name:'Save revision'}).click();
+ await vault.getByRole('button',{name:title+' (note)'}).click();
+ await expect(vault.getByLabel('Content',{exact:true})).toHaveValue(content+' updated');
+ page.once('dialog',dialog=>void dialog.accept());
+ await vault.getByRole('button',{name:'Delete protected record'}).click();
+ await expect(vault.getByRole('button',{name:title+' (note)'})).toHaveCount(0);
+});
