@@ -22,7 +22,7 @@ export function SaveNote({workspace,thread,revision,turn,onSaved,disabled}:{work
    }}>
     <p>Destination: Normal local storage (not encrypted Vault). The original chat revision remains linked.</p>
     <label>Note title<input value={title} onChange={e=>setTitle(e.target.value)} maxLength={256} required disabled={busy||disabled}/></label>
-    <MarkdownEditor value={text} onChange={setText} disabled={busy||disabled}/>
+    <MarkdownEditor value={text} onChange={setText} disabled={busy||disabled} styleNonce={workspace.markdownEditorNonce}/>
     <LocalDraftActions workspace={workspace} id={thread} revision={revision} text={text} disabled={busy||disabled} onApply={setText}/>
     <button type="submit" disabled={busy||disabled||!text.trim()||!title.trim()}>Save reviewed note</button>
     <button type="button" onClick={close}>Cancel note draft</button>
