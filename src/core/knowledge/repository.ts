@@ -227,6 +227,8 @@ export class KnowledgeRepository {
           !this.authority.allowsPolicyChange?.(ctx,before,meta))throw new Error('POLICY_DENIED');
       }else if(policyEdit)throw new Error('POLICY_DENIED');
       if (old && (old.value.metadata.kind !== meta.kind || old.value.metadata.createdAt !== meta.createdAt)) throw new Error('INVALID_INPUT');
+      if(old&&(old.value.metadata.origin==='derived'&&meta.origin!=='derived'||
+        old.value.metadata.lineage.some(ref=>!meta.lineage.some(candidate=>matchesSource(ref,candidate)))))throw new Error('POLICY_DENIED');
       this.assertCurrent(ctx);
       if (!old && await this.db.normalRecords.where('profileId').equals(ctx.profileId).count() >= 10000) throw new Error('STORAGE_FULL');
       if (old && await this.db.revisions.where('[profileId+id]').equals([ctx.profileId,meta.id]).count() >= 64) throw new Error('STORAGE_FULL');

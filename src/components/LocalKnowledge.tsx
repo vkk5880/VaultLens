@@ -4,6 +4,7 @@ import {LocalWorkspace} from '../core/knowledge/local-workspace';
 import {KnowledgeCapture} from './KnowledgeCapture';
 import {LocalRecordEditor} from './LocalRecordEditor';
 import {LocalChat} from './LocalChat';
+import {LocalRecordPolicy} from './LocalRecordPolicy';
 
 export function LocalKnowledge(){
  const [workspace,setWorkspace]=useState<LocalWorkspace|null>(null);
@@ -44,6 +45,7 @@ export function LocalKnowledge(){
    <ul>{records.filter(r=>!matches||matches.has(r.metadata.id)).map(r=><li key={r.metadata.id}><button type="button" onClick={()=>setSelected(r.metadata.id)}>{r.payload.title||'Untitled'} ({r.metadata.kind})</button></li>)}</ul>
    {item&&<div key={item.metadata.id+':'+item.metadata.revision}>
     {item.metadata.kind==='chat'?<LocalChat workspace={workspace} record={item} onChanged={refresh}/>:<LocalRecordEditor workspace={workspace} record={item} onChanged={refresh}/>}
+    <LocalRecordPolicy workspace={workspace} record={item} onChanged={refresh}/>
     <button type="button" onClick={()=>{if(!window.confirm('Delete this revision? Cleanup may remain pending.'))return;void workspace.delete(item.metadata.id,item.metadata.revision).then(async result=>{setSelected(null);await refresh();setStatus(result.cleanup==='cleaned'?'Deleted locally.':'Record inaccessible. Cleanup pending.');}).catch(()=>setStatus('Delete failed or record changed.'));}}>Delete selected record</button>
    </div>}
   </>}

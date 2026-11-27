@@ -24,11 +24,14 @@ import {indexRecord} from './indexing';
 import {recoverNormalBlob} from '../storage/recovery';
 import {repairCanonicalBudget} from '../storage/canonical-budget';
 import {authorizeResolved} from '../policy/engine';
+import {allowsNormalPolicyChange} from '../policy/policy-change';
+import type {NormalPermission,PolicyChangeReview} from '../policy/policy-change';
 
-/** Local capture only: no cloud, protected content, policy changes, model execution or sync. */
+/** Local capture only: no cloud, Vault content, model execution or sync. */
 export class LocalWorkspace {
  private readonly lifetime=new AbortController();
  private readonly active=new Set<string>();
+ private readonly policyReviews=new Map<string,PolicyChangeReview>();
  private readonly repo:KnowledgeRepository;
  private readonly drafts:ChatDrafts;
  private readonly index:IndexJobs;
@@ -42,12 +45,15 @@ export class LocalWorkspace {
   this.isCurrent=current;
   this.repo=new KnowledgeRepository(db,{current,allowsReceipt:(ctx,receipt)=>current(ctx)&&ctx.profileId===receipt.profileId&&ctx.operationId===receipt.operationId&&ctx.purpose==='mutate',allows:(ctx,meta,op,effective)=>
    current(ctx)&&meta.profileId===profileId&&meta.policy.storage==='NORMAL'&&effective.storage==='NORMAL'&&
-   meta.policy.egress==='NEVER'&&meta.policy.sync==='NEVER'&&effective.egress==='NEVER'&&effective.sync==='NEVER'&&
    (op==='read'||ctx.purpose==='capture'||ctx.purpose==='mutate')&&authorizeResolved(ctx,{
     fence:{profileId,policyEpoch:ctx.policyEpoch,accountGeneration:0,unlockGeneration:0,runtimeGeneration:0},
     scope:{strict:'STRICT_PENDING',vaultUnlocked:false,chatLocalOnly:true,humanConfirmed:op==='write',
      publicReviewed:false,capabilityVerified:false,ciphertextVerified:false,ciphertextOptIn:false},
-   },meta,effective,op==='read'?'local-read':'mutate').allowed});
+   },meta,effective,op==='read'?'local-read':'mutate').allowed,
+   allowsPolicyChange:(ctx,before,after)=>{
+    const review=this.policyReviews.get(ctx.operationId);
+    return current(ctx)&&!!review&&allowsNormalPolicyChange(before,after,review);
+   }});
   this.drafts=new ChatDrafts(db,this.repo,current);
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);
@@ -63,7 +69,7 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.lifetime.abort();this.active.clear();this.changes.close();this.db.close();}
+ close(){this.lifetime.abort();this.active.clear();this.policyReviews.clear();this.changes.close();this.db.close();}
  private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>){
   if(this.lifetime.signal.aborted)throw new Error('STALE_OPERATION');
   const ctx=createOperation({operationId:crypto.randomUUID(),profileId:this.profileId,policyEpoch:await readEpoch(this.db),
@@ -108,6 +114,17 @@ export class LocalWorkspace {
    const next:NormalRecord=normalRecord.parse({...current,metadata:{...current.metadata,revision:expected+1,updatedAt:new Date().toISOString()},
     payload:{...current.payload,...input}});
    return this.repo.save(ctx,next,expected);
+  });
+  this.changed();const index=await this.indexSaved(id,receipt.revision);
+  return {receipt,index,cleanup:await this.cleanup(receipt.operationId)};
+ }
+ async changePolicy(id:string,expected:number,expectedPolicyVersion:number,next:NormalPermission,review:PolicyChangeReview){
+  const reviewed=Object.freeze({...review}),target=Object.freeze({...next});
+  if(reviewed.confirmed!==true)throw new Error('POLICY_DENIED');
+  const receipt=await this.run('mutate',async ctx=>{
+   this.policyReviews.set(ctx.operationId,reviewed);
+   try{return await this.repo.changeNormalPolicy(ctx,id,expected,expectedPolicyVersion,target,true);}
+   finally{this.policyReviews.delete(ctx.operationId);}
   });
   this.changed();const index=await this.indexSaved(id,receipt.revision);
   return {receipt,index,cleanup:await this.cleanup(receipt.operationId)};
