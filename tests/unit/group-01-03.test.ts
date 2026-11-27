@@ -31,3 +31,24 @@ it('rejects same-project aliases and malformed public identifiers', () => {
   expect(validateFirebaseConfig({ ...input, config: { ...input.config, authDomain: 'example.test' } }).state).toBe('disabled');
   expect(readFirebaseConfig({ VITE_FIREBASE_API_KEY: 'private-invalid' })).toEqual({ state: 'disabled', reason: 'INVALID_CONFIG' });
 });
+
+it('accepts only an independent staging project and its matching public identifiers', () => {
+  const staging = {
+    ...input, mode: 'staging', stagingProject: 'vaultlens-stage',
+    config: { ...input.config, projectId: 'vaultlens-stage', authDomain: 'vaultlens-stage.firebaseapp.com' },
+  };
+  expect(validateFirebaseConfig(staging).state).toBe('configured');
+  expect(validateFirebaseConfig({ ...staging, stagingProject: undefined }).state).toBe('disabled');
+  expect(validateFirebaseConfig({ ...staging, stagingProject: input.devProject }).state).toBe('disabled');
+  expect(validateFirebaseConfig({ ...staging, config: input.config }).state).toBe('disabled');
+  expect(readFirebaseConfig({
+    VITE_FIREBASE_ENV: 'staging',
+    VITE_FIREBASE_DEV_PROJECT: staging.devProject,
+    VITE_FIREBASE_STAGING_PROJECT: staging.stagingProject,
+    VITE_FIREBASE_PROD_PROJECT: staging.prodProject,
+    VITE_FIREBASE_PROJECT_ID: staging.config.projectId,
+    VITE_FIREBASE_API_KEY: staging.config.apiKey,
+    VITE_FIREBASE_APP_ID: staging.config.appId,
+    VITE_FIREBASE_AUTH_DOMAIN: staging.config.authDomain,
+  }).state).toBe('configured');
+});
