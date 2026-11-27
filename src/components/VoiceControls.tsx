@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
-export function VoiceControls({workspace,id,revision,lastResponse,disabled,onTranscript}:{workspace:LocalWorkspace;id:string;revision:number;lastResponse?:string;disabled:boolean;onTranscript:(text:string)=>void}){
+export function VoiceControls({workspace,id,revision,lastResponse,disabled,onTranscript}:{workspace:LocalWorkspace;id:string;revision:number;lastResponse:string|undefined;disabled:boolean;onTranscript:(text:string)=>void}){
  const [status,setStatus]=useState(''),[busy,setBusy]=useState(false);const active=useRef<AbortController|null>(null);
  useEffect(()=>()=>active.current?.abort(),[workspace,id,revision]);
  function stop(){active.current?.abort();active.current=null;setBusy(false);setStatus('Stopped.');}

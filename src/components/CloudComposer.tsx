@@ -2,6 +2,8 @@ import {useEffect,useRef,useState} from 'react';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 import type {CloudPreview} from '../core/ai/cloud-workspace';
 import type {ComposerMode} from '../core/ai/route-policy';
+import {ChatControls,preferLocal} from './ChatControls';
+import {SafeMarkdown} from './SafeMarkdown';
 import {CloudReview} from './CloudReview';
 import {RedactionReview} from './RedactionReview';
 
@@ -9,7 +11,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  workspace:LocalWorkspace;thread:string;revision:number;question:string;disabled:boolean;
  onActive:(value:boolean)=>void;onChanged:()=>Promise<void>;
 }){
- const [mode,setMode]=useState<ComposerMode>('cloud-only'),[preview,setPreview]=useState<CloudPreview|null>(null);
+ const [mode,setMode]=useState<ComposerMode>('auto'),[preview,setPreview]=useState<CloudPreview|null>(null);
  const [approved,setApproved]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
  const [media,setMedia]=useState<File[]>([]),[mediaConfirmed,setMediaConfirmed]=useState(false);
  const [publicText,setPublicText]=useState(''),[partial,setPartial]=useState('');
@@ -21,7 +23,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   setPreview(null);setMedia([]);setMediaConfirmed(false);setPartial('');setApproved(false);setPublicText('');setBusy(false);onActive(false);
  }
  async function prepare(){
-  if(disabled||busy||!question.trim()||controller.current)return;
+  if(disabled||busy||!question.trim()||controller.current||preferLocal(mode,workspace.aiState==='ready'))return;
   const lease=new AbortController(),ticket=++generation.current;controller.current=lease;
   setBusy(true);onActive(true);setStatus('');
   try{
@@ -55,10 +57,8 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  if(!workspace.cloudAIAvailable)return null;
  return <section aria-label="Optional reviewed cloud inference">
   <p>Cloud is optional. Only independently public information may leave this device. History is excluded. Public media requires a separate capability gate and exact review.</p>
-  {!preview&&<><label>Cloud mode<select value={mode} disabled={disabled||busy} onChange={e=>{setMode(e.target.value as ComposerMode);setMedia([]);setMediaConfirmed(false);}}>
-   <option value="cloud-only">Cloud only</option><option value="prefer-cloud">Prefer cloud</option>
-   <option value="prefer-device">Prefer device (reviewed fallback)</option><option value="sanitize-cloud">Sanitize &amp; cloud</option>
-  </select></label>
+  {!preview&&<><ChatControls mode={mode} disabled={disabled||busy} onChange={value=>{setMode(value);setMedia([]);setMediaConfirmed(false);}}/>
+  {preferLocal(mode,workspace.aiState==='ready')&&<p>On-device model ready. Use Ask on device; no cloud review is needed.</p>}
   {workspace.cloudMediaAvailable&&mode==='cloud-only'&&<><label>Public media (optional)<input type="file" multiple accept="image/jpeg,image/png,application/pdf,audio/wav,video/mp4" disabled={disabled||busy} onChange={e=>{setMedia(Array.from(e.currentTarget.files??[]));setMediaConfirmed(false);}}/></label>
    {media.length>0&&<label><input type="checkbox" checked={mediaConfirmed} onChange={e=>setMediaConfirmed(e.target.checked)}/>Selected files are independently public or synthetic, nonpersonal and nonconfidential.</label>}</>}
   <button type="button" disabled={disabled||busy||!question.trim()||(media.length>0&&!mediaConfirmed)} onClick={()=>void prepare()}>Open explicit online review</button></>}
@@ -75,7 +75,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
    onApprove={()=>{if(!busy)void approve(preview.value.id);}} onEdit={cancel} onCancel={cancel}/></div>}
   {preview?.kind==='review'&&approved&&<button type="button" disabled={busy} onClick={()=>void send(preview.value.id)}>Send approved request</button>}
   {(busy||preview)&&<button type="button" onClick={cancel}>Stop and return to device only</button>}
-  {partial&&<section aria-label="Uncommitted cloud response"><p>Generating — not yet saved</p><pre>{partial}</pre></section>}
+  {partial&&<section aria-label="Uncommitted cloud response"><p>Generating — not yet saved</p><SafeMarkdown text={partial}/></section>}
   <p role="status">{status}</p>
  </section>;
 }

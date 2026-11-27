@@ -500,19 +500,19 @@ export class LocalWorkspace {
  async dictateDraft(id:string,revision:number,locale:string,signal:AbortSignal){
   const authority=this.release?.localSpeech;if(!authority||!this.localSpeechAvailable)throw new Error('MODEL_UNAVAILABLE');
   return this.localTool(id,revision,signal,async(current,lease)=>{
-   const parts:string[]=[];await dictateLocal(locale,{...authority,current:()=>current()&&authority.current()},lease,text=>parts.push(text));return parts.join(' ');
+   const parts:string[]=[];await dictateLocal(locale,{current:()=>current()&&authority.current(),recognitionVerified:locale=>authority.recognitionVerified(locale),voiceVerified:voice=>authority.voiceVerified(voice)},lease,text=>parts.push(text));return parts.join(' ');
   });
  }
  async readResponse(id:string,revision:number,turnId:string,locale:string,signal:AbortSignal){
   const authority=this.release?.localSpeech;if(!authority||!this.localSpeechAvailable)throw new Error('MODEL_UNAVAILABLE');
   return this.localTool(id,revision,signal,async(current,lease,row)=>{
    const turn=threadSchema.parse(row.payload.fields).turns.find(t=>t.id===turnId&&t.role==='assistant'&&t.status==='complete');if(!turn)throw new Error('STALE_OPERATION');
-   await readLocal(turn.text,locale,{...authority,current:()=>current()&&authority.current()},lease);
+   await readLocal(turn.text,locale,{current:()=>current()&&authority.current(),recognitionVerified:locale=>authority.recognitionVerified(locale),voiceVerified:voice=>authority.voiceVerified(voice)},lease);
   });
  }
  async languageDraft(id:string,revision:number,action:LanguageAction,text:string,signal:AbortSignal){
   const authority=this.release?.localLanguage;if(!authority||!this.localLanguageAvailable)throw new Error('MODEL_UNAVAILABLE');
-  return this.localTool(id,revision,signal,(current,lease)=>runLocalLanguage(action,text,{...authority,current:()=>current()&&authority.current()},lease));
+  return this.localTool(id,revision,signal,(current,lease)=>runLocalLanguage(action,text,{current:()=>current()&&authority.current(),verified:action=>authority.verified(action)},lease));
  }
  async resolveChatSource(thread:string,revision:number,turn:string,ref:unknown,signal:AbortSignal){
   return this.run('retrieve',ctx=>resolveChatSource(this.repo,ctx,thread,revision,turn,ref),signal);
