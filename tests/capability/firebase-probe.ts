@@ -2,10 +2,11 @@ import { initializeApp } from 'firebase/app';
 import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, InferenceSource, Schema } from 'firebase/ai';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider, getToken } from 'firebase/app-check';
 import { z } from 'zod';
+import { isCloudFeature, prepareCloudFeature } from './cloud-feature-probe';
 import { readFirebaseConfig } from '../../src/firebase/config';
 
 export const modeSchema = z.enum(['ONLY_ON_DEVICE','ONLY_IN_CLOUD','PREFER_ON_DEVICE','PREFER_IN_CLOUD']);
-export const fixtureSchema = z.enum(['text','stream','json','enum','png','jpeg','private-canary']);
+export const fixtureSchema = z.enum(['text','stream','json','enum','png','jpeg','private-canary','search','url-context','function-call']);
 export const scenarioSchema = z.enum(['normal','prepared-only','unsupported','missing-attestation']);
 type Scenario = z.infer<typeof scenarioSchema>;
 type Mode = z.infer<typeof modeSchema>;
@@ -70,7 +71,7 @@ export async function prepareProbe(env: Env, mode: Mode, fixture: Fixture, scena
   const result = readFirebaseConfig(env);
   if (result.state !== 'configured' || result.config.projectId !== env.VITE_CAPABILITY_DEV_PROJECT) throw new Error('Blocked');
   const cloud = mode !== 'ONLY_ON_DEVICE';
-  if (fixture === 'private-canary' && cloud) throw new Error('Blocked');
+  if ((fixture === 'private-canary' && cloud) || (isCloudFeature(fixture) && (mode !== 'ONLY_IN_CLOUD' || scenario !== 'normal' || env.VITE_CAPABILITY_FEATURE_APPROVAL !== fixture))) throw new Error('Blocked');
   if (scenario === 'missing-attestation' && (mode !== 'ONLY_IN_CLOUD' || env.VITE_CAPABILITY_NEGATIVE_ATTESTATION !== '1')) throw new Error('Blocked');
   if (scenario === 'prepared-only' || scenario === 'unsupported') {
     const native = (globalThis as unknown as { LanguageModel?: { availability(): Promise<string> } }).LanguageModel;
@@ -82,12 +83,18 @@ export async function prepareProbe(env: Env, mode: Mode, fixture: Fixture, scena
   const modelName = env.VITE_CAPABILITY_CLOUD_MODEL;
   const siteKey = env.VITE_CAPABILITY_SITE_KEY;
   if (cloud && (env.VITE_CAPABILITY_CLOUD !== '1' || typeof modelName !== 'string' ||
-      !/^gemini-[a-z0-9.-]{1,100}$/.test(modelName) || typeof siteKey !== 'string' || !siteKey.trim() || fixture !== 'text')) throw new Error('Blocked');
+      !/^gemini-[a-z0-9.-]{1,100}$/.test(modelName) || typeof siteKey !== 'string' || !siteKey.trim() || (fixture !== 'text' && !isCloudFeature(fixture)))) throw new Error('Blocked');
   const app = initializeApp(result.config, 'vaultlens-disposable-probe');
   const check = cloud && scenario !== 'missing-attestation' && typeof siteKey === 'string' ? initializeAppCheck(app, {
     provider: new ReCaptchaEnterpriseProvider(siteKey), isTokenAutoRefreshEnabled: false,
   }) : undefined;
   const ai = getAI(app, { backend: new GoogleAIBackend() });
+  if (isCloudFeature(fixture)) {
+    if (!check || typeof modelName !== 'string') throw new Error('Blocked');
+    await bounded(getToken(check), 30_000, controller);
+    const execute = prepareCloudFeature(ai, modelName, fixture, controller.signal);
+    return () => bounded(execute(), 90_000, controller);
+  }
   const constraint = fixture === 'json' ? jsonShape : fixture === 'enum' ? enumShape : undefined;
   const model = getGenerativeModel(ai, {
     mode: InferenceMode[mode],
@@ -102,7 +109,7 @@ export async function prepareProbe(env: Env, mode: Mode, fixture: Fixture, scena
   if (check) await bounded(getToken(check), 30_000, controller);
   assertActive(controller.signal);
   return async () => {
-  assertActive(controller.signal);
+    assertActive(controller.signal);
   const started = performance.now();
   const requestOptions = { signal: controller.signal, timeout: 90_000 };
   let firstTokenMs: number | null = null;
