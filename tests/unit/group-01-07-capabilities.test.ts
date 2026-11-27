@@ -36,7 +36,8 @@ it('invalidates environment and rejects over-capacity or malformed records', () 
   expect(() => registry.set('cloudText', environment, { ...ready, execution: 'online' })).toThrow();
   expect(() => registry.set('localText', { ...environment, configVersion: 0 }, ready)).toThrow();
   registry.invalidate();
-  registry.set('cloudText', environment, ready);
+  expect(() => registry.set('cloudText', environment, ready)).toThrow();
+  registry.set('cloudText', environment, { ...ready, execution: 'online' });
   expect(registry.get('cloudText', environment)).toEqual({ ...ready, execution: 'online' });
 });
 
@@ -46,6 +47,9 @@ it('requires explicit local/online execution and prevents remote optional capabi
   expect(canUse('cloudText', ready, false)).toBe(false);
   expect(canUse('speech', online, true)).toBe(false);
   expect(canUse('embeddings', online, true)).toBe(false);
+  expect(canUse('speech', online, false)).toBe(false);
+  expect(canUse('embeddings', online, false)).toBe(false);
+  expect(canUse('embeddings', ready, true)).toBe(true);
   expect(canUse('localText', online, false)).toBe(false);
   expect(canUse('speech', ready, true)).toBe(true);
 });
