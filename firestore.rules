@@ -131,7 +131,7 @@ service cloud.firestore {
         resource.data.tier == get(cleanupPath(uid,rid)).data.tier;
       allow list: if readable(uid,resource.data.tier) && request.query.limit <= 100;
       allow create: if recordShape(request.resource.data,rid) && writer(uid,request.resource.data) &&
-        request.resource.data.baseRevision == null && companion(uid,request.resource.data,'applied');
+        !exists(cleanupPath(uid,rid)) && request.resource.data.baseRevision == null && companion(uid,request.resource.data,'applied');
       allow update: if recordShape(request.resource.data,rid) && writer(uid,request.resource.data) &&
         sameIdentity(resource.data,request.resource.data) && request.resource.data.baseRevision == resource.data.revision &&
         !(resource.data.tombstone && !request.resource.data.tombstone) && companion(uid,request.resource.data,'applied');

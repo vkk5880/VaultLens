@@ -38,11 +38,8 @@ export async function prepareCleanupAdapter(db:Firestore,destination:string,uid:
     if(g.generation!==s.generation||(intent.tier==='NORMAL'?s.normal:s.vault))throw new Error('CONFLICT');
     return 'active' as const;
    }
-   const r=await tx.get(record);check();
-   if(!r.exists())throw new Error('CLEANUP_PENDING'); // no evidence about possible descendants
-   const value=remoteRecord.parse(r.data());
-   if(value.namespace!==intent.namespace||value.tier!==intent.tier||value.generation<intent.generation)
-    throw new Error('CONFLICT');
+   // Grant creation rules check the existing parent even when ordinary reads have been revoked.
+   if(s.generation<intent.generation)throw new Error('CONFLICT');
    const generation=revision.parse(s.generation+1);
    tx.set(settings,{...s,[intent.tier==='NORMAL'?'normal':'vault']:false,generation});
    tx.set(grant,{...binding,generation,state:'active'});
@@ -51,7 +48,7 @@ export async function prepareCleanupAdapter(db:Firestore,destination:string,uid:
   check();
   if(status==='complete')return {status:'complete',receipt:effect.receipt};
   for(const name of ['chunks','conflicts']){
-   const query=sdk.query(sdk.collection(record,name),sdk.limit(50));
+   const query=sdk.query(sdk.collection(record,name),sdk.limit(10));
    const children=await sdk.getDocsFromServer(query);check();
    if(!children.empty){
     const batch=sdk.writeBatch(db);

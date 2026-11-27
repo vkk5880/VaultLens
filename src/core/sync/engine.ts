@@ -8,6 +8,9 @@ import type {Source} from '../contracts/domain';
 import type {AccountScope,AccountSelection,Tier} from './account-scope';
 import {readQueued,nextAttempt,rowSchema} from './outbox';
 import type {OutboxRow} from './outbox';
+import {identity} from '../contracts/domain';
+import {cleanupIntent} from './cleanup-adapter';
+import type {CleanupIntent} from './cleanup-adapter';
 import {parseOperation,brokerEnvelope} from './sync-envelope';
 
 /** Explicit foreground dispatch only. Group 03 remains the sole network admission broker. */
@@ -67,6 +70,41 @@ export class SyncEngine{
     await this.db.outbox.put({...existing,state:next});return next;
    }));
   });
+ }
+ async resolveCleanup(s:AccountSelection,id:string):Promise<CleanupIntent|null>{
+  if(!this.accounts.current(s)||s.signal.aborted)return null;
+  const row=await this.db.settings.get('sync:cleanup:'+s.profileId+':'+identity.parse(id));
+  if(typeof row?.value!=='string')return null;
+  const intent=cleanupIntent.parse(JSON.parse(row.value));
+  return intent.uid===s.uid?intent:null;
+ }
+ async cleanupRemote(s:AccountSelection,id:string,adapterId:string,confirmed:boolean){
+  if(!confirmed||!this.releaseVerified()||!this.accounts.current(s)||s.signal.aborted||
+   await readEpoch(this.db)!==s.policyEpoch||(await this.db.settings.get(DEVICE_ONLY))?.value!==false)
+   throw new Error('POLICY_DENIED');
+  const intent=await this.resolveCleanup(s,id);
+  if(!intent)throw new Error('POLICY_DENIED');
+  const ctx=await this.runtime.operation('sync',60000,s.signal);
+  try{
+   const binding=this.runtime.binding(ctx,[]);
+   if(binding.fence.accountGeneration!==s.generation)throw new Error('POLICY_DENIED');
+   const effect={purpose:'remote-cleanup',destination:this.destination,namespace:intent.namespace,receipt:id};
+   const grant=await this.runtime.approveEffect(ctx,binding,effect,4096,true);
+   if(!grant)throw new Error('POLICY_DENIED');
+   let ack:unknown;
+   const outcome=await this.runtime.broker.dispatchEffect(grant,adapterId,value=>{ack=value;});
+   if(outcome.status!=='applied')return 'pending' as const;
+   const result=effectAcknowledgement(ack);
+   if(result.receipt!==id||result.status!=='complete')return 'pending' as const;
+   return await withWriter(s.profileId,s.signal,()=>this.db.transaction('rw',this.db.settings,async()=>{
+    if(!this.accounts.current(s)||await readEpoch(this.db)!==s.policyEpoch||
+     (await this.db.settings.get(DEVICE_ONLY))?.value!==false||
+     JSON.stringify(await this.resolveCleanup(s,id))!==JSON.stringify(intent))throw new Error('STALE_OPERATION');
+    await this.db.settings.put({key:'sync:cleanupAck:'+s.profileId+':'+id,value:true});
+    await this.db.settings.delete('sync:cleanup:'+s.profileId+':'+id);
+    return 'complete' as const;
+   }));
+  }finally{this.runtime.finish(ctx);}
  }
  /** Offline revocation fences old work locally before any remote action. */
  async revoke(s:AccountSelection,tier:Tier,confirmed:boolean){
