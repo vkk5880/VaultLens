@@ -21,7 +21,9 @@ export class KnowledgeRepository {
   private async allowed(ctx: OperationContext, metadata: RecordMetadata, operation: 'read'|'write') {
     if (metadata.profileId !== ctx.profileId || metadata.policy.storage !== 'NORMAL' || metadata.kind === 'secret') return false;
     const effective = await currentLineage(this.db,metadata);
-    return effective !== null && this.authority.allows(ctx,metadata,operation,effective);
+    if (!effective || effective.storage !== 'NORMAL') return false;
+    if (operation === 'write' && (effective.egress !== metadata.policy.egress || effective.sync !== metadata.policy.sync)) return false;
+    return this.authority.allows(ctx,metadata,operation,effective);
   }
   async read(ctx: OperationContext, id: string): Promise<NormalRecord | null> {
     identity.parse(id); this.assertCurrent(ctx);
@@ -40,12 +42,18 @@ export class KnowledgeRepository {
       if (await readEpoch(this.db) !== ctx.policyEpoch) throw new Error('STALE_OPERATION');
       const rows = await this.db.normalRecords.where('profileId').equals(ctx.profileId).limit(limit+1).toArray();
       const records: NormalRecord[] = [];
+      let bytes=0, budgetExceeded=false;
       for (const row of rows.slice(0,limit)) {
         this.assertCurrent(ctx);
-        if (await this.allowed(ctx,row.value.metadata,'read')) records.push(normalRecord.parse(row.value));
+        if (await this.allowed(ctx,row.value.metadata,'read')) {
+          const value=normalRecord.parse(row.value);
+          const size=new TextEncoder().encode(JSON.stringify(value)).length;
+          if(bytes+size>8*1024*1024){budgetExceeded=true;break;}
+          bytes+=size;records.push(value);
+        }
       }
       this.assertCurrent(ctx);
-      return {records,partial:rows.length>limit};
+      return {records,partial:budgetExceeded||rows.length>limit};
     }));
   }
   async assertEpoch(ctx: OperationContext): Promise<void> {
@@ -103,7 +111,9 @@ export class KnowledgeRepository {
       if (old && JSON.stringify(old.value.metadata.policy) !== JSON.stringify(meta.policy)) throw new Error('POLICY_DENIED');
       if (old && (old.value.metadata.kind !== meta.kind || old.value.metadata.createdAt !== meta.createdAt)) throw new Error('INVALID_INPUT');
       this.assertCurrent(ctx);
-      const policyEpoch = old ? await bumpEpoch(this.db,current) : current;
+      if (!old && await this.db.normalRecords.where('profileId').equals(ctx.profileId).count() >= 10000) throw new Error('STORAGE_FULL');
+      if (old && await this.db.revisions.where('[profileId+id]').equals([ctx.profileId,meta.id]).count() >= 64) throw new Error('STORAGE_FULL');
+      const policyEpoch = await bumpEpoch(this.db,current);
       const sequence = await nextSequence(this.db,ctx.profileId);
       await this.db.normalRecords.put({profileId:ctx.profileId,id:meta.id,value,policyEpoch});
       await this.db.revisions.add({profileId:ctx.profileId,id:meta.id,revision:meta.revision,value});

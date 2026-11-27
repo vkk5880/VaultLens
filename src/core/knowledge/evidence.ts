@@ -13,7 +13,7 @@ export class LocalEvidence {
   if(this.items.size>=128)throw new Error('INVALID_INPUT');
   const record=await this.repo.read(this.ctx,id);
   if(!record||record.metadata.revision!==revision)throw new Error('STALE_OPERATION');
-  const text=recordText(record);
+  const text=recordText(record).normalize('NFC').replace(/\r\n?/g,'\n');
   if(!validOffsets(text,start,end)||end-start>8192)throw new Error('INVALID_INPUT');
   const snippet=text.slice(start,end);
   const hash=await digestBytes(new TextEncoder().encode(snippet));
@@ -28,7 +28,7 @@ export class LocalEvidence {
   const record=await this.repo.read(this.ctx,item.source.id);
   const offsets=item.source.offsets;
   if(!record||!offsets||record.metadata.revision!==item.source.revision||record.metadata.policy.version!==item.source.policyVersion)return null;
-  const text=recordText(record);
+  const text=recordText(record).normalize('NFC').replace(/\r\n?/g,'\n');
   if(!validOffsets(text,offsets.start,offsets.end))return null;
   const snippet=text.slice(offsets.start,offsets.end);
   if(await digestBytes(new TextEncoder().encode(snippet))!==item.hash)return null;

@@ -36,9 +36,15 @@ export async function openKnowledgeDb(onBlocked: () => void): Promise<KnowledgeD
   db.on('blocked', onBlocked);
   try {
     await db.open();
-    await db.transaction('rw', db.settings, async () => {
-      if (!await db.settings.get(POLICY_EPOCH)) await db.settings.add({key:POLICY_EPOCH,value:0});
-      if (!await db.settings.get(DEVICE_ONLY)) await db.settings.add({key:DEVICE_ONLY,value:true});
+    await db.transaction('rw',[db.settings,db.normalRecords,db.vaultEnvelopes,db.receipts],async () => {
+      const epochRow=await db.settings.get(POLICY_EPOCH), strict=await db.settings.get(DEVICE_ONLY);
+      if(!epochRow&&!strict){
+        if(await db.normalRecords.count()||await db.vaultEnvelopes.count()||await db.receipts.count())throw new Error('STORAGE_UNAVAILABLE');
+        await db.settings.add({key:POLICY_EPOCH,value:0});
+        await db.settings.add({key:DEVICE_ONLY,value:true});
+      } else if(!epochRow||!strict||typeof epochRow.value!=='number'||!Number.isSafeInteger(epochRow.value)||epochRow.value<0||typeof strict.value!=='boolean') {
+        throw new Error('STORAGE_UNAVAILABLE');
+      }
     });
     return db;
   } catch { db.close(); throw new Error('STORAGE_UNAVAILABLE'); }

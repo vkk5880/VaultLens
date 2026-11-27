@@ -25,6 +25,6 @@ export async function retrieveLocal(repo:KnowledgeRepository,ctx:OperationContex
  await repo.assertEpoch(ctx);
  return {status:snapshot.partial?'partial':candidates.length?'ready':'no-match',
   results:candidates.slice(0,Math.min(query.limit,8)).map(r=>({id:r.metadata.id,revision:r.metadata.revision,
-   policyVersion:r.metadata.policy.version,title:r.payload.title,text:recordText(r),score:scores.get(r.metadata.id)!})),
-  policyEpoch:ctx.policyEpoch};
+   policyVersion:r.metadata.policy.version,title:r.payload.title,text:recordText(r).slice(0,8192),score:scores.get(r.metadata.id)!})),
+  policyEpoch:ctx.policyEpoch,snippetsTruncated:candidates.slice(0,Math.min(query.limit,8)).some(r=>recordText(r).length>8192)};
 }
