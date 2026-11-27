@@ -61,3 +61,19 @@ export function readPayload(candidate:FrozenPayload):Payload {
  if(!frozen.has(candidate))throw new Error('POLICY_DENIED');
  return schema.parse(JSON.parse(candidate.serialized));
 }
+
+/** Obvious credential/identifier markers are rejected in addition to independent human review.
+ * This is not an anonymizer and cannot establish that a request is public.
+ */
+export function obviousSensitiveText(payload:Payload):boolean{
+ const visible=JSON.stringify([payload.system,payload.query,payload.history,payload.snippets,payload.tools,
+  payload.toolResults,payload.attachments.map(a=>[a.filename,a.metadata]),payload.urls]);
+ return /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(visible)||
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._~+/-]{12,}|\b\d{3}-\d{2}-\d{4}\b/i.test(visible);
+}
+export function isControlPayload(payload:Payload):boolean{
+ return ['sdk-setup','token-refresh','config','asset-setup','model-setup'].includes(payload.purpose)&&
+  payload.system===''&&payload.query===''&&payload.history.length===0&&payload.snippets.length===0&&
+  payload.attachments.length===0&&payload.tools.length===0&&payload.toolResults.length===0&&payload.urls.length===0&&
+  payload.config.grounding==='none'&&payload.config.mode==='ONLY_IN_CLOUD';
+}

@@ -29,9 +29,3 @@ export function matchesAdapter(adapter:TransportAdapter,payload:Payload,bytes:nu
  (payload.attachments.length===0||adapter.media===true)&&Number.isSafeInteger(adapter.maxBytes)&&bytes<=adapter.maxBytes;
 }
 
-/** No record or arbitrary payload may use a setup permit. A trusted caller registers exact control requests. */
-export type SetupPurpose='sdk-setup'|'token-refresh'|'config'|'asset-setup'|'model-setup';
-export type SetupPermit=Readonly<{purpose:SetupPurpose;destination:string;sessionId:string;fence:RuntimeFence;expires:number}>;
-export function guardedFetch(url:string,init:RequestInit,signal:AbortSignal):Promise<Response>{
- return fetch(url,{...init,signal,redirect:'error',credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store'});
-}

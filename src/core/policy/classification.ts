@@ -19,10 +19,14 @@ export function permits(input: unknown, secret: boolean, operation: PolicyOperat
  if(!parsed.success||!operations.includes(operation)||typeof secret!=='boolean')return false;
  const p=parsed.data;
  if(!['ONLINE_ALLOWED','STRICT_PENDING','STRICT_READY'].includes(scope.strict))return false;
- if(secret&&(p.storage!=='VAULT'||p.egress!=='NEVER'||p.sync!=='NEVER'))return false;
+ if(secret&&(p.storage!=='VAULT'||p.egress==='APPROVED_CLOUD'||p.sync!=='NEVER'))return false;
  if(transfers.has(operation)&&(scope.strict!=='ONLINE_ALLOWED'||p.egress==='NEVER'||scope.humanConfirmed!==true))return false;
  if(p.storage==='VAULT'&&scope.vaultUnlocked!==true&&operation!=='ciphertext-backup'&&operation!=='ciphertext-sync')return false;
- if(secret)return scope.vaultUnlocked===true&&scope.humanConfirmed===true&&(operation==='reveal'||operation==='mutate');
+ if(secret){
+  if(operation==='ciphertext-backup')return p.egress==='CIPHERTEXT_ONLY'&&scope.ciphertextVerified===true&&
+   scope.ciphertextOptIn===true&&scope.capabilityVerified===true;
+  return scope.vaultUnlocked===true&&scope.humanConfirmed===true&&(operation==='reveal'||operation==='mutate');
+ }
  switch(operation){
   case 'view': case 'local-read': return true;
   case 'reveal': case 'mutate': return scope.humanConfirmed===true;

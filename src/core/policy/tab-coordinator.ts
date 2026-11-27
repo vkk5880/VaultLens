@@ -44,5 +44,11 @@ export class TabCoordinator {
   this.#channel?.postMessage({type:'invalidate'});
   return result;
  }
+ async invalidate(signal:AbortSignal):Promise<void>{
+  await this.run(signal,()=>this.db.transaction('rw',this.db.settings,async()=>{
+   const state=await this.read();await bumpEpoch(this.db,state.epoch);
+  }));
+  this.#channel?.postMessage({type:'invalidate'});
+ }
  close():void{this.#closed=true;this.#channel?.close();}
 }

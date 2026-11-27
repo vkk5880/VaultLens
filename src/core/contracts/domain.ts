@@ -46,7 +46,7 @@ export const record = z.object({
 }).strict().superRefine((v, ctx) => {
   const invalid = (message: string) => ctx.addIssue({ code: 'custom', message });
   if (Date.parse(v.createdAt) > Date.parse(v.updatedAt)) invalid('Invalid timestamps');
-  if (v.kind === 'secret' && (v.policy.storage !== 'VAULT' || v.policy.egress !== 'NEVER' || v.policy.sync !== 'NEVER')) invalid('Invalid secret policy');
+  if (v.kind === 'secret' && (v.policy.storage !== 'VAULT' || v.policy.egress === 'APPROVED_CLOUD' || v.policy.sync !== 'NEVER')) invalid('Invalid secret policy');
   if (v.origin === 'derived' && v.lineage.length === 0) invalid('Missing lineage');
   if (v.lineage.some(s => s.profileId !== v.profileId || s.id === v.id)) invalid('Invalid source scope');
   const handles = v.lineage.map(s => JSON.stringify([s.id, s.revision, s.policyVersion, s.extractionVersion, s.chunkVersion,

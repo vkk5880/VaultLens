@@ -23,6 +23,7 @@ import {reconcileIndex} from './index-recovery';
 import {indexRecord} from './indexing';
 import {recoverNormalBlob} from '../storage/recovery';
 import {repairCanonicalBudget} from '../storage/canonical-budget';
+import {authorizeResolved} from '../policy/engine';
 
 /** Local capture only: no cloud, protected content, policy changes, model execution or sync. */
 export class LocalWorkspace {
@@ -42,7 +43,11 @@ export class LocalWorkspace {
   this.repo=new KnowledgeRepository(db,{current,allowsReceipt:(ctx,receipt)=>current(ctx)&&ctx.profileId===receipt.profileId&&ctx.operationId===receipt.operationId&&ctx.purpose==='mutate',allows:(ctx,meta,op,effective)=>
    current(ctx)&&meta.profileId===profileId&&meta.policy.storage==='NORMAL'&&effective.storage==='NORMAL'&&
    meta.policy.egress==='NEVER'&&meta.policy.sync==='NEVER'&&effective.egress==='NEVER'&&effective.sync==='NEVER'&&
-   (op==='read'||ctx.purpose==='capture'||ctx.purpose==='mutate')});
+   (op==='read'||ctx.purpose==='capture'||ctx.purpose==='mutate')&&authorizeResolved(ctx,{
+    fence:{profileId,policyEpoch:ctx.policyEpoch,accountGeneration:0,unlockGeneration:0,runtimeGeneration:0},
+    scope:{strict:'STRICT_PENDING',vaultUnlocked:false,chatLocalOnly:true,humanConfirmed:op==='write',
+     publicReviewed:false,capabilityVerified:false,ciphertextVerified:false,ciphertextOptIn:false},
+   },meta,effective,op==='read'?'local-read':'mutate').allowed});
   this.drafts=new ChatDrafts(db,this.repo,current);
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);

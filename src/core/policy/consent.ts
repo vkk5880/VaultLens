@@ -2,7 +2,7 @@ import {identity, source} from '../contracts/domain';
 import type {Source} from '../contracts/domain';
 import {sameFence, validFence} from './epoch';
 import type {RuntimeFence} from './epoch';
-import {readPayload} from './payload';
+import {readPayload,obviousSensitiveText,isControlPayload} from './payload';
 import type {FrozenPayload, Payload} from './payload';
 
 export type GrantBinding=Readonly<{fence:RuntimeFence;sessionId:string;chatId:string|null;
@@ -15,12 +15,12 @@ export type GrantBudget=Readonly<{durationMs:number;uses:number;bytes:number}>;
 export type GrantToken=string;
 export const maxGrantMs=300000;
 
-const publicOnly=(p:Payload,a:ReviewApproval)=>a.humanConfirmed===true&&a.independentPublic===true&&
+const publicOnly=(p:Payload,a:ReviewApproval)=>!obviousSensitiveText(p)&&a.humanConfirmed===true&&a.independentPublic===true&&
  a.nonPersonal===true&&a.nonConfidential===true&&a.providerTermsVerified===true&&a.adapterVerified===true&&
  (p.config.mode==='ONLY_IN_CLOUD'||a.dualEligible===true)&&
  (p.config.grounding==='none'||a.groundingVerified===true)&&(!p.attachments.length||a.mediaVerified===true);
 
-function snapshotBinding(binding:GrantBinding):GrantBinding {
+export function snapshotBinding(binding:GrantBinding):GrantBinding {
  if(!validFence(binding.fence)||!identity.safeParse(binding.sessionId).success||
   (binding.chatId!==null&&!identity.safeParse(binding.chatId).success)||
   ![binding.configVersion,binding.capabilityVersion].every(v=>Number.isSafeInteger(v)&&v>0))throw new Error('POLICY_DENIED');
@@ -41,12 +41,24 @@ export class ConsentStore {
  approve(candidate:FrozenPayload,binding:GrantBinding,approval:ReviewApproval,
   budget:GrantBudget={durationMs:maxGrantMs,uses:1,bytes:candidate.bytes}):GrantToken {
   const payload=readPayload(candidate);
+  for(const [token,grant] of this.#grants)if(performance.now()>=grant.expires)this.#grants.delete(token);
   const scope=snapshotBinding(binding);
   if(!publicOnly(payload,approval)||!['inference','grounding','tool-followup'].includes(payload.purpose)||
    !Number.isSafeInteger(budget.durationMs)||budget.durationMs<1||budget.durationMs>maxGrantMs||
    !Number.isSafeInteger(budget.uses)||budget.uses<1||budget.uses>10||
    !Number.isSafeInteger(budget.bytes)||budget.bytes<candidate.bytes||budget.bytes>candidate.bytes*budget.uses||
    (scope.sources.length>0&&budget.uses!==1)||this.#grants.size>=64)throw new Error('POLICY_DENIED');
+  return this.issue(candidate,scope,budget);
+ }
+ /** Exact non-record setup; the registered adapter and verified online lifecycle still gate dispatch. */
+ approveControl(candidate:FrozenPayload,binding:GrantBinding,explicit:boolean):GrantToken {
+  const payload=readPayload(candidate),scope=snapshotBinding(binding);
+  if(explicit!==true||scope.sources.length!==0||!isControlPayload(payload))throw new Error('POLICY_DENIED');
+  for(const [token,grant] of this.#grants)if(performance.now()>=grant.expires)this.#grants.delete(token);
+  if(this.#grants.size>=64)throw new Error('POLICY_DENIED');
+  return this.issue(candidate,scope,{durationMs:maxGrantMs,uses:1,bytes:candidate.bytes});
+ }
+ private issue(candidate:FrozenPayload,scope:GrantBinding,budget:GrantBudget):GrantToken {
   const token=crypto.randomUUID();
   this.#grants.set(token,{candidate,binding:scope,expires:performance.now()+budget.durationMs,
    remainingBytes:budget.bytes,remainingUses:budget.uses});

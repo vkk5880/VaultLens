@@ -7,6 +7,7 @@ import type { KnowledgeDb } from '../storage/db';
 import { readEpoch, bumpEpoch, nextSequence, digestBytes } from '../storage/transactions';
 import { withWriter } from '../storage/writer-lock';
 import { currentLineage } from './lineage';
+import {eligibleSourcesCurrent} from '../policy/eligible-retrieval';
 import {logicalBytes,reserveCanonicalBytes} from '../storage/canonical-budget';
 import { normalizedSourceText,validateSourceLocator } from './provenance';
 import {proposalSchema,reviewProposal} from './extraction';
@@ -68,8 +69,8 @@ export class KnowledgeRepository {
     sources=Object.freeze(parsed.data.map(ref=>Object.freeze({...ref,...(ref.offsets?{offsets:Object.freeze({...ref.offsets})}:{})})));
     if(typeof publicQuery!=='string'||publicQuery.length>512||!sources.length||sources.length>20||!this.authority.allowsCloudScope?.(ctx,sources,publicQuery))throw new Error('POLICY_DENIED');
     this.assertCurrent(ctx);
-    return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.normalRecords,this.db.settings],async()=>{
-      if(await readEpoch(this.db)!==ctx.policyEpoch||!this.authority.allowsCloudScope?.(ctx,sources,publicQuery))throw new Error('POLICY_DENIED');
+    return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.normalRecords,this.db.settings,this.db.mutationJournal],async()=>{
+      if(!await eligibleSourcesCurrent(this.db,ctx,sources)||!this.authority.allowsCloudScope?.(ctx,sources,publicQuery))throw new Error('POLICY_DENIED');
       const records:{source:Source;text:string}[]=[];
       let total=0;
       for(const ref of sources){

@@ -1,10 +1,10 @@
 import type {KnowledgeDb} from '../storage/db';
-import {bumpEpoch} from '../storage/transactions';
 import {eligibleSourcesCurrent} from './eligible-retrieval';
 import {activeOperation,sameFence} from './epoch';
 import type {RuntimeFence} from './epoch';
 import type {StrictState} from './classification';
 import type {AdmissionCoordinator,AdmissionRequest} from './egress';
+import {isControlPayload} from './payload';
 import type {Payload} from './payload';
 import {TabCoordinator} from './tab-coordinator';
 
@@ -63,7 +63,7 @@ export class StrictMode implements AdmissionCoordinator {
      this.#epoch=pref.epoch;this.#state='STRICT_READY';
     }
    });
-  }catch{this.#state='STRICT_PENDING';this.#epoch=-1;}
+  }catch{if(this.#generation===generation){this.#state='STRICT_PENDING';this.#epoch=-1;}}
   finally{clearTimeout(timer);signal.removeEventListener('abort',abort);}
   return this.#state;
  }
@@ -78,31 +78,32 @@ export class StrictMode implements AdmissionCoordinator {
      this.#epoch=pref.epoch;this.#state='ONLINE_ALLOWED';
     }
    });
-  }catch{this.#invalidate();}
+  }catch{if(this.#generation===generation)this.#invalidate();}
   return this.#state;
  }
  /** Account/profile/Vault lock revokes the runtime without changing the global preference. */
  async contextChanged(signal:AbortSignal):Promise<void>{
   this.#invalidate();
-  try{await this.run(signal,()=>this.db.transaction('rw',this.db.settings,async()=>{
-   const current=await this.#tabs.read();
-   await bumpEpoch(this.db,current.epoch);
-  }));}catch{/* Remain closed on durable failure. */}
+  try{await this.#tabs.invalidate(signal);}catch{/* Remain closed on durable failure. */}
  }
  current(request:AdmissionRequest):boolean{
   try{
    const host=this.host(),binding=request.binding;
    return !this.#disposed&&this.#state==='ONLINE_ALLOWED'&&this.#epoch===binding.fence.policyEpoch&&
-    host.transportVerified===true&&this.lifecycle.canEnable()&&host.chatLocalOnly===false&&
+    host.transportVerified===true&&this.lifecycle.canEnable()&&
+    (request.context.purpose==='probe'||host.chatLocalOnly===false)&&
     activeOperation(request.context,host.fence)&&sameFence(binding.fence,host.fence)&&
     host.sessionId===binding.sessionId&&host.chatId===binding.chatId&&host.configVersion===binding.configVersion&&
     host.capabilityVersion===binding.capabilityVersion&&request.context.configVersion===binding.configVersion&&
-    request.context.capabilityVersion===binding.capabilityVersion&&request.context.purpose==='infer';
+    request.context.capabilityVersion===binding.capabilityVersion&&['infer','probe'].includes(request.context.purpose);
   }catch{return false;}
  }
  async authorize(request:AdmissionRequest,payload:Payload):Promise<boolean>{
   try{
-   if(!this.current(request)||!['inference','grounding','tool-followup'].includes(payload.purpose))return false;
+   if(!this.current(request))return false;
+   if(request.context.purpose==='probe'){
+    if(!isControlPayload(payload)||request.binding.sources.length!==0)return false;
+   }else if(!['inference','grounding','tool-followup'].includes(payload.purpose))return false;
    return await this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.mutationJournal],async()=>{
     const state=await this.#tabs.read();
     if(state.deviceOnly||state.epoch!==request.binding.fence.policyEpoch)return false;
