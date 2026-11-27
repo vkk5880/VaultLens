@@ -1,0 +1,56 @@
+import {getGenerativeModel,InferenceMode} from 'firebase/ai';
+import type {AI} from 'firebase/ai';
+import type {TransportAdapter} from '../../policy/egress';
+import type {Payload} from '../../policy/payload';
+import type {ServiceRegistry} from '../../../firebase/service-registry';
+import {generate,normalizeResponse,checkSignal} from './hybrid';
+import type {TransportEvent} from '../../policy/stream';
+
+export interface CloudAdapterOptions{
+ destination:string;backend:string;project:string;model:string;
+ mode:Payload['config']['mode'];maxBytes:number;temperature:number;maxOutputTokens:number;
+ verified:()=>boolean;fallbackVerified:()=>boolean;
+}
+/** Ordinary reviewed text only. Grounding, media and tool follow-up have separate gates. */
+export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAdapterOptions):TransportAdapter{
+ const config=Object.freeze({...options});
+ if(!config.verified()||registry.signal.aborted||!config.model||config.mode!=='ONLY_IN_CLOUD')
+  throw new Error('POLICY_DENIED');
+ const model=getGenerativeModel(ai,{mode:InferenceMode.ONLY_IN_CLOUD,inCloudParams:{model:config.model,
+  generationConfig:{temperature:config.temperature,maxOutputTokens:config.maxOutputTokens}}});
+ let ready=true;
+ registry.add('group04-ai-'+config.mode+'-'+config.model,()=>{ready=false;});
+ function prompt(payload:Payload,signal:AbortSignal){
+  checkSignal(signal);
+  if(!ready||registry.signal.aborted||!config.verified()||payload.purpose!=='inference'||
+   payload.model!==config.model||payload.backend!==config.backend||payload.project!==config.project||payload.destination!==config.destination||
+   payload.config.mode!==config.mode||payload.config.grounding!=='none'||payload.config.temperature!==config.temperature||
+   payload.config.maxOutputTokens!==config.maxOutputTokens||payload.system||payload.history.length||payload.snippets.length||
+   payload.attachments.length||payload.tools.length||payload.toolResults.length||payload.urls.length||!payload.query.trim())
+   throw new Error('POLICY_DENIED');
+  return payload.query;
+ }
+ return Object.freeze({
+  destination:config.destination,backend:config.backend,project:config.project,model:config.model,
+  purposes:['inference'] as const,maxBytes:config.maxBytes,mode:config.mode,grounding:'none' as const,tools:[],media:false,
+  begin(payload:Payload,signal:AbortSignal){
+   const text=prompt(payload,signal);
+   return generate(model,config.mode,text,AbortSignal.any([signal,registry.signal]),45000);
+  },
+  beginStream(payload:Payload,signal:AbortSignal):AsyncIterable<TransportEvent>{
+   const text=prompt(payload,signal),combined=AbortSignal.any([signal,registry.signal]),started=performance.now();
+   // Start SDK handoff synchronously while the existing broker holds admission.
+   const pending=model.generateContentStream(text,{signal:combined,timeout:45000});
+   void pending.catch(()=>{});
+   return (async function*(){
+    const stream=await pending;let sequence=0;
+    for await(const chunk of stream.stream){
+     checkSignal(combined);const value=chunk.text();
+     if(value)yield {sequence:sequence++,kind:'chunk',data:value};
+    }
+    const response=await stream.response;checkSignal(combined);
+    yield {sequence,kind:'complete',data:normalizeResponse(response,config.mode,started)};
+   })();
+  },
+ });
+}
