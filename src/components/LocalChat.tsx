@@ -54,7 +54,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
   <h3>{record.payload.title}</h3><p>{workspace.aiAvailable?'Local AI: '+deviceState:'AI is not configured. You can save messages and drafts locally.'}</p>
   <p role="status">Device Only: {strict==='STRICT_READY'?'on — verified by host':strict==='ONLINE_ALLOWED'?'off — authorized online session':'on — teardown or setup pending'}</p>
   <ChatControls mode={mode} disabled={blocked} onChange={value=>{setMode(value);setFork(null);}}/>
-  {tips.length>1&&<label>Conversation branch<select value={branchTip??last?.id??''} disabled={blocked} onChange={e=>{setBranchTip(e.target.value);setFork(null);}}>{tips.map((turn,i)=><option key={turn.id} value={turn.id}>Branch {i+1}</option>)}</select></label>}
+  {tips.length>1&&<label>Conversation branch<select value={branchTip??last?.id??''} disabled={blocked} onChange={e=>{setBranchTip(e.target.value===last?.id?null:e.target.value);setFork(null);}}>{tips.map((turn,i)=><option key={turn.id} value={turn.id}>Branch {i+1}</option>)}</select></label>}
   {visible.map(turn=><article key={turn.id} className="chat-turn" aria-label={turn.role==='assistant'?'Assistant response':'User message'}>
    <strong>{turn.role==='assistant'?'Assistant':'You'}</strong>
    {turn.role==='assistant'?<SafeMarkdown text={turn.text}/>:<p style={{whiteSpace:'pre-wrap'}}>{turn.text}</p>}
@@ -95,7 +95,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
     onCancel={()=>{workspace.cancelAI();setProposal(null);}}/>}
   </>}
   {partial&&<section aria-label="Uncommitted partial response"><p>Generating locally — not yet saved</p><SafeMarkdown text={partial}/></section>}
-  <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} mode={mode} disabled={busy||setup||!!proposal||!ready||!!fork||!!branchTip} onActive={setCloudActive} onChanged={onChanged}/>
+  <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} mode={mode} parentId={fork?fork.parentId:branchTip??undefined} disabled={busy||setup||!!proposal||!ready} onActive={setCloudActive} onChanged={onChanged}/>
   <CloudDrafts workspace={workspace} thread={id} revision={revision} turns={turns.map(turn=>turn.id)} disabled={busy||cloudActive||setup||!!proposal}/>
   <p role="status">{status}</p>
  </section>;
