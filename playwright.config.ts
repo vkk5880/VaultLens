@@ -2,6 +2,8 @@ import { defineConfig, devices } from '@playwright/test';
 
 const origin = 'http://127.0.0.1:4173';
 const hosted = process.env.VAULTLENS_HOSTED_URL;
+const capability = process.env.VAULTLENS_CAPABILITY === '1';
+const probeOrigin = 'http://127.0.0.1:4174';
 const physical = process.env.VAULTLENS_PHYSICAL_CHROME === '1';
 if (hosted && new URL(hosted).protocol !== 'https:') throw new Error('Hosted target must use HTTPS');
 
@@ -11,10 +13,14 @@ export default defineConfig({
   expect: { timeout: 5_000 },
   retries: 0,
   use: { trace: 'off', screenshot: 'off', video: 'off' },
-  projects: [
+  projects: capability ? [{ name: 'capability', testDir: './tests/capability', timeout: 660_000, use: { ...devices['Desktop Chrome'], channel: 'chrome', headless: false, baseURL: probeOrigin } }] : [
     { name: 'chromium', use: { ...devices['Desktop Chrome'], baseURL: origin } },
     ...(hosted ? [{ name: 'hosted', use: { ...devices['Desktop Chrome'], baseURL: hosted } }] : []),
     ...(physical ? [{ name: 'physical-chrome', use: { ...devices['Desktop Chrome'], channel: 'chrome', headless: false, baseURL: origin } }] : []),
   ],
-  webServer: { command: 'npm run build && npm run preview -- --port 4173 --strictPort', url: origin, reuseExistingServer: false, timeout: 120_000 },
+  webServer: capability ? {
+    command: 'npm run dev -- --port 4174 --strictPort',
+    url: probeOrigin + '/tests/capability/index.html', reuseExistingServer: false, timeout: 120_000,
+    env: { VITE_CAPABILITY_PROBE: '1' },
+  } : { command: 'npm run build && npm run preview -- --port 4173 --strictPort', url: origin, reuseExistingServer: false, timeout: 120_000 },
 });
