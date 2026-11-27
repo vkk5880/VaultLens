@@ -37,11 +37,13 @@ beforeEach(async () => {
 afterAll(async () => { if (environment) await environment.cleanup(); });
 
 describe('baseline deny-all SDK Rules', () => {
-  it.each(['unauthenticated', 'own-uid', 'cross-uid'] as const)('denies read/list/create/update/delete: %s', async scenario => {
+  it.each(['unauthenticated', 'own-uid', 'cross-uid', 'google-owner', 'google-cross-uid'] as const)('denies read/list/create/update/delete: %s', async scenario => {
     const context = scenario === 'unauthenticated' ? environment.unauthenticatedContext()
-      : environment.authenticatedContext(uid);
+      : scenario.startsWith('google-') ? environment.authenticatedContext(uid, {
+        firebase: { sign_in_provider: 'google.com', identities: { 'google.com': [uid] } },
+      }) : environment.authenticatedContext(uid);
     const db = context.firestore();
-    const target = scenario === 'cross-uid' ? other : uid;
+    const target = scenario === 'cross-uid' || scenario === 'google-cross-uid' ? other : uid;
     for (const path of paths) {
       const ref = doc(db, 'users/' + target + '/' + path);
       await assertFails(getDocFromServer(ref));
@@ -50,5 +52,14 @@ describe('baseline deny-all SDK Rules', () => {
     }
     await assertFails(setDoc(doc(db, 'users/' + target + '/records/new-synthetic'), { synthetic: true }));
     await assertFails(getDocsFromServer(collection(db, 'users/' + target + '/records')));
+  }, 30000);
+  it('denies otherwise valid initial sync settings for a Google owner', async () => {
+    const fresh = 'synthetic-fresh-owner';
+    const db = environment.authenticatedContext(fresh, {
+      firebase: { sign_in_provider: 'google.com', identities: { 'google.com': [fresh] } },
+    }).firestore();
+    await assertFails(setDoc(doc(db, 'users/' + fresh + '/settings/sync'), {
+      generation: 1, normal: false, vault: false, normalKeyId: null, vaultKeyId: null,
+    }));
   }, 30000);
 });
