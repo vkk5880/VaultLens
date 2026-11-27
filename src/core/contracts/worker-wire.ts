@@ -23,24 +23,33 @@ export function boundedData(input: unknown): boolean {
     if (typeof value === 'string') return (budget -= value.length * 2) >= 0;
     if (typeof value !== 'object' || seen.has(value)) return false;
     seen.add(value);
-    if (Array.isArray(value)) return value.length <= 4096 && value.every(v => visit(v, depth + 1));
+    if (Array.isArray(value)) {
+      if (value.length > 4096 || Reflect.ownKeys(value).length !== value.length + 1) return false;
+      for (let i = 0; i < value.length; i++) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+        if (!descriptor?.enumerable || !('value' in descriptor) || !visit(descriptor.value, depth + 1)) return false;
+      }
+      return true;
+    }
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return false;
-    const keys = Object.keys(value);
+    const keys = Reflect.ownKeys(value);
     if (keys.length > 256) return false;
     return keys.every(key => {
-      if (['__proto__','constructor','prototype'].includes(key) || (budget -= key.length * 2) < 0) return false;
+      if (typeof key !== 'string' || ['__proto__','constructor','prototype'].includes(key) || (budget -= key.length * 2) < 0) return false;
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      return !!descriptor && 'value' in descriptor && visit(descriptor.value, depth + 1);
+      return !!descriptor?.enumerable && 'value' in descriptor && visit(descriptor.value, depth + 1);
     });
   };
   try { return visit(input, 0); } catch { return false; }
 }
 
 export function parseWire(input: unknown): WireMessage | null {
-  if (!boundedData(input)) return null;
-  const parsed = message.safeParse(input);
-  return parsed.success ? parsed.data : null;
+  try {
+    if (!boundedData(input)) return null;
+    const parsed = message.safeParse(input);
+    return parsed.success ? parsed.data : null;
+  } catch { return null; }
 }
 export function sameWireIdentity(a: WireIdentity, b: WireIdentity): boolean {
   return a.version === b.version && a.requestId === b.requestId && a.operationId === b.operationId &&

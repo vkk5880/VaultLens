@@ -18,3 +18,15 @@ describe('worker protocol', () => {
     expect(boundedData(new Date())).toBe(false);
   });
 });
+
+it('rejects getters, sparse arrays, hidden fields and unapproved binary transfers', () => {
+  const getter = { get value() { throw new Error('must not read'); } };
+  const array = [1];
+  Object.defineProperty(array, '0', { get() { throw new Error('must not read'); } });
+  expect(boundedData(getter)).toBe(false);
+  expect(boundedData(array)).toBe(false);
+  expect(boundedData(new Array(2))).toBe(false);
+  expect(boundedData({ [Symbol('hidden')]: true })).toBe(false);
+  expect(boundedData(new Uint8Array(8))).toBe(false);
+  expect(boundedData({ value: Infinity })).toBe(false);
+});
