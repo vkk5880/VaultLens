@@ -467,12 +467,13 @@ export class LocalWorkspace {
  get cloudAggregateAvailable(){return this.online.cloudAggregateAvailable;}
  get cloudMediaAvailable(){return this.online.cloudMediaAvailable;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
- async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection){
+ async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null){
   if(this.vault?.snapshot().unlocked)await this.vault.lock();
   const row=await this.read(thread);
   if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected||signal.aborted)throw new Error('STALE_OPERATION');
+  if(parentId!==undefined&&parentId!==null&&!threadSchema.parse(row.payload.fields).turns.some(turn=>turn.id===parentId))throw new Error('STALE_OPERATION');
   if(this.inferenceBusy||this.preparingOffline)throw new Error('BUSY');
-  return this.online.prepareInference(thread,expected,text,mode,AbortSignal.any([this.lifetime.signal,signal]),this.inference?.device,media,aggregate);
+  return this.online.prepareInference(thread,expected,text,mode,AbortSignal.any([this.lifetime.signal,signal]),this.inference?.device,media,aggregate,parentId);
  }
  aggregateProposal(id:string){return this.online.aggregateProposal(id);}
  aggregateSend(id:string){return this.online.aggregateSend(id);}
