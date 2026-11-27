@@ -11,7 +11,8 @@ import { createOperation } from '../contracts/runtime';
 import type { OperationContext } from '../contracts/runtime';
 import type { NormalRecord } from '../storage/schema';
 import { normalRecord } from '../storage/schema';
-import { openKnowledgeDb } from '../storage/db';
+import { openKnowledgeDb,DEVICE_ONLY } from '../storage/db';
+import type { UpdateReport } from '../../sw/update-coordinator';
 import type { KnowledgeDb } from '../storage/db';
 import { localProfile } from '../storage/local-state';
 import { readEpoch } from '../storage/transactions';
@@ -157,8 +158,18 @@ export class LocalWorkspace {
    }
   })).catch(()=> 'pending' as const);
  }
+ /** Advisory update report: no data, identifiers or update/egress authorization. */
+ async updateReport():Promise<UpdateReport>{
+  const busy=()=>this.active.size+Number(this.preparingOffline)+Number(!!this.vaultOpening)+Number(!!this.vault?.snapshot().unlocked);
+  const before=busy();
+  const state=await this.db.transaction('r',this.db.settings,async()=>({
+   epoch:await readEpoch(this.db),strict:(await this.db.settings.get(DEVICE_ONLY))?.value===true,
+  }));
+  return Object.freeze({epoch:state.epoch,dbVersion:this.db.verno,acknowledged:state.strict&&!this.lifetime.signal.aborted,
+   activeJobs:Math.max(before,busy()),pendingWrites:0});
+ }
  async prepareOffline(explicit:boolean,signal:AbortSignal){
-  if(this.active.size||this.preparingOffline||this.lifetime.signal.aborted)throw new Error('BUSY');
+  if(this.active.size||this.preparingOffline||this.vaultOpening||this.lifetime.signal.aborted)throw new Error('BUSY');
   this.preparingOffline=true;
   if(this.vault?.snapshot().unlocked)try{await this.vault.lock();}catch{this.preparingOffline=false;throw new Error('POLICY_DENIED');}
   this.setupTask=this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));
@@ -167,10 +178,14 @@ export class LocalWorkspace {
  }
  private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>){
   if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
-  const ctx=createOperation({operationId:crypto.randomUUID(),profileId:this.profileId,policyEpoch:await readEpoch(this.db),
-   configVersion:1,capabilityVersion:1,purpose},90000,this.lifetime.signal);
-  this.active.add(ctx.operationId);
-  try{return await work(ctx);}finally{this.active.delete(ctx.operationId);}
+  const operationId=crypto.randomUUID();this.active.add(operationId);
+  try{
+   const policyEpoch=await readEpoch(this.db);
+   if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
+   const ctx=createOperation({operationId,profileId:this.profileId,policyEpoch,
+    configVersion:1,capabilityVersion:1,purpose},90000,this.lifetime.signal);
+   return await work(ctx);
+  }finally{this.active.delete(operationId);}
  }
  private changed(){this.changes.postMessage({type:'invalidate'});}
  private persistent(ctx:OperationContext){

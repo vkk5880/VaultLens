@@ -1,6 +1,7 @@
 import { describe,expect,it } from 'vitest';
 import { additiveUpgrade,schemaCompatible } from '../../src/core/storage/migration-gate';
 import { updateStatus,UpdateContextRegistry } from '../../src/sw/update-coordinator';
+import { decodeWaitingUpdateStatus } from '../../src/sw/readiness';
 const range={min:3,max:3};
 const safe={acknowledged:true,activeJobs:0,pendingWrites:0,closed:false};
 describe('update and migration gates',()=>{
@@ -39,4 +40,10 @@ describe('waiting worker context reports',()=>{
   expect(registry.status(clients,4,range,now+10000)).toBe('blocked-contexts');
   expect(registry.status(clients,5,range,now)).toBe('blocked-contexts');
  });
+});
+
+it('does not trust invalid, current or activation-ready worker responses',()=>{
+ expect(decodeWaitingUpdateStatus('close-tabs')).toBe('close-tabs');
+ expect(decodeWaitingUpdateStatus('blocked-jobs')).toBe('blocked-jobs');
+ for(const value of ['current','waiting','activate',null,{}])expect(decodeWaitingUpdateStatus(value)).toBe('blocked-contexts');
 });
