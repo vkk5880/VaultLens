@@ -43,10 +43,10 @@ type PublicMode=ComposerMode;
 type Review=Extract<ReviewState,{status:'review'}>;
 type Redaction=NonNullable<ReturnType<RedactionReviewSession['preview']>>;
 export type CloudPreview={kind:'aggregate-review';value:Review;providerHandling:string;phase:'proposal'|'result'}|{kind:'redaction';value:Redaction}|{kind:'review';value:Review;providerHandling:string;prepareRequired:boolean};
-const normalized=z.object({text:z.string().min(1).max(32768),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
+const normalized=z.object({text:z.string().min(1).max(49152).refine(text=>new TextEncoder().encode(text).length<=49152),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.literal('STOP'),blocked:z.literal(false),elapsedMs:z.number().nonnegative()}).strict();
 type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudget;thread:string;revision:number;
- original:string;mode:PublicMode;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession};
+ original:string;mode:PublicMode;parentId?:string|null;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession};
 export class CloudWorkspace{
  #pending:Pending|undefined;
  #aggregate:CloudAggregateSession|undefined;
@@ -73,8 +73,8 @@ export class CloudWorkspace{
   return {independentPublic:true,nonPersonal:true,nonConfidential:true,providerTermsVerified:true,
    adapterVerified:true,dualEligible:dual,groundingVerified:false,mediaVerified:payload.attachments.length>0&&payload.config.mode==='ONLY_IN_CLOUD'&&payload.attachments.every(a=>this.release.media?.current(payload.model,a.mime)===true)};
  }
- async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal,media?:CloudMediaSelection,aggregate?:AggregateSelection):Promise<CloudPreview>{
-  if(aggregate){if(media||mode!=='cloud-only')throw new Error('POLICY_DENIED');return this.prepareAggregate(question,aggregate,signal);}
+ async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal,media?:CloudMediaSelection,aggregate?:AggregateSelection,parentId?:string|null):Promise<CloudPreview>{
+  if(aggregate){if(media||mode!=='cloud-only'||parentId!==undefined)throw new Error('POLICY_DENIED');return this.prepareAggregate(question,aggregate,signal);}
   if(this.#aggregate||this.#pending||this.#opening||signal.aborted||!this.release.current()||!this.release.providerTerms()||!question.trim()||question.length>4000)throw new Error('POLICY_DENIED');
   if(media&&(!this.release.media||mode!=='cloud-only'||!media.publicConfirmed||media.files.length<1||media.files.length>8))throw new Error('POLICY_DENIED');
   const opening=new AbortController();this.#opening=opening;
@@ -83,7 +83,7 @@ export class CloudWorkspace{
    const ctx=await this.runtime.operation('infer',120000,AbortSignal.any([signal,opening.signal]));context=ctx;
    if(this.#opening!==opening||opening.signal.aborted||ctx.signal.aborted)throw new Error('CANCELLED');
    const binding=this.runtime.binding(ctx,[]);
-   p={context:ctx,binding,budget:new InferenceBudget(ctx),thread,revision,original:question,mode};
+   p={context:ctx,binding,budget:new InferenceBudget(ctx),thread,revision,original:question,mode,parentId};
    this.#pending=p;
    const active=p;
    if(!await this.current(p)||binding.chatId!==thread)throw new Error('POLICY_DENIED');
@@ -237,7 +237,7 @@ export class CloudWorkspace{
       allows:(c,m,op,effective)=>c===ctx&&authorizeResolved(c,{fence:binding.fence,scope:{
        strict:'ONLINE_ALLOWED',vaultUnlocked:false,chatLocalOnly:false,humanConfirmed:true,publicReviewed:false,
        capabilityVerified:false,ciphertextVerified:false,ciphertextOptIn:false}},m,effective,op==='write'?'mutate':'local-read').allowed});
-     receipt=await appendExchange(repo,ctx,p.thread,p.revision,p.original,{text,evidence:[],partial:false,inference:true},guard);
+     receipt=await appendExchange(repo,ctx,p.thread,p.revision,p.original,{text,evidence:[],partial:false,inference:true},guard,p.parentId);
     }finally{this.runtime.finish(ctx);}
    });
    if(outcome.status!=='applied'||!receipt)throw new Error('MODEL_UNAVAILABLE');
