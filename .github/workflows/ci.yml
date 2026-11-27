@@ -21,12 +21,12 @@ jobs:
           node-version-file: .nvmrc
       - name: Require reproducible toolchain and explicit rules
         run: |
-          test "$(node --version)" = "v22.16.0"
-          test "$(npm --version)" = "10.9.2"
+          test "$(node --version)" = "v24.22.3"
+          test "$(npm --version)" = "11.19.1"
           test -f package-lock.json
-          test -n "$JAVA_HOME_17_X64"
-          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
-          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          test -n "$JAVA_HOME_21_X64"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
           node -e 'const c=require("./firebase.json");if(!c.firestore?.rules||!require("node:fs").existsSync(c.firestore.rules))process.exit(1)'
       - name: Resolve installed inventory without lifecycle scripts
         timeout-minutes: 8
@@ -50,7 +50,7 @@ jobs:
           VAULTLENS_RULES_REPORT=test-results/ci/rules.json npm run test:rules
           npm run build
       - name: Check built artifact for accidental disclosures
-        run: node tests/integration/artifact-identity.mjs
+        run: node tests/integration/artifact-identity.mjs > test-results/ci/artifact-before.json
       - name: Install browser
         timeout-minutes: 5
         run: ./node_modules/.bin/playwright install --with-deps chromium
@@ -63,6 +63,8 @@ jobs:
       - name: Require all mandatory cases to pass
         run: node tests/integration/ci-report.mjs
       - name: Confirm same artifact after browser checks
-        run: node tests/integration/artifact-identity.mjs
+        run: |
+          node tests/integration/artifact-identity.mjs > test-results/ci/artifact-after.json
+          cmp test-results/ci/artifact-before.json test-results/ci/artifact-after.json
       - name: Lockfile unchanged
         run: git diff --exit-code -- package-lock.json
