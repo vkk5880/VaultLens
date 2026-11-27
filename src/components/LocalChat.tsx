@@ -6,6 +6,8 @@ import {VoiceControls} from './VoiceControls';
 import {ExecutionInspector} from './ExecutionInspector';
 import {CloudDrafts} from './CloudDrafts';
 import {CloudComposer} from './CloudComposer';
+import type {ComposerMode} from '../core/ai/route-policy';
+import {ChatControls} from './ChatControls';
 import {SafeMarkdown} from './SafeMarkdown';
 import {SourceViewer} from './SourceViewer';
 import {SaveNote} from './SaveNote';
@@ -19,25 +21,54 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
  const [cloudActive,setCloudActive]=useState(false),[partial,setPartial]=useState(''),[setup,setSetup]=useState(false);
  const [deviceState,setDeviceState]=useState(workspace.aiState),[tools,setTools]=useState(false),[proposal,setProposal]=useState<MutationPreview|null>(null);
  const active=useRef<AbortController|null>(null);
+ const [mode,setMode]=useState<ComposerMode>('auto');
+ const [fork,setFork]=useState<{parentId:string|null}|null>(null);
+ const [branchTip,setBranchTip]=useState<string|null>(null);
+ const [strict,setStrict]=useState(workspace.strictState);
+ useEffect(()=>{const timer=window.setInterval(()=>setStrict(workspace.strictState),250);return()=>window.clearInterval(timer);},[workspace]);
  useEffect(()=>()=>{active.current?.abort();workspace.cancelAI();},[workspace]);
  const id=record.metadata.id,revision=record.metadata.revision;
  useEffect(()=>{let active=true;void workspace.loadDraft(id,revision).then(t=>{if(active){setDraft(t??'');setReady(true);}}).catch(()=>{if(active)setStatus('Draft unavailable.');});return()=>{active=false;};},[workspace,id,revision]);
  const last=turns[turns.length-1];
+ const tips=turns.filter(turn=>!turns.some(child=>child.parentId===turn.id));
+ const visible=[] as typeof turns;
+ let cursor=turns.find(turn=>turn.id===branchTip)??last;
+ while(cursor){visible.unshift(cursor);cursor=turns.find(turn=>turn.id===cursor?.parentId);}
+ const blocked=busy||cloudActive||setup||!!proposal;
+ const localRoute=mode==='auto'||mode==='prefer-device'||!workspace.cloudAIAvailable;
+ const ask=async(question:string,parentId?:string|null)=>{
+  if(active.current||blocked||!ready||!localRoute||!question.trim()||question.length>4000||deviceState!=='ready')return;
+  const controller=new AbortController();active.current=controller;setBusy(true);setPartial('');
+  const current=()=>active.current===controller&&!controller.signal.aborted;
+  try{
+   const answer=await workspace.answerChat(id,revision,question,controller.signal,tools,value=>{if(current())setPartial(old=>(old+value).slice(0,49152));},parentId);
+   if(!current())return;
+   if(answer.proposal){setProposal(answer.proposal);setStatus('Review proposed change. Nothing has been written.');}
+   else{setDraft('');setFork(null);setBranchTip(null);setStatus('Local response saved.');await onChanged();}
+  }catch{if(current())setStatus('Local inference unavailable or context changed. No cloud fallback.');}
+  finally{if(active.current===controller){active.current=null;setPartial('');setBusy(false);}}
+ };
  return <section aria-label="Local chat history">
   <InferenceStatus workspace={workspace}/>
   <ExecutionInspector workspace={workspace} id={id} revision={revision}/>
   <h3>{record.payload.title}</h3><p>{workspace.aiAvailable?'Local AI: '+deviceState:'AI is not configured. You can save messages and drafts locally.'}</p>
-  {turns.map(turn=><article key={turn.id} className="chat-turn" aria-label={turn.role==='assistant'?'Assistant response':'User message'}>
+  <p role="status">Device Only: {strict==='STRICT_READY'?'on — verified by host':strict==='ONLINE_ALLOWED'?'off — authorized online session':'on — teardown or setup pending'}</p>
+  <ChatControls mode={mode} disabled={blocked} onChange={value=>{setMode(value);setFork(null);}}/>
+  {tips.length>1&&<label>Conversation branch<select value={branchTip??last?.id??''} disabled={blocked} onChange={e=>{setBranchTip(e.target.value);setFork(null);}}>{tips.map((turn,i)=><option key={turn.id} value={turn.id}>Branch {i+1}</option>)}</select></label>}
+  {visible.map(turn=><article key={turn.id} className="chat-turn" aria-label={turn.role==='assistant'?'Assistant response':'User message'}>
    <strong>{turn.role==='assistant'?'Assistant':'You'}</strong>
    {turn.role==='assistant'?<SafeMarkdown text={turn.text}/>:<p style={{whiteSpace:'pre-wrap'}}>{turn.text}</p>}
    {turn.evidence.map((ref,i)=><SourceViewer key={i} workspace={workspace} thread={id} revision={revision} turn={turn.id} reference={ref} label={'Source '+(i+1)}/>)}
    <SaveNote workspace={workspace} thread={id} revision={revision} turn={turn} onSaved={onChanged} disabled={busy||cloudActive||setup||!!proposal}/>
-   {turn.role==='user'&&<button type="button" disabled={busy||cloudActive||setup||!!proposal} onClick={()=>setDraft(turn.text)}>Reuse as new draft</button>}
+   {turn.role==='user'&&<button type="button" disabled={blocked||!localRoute} onClick={()=>{setDraft(turn.text);setFork({parentId:turn.parentId});}}>Edit and resend on device</button>}
+   {turn.role==='assistant'&&<button type="button" disabled={blocked||!localRoute||!ready||deviceState!=='ready'} onClick={()=>{const question=turns.find(t=>t.id===turn.parentId&&t.role==='user');if(question)void ask(question.text,question.parentId);}}>Regenerate on device</button>}
   </article>)}
-  <VoiceControls workspace={workspace} id={id} revision={revision} lastResponse={turns.filter(t=>t.role==='assistant'&&t.status==='complete').at(-1)?.id} disabled={!ready||busy||cloudActive||setup||!!proposal} onTranscript={text=>setDraft(old=>[old,text].filter(Boolean).join(' ').slice(0,4000))}/>
-  <label>Draft<textarea value={draft} onChange={e=>setDraft(e.target.value)} maxLength={4000} disabled={!ready||busy||cloudActive}/></label>
-  <button type="button" disabled={!ready||busy||cloudActive} onClick={()=>{setBusy(true);void workspace.draft(id,revision,draft).then(()=>setStatus('Draft saved.')).catch(()=>setStatus('Draft not saved.')).finally(()=>setBusy(false));}}>Save draft</button>
-  <button type="button" disabled={!ready||busy||cloudActive||setup||!draft.trim()} onClick={()=>{setBusy(true);void workspace.addUserTurn(id,revision,draft,last?.id??null,last?.branchId??crypto.randomUUID()).then(()=>onChanged()).catch(()=>setStatus('Message not saved.')).finally(()=>setBusy(false));}}>Save message</button>
+  <VoiceControls workspace={workspace} id={id} revision={revision} lastResponse={turns.filter(t=>t.role==='assistant'&&t.status==='complete').at(-1)?.id} disabled={!ready||busy||cloudActive||setup||!!proposal} onTranscript={text=>setDraft(old=>[old,text].filter(Boolean).join(' ').slice(0,32768))}/>
+  <label>Draft<textarea value={draft} onChange={e=>setDraft(e.target.value)} maxLength={32768} disabled={!ready||blocked}/></label>
+  <button type="button" disabled={!ready||blocked} onClick={()=>{setBusy(true);void workspace.draft(id,revision,draft).then(()=>setStatus('Draft saved.')).catch(()=>setStatus('Draft not saved.')).finally(()=>setBusy(false));}}>Save draft</button>
+  <button type="button" disabled={!ready||blocked||!!fork||!!branchTip||!draft.trim()} onClick={()=>{setBusy(true);void workspace.addUserTurn(id,revision,draft,last?.id??null,last?.branchId??crypto.randomUUID()).then(()=>onChanged()).catch(()=>setStatus('Message not saved.')).finally(()=>setBusy(false));}}>Save message</button>
+  {fork&&<p>Editing a previous message creates a separate local branch. <button type="button" disabled={blocked} onClick={()=>setFork(null)}>Cancel edit</button></p>}
+  {draft.length>4000&&<p>Inference prompts are limited to 4,000 characters. Longer text can still be saved as a draft.</p>}
   {workspace.modelDownloadAvailable&&deviceState!=='ready'&&<section aria-label="Model download">
    {!setup?<button type="button" disabled={busy||cloudActive} onClick={()=>{
     const controller=new AbortController();active.current=controller;setBusy(true);
@@ -45,33 +76,26 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
    }}>Authorize model download setup</button>:<>
     <button type="button" disabled={busy} onClick={()=>{
      const controller=active.current;if(!controller)return;setBusy(true);
-     void workspace.downloadDevice(controller.signal,n=>setStatus('Preparing model: '+Math.round(n*100)+'%')).then(()=>setStatus('Preparation finished. Offline verification is still required.')).catch(()=>setStatus('Preparation unavailable.')).finally(()=>{setSetup(false);setDeviceState(workspace.aiState);setBusy(false);});
+     void workspace.downloadDevice(controller.signal,n=>setStatus('Preparing model: '+Math.round(n*100)+'%')).then(()=>setStatus('Preparation finished. Offline verification is still required.')).catch(()=>setStatus('Preparation unavailable.')).finally(()=>{setSetup(false);setDeviceState(workspace.aiState);if(active.current===controller)active.current=null;setBusy(false);});
     }}>Start authorized download</button>
-    <button type="button" onClick={()=>{active.current?.abort();workspace.cancelCloudAI();setSetup(false);}}>Cancel download setup</button>
+    <button type="button" onClick={()=>{active.current?.abort();void workspace.cancelCloudAI().finally(()=>{active.current=null;setSetup(false);});}}>Cancel download setup</button>
    </>}
   </section>}
   {workspace.aiAvailable&&<>
-   <button type="button" disabled={busy||cloudActive||setup||deviceState==='ready'} onClick={()=>{
+   <button type="button" disabled={blocked||deviceState==='ready'} onClick={()=>{
     const controller=new AbortController();active.current=controller;setBusy(true);
     void workspace.prepareAI(controller.signal,n=>setStatus('Preparing local model: '+Math.round(n*100)+'%'))
-     .then(()=>setStatus('Local model ready.')).catch(()=>setStatus('Model preparation unavailable.')).finally(()=>{setDeviceState(workspace.aiState);setBusy(false);});
+     .then(()=>setStatus('Local model ready.')).catch(()=>setStatus('Model preparation unavailable.')).finally(()=>{setDeviceState(workspace.aiState);if(active.current===controller){active.current=null;setBusy(false);}});
    }}>Prepare on-device model</button>
-   <label><input type="checkbox" checked={tools} disabled={busy||cloudActive} onChange={e=>setTools(e.target.checked)}/>Use local knowledge tools</label>
-   <button type="button" disabled={busy||cloudActive||setup||!ready||!draft.trim()||draft.length>4000||deviceState!=='ready'||!!proposal} onClick={()=>{
-    const controller=new AbortController();active.current=controller;setBusy(true);setPartial('');
-    void workspace.answerChat(id,revision,draft,controller.signal,tools,value=>{if(!controller.signal.aborted)setPartial(old=>(old+value).slice(0,49152));}).then(async answer=>{
-     if(controller.signal.aborted)return;
-     if(answer.proposal){setProposal(answer.proposal);setStatus('Review proposed change. Nothing has been written.');}
-     else{setStatus('Local response saved.');await onChanged();}
-    }).catch(()=>{if(!controller.signal.aborted)setStatus('Local inference unavailable or context changed. No cloud fallback.');}).finally(()=>{setPartial('');setBusy(false);});
-   }}>Ask on device</button>
+   <label><input type="checkbox" checked={tools} disabled={blocked} onChange={e=>setTools(e.target.checked)}/>Use local knowledge tools</label>
+   <button type="button" disabled={blocked||!localRoute||!ready||!draft.trim()||draft.length>4000||deviceState!=='ready'} onClick={()=>void ask(draft,fork?fork.parentId:branchTip&&branchTip!==last?.id?branchTip:undefined)}>Ask on device</button>
    {busy&&<button type="button" onClick={()=>{active.current?.abort();workspace.cancelAI();setPartial('');setStatus('Stopped.');}}>Stop</button>}
    {proposal&&<MutationReview preview={proposal} onConfirm={async(id,digest)=>{await workspace.confirmAI(id,digest);setProposal(null);await onChanged();}}
     onCancel={()=>{workspace.cancelAI();setProposal(null);}}/>}
   </>}
   {partial&&<section aria-label="Uncommitted partial response"><p>Generating locally — not yet saved</p><SafeMarkdown text={partial}/></section>}
-  <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} disabled={busy||setup||!!proposal||!ready} onActive={setCloudActive} onChanged={onChanged}/>
-  <CloudDrafts workspace={workspace} thread={id} revision={revision} turns={turns.map(turn=>turn.id)} disabled={busy||cloudActive||setup||!!proposal} onDeferred={()=>{}}/>
+  <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} mode={mode} disabled={busy||setup||!!proposal||!ready||!!fork||!!branchTip} onActive={setCloudActive} onChanged={onChanged}/>
+  <CloudDrafts workspace={workspace} thread={id} revision={revision} turns={turns.map(turn=>turn.id)} disabled={busy||cloudActive||setup||!!proposal}/>
   <p role="status">{status}</p>
  </section>;
 }
