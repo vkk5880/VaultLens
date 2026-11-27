@@ -16,6 +16,7 @@ import {resumeLocalDeletion} from '../../src/core/knowledge/cleanup';
 import {createOperation} from '../../src/core/contracts/runtime';
 import {LocalEvidence} from '../../src/core/knowledge/evidence';
 import {SummaryStore} from '../../src/core/knowledge/summary-store';
+import {PersistentIndex} from '../../src/core/knowledge/persistent-index';
 import {commitParsedDocument} from '../../src/core/knowledge/parser-handoff';
 import {indexRecord} from '../../src/core/knowledge/indexing';
 import {reconcileIndex} from '../../src/core/knowledge/index-recovery';
@@ -222,4 +223,12 @@ it('recovers interrupted ingestion under a fresh epoch without reviving a stale 
  await expect(ingestion.advance(current,queued.id,claimed!.claim,'EXTRACTING')).rejects.toThrow('STALE_OPERATION');
  expect(await ingestSavedText(repo,ingestion,index,current,note.metadata.id,1)).toBe('READY');
  expect(await ingestion.pendingCount(current)).toBe(0);
+});
+
+it('does not activate persistent ranking without a verified local capability',async()=>{
+ const repo=new KnowledgeRepository(db,{current:()=>true,allows:()=>true});
+ const ctx=context(profile,await readEpoch(db));
+ const index=new PersistentIndex(db,repo,()=>ctx,()=>undefined);
+ expect(await index.search(ctx,[],'needle',8)).toBeNull();
+ expect(await db.indexState.count()).toBe(0);
 });

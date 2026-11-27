@@ -20,6 +20,8 @@ export class PersistentIndex {
   if(!canUse('fts',this.capability(),true))throw new Error('INDEX_UNAVAILABLE');
   const result=await runTypedWorker(()=>new Worker(new URL('../../workers/persistent-index.worker.ts',import.meta.url),{type:'module'}),ctx,this.current,input,generationCodec);
   if(!result.ok)throw new Error(result.error.code);
+  if(!canUse('fts',this.capability(),true))throw new Error('INDEX_UNAVAILABLE');
+  await this.repo.assertEpoch(ctx);
   return result.value;
  }
  private async fingerprint(records:readonly NormalRecord[]){
@@ -85,7 +87,7 @@ export class PersistentIndex {
    await this.repo.assertEpoch(ctx);
    const states=await this.db.indexState.where('profileId').equals(ctx.profileId).toArray();
    for(const state of states){
-    if(!all&&state.state==='ACTIVE'&&state.policyEpoch===ctx.policyEpoch)continue;
+    if(!all&&state.state==='ACTIVE'&&state.policyEpoch===ctx.policyEpoch&&state.version===INDEX_VERSION)continue;
     const result=await this.run(ctx,{action:'remove',generation:state.generation});
     if(result.action!=='remove')return false;
     await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[this.db.settings,this.db.indexState],async()=>{

@@ -13,7 +13,10 @@ import { ChatDrafts } from './drafts';
 import { IndexJobs } from './index-jobs';
 import { IngestionJobs } from './ingestion';
 import { ingestSavedText } from './ingest-text';
-import { retrieveLocal } from './retrieval';
+import { SearchService } from './search-service';
+import { PersistentIndex } from './persistent-index';
+import { canUse } from '../contracts/capabilities';
+import type { Capability } from '../contracts/capabilities';
 import { createThread,appendTurn } from './chats';
 import {resumeLocalDeletion} from './cleanup';
 import {reconcileIndex} from './index-recovery';
@@ -31,7 +34,8 @@ export class LocalWorkspace {
  private readonly ingestion:IngestionJobs;
  private readonly changes:BroadcastChannel;
  private readonly isCurrent:(ctx:OperationContext)=>boolean;
- private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void){
+ private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void,
+  private readonly ftsCapability:()=>Capability|undefined){
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
    ctx.signal===this.lifetime.signal&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
@@ -45,9 +49,10 @@ export class LocalWorkspace {
   this.changes=new BroadcastChannel('vaultlens:knowledge-changed');
   this.changes.onmessage=()=>onChange();
  }
- static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>){
+ static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
+  ftsCapability:()=>Capability|undefined=()=>undefined){
   const db=await openKnowledgeDb(onBlocked,beforeUpgrade);
-  try{const workspace=new LocalWorkspace(db,await localProfile(db),onChange);
+  try{const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability);
    try{await workspace.run('mutate',ctx=>repairCanonicalBudget(db,workspace.repo,ctx));return workspace;}
    catch(error){workspace.close();throw error;}
   }
@@ -62,10 +67,20 @@ export class LocalWorkspace {
   try{return await work(ctx);}finally{this.active.delete(ctx.operationId);}
  }
  private changed(){this.changes.postMessage({type:'invalidate'});}
+ private persistent(ctx:OperationContext){
+  return new PersistentIndex(this.db,this.repo,()=>{
+   if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
+   return ctx;
+  },this.ftsCapability);
+ }
  private async cleanup(operationId:string){
   return this.run('mutate',ctx=>resumeLocalDeletion(this.db,ctx,operationId,{
    current:this.isCurrent,
-   purgeExternal:async context=>await this.db.indexState.where('profileId').equals(context.profileId).count()===0,
+   purgeExternal:async context=>{
+    if(await this.db.indexState.where('profileId').equals(context.profileId).count()===0)return true;
+    if(!canUse('fts',this.ftsCapability(),true))return false;
+    return this.persistent(context).cleanup(context,true);
+   },
   })).catch(()=> 'pending' as const);
  }
  private async indexSaved(id:string,revision:number){
@@ -78,7 +93,8 @@ export class LocalWorkspace {
   return {receipt,index:await this.indexSaved(receipt.id,receipt.revision)};
  }
  async list(){return this.run('retrieve',ctx=>this.repo.scanLocal(ctx));}
- async search(input:unknown){return this.run('retrieve',ctx=>retrieveLocal(this.repo,ctx,input));}
+ async search(input:unknown){return this.run('retrieve',ctx=>new SearchService(this.repo,
+  canUse('fts',this.ftsCapability(),true)?this.persistent(ctx):undefined).search(ctx,input));}
  async read(id:string){return this.run('retrieve',ctx=>this.repo.read(ctx,id));}
  async edit(id:string,expected:number,input:{title:string;tags:string[];fields:unknown}){
   const receipt=await this.run('mutate',async ctx=>{
@@ -122,8 +138,17 @@ export class LocalWorkspace {
    for(const row of dirty)await indexRecord(this.repo,this.index,ctx,row.id).catch(()=>{});
    const remaining=await this.db.dirty.where('profileId').equals(ctx.profileId).count();
    const ingestionPending=await this.ingestion.pendingCount(ctx);
+   let persistentPending=false;
+   if(canUse('fts',this.ftsCapability(),true)){
+    const persistent=this.persistent(ctx);
+    try{
+     if(!await persistent.cleanup(ctx))throw new Error('INDEX_CLEANUP_PENDING');
+     await persistent.rebuild(ctx);
+     if(!await persistent.cleanup(ctx))persistentPending=true;
+    }catch{await this.repo.assertEpoch(ctx);persistentPending=true;}
+   }
    await this.repo.assertEpoch(ctx);
-   return {...repair,partial:repair.partial||remaining>0||ingestionPending>0};
+   return {...repair,partial:repair.partial||remaining>0||ingestionPending>0||persistentPending};
   });
  }
  async newChat(title:string){
