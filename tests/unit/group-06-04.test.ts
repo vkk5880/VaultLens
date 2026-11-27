@@ -17,3 +17,10 @@ describe('protected record validation',()=>{
     expect(vaultRecord.safeParse({...value,payload:{...value.payload,unapproved:'data'}}).success).toBe(false);
   });
 });
+
+it('accepts authenticated Vault history without permitting cross-kind or cross-profile history',()=>{
+ const next={...value,metadata:{...value.metadata,revision:2}};
+ expect(vaultPackage.safeParse({value:next,history:[value]}).success).toBe(true);
+ expect(vaultPackage.safeParse({value:next,history:[{...value,metadata:{...value.metadata,kind:'note'}}]}).success).toBe(false);
+ expect(vaultPackage.safeParse({value:next,history:[{...value,metadata:{...value.metadata,profileId:crypto.randomUUID()}}]}).success).toBe(false);
+});
