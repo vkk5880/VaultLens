@@ -31,3 +31,18 @@ export function validateFirebaseConfig(input: unknown): FirebaseConfigResult {
   }
   return { state: 'configured', config: Object.freeze(config) };
 }
+
+/** Reads only the expected public Vite fields; never forwards arbitrary environment values. */
+export function readFirebaseConfig(env: Readonly<Record<string, unknown>>): FirebaseConfigResult {
+  return validateFirebaseConfig({
+    mode: env.VITE_FIREBASE_ENV,
+    devProject: env.VITE_FIREBASE_DEV_PROJECT,
+    prodProject: env.VITE_FIREBASE_PROD_PROJECT,
+    config: {
+      projectId: env.VITE_FIREBASE_PROJECT_ID,
+      apiKey: env.VITE_FIREBASE_API_KEY,
+      appId: env.VITE_FIREBASE_APP_ID,
+      authDomain: env.VITE_FIREBASE_AUTH_DOMAIN,
+    },
+  });
+}

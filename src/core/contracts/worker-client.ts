@@ -5,6 +5,9 @@ import type { OperationContext, OperationSnapshot } from './runtime';
 import { parseWire, sameWireIdentity } from './worker-wire';
 import type { WireIdentity } from './worker-wire';
 
+const MAX_ACTIVE_WORKERS = 8;
+let activeWorkers = 0;
+
 type Outcome = { ok: true; value: unknown } | { ok: false; error: SafeError };
 
 /** Dedicated disposable worker; no canonical transaction or shared worker. */
@@ -18,6 +21,7 @@ export function runWorker(
     try { return isCurrent(context, current()); } catch { return false; }
   };
   if (!active()) return Promise.resolve(denied('STALE_OPERATION'));
+  if (activeWorkers >= MAX_ACTIVE_WORKERS) return Promise.resolve(denied('QUOTA'));
   const identity: WireIdentity = {
     version: 1, requestId: crypto.randomUUID(), operationId: context.operationId,
     profileId: context.profileId, policyEpoch: context.policyEpoch,
@@ -26,7 +30,8 @@ export function runWorker(
   if (!request) return Promise.resolve(denied('INVALID_INPUT'));
   return new Promise(resolve => {
     let worker: Worker;
-    try { worker = createWorker(); } catch { resolve(denied('INTERNAL')); return; }
+    activeWorkers++;
+    try { worker = createWorker(); } catch { activeWorkers--; resolve(denied('INTERNAL')); return; }
     let terminal = false;
     const finish = (outcome: Outcome, cancel = false) => {
       if (terminal) return;
@@ -39,8 +44,7 @@ export function runWorker(
       if (cancel) {
         try { worker.postMessage({ ...identity, type: 'CANCEL' }); } catch { /* disposable */ }
       }
-      worker.terminate();
-      resolve(outcome);
+      try { worker.terminate(); } finally { activeWorkers--; resolve(outcome); }
     };
     const onAbort = () => finish(denied('CANCELLED'), true);
     const onError = () => finish(denied('INTERNAL'), true);
