@@ -4,6 +4,11 @@ import type { KnowledgeDb } from '../storage/db';
 import type { KnowledgeRepository } from './repository';
 import { withWriter } from '../storage/writer-lock';
 import { readEpoch } from '../storage/transactions';
+import {cloudIntentSchema} from './cloud-drafts';
+
+type DraftKind='message'|'cloud-review';
+const cloudKey=(thread:string)=>'cloud-review:'+thread;
+function legacyIntent(text:string){try{return cloudIntentSchema.safeParse(JSON.parse(text)).success;}catch{return false;}}
 
 export class ChatDrafts {
  constructor(private readonly db:KnowledgeDb,private readonly repo:KnowledgeRepository,
@@ -14,23 +19,32 @@ export class ChatDrafts {
   if(!row||row.value.metadata.kind!=='chat'||row.value.metadata.revision!==expected||
     !await this.repo.allowed(ctx,row.value.metadata,'read'))throw new Error('POLICY_DENIED');
  }
- async save(ctx:OperationContext,threadId:string,expected:number,text:string){
+ async save(ctx:OperationContext,threadId:string,expected:number,text:string,kind:DraftKind='message'){
   identity.parse(threadId);revision.parse(expected);
   if(typeof text!=='string'||text.length>32768)throw new Error('INVALID_INPUT');
   return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[this.db.settings,this.db.normalRecords,this.db.drafts],async()=>{
    await this.check(ctx,threadId,expected);
-   if(text.length===0)await this.db.drafts.delete([ctx.profileId,threadId]);
-   else await this.db.drafts.put({id:threadId,recordId:threadId,profileId:ctx.profileId,revision:expected,policyEpoch:ctx.policyEpoch,text,updatedAt:new Date().toISOString()});
+   const legacy=await this.db.drafts.get([ctx.profileId,threadId]);
+   if(legacy&&legacy.kind===undefined&&legacyIntent(legacy.text)){
+    const key=cloudKey(threadId);
+    if(!await this.db.drafts.get([ctx.profileId,key]))await this.db.drafts.put({...legacy,id:key,kind:'cloud-review'});
+    await this.db.drafts.delete([ctx.profileId,threadId]);
+   }
+   const id=kind==='cloud-review'?cloudKey(threadId):threadId;
+   if(text.length===0)await this.db.drafts.delete([ctx.profileId,id]);
+   else await this.db.drafts.put({id,recordId:threadId,profileId:ctx.profileId,revision:expected,policyEpoch:ctx.policyEpoch,text,kind,updatedAt:new Date().toISOString()});
    await this.check(ctx,threadId,expected);
   }));
  }
- async load(ctx:OperationContext,threadId:string,expected:number){
+ async load(ctx:OperationContext,threadId:string,expected:number,kind:DraftKind='message'){
   identity.parse(threadId);revision.parse(expected);
   return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.drafts],async()=>{
    await this.check(ctx,threadId,expected);
-   const row=await this.db.drafts.get([ctx.profileId,threadId]);
+   const legacy=await this.db.drafts.get([ctx.profileId,threadId]);
+   const oldIntent=legacy&&legacy.kind===undefined&&legacyIntent(legacy.text);
+   const row=kind==='cloud-review'?(await this.db.drafts.get([ctx.profileId,cloudKey(threadId)])??(oldIntent?legacy:undefined)):(oldIntent?undefined:legacy);
    await this.check(ctx,threadId,expected);
-   return row?.revision===expected?row.text:null;
+   return row?.revision===expected&&row.policyEpoch===ctx.policyEpoch?row.text:null;
   }));
  }
 }
