@@ -5,6 +5,9 @@ import type {CommittedTransition} from './policy-transition';
 import { VaultWorkspace } from './vault-workspace';
 import { recoverStaticSetup } from '../policy/static-recovery';
 import type {WorkspaceRelease} from '../../sw/offline-setup';
+import type {PreparedSync} from '../sync/sync-crypto';
+import {parseOperation} from '../sync/sync-envelope';
+import type {KeyEnvelope} from '../crypto/key-envelope';
 import type {Tier} from '../sync/account-scope';
 import { WorkspaceOnlineRuntime } from '../../sw/offline-setup';
 import { createOperation } from '../contracts/runtime';
@@ -46,6 +49,7 @@ export class LocalWorkspace {
  private preparingOffline=false;
  private setupTask:Promise<void>|undefined;
  private readonly active=new Set<string>();
+ private readonly syncReviews=new Map<string,{prepared:PreparedSync;current:()=>boolean}>();
  private readonly policyReviews=new Map<string,PolicyChangeReview>();
  private readonly repo:KnowledgeRepository;
  private readonly drafts:ChatDrafts;
@@ -66,6 +70,7 @@ export class LocalWorkspace {
     scope:{strict:'STRICT_PENDING',vaultUnlocked:false,chatLocalOnly:true,humanConfirmed:op==='write',
      publicReviewed:false,capabilityVerified:false,ciphertextVerified:false,ciphertextOptIn:false},
    },meta,effective,op==='read'?'local-read':'mutate').allowed,
+   allowsSync:(ctx,_value,prepared)=>{const review=this.syncReviews.get(ctx.operationId);return current(ctx)&&review?.prepared===prepared&&review.current();},
    allowsPolicyChange:(ctx,before,after)=>{
     const review=this.policyReviews.get(ctx.operationId);
     return current(ctx)&&!!review&&allowsNormalPolicyChange(before,after,review);
@@ -86,7 +91,7 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.changes.close();
+ close(){this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async openVault(){
   if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
@@ -108,6 +113,35 @@ export class LocalWorkspace {
   if(enabled)host.optIn(tier,true);
   else{await host.engine().revoke(s,tier,true);await this.disconnectSync();}
  }
+ async setupNormalSync(retain:(material:{secret:string;namespace:string;keyId:string;envelope:KeyEnvelope})=>Promise<boolean>){
+  return this.online.sync.setupNormal(true,retain);
+ }
+ async stageNormalSync(id:string,expected:number,secret:string,confirmed:boolean){
+  if(!confirmed)throw new Error('POLICY_DENIED');
+  const result=await this.run('mutate',async ctx=>{
+   const before=await this.repo.read(ctx,id);
+   if(!before||before.metadata.revision!==expected||!['note','chat'].includes(before.metadata.kind)||before.metadata.lineage.length)
+    throw new Error('CONFLICT');
+   const old=before.metadata.policy,changed=old.egress!=='CIPHERTEXT_ONLY'||old.sync!=='CIPHERTEXT_OPT_IN';
+   const value=normalRecord.parse({...before,metadata:{...before.metadata,revision:expected+1,updatedAt:new Date().toISOString(),
+    policy:changed?{storage:'NORMAL',egress:'CIPHERTEXT_ONLY',sync:'CIPHERTEXT_OPT_IN',version:old.version+1}:old}});
+   const review=await this.online.sync.prepareNormal(value,secret,true);
+   this.syncReviews.set(ctx.operationId,review);
+   if(changed)this.policyReviews.set(ctx.operationId,{confirmed:true,independentPublic:false,ciphertextOptIn:true});
+   try{return await this.repo.saveWithSync(ctx,value,expected,review.prepared,changed);}
+   finally{this.syncReviews.delete(ctx.operationId);this.policyReviews.delete(ctx.operationId);}
+  });
+  this.changed();return {receipt:result,cleanup:await this.cleanup(result.operationId)};
+ }
+ async stageVaultSync(id:string,expected:number,confirmed:boolean){const vault=await this.openVault();return vault.stageSync(this.online.sync,id,expected,confirmed);}
+ syncQueue(){return this.online.sync.queueStatus();}
+ async dispatchSync(id:string,confirmed:boolean){
+  const row=await this.online.sync.queuedWire(id),op=parseOperation(row.wire);
+  if(op.tier==='NORMAL')return this.online.sync.dispatchQueued(id,confirmed);
+  const vault=await this.openVault(),proof=await vault.proveSync(row.wire,()=>this.syncSelected&&this.syncTiers.vault);
+  return this.online.sync.dispatchQueued(id,confirmed,proof);
+ }
+ async cleanupRemote(id:string,confirmed:boolean){return this.online.sync.cleanup(id,confirmed);}
  async beginBackupSession(confirmed:boolean){if(this.vault?.snapshot().unlocked)await this.vault.lock();await this.online.beginBackupSession(confirmed,this.lifetime.signal);}
  async exportBackup(tier:Tier,ids:readonly string[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean){
   if(!this.recoveryVerified()||!confirmed)throw new Error('POLICY_DENIED');

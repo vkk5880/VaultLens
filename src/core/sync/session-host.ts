@@ -19,7 +19,7 @@ import {verifyQueuedNormalSync,verifyQueuedVaultSync} from './authority';
 import type {VaultQueueProof} from './authority';
 import {parseBrokerEnvelope} from './sync-envelope';
 import {readEpoch} from '../storage/transactions';
-import {rowSchema} from './outbox';
+import {readQueued,rowSchema} from './outbox';
 import {parseOperation} from './sync-envelope';
 import {withWriter} from '../storage/writer-lock';
 import {SyncEngine} from './engine';
@@ -30,6 +30,10 @@ import {prepareInspectAdapter} from './inspect-adapter';
 import type {SyncInspect,TierInspection} from './inspect-adapter';
 import {identity,revision} from '../contracts/domain';
 import {effectAcknowledgement} from '../policy/scoped-effect';
+import type {SyncHeader} from './sync-envelope';
+import type {Source} from '../contracts/domain';
+import {prepareNormalSync} from './sync-crypto';
+import type {NormalRecord} from '../storage/schema';
 import type {SyncEncryptionAccess} from './sync-crypto';
 import type {KeyEnvelope} from '../crypto/key-envelope';
 import type {VaultSession} from '../crypto/vault-session';
@@ -239,6 +243,66 @@ export class SyncSessionHost{
   const result=effectAcknowledgement(await this.control({...base,action:'enroll',generation},true,s.signal));
   if(result.status!=='complete'||result.revision!==generation||!check())throw new Error('STALE_OPERATION');
   return {deviceId,generation,namespace:access.namespace,keyId:access.keyId};
+ }
+ async makeHeader(tier:Tier,access:SyncEncryptionAccess,id:string,localRevision:number,confirmed:boolean):Promise<SyncHeader>{
+  const s=this.#selection;if(!s||!confirmed||!this.selected(s)||!this.accounts.enabled(s,tier)||!access.current())throw new Error('POLICY_DENIED');
+  const binding=await this.enrollWriter(tier,access,true);
+  const rows=await this.db.outbox.where('profileId').equals(s.profileId).limit(1001).toArray();
+  if(rows.length>1000)throw new Error('QUOTA');
+  let baseRevision:string|null=null,baseLocal=0;
+  for(const raw of rows){
+   const row=rowSchema.parse(raw),op=parseOperation(row.wire);
+   if(op.uid!==s.uid||op.namespace!==binding.namespace||op.tier!==tier||op.recordId!==id)continue;
+   if(row.state==='uncertain'||row.state==='conflict'||row.state==='pending')throw new Error('CONFLICT');
+   if(row.state==='confirmed'&&op.localRevision>baseLocal){baseLocal=op.localRevision;baseRevision=op.targetRevision;}
+  }
+  if(!access.current()||!await this.durableEpochCurrent(s))throw new Error('STALE_OPERATION');
+  return {version:1,operationId:crypto.randomUUID(),uid:s.uid,namespace:binding.namespace,tier,
+   deviceId:binding.deviceId,generation:binding.generation,policyEpoch:s.policyEpoch+1,recordId:identity.parse(id),
+   localRevision:revision.parse(localRevision),baseRevision,targetRevision:crypto.randomUUID(),tombstone:false};
+ }
+ async prepareNormal(value:NormalRecord,secret:string,confirmed:boolean){
+  const access=await this.unlockNormal(secret),s=this.#selection;
+  if(!s||!confirmed||value.metadata.profileId!==s.profileId)throw new Error('POLICY_DENIED');
+  const header=await this.makeHeader('NORMAL',access,value.metadata.id,value.metadata.revision,true);
+  const prepared=await prepareNormalSync(this.keys.keys,access,header,value);
+  return {prepared,current:()=>this.selected(s)&&this.accounts.enabled(s,'NORMAL')&&access.current()};
+ }
+ async queueStatus(){
+  const s=this.#selection;
+  if(!s||!this.selected(s))return [];
+  const rows=await this.db.outbox.where('profileId').equals(s.profileId).limit(1001).toArray();
+  if(rows.length>1000)throw new Error('QUOTA');
+  return rows.flatMap(raw=>{
+   const row=rowSchema.parse(raw),op=parseOperation(row.wire);
+   if(op.uid!==s.uid)return [];
+   return [{id:row.id,recordId:op.recordId,tier:op.tier,revision:op.localRevision,state:op.policyEpoch===s.policyEpoch?row.state:
+    row.state==='confirmed'?'confirmed' as const:'quarantined' as const,attempts:row.attempts}];
+  });
+ }
+ async queuedWire(id:string){
+  const s=this.#selection;if(!s||!this.selected(s))throw new Error('POLICY_DENIED');
+  const row=await readQueued(this.db,s.profileId,id);if(!row)throw new Error('CONFLICT');
+  const op=parseOperation(row.wire);
+  if(op.uid!==s.uid||op.policyEpoch!==s.policyEpoch||!this.accounts.enabled(s,op.tier))throw new Error('POLICY_DENIED');
+  return row;
+ }
+ async dispatchQueued(id:string,confirmed:boolean,proof?:VaultQueueProof){
+  const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
+  const row=await this.queuedWire(id),op=parseOperation(row.wire);
+  let source:Source;
+  if(op.tier==='NORMAL'){
+   const record=await this.db.normalRecords.get([s.profileId,op.recordId]);
+   if(!record||record.value.metadata.revision!==op.localRevision)throw new Error('CONFLICT');
+   source={id:op.recordId,profileId:s.profileId,revision:op.localRevision,policyVersion:record.value.metadata.policy.version};
+  }else{
+   if(!proof||!proof.current()||proof.wire!==row.wire)throw new Error('POLICY_DENIED');
+   this.runtime.prepareUnlockGeneration(proof.unlockGeneration);
+   source={id:op.recordId,profileId:s.profileId,revision:op.localRevision,policyVersion:proof.policyVersion};
+  }
+  await this.registerSyncAdapters(s,proof);
+  try{return await this.engine().dispatch(s,id,source,true,row.state==='uncertain');}
+  finally{this.#proof=null;this.adapters.delete('sync:write');this.adapters.delete('sync:receipt');}
  }
  async registerSyncAdapters(s:AccountSelection,proof?:VaultQueueProof){
   if(!this.selected(s))throw new Error('POLICY_DENIED');

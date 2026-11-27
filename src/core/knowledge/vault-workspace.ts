@@ -101,6 +101,21 @@ export class VaultWorkspace{
   }));
   this.publish();return result;
  }
+ async stageSync(host:SyncSessionHost,id:string,expected:number,confirmed:boolean){
+  if(!confirmed)throw new Error('POLICY_DENIED');
+  return this.run('mutate',async ctx=>{
+   const access=await this.#session.access(),row=await this.db.vaultEnvelopes.get([ctx.profileId,id]);
+   if(!row||row.revision!==expected||row.envelopeVersion!==1)throw new Error('CONFLICT');
+   const {value}=await openPackage(access,id,expected,row.ciphertext);
+   const selection=host.selection,authorize=()=>!!selection&&host.accounts.enabled(selection,'VAULT')&&host.enabled&&this.#session.isCurrent(access);
+   if(!authorize()||value.metadata.kind==='secret'||value.metadata.lineage.length)throw new Error('POLICY_DENIED');
+   const candidate={...value,metadata:{...value.metadata,revision:revision.parse(expected+1),updatedAt:new Date().toISOString(),
+    policy:{storage:'VAULT' as const,egress:'CIPHERTEXT_ONLY' as const,sync:'CIPHERTEXT_OPT_IN' as const,version:revision.parse(value.metadata.policy.version+1)}}};
+   const syncAccess={...access,current:authorize},header=await host.makeHeader('VAULT',syncAccess,id,candidate.metadata.revision,true);
+   const prepared=await prepareVaultSync(this.#session.keys,syncAccess,header,candidate);
+   return this.#repo.saveWithSync(ctx,id,expected,candidate,prepared,()=>authorize());
+  },true);
+ }
  async saveSyncRevision(value:VaultRecord,header:SyncHeader,authorize:()=>boolean){
   if(!authorize())throw new Error('POLICY_DENIED');
   return this.run('mutate',async ctx=>{

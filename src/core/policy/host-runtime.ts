@@ -104,6 +104,17 @@ export class PrivacyRuntime {
    generation<=this.#identity.accountGeneration||!Number.isSafeInteger(generation))throw new Error('POLICY_DENIED');
   this.#identity=this.validateIdentity({...this.#identity,accountGeneration:generation});
  }
+ /** Bind a newly unlocked Vault generation before issuing any protected sync effect.
+  * Lock still advances the durable epoch and disposes the session. No prior grant survives.
+  */
+ prepareUnlockGeneration(generation:number){
+  if(this.#closed||this.#active.size||this.strict.state!=='ONLINE_ALLOWED'||!Number.isSafeInteger(generation)||
+   generation<this.#identity.unlockGeneration)throw new Error('POLICY_DENIED');
+  if(generation===this.#identity.unlockGeneration)return;
+  this.grants.revokeAll();this.effectGrants.revokeAll();this.liveGrants.revokeAll();this.review.close();this.broker.revoke();
+  this.#sessionId=crypto.randomUUID();
+  this.#identity=this.validateIdentity({...this.#identity,unlockGeneration:generation});
+ }
  async boot(signal:AbortSignal){return this.strict.boot(signal);}
  async enterStrict(signal:AbortSignal){return this.strict.enter(signal);}
  async beginStaticSetup(explicit:boolean,signal:AbortSignal):Promise<boolean>{
