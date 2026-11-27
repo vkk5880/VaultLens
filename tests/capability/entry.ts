@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { isProbeOrigin } from './origin';
 import { fixtureSchema, modeSchema, scenarioSchema, prepareProbe } from './firebase-probe';
 
 const prepare = document.querySelector<HTMLButtonElement>('#prepare');
@@ -11,7 +12,7 @@ const progress = document.querySelector<HTMLProgressElement>('#progress');
 const output = document.querySelector<HTMLElement>('#result');
 
 if (prepare && run && cancel && mode && fixture && scenario && progress && output &&
-    import.meta.env.VITE_CAPABILITY_PROBE === '1' && location.origin === 'http://127.0.0.1:4174') {
+    isProbeOrigin(import.meta.env, location.origin)) {
   prepare.disabled = false;
   const controller = new AbortController();
   let execute: Awaited<ReturnType<typeof prepareProbe>> | undefined;

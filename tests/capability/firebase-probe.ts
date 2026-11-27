@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import { getAI, getGenerativeModel, GoogleAIBackend, InferenceMode, InferenceSource, Schema } from 'firebase/ai';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider, getToken } from 'firebase/app-check';
 import { z } from 'zod';
+import { isProbeOrigin } from './origin';
 import { isCloudFeature, prepareCloudFeature } from './cloud-feature-probe';
 import { readFirebaseConfig } from '../../src/firebase/config';
 
@@ -66,8 +67,7 @@ function matchesFixture(fixture: Fixture, text: string): boolean {
 export async function prepareProbe(env: Env, mode: Mode, fixture: Fixture, scenario: Scenario,
   progress: (value: number) => void, controller: AbortController) {
   assertActive(controller.signal);
-  if (env.VITE_CAPABILITY_PROBE !== '1' || env.VITE_FIREBASE_ENV !== 'dev' ||
-      location.origin !== 'http://127.0.0.1:4174' || !navigator.userActivation.isActive) throw new Error('Blocked');
+  if (!isProbeOrigin(env, location.origin) || env.VITE_FIREBASE_ENV !== 'dev' || !navigator.userActivation.isActive) throw new Error('Blocked');
   const result = readFirebaseConfig(env);
   if (result.state !== 'configured' || result.config.projectId !== env.VITE_CAPABILITY_DEV_PROJECT) throw new Error('Blocked');
   const cloud = mode !== 'ONLY_ON_DEVICE';
