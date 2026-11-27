@@ -68,7 +68,7 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
    for(const id of targets){
      const record=await db.normalRecords.get([ctx.profileId,id]);
      if(record&&await currentLineage(db,record.value.metadata))return 'pending' as const;
-     if(await db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).first())return 'pending' as const;
+     if(await db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).filter(m=>m.partition==='NORMAL').first())return 'pending' as const;
    }
    let released=0;
    for(const id of targets){

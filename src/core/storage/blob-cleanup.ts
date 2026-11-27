@@ -13,7 +13,7 @@ export async function purgeRecordBlobs(db:KnowledgeDb,ctx:OperationContext,id:st
   if(row&&await currentLineage(db,row.value.metadata))throw new Error('POLICY_DENIED');
  };
  const manifests=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',[db.settings,db.normalRecords,db.blobManifest,db.mutationJournal],async()=>{
-  await check();return db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).toArray();
+  await check();return db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).filter(m=>m.partition==='NORMAL').toArray();
  }));
  for(const manifest of manifests){
   if(manifest.partition!=='NORMAL')return false;
