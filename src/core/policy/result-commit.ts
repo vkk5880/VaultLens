@@ -32,7 +32,7 @@ export class ResultCommitGuard {
    !['chat','note'].includes(metadata.kind)||
    !this.request.binding.sources.every(ref=>metadata.lineage.some(ancestor=>matchesSource(ref,ancestor))))return false;
   try{
-   if(await readEpoch(db)!==ctx.policyEpoch||!await this.coordinator.authorize(this.request,this.payload)||!this.current(ctx))return false;
+   if(await readEpoch(db)!==ctx.policyEpoch||!await this.coordinator.authorize(this.request,this.payload)||this.#used||!this.current(ctx))return false;
    this.#used=true;this.#claim={id:metadata.id,revision:metadata.revision,operationId:ctx.operationId,
     profileId:ctx.profileId,epoch:ctx.policyEpoch};return true;
   }catch{return false;}
