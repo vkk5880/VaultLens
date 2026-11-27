@@ -49,7 +49,7 @@ describe('explicit queued revision review',()=>{
   expect(reviewed.wire).toBe(row.wire);
   expect(parseOperation(reviewedWire(reviewed,5))).toEqual({...op,policyEpoch:5});
   expect(()=>reviewedWire(reviewed,6)).toThrow();
-  expect(await operationDigest(reviewed.wire)).toBe(await operationDigest(row.wire));
+  expect(await operationDigest(reviewedWire(reviewed,5))).toBe(await operationDigest(row.wire));
   expect(reviewed.state).toBe('uncertain');expect(reviewed.attempts).toBe(1);
   expect(()=>nextAttempt(reviewed,true)).toThrow();
  });
