@@ -12,6 +12,7 @@ import type {PolicyScope} from './classification';
  * Group 08 provides actual scoped remote cleanup/metrics authorization and destination proof.
  */
 export interface ProtectedEffectAuthority {
+ verifyBackupExport?(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
  verifyCiphertext(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
  verifyCleanup(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
  verifyTelemetry(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;
@@ -26,6 +27,7 @@ export async function authorizeEffectData(db:KnowledgeDb,request:EffectRequest,e
  protectedAuthority?:ProtectedEffectAuthority):Promise<boolean>{
  try{
   if(await readEpoch(db)!==request.context.policyEpoch||request.context.signal.aborted)return false;
+  if(effect.purpose==='backup-export')return request.binding.sources.length===0&&await protectedAuthority?.verifyBackupExport?.(request,effect)===true;
   if(effect.purpose==='sync-control')return request.binding.sources.length===0&&
    await protectedAuthority?.verifySyncControl?.(request,effect)===true;
   if(effect.purpose==='account-select')return request.binding.sources.length===0&&

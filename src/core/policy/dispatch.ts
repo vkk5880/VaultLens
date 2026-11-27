@@ -142,7 +142,7 @@ export class EgressBroker {
    if(!adapter||!effectMatches(adapter,effect,request.candidate.bytes))return {status:'denied',potentiallySent};
    const handed=await this.admission.run(request.context.signal,async()=>{
     if(!runtime.grants.valid(request)||!await runtime.authorize(request,effect))throw new Error('POLICY_DENIED');
-    await this.audit.record(request.binding.fence,effect.purpose==='account-select'?'sdk-setup':effect.purpose==='sync-control'?'sync':effect.purpose);
+    await this.audit.record(request.binding.fence,effect.purpose==='backup-export'?'user-transfer':effect.purpose==='account-select'?'sdk-setup':effect.purpose==='sync-control'?'sync':effect.purpose);
     if(!await runtime.authorize(request,effect)||!runtime.current(request)||!runtime.grants.valid(request)||
      runtime.adapters.get(adapterId)!==adapter||!effectMatches(adapter,effect,request.candidate.bytes))throw new Error('POLICY_DENIED');
     ticket=this.revocation.start(request.context,request.binding.fence);

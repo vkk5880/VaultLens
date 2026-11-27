@@ -11,6 +11,8 @@ const destination=z.string().max(2048).refine(safeHttps);
 const opaque=z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const ciphertext=z.string().min(4).max(180000).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/);
 const schema=z.union([
+ z.object({purpose:z.literal('backup-export'),artifactId:identity,digest:z.string().regex(/^[a-f0-9]{64}$/),
+  byteLength:z.number().int().min(1).max(100*1024*1024)}).strict(),
  z.object({purpose:z.literal('sync-control'),destination,action:z.enum(['initialize','provision','enroll','revoke']),
   uid:opaque,tier:z.enum(['NORMAL','VAULT']),namespace:identity,keyId:identity,deviceId:identity,
   generation:z.number().int().nonnegative().safe()}).strict(),
@@ -65,9 +67,9 @@ export class EffectConsent {
    approval.purposeVerified!==true||approval.providerVerified!==true)throw new Error('POLICY_DENIED');
   if((effect.purpose==='sync'||effect.purpose==='remote-cleanup'||effect.purpose==='telemetry'||effect.purpose==='sync-control')&&approval.separateOptIn!==true)
    throw new Error('POLICY_DENIED');
-  if((effect.purpose==='sync'||(effect.purpose==='user-transfer'&&'encoding' in effect&&effect.encoding==='ciphertext'))&&
+  if((effect.purpose==='backup-export'||effect.purpose==='sync'||(effect.purpose==='user-transfer'&&'encoding' in effect&&effect.encoding==='ciphertext'))&&
    (approval.encryptionVerified!==true||approval.separateOptIn!==true))throw new Error('POLICY_DENIED');
-  if((effect.purpose==='telemetry'||effect.purpose==='account-select'||effect.purpose==='sync-control')&&scope.sources.length)throw new Error('POLICY_DENIED');
+  if((effect.purpose==='backup-export'||effect.purpose==='telemetry'||effect.purpose==='account-select'||effect.purpose==='sync-control')&&scope.sources.length)throw new Error('POLICY_DENIED');
   if(effect.purpose==='user-transfer'&&'content' in effect&&!scope.sources.length)throw new Error('POLICY_DENIED');
   if(effect.purpose==='sync'&&!scope.sources.length)throw new Error('POLICY_DENIED');
   for(const [id,entry] of this.#entries)if(performance.now()>=entry.expires)this.#entries.delete(id);
