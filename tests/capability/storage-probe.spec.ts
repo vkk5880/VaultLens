@@ -87,3 +87,82 @@ test('SQLite-Wasm FTS5 and optional OPFS VFS on synthetic data', async ({ page }
     expect(observation).toMatchObject({ isolated: true, persistence: 'observed' });
   }
 });
+
+test('IDB quota failure preserves the last committed record', async ({ page, context, baseURL }, info) => {
+  if (!baseURL) throw new Error('Missing probe origin');
+  await page.goto('/tests/capability/index.html');
+  const origin = new URL(baseURL).origin;
+  const name = 'vaultlens-quota-' + Date.now();
+  const cdp = await context.newCDPSession(page);
+  try {
+    await page.evaluate(async dbName => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open(dbName, 1);
+        request.onupgradeneeded = () => request.result.createObjectStore('synthetic');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(new Error('IDB open failed'));
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const transaction = db.transaction('synthetic', 'readwrite');
+          transaction.oncomplete = () => resolve();
+          transaction.onabort = () => reject(new Error('IDB seed failed'));
+          transaction.objectStore('synthetic').put('committed', 'key');
+        });
+      } finally { db.close(); }
+    }, name);
+    await cdp.send('Storage.overrideQuotaForOrigin', { origin, quotaSize: 1 });
+    const observation = await page.evaluate(async dbName => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open(dbName);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(new Error('IDB reopen failed'));
+      });
+      try {
+        const errorName = await new Promise<string>(resolve => {
+          const tx = db.transaction('synthetic', 'readwrite');
+          const write = tx.objectStore('synthetic').put(new Uint8Array(64 * 1024), 'key');
+          let failure = '';
+          write.onerror = () => { failure = write.error?.name ?? ''; };
+          tx.onabort = () => resolve(tx.error?.name === 'QuotaExceededError' ? tx.error.name : failure || tx.error?.name || 'unknown');
+          tx.oncomplete = () => resolve('unexpected-commit');
+        });
+        const value = await new Promise<unknown>((resolve, reject) => {
+          const read = db.transaction('synthetic', 'readonly').objectStore('synthetic').get('key');
+          read.onsuccess = () => resolve(read.result);
+          read.onerror = () => reject(new Error('IDB read failed'));
+        });
+        return { quotaRejected: errorName === 'QuotaExceededError', committedPreserved: value === 'committed' };
+      } finally { db.close(); }
+    }, name);
+    expect(observation).toEqual({ quotaRejected: true, committedPreserved: true });
+    await info.attach('redacted-quota-observation', { body: JSON.stringify(observation), contentType: 'application/json' });
+  } finally {
+    try { await cdp.send('Storage.overrideQuotaForOrigin', { origin }); }
+    finally {
+      await cdp.detach();
+      await page.evaluate(async dbName => {
+        await new Promise<void>((resolve, reject) => {
+          const request = indexedDB.deleteDatabase(dbName);
+          request.onsuccess = () => resolve();
+          request.onerror = () => reject(new Error('IDB cleanup failed'));
+          request.onblocked = () => reject(new Error('IDB cleanup blocked'));
+        });
+      }, name);
+    }
+  }
+});
+
+test('OPFS synchronous access handle is exclusive and can reopen after release', async ({ page }, info) => {
+  await page.goto('/tests/capability/index.html');
+  const observation = await page.evaluate(() => new Promise<unknown>((resolve, reject) => {
+    const worker = new Worker('/tests/capability/storage-worker.ts', { type: 'module' });
+    const finish = () => { clearTimeout(timer); worker.terminate(); };
+    const timer = setTimeout(() => { finish(); reject(new Error('OPFS lock timeout')); }, 15_000);
+    worker.onmessage = event => { finish(); resolve(event.data); };
+    worker.onerror = () => { finish(); reject(new Error('OPFS lock worker failed')); };
+    worker.postMessage('probe-opfs-lock');
+  }));
+  await info.attach('redacted-lock-observation', { body: JSON.stringify(observation), contentType: 'application/json' });
+  expect(observation).toMatchObject({ status: 'observed', exclusiveLock: true, reopened: true });
+});

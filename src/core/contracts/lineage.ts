@@ -41,24 +41,27 @@ export function resolveLineage(root: unknown, ancestors: readonly unknown[]): Po
     records.set(item.data.id, item.data);
   }
   const active = new Set<string>();
-  const visited = new Set<string>();
+  const heights = new Map<string, number>();
   const restrictions: Policy[] = [];
   let edges = 0;
   const visit = (item: RecordMetadata, depth: number): boolean => {
     if (depth > MAX_DEPTH || active.has(item.id) || item.kind === 'secret' || item.state !== 'active') return false;
-    if (visited.has(item.id)) return true;
+    const knownHeight = heights.get(item.id);
+    if (knownHeight !== undefined) return depth + knownHeight <= MAX_DEPTH;
+    let height = 0;
     active.add(item.id);
     for (const source of item.lineage) {
       if (++edges > MAX_EDGES) return false;
       const current = records.get(source.id);
       if (!current || current.profileId !== source.profileId || current.revision !== source.revision ||
           current.policy.version !== source.policyVersion || !visit(current, depth + 1)) return false;
+      height = Math.max(height, 1 + (heights.get(current.id) ?? MAX_DEPTH));
     }
     active.delete(item.id);
-    visited.add(item.id);
+    heights.set(item.id, height);
     restrictions.push(item.policy);
     return true;
   };
-  if (!visit(target, 0) || visited.size !== records.size) return null;
+  if (!visit(target, 0) || heights.size !== records.size) return null;
   return intersectPolicies(restrictions, target.policy.version);
 }
