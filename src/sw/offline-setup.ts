@@ -131,7 +131,12 @@ export class WorkspaceOnlineRuntime{
  /** Trusted local host only; never exposed to React. */
  inferenceRuntime():InferenceRuntime{return this.#runtime;}
  get backupActive(){return !!this.#backupSession&&!this.#backupSession.signal.aborted&&this.onlineAllowed;}
- get onlineAllowed(){return this.#runtime.strict.state==='ONLINE_ALLOWED';}
+ get strictState(){return this.#runtime.strict.state;}
+ get onlineAllowed(){return this.strictState==='ONLINE_ALLOWED';}
+ async enforceDeviceOnly(signal:AbortSignal){
+  await this.endOnline(signal);
+  return this.#runtime.enterStrict(signal);
+ }
  async connectSync(confirmed:boolean,signal:AbortSignal){
   if(!confirmed||!this.release?.current()||this.#running||this.#closed||this.#connecting||this.#backupSession||this.#backupClosing||this.#inferenceLease||this.#inferenceClosing)throw new Error('POLICY_DENIED');
   this.#connecting=true;

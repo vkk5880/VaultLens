@@ -1,4 +1,5 @@
 import {storageActivity} from '../storage/storage-management';
+import {LocalAudit} from '../telemetry/audit';
 import {withWriter} from '../storage/writer-lock';
 import {listPortableTombstones} from '../storage/backup-tombstones';
 import type {BackupSelection} from '../storage/backup-export';
@@ -120,6 +121,12 @@ export class LocalWorkspace {
  syncSubscribe=(listener:()=>void)=>this.online.sync.subscribe(listener);
  get syncEnabled(){return this.online.sync.enabled;}
  get onlineAllowed(){return this.online.onlineAllowed;}
+ get strictState(){return this.online.strictState;}
+ async enforceDeviceOnly(){this.cancelAI();return this.online.enforceDeviceOnly(this.lifetime.signal);}
+ async privacyActivity(){return this.run('retrieve',async ctx=>{
+  const rows=await new LocalAudit(this.db).list(ctx.profileId);await this.repo.assertEpoch(ctx);
+  return rows.map(({category,outcome,timestamp,reason,policyEpoch})=>({category,outcome,timestamp,reason,policyEpoch}));
+ });}
  get syncSelected(){return this.online.sync.selection!==null;}
  get syncTiers(){const s=this.online.sync.selection;return {normal:!!s&&this.online.sync.accounts.enabled(s,'NORMAL'),vault:!!s&&this.online.sync.accounts.enabled(s,'VAULT')};}
  async connectSync(confirmed:boolean){if(this.vault?.snapshot().unlocked)await this.vault.lock();return this.online.connectSync(confirmed,this.lifetime.signal);}
@@ -473,6 +480,10 @@ export class LocalWorkspace {
   });
  }
  loadCloudReview(threadId:string,expected:number){return this.run('retrieve',ctx=>new CloudDrafts(this.drafts).load(ctx,threadId,expected));}
+ async clearCloudReview(threadId:string,expected:number){return this.run('mutate',async ctx=>{
+  const drafts=new CloudDrafts(this.drafts);if(!await drafts.load(ctx,threadId,expected))throw new Error('STALE_OPERATION');
+  await drafts.clear(ctx,threadId,expected);
+ });}
  async draft(threadId:string,revision:number,text:string){return this.run('mutate',ctx=>this.drafts.save(ctx,threadId,revision,text));}
  async loadDraft(threadId:string,revision:number){return this.run('retrieve',async ctx=>{
   const raw=await this.drafts.load(ctx,threadId,revision);
