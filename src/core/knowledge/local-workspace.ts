@@ -18,6 +18,7 @@ import { createThread,appendTurn } from './chats';
 import {resumeLocalDeletion} from './cleanup';
 import {reconcileIndex} from './index-recovery';
 import {indexRecord} from './indexing';
+import {recoverNormalBlob} from '../storage/recovery';
 
 /** Local capture only: no cloud, protected content, policy changes, model execution or sync. */
 export class LocalWorkspace {
@@ -90,6 +91,17 @@ export class LocalWorkspace {
   const receipt=await this.run('mutate',ctx=>this.repo.fenceDelete(ctx,id,expected));
   this.changed();
   return {...receipt,cleanup:await this.cleanup(receipt.operationId)};
+ }
+ async recoverStartup(){
+  const cleanup=await this.recoverCleanup();
+  const staged=await this.db.blobManifest.where('profileId').equals(this.profileId).filter(row=>row.partition==='NORMAL'&&row.state==='STAGED').limit(32).toArray();
+  let blobPending=0;
+  for(const row of staged){
+   try{await this.run('mutate',ctx=>recoverNormalBlob(this.db,ctx,row.id,this.isCurrent));}
+   catch{blobPending++;}
+  }
+  const index=await this.repairIndex();
+  return {cleanupPending:cleanup.pending,blobPending,indexPartial:index.partial};
  }
  async recoverCleanup(){
   const journals=await this.db.mutationJournal.where('profileId').equals(this.profileId).filter(row=>(row.kind==='delete'||row.kind==='edit')&&row.state==='FENCED').limit(32).toArray();

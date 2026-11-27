@@ -20,7 +20,8 @@ export function LocalKnowledge(){
  useEffect(()=>{
   let disposed=false;let opened:LocalWorkspace|null=null;
   void LocalWorkspace.open(()=>{if(!disposed){setSelected(null);void refresh();}},()=>{if(!disposed)setStatus('Close other VaultLens tabs to finish the database upgrade.');})
-   .then(w=>{if(disposed){w.close();return;}opened=w;current.current=w;setWorkspace(w);void refresh();})
+   .then(w=>{if(disposed){w.close();return;}opened=w;current.current=w;setWorkspace(w);void refresh();
+    void w.recoverStartup().then(result=>{if(!disposed&&(result.cleanupPending||result.blobPending||result.indexPartial))setStatus('Local recovery has pending work.');}).catch(()=>{if(!disposed)setStatus('Some local recovery work is pending.');});})
    .catch(()=>{if(!disposed)setStatus('Local storage unavailable. No records were changed.');});
   return()=>{disposed=true;generation.current++;opened?.close();if(current.current===opened)current.current=null;};
  },[refresh]);
