@@ -2,6 +2,7 @@ import {InferenceSource} from 'firebase/ai';
 import type {getGenerativeModel} from 'firebase/ai';
 import type {z} from 'zod';
 import type {observedSource,requestedMode} from '../../contracts/runtime';
+import {abortable} from '../../policy/stream';
 
 export type Model=ReturnType<typeof getGenerativeModel>;
 export type Mode=z.infer<typeof requestedMode>;
@@ -22,7 +23,12 @@ export function normalizeResponse(response:Response,mode:Mode,started:number):Mo
 }
 export function checkSignal(signal:AbortSignal):void{if(signal.aborted)throw new Error('CANCELLED');}
 export async function generate(model:Model,mode:Mode,prompt:Parameters<Model['generateContent']>[0],signal:AbortSignal,timeout:number){
- checkSignal(signal);const started=performance.now();
- const {response}=await model.generateContent(prompt,{signal,timeout});
- checkSignal(signal);return normalizeResponse(response,mode,started);
+ checkSignal(signal);
+ if(!Number.isFinite(timeout)||timeout<1||timeout>60000)throw new Error('TIMEOUT');
+ const timer=AbortSignal.timeout(Math.floor(timeout)),combined=AbortSignal.any([signal,timer]);
+ const started=performance.now();
+ try{
+  const {response}=await abortable(model.generateContent(prompt,{signal:combined,timeout}),combined);
+  checkSignal(combined);return normalizeResponse(response,mode,started);
+ }catch(error){if(signal.aborted)throw new Error('CANCELLED');if(timer.aborted)throw new Error('TIMEOUT');throw error;}
 }
