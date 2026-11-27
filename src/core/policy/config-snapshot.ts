@@ -1,5 +1,6 @@
 import { z } from 'zod';
 export const CONFIG_MAX_AGE = 24 * 60 * 60 * 1000;
+export const CONFIG_SNAPSHOT_KEY='origin:routingConfig';
 const bounded = (max: number) => z.number().int().min(0).max(max);
 const configSchema = z.object({
  cloud_enabled: z.boolean(), default_mode: z.enum(['auto','prefer-device','sanitize-cloud','prefer-cloud','cloud-only']),
@@ -41,4 +42,14 @@ export function effectiveConfig(snapshot:ConfigSnapshot|null, project:string, no
 export function configChanged(previous:ConfigSnapshot|null,next:ConfigSnapshot):boolean {
  return !previous||previous.project!==next.project||previous.version!==next.version||
   JSON.stringify(previous.config)!==JSON.stringify(next.config);
+}
+
+/** Durable history may be expired, but never malformed or from another project. */
+export function decodeStoredConfig(value:unknown,project:string,now:number,allowExpired=false):ConfigSnapshot|null{
+ try{
+  if(typeof value!=='string'||value.length>8192)return null;
+  const stored=JSON.parse(value) as {project:string;version:number;fetchedAt:number;config:unknown};
+  if(stored.project!==project||!Number.isSafeInteger(stored.fetchedAt)||stored.fetchedAt>now)return null;
+  return parseConfig({schema:1,version:stored.version,config:stored.config},project,stored.fetchedAt,allowExpired?stored.fetchedAt:now);
+ }catch{return null;}
 }

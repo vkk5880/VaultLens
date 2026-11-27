@@ -2,6 +2,7 @@ import { describe,expect,it,afterEach,vi } from 'vitest';
 import type { KnowledgeDb } from '../../src/core/storage/db';
 import { POLICY_EPOCH } from '../../src/core/storage/db';
 import { commitConfigSnapshot,loadConfigSnapshot } from '../../src/core/policy/config-controller';
+import { CONFIG_KILL_KEY,setConfigKill } from '../../src/core/policy/config-kill';
 import { DEFAULT_CONFIG,CONFIG_MAX_AGE,parseConfig,effectiveConfig,configChanged } from '../../src/core/policy/config-snapshot';
 const now=1700000000000, project='vault-prod';
 const verified={models:[DEFAULT_CONFIG.cloud_model],cloud:true,search:true,urlContext:true,live:true,sync:true};
@@ -69,5 +70,26 @@ describe('durable configuration fencing',()=>{
   await expect(apply(8)).rejects.toThrow('POLICY_DENIED');
   expect(rows.get(configKey)).toBe('invalid');
   expect(rows.get(POLICY_EPOCH)).toBe(8);
+ });
+});
+
+describe('emergency local-only clearing',()=>{
+ afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
+ it('requires the exact current non-emergency persisted snapshot and durable epoch',async()=>{
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  const saved=parseConfig({...wire,version:4},project,now,now)!;
+  const {db,rows}=configDb(JSON.stringify(saved),8);
+  rows.set(CONFIG_KILL_KEY,true);
+  const signal=new AbortController().signal;
+  const clear=(value:typeof saved,expectedEpoch=8)=>setConfigKill(db,false,signal,
+   {explicit:true,snapshot:value,project,expectedEpoch,current:()=>true});
+  await expect(clear({...saved,version:3})).rejects.toThrow('POLICY_DENIED');
+  await expect(clear({...saved,fetchedAt:now-1})).rejects.toThrow('POLICY_DENIED');
+  await expect(clear(saved,7)).rejects.toThrow('POLICY_DENIED');
+  expect(rows.get(CONFIG_KILL_KEY)).toBe(true);
+  expect(rows.get(POLICY_EPOCH)).toBe(8);
+  await expect(clear(saved)).resolves.toBeUndefined();
+  expect(rows.get(CONFIG_KILL_KEY)).toBe(false);
+  expect(rows.get(POLICY_EPOCH)).toBe(9);
  });
 });
