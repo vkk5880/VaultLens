@@ -26,17 +26,17 @@ export interface SyncEncryptionAccess{
  profileId:string;keyId:string;namespace:string;policyEpoch:number;signal:AbortSignal;key:CryptoKey;
  current():boolean;
 }
-export interface PreparedSync{readonly wire:string}
+export interface PreparedSync{readonly wire:string;readonly supersedes?:string}
 const prepared=new WeakMap<PreparedSync,{value:string;profileId:string}>();
 /** Independent Normal key, exact canonical record, explicit scope. No cloud call. */
 export async function prepareNormalSync(keys:VaultKeys,access:SyncEncryptionAccess,headerInput:SyncHeader,
- input:unknown):Promise<PreparedSync>{
- return prepareRecordSync(keys,access,headerInput,normalRecord.parse(structuredClone(input)),'NORMAL');
+ input:unknown,supersedes?:string):Promise<PreparedSync>{
+ return prepareRecordSync(keys,access,headerInput,normalRecord.parse(structuredClone(input)),'NORMAL',supersedes);
 }
-export async function prepareVaultSync(keys:VaultKeys,access:SyncEncryptionAccess,headerInput:SyncHeader,input:unknown):Promise<PreparedSync>{
- return prepareRecordSync(keys,access,headerInput,vaultRecord.parse(structuredClone(input)),'VAULT');
+export async function prepareVaultSync(keys:VaultKeys,access:SyncEncryptionAccess,headerInput:SyncHeader,input:unknown,supersedes?:string):Promise<PreparedSync>{
+ return prepareRecordSync(keys,access,headerInput,vaultRecord.parse(structuredClone(input)),'VAULT',supersedes);
 }
-async function prepareRecordSync(keys:VaultKeys,access:SyncEncryptionAccess,headerInput:SyncHeader,value:NormalRecord|VaultRecord,tier:'NORMAL'|'VAULT'){
+async function prepareRecordSync(keys:VaultKeys,access:SyncEncryptionAccess,headerInput:SyncHeader,value:NormalRecord|VaultRecord,tier:'NORMAL'|'VAULT',supersedes?:string){
  const h=syncHeader.parse(headerInput),m=value.metadata;
  assertKey(access.key);
  if(!access.current()||access.signal.aborted||h.tier!==tier||m.policy.storage!==tier||h.tombstone||h.namespace!==access.namespace||
@@ -53,7 +53,7 @@ async function prepareRecordSync(keys:VaultKeys,access:SyncEncryptionAccess,head
   const encrypted=await webCrypto().subtle.encrypt({name:'AES-GCM',iv,additionalData:syncAad(h,access.keyId),tagLength:128},access.key,bytes);
   if(!access.current()||access.signal.aborted)throw new Error('STALE_OPERATION');
   const wire=canonicalOperation({...h,sealed:{identity:pointer(h,access.keyId),iv:encodeBytes(iv),ciphertext:encodeBytes(new Uint8Array(encrypted))}});
-  const result=Object.freeze({wire});prepared.set(result,{value:serialized,profileId:access.profileId});return result;
+  const result=Object.freeze({wire,...(supersedes===undefined?{}:{supersedes})});prepared.set(result,{value:serialized,profileId:access.profileId});return result;
  }finally{bytes.fill(0);}
 }
 export function exactPreparedSync(candidate:PreparedSync,profileId:string,value:NormalRecord|VaultRecord,policyEpoch:number):SyncOperation{

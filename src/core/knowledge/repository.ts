@@ -185,7 +185,7 @@ export class KnowledgeRepository {
       if (current !== ctx.policyEpoch) throw new Error('STALE_OPERATION');
       const old = await this.db.normalRecords.get([ctx.profileId,meta.id]);
       let automaticTightening=false;
-      if(old&&!policyEdit&&(JSON.stringify(old.value.payload)!==JSON.stringify(value.payload)||
+      if(old&&!policyEdit&&!preparedSync?.supersedes&&(JSON.stringify(old.value.payload)!==JSON.stringify(value.payload)||
         JSON.stringify(old.value.metadata.lineage)!==JSON.stringify(meta.lineage))){
         const previous=old.value.metadata.policy;
         const reset=privateOnContentChange(previous);
@@ -196,6 +196,10 @@ export class KnowledgeRepository {
           value=normalRecord.parse({...value,metadata:{...meta,policy:reset}});meta=value.metadata;automaticTightening=true;
         }
       }
+      if(preparedSync?.supersedes&&(!old||policyEdit||!this.authority.allowsSync?.(ctx,value,preparedSync)||
+        old.value.metadata.policy.egress!=='CIPHERTEXT_ONLY'||old.value.metadata.policy.sync!=='CIPHERTEXT_OPT_IN'||
+        JSON.stringify(old.value.metadata.policy)!==JSON.stringify(meta.policy)||meta.lineage.length||
+        old.value.metadata.lineage.length||!['note','chat'].includes(meta.kind)))throw new Error('POLICY_DENIED');
       if (!await this.allowed(ctx,meta,'write') || (old && !await this.allowed(ctx,old.value.metadata,'write'))) throw new Error('POLICY_DENIED');
       const prior = await this.db.receipts.get([ctx.profileId,ctx.operationId]);
       if (prior) { if (prior.digest !== digest || prior.id !== meta.id || old?.value.metadata.revision !== prior.revision) throw new Error('CONFLICT'); this.assertCurrent(ctx); return prior; }

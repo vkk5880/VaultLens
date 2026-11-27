@@ -11,7 +11,7 @@ import {readEpoch} from '../storage/transactions';
 import {parseOperation,canonicalOperation,MAX_SYNC_WIRE_BYTES} from './sync-envelope';
 
 export const rowSchema=z.object({profileId:identity,id:identity,wire:z.string().max(MAX_SYNC_WIRE_BYTES),
- state:z.enum(['pending','uncertain','confirmed','quarantined','conflict']),attempts:z.number().int().min(0).max(5),reviewEpoch:z.number().int().nonnegative().safe().optional()}).strict();
+ state:z.enum(['pending','uncertain','confirmed','quarantined','conflict','resolved']),attempts:z.number().int().min(0).max(5),reviewEpoch:z.number().int().nonnegative().safe().optional()}).strict();
 export type OutboxRow=z.infer<typeof rowSchema>;
 export const MAX_OUTBOX_OPERATIONS=1000;
 export const MAX_OUTBOX_BYTES=32*1024*1024;
@@ -34,6 +34,16 @@ export async function stageOutbox(db:KnowledgeDb,profileId:string,candidate:Prep
  const row:OutboxRow={profileId,id:op.operationId,wire,state:'pending',attempts:0};
  if(bytes+new TextEncoder().encode(JSON.stringify(row)).length>MAX_OUTBOX_BYTES)throw new Error('QUOTA');
  if(signal.aborted)throw new Error('STALE_OPERATION');
+ if(candidate.supersedes){
+  const previous=await readQueued(db,profileId,candidate.supersedes);
+  if(!previous||previous.state!=='conflict')throw new Error('CONFLICT');
+  const old=parseOperation(previous.wire);
+  if(old.uid!==op.uid||old.namespace!==op.namespace||old.tier!==op.tier||old.recordId!==op.recordId||
+   old.deviceId!==op.deviceId||old.sealed.identity.keyId!==op.sealed.identity.keyId||old.generation>op.generation||
+   old.localRevision>=op.localRevision||op.baseRevision===null||op.tombstone)
+   throw new Error('CONFLICT');
+  await db.outbox.put({...previous,state:'resolved'});
+ }
  await db.outbox.add(row);
 }
 export async function readQueued(db:KnowledgeDb,profileId:string,id:string):Promise<OutboxRow|null>{
