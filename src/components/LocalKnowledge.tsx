@@ -44,6 +44,23 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
   return()=>{disposed=true;generation.current++;searchGeneration.current++;opened?.close();if(current.current===opened)current.current=null;};
  },[refresh,release,transitionVerified,recoveryVerified]);
  const item=records.find(r=>r.metadata.id===selected);
+ const itemId=item?.metadata.id,itemRevision=item?.metadata.revision;
+ const [privacy,setPrivacy]=useState<{id:string;revision:number;locked:boolean;pending:boolean;remoteCleanupPending:boolean}|null>(null);
+ const [moving,setMoving]=useState(false);
+ const moveLease=useRef(false);
+ useEffect(()=>{
+  setPrivacy(null);if(!workspace||!itemId||itemRevision===undefined)return;
+  let active=true,reading=false;
+  const inspect=async()=>{
+   if(reading)return;reading=true;
+   try{const state=await workspace.recordPrivacyStatus(itemId,itemRevision);if(active)setPrivacy({id:itemId,revision:itemRevision,...state});}
+   catch{if(active)setPrivacy(null);}
+   finally{reading=false;}
+  };
+  void inspect();const timer=window.setInterval(()=>void inspect(),1000);
+  return()=>{active=false;window.clearInterval(timer);};
+ },[workspace,itemId,itemRevision]);
+ const selectedPrivacy=privacy?.id===itemId&&privacy?.revision===itemRevision?privacy:null;
  async function search(){
   if(!workspace||current.current!==workspace)return;
   const ticket=++searchGeneration.current;setSearchView(null);setSelected(null);
@@ -84,8 +101,9 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
     {item.metadata.kind==='document'&&<AttachmentPanel workspace={workspace} record={item} onChanged={refresh}/>}
     {item.metadata.kind==='chat'&&<button type="button" onClick={()=>{const title=window.prompt('Rename chat',item.payload.title);if(title?.trim())void workspace.renameChat(item.metadata.id,item.metadata.revision,title).then(()=>refresh()).catch(()=>setStatus('Unable to rename chat.'));}}>Rename chat</button>}
     <LocalRecordPolicy workspace={workspace} record={item} onChanged={refresh}/>
-    <ChatPrivacyAction locked={false} enabled={workspace.vaultMovesEnabled} pending={false} remoteCleanupPending={false}
-     onMove={async()=>{try{await workspace.moveToVault(item.metadata.id,item.metadata.revision,true);setSelected(null);await refresh();setStatus('Record fenced. Unlock Vault and resume the move.');}catch{setStatus('Move unavailable or Vault locked.');}}}/>
+    <ChatPrivacyAction locked={selectedPrivacy?.locked??true} enabled={workspace.vaultMovesEnabled&&!!selectedPrivacy} pending={moving||selectedPrivacy?.pending===true} remoteCleanupPending={selectedPrivacy?.remoteCleanupPending===true}
+     onMove={async()=>{if(moveLease.current||!selectedPrivacy||selectedPrivacy.locked||selectedPrivacy.pending)return;moveLease.current=true;setMoving(true);try{await workspace.moveToVault(item.metadata.id,item.metadata.revision,true);setRecords(old=>old.filter(row=>row.metadata.id!==item.metadata.id));setSelected(null);await refresh();setStatus('Record fenced locally. Unlock Vault again if needed and resume encrypted move and cleanup.');}catch{setStatus('Move unavailable or Vault locked.');}finally{moveLease.current=false;setMoving(false);}}}/>
+    {!selectedPrivacy&&<p role="status">Privacy state unavailable or refreshing; move disabled.</p>}
     <button type="button" onClick={()=>{if(!window.confirm('Delete this revision? Cleanup may remain pending.'))return;void workspace.delete(item.metadata.id,item.metadata.revision).then(async result=>{setSelected(null);await refresh();setStatus(result.cleanup==='cleaned'?'Deleted locally.':'Record inaccessible. Cleanup pending.');}).catch(()=>setStatus('Delete failed or record changed.'));}}>Delete selected record</button>
    </div>}
   </>}
