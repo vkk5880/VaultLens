@@ -19,41 +19,42 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
  const [records,setRecords]=useState<NormalRecord[]>([]);
  const [selected,setSelected]=useState<string|null>(null),[status,setStatus]=useState('Opening local storage…');
  const [query,setQuery]=useState(''),[searchView,setSearchView]=useState<LocalSearchView|null>(null);
- const current=useRef<LocalWorkspace|null>(null),generation=useRef(0);
+ const current=useRef<LocalWorkspace|null>(null),generation=useRef(0),searchGeneration=useRef(0);
  const refresh=useCallback(async()=>{
   const w=current.current;if(!w)return;
-  const ticket=++generation.current;setRecords([]);setSearchView(null);
+  const ticket=++generation.current;searchGeneration.current++;setRecords([]);setSearchView(null);
   try{const result=await w.list();if(ticket!==generation.current)return;setRecords(result.records);setStatus(result.partial?'Showing a bounded subset of saved records.':'Local storage ready.');}
   catch{if(ticket===generation.current)setStatus('Storage unavailable or changed. Reload to retry.');}
  },[]);
  useEffect(()=>{
   let disposed=false;let opened:LocalWorkspace|null=null;
+  setWorkspace(null);setRecords([]);setSelected(null);setSearchView(null);
   void LocalWorkspace.open(()=>{if(!disposed){setSelected(null);void refresh();}},()=>{if(!disposed)setStatus('Close other VaultLens tabs to finish the database upgrade.');},async(from,to)=>!disposed&&window.confirm('Upgrade local database from version '+from+' to '+to+'? Device Only is on; a recovery export is not authorized in this mode. Cancel to keep the existing database.'),undefined,transitionVerified,recoveryVerified,release)
    .then(w=>{if(disposed){w.close();return;}opened=w;current.current=w;setWorkspace(w);void refresh();
     void w.recoverStartup().then(result=>{if(!disposed&&(result.cleanupPending||result.blobPending||result.indexPartial))setStatus('Local recovery has pending work.');}).catch(()=>{if(!disposed)setStatus('Some local recovery work is pending.');});})
    .catch(()=>{if(!disposed)setStatus('Local storage unavailable. No records were changed.');});
-  return()=>{disposed=true;generation.current++;opened?.close();if(current.current===opened)current.current=null;};
+  return()=>{disposed=true;generation.current++;searchGeneration.current++;opened?.close();if(current.current===opened)current.current=null;};
  },[refresh,release,transitionVerified,recoveryVerified]);
  const item=records.find(r=>r.metadata.id===selected);
  async function search(){
-  if(!workspace)return;
-  const ticket=++generation.current;setSearchView(null);setSelected(null);
-  try{const result=await workspace.search({text:query});if(ticket!==generation.current)return;
+  if(!workspace||current.current!==workspace)return;
+  const ticket=++searchGeneration.current;setSearchView(null);setSelected(null);
+  try{const result=await workspace.search({text:query});if(ticket!==searchGeneration.current||current.current!==workspace)return;
    setSearchView(result);setStatus(result.status==='partial'?'Partial search results.':result.status==='no-match'?'No matching records.':'Local search results.');}
-  catch{if(ticket===generation.current)setStatus('Search unavailable.');}
+  catch{if(ticket===searchGeneration.current&&current.current===workspace)setStatus('Search unavailable.');}
  }
  async function openSearchHit(hit:LocalSearchHit){
   if(!workspace||current.current!==workspace)return;
-  const ticket=++generation.current;setSelected(null);
+  const ticket=++searchGeneration.current;setSelected(null);
   try{
    const record=await workspace.read(hit.id);
-   if(ticket!==generation.current||current.current!==workspace)return;
+   if(ticket!==searchGeneration.current||current.current!==workspace)return;
    if(!record||!matchesSearchRevision(hit,record)){
     setSearchView(null);setStatus('Record changed. Search again.');return;
    }
    setRecords(previous=>[...previous.filter(r=>r.metadata.id!==hit.id),record]);
    setSelected(hit.id);
-  }catch{if(ticket===generation.current){setSearchView(null);setStatus('Record unavailable. Search again.');}}
+  }catch{if(ticket===searchGeneration.current&&current.current===workspace){setSearchView(null);setStatus('Record unavailable. Search again.');}}
  }
  return <section aria-label="Local knowledge">
   <p role="status">{status}</p>
@@ -63,7 +64,7 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
    <WorkspaceStorage workspace={workspace} onChanged={refresh}/>
    <WorkspaceSync workspace={workspace} selected={item??null}/>
    <KnowledgeCapture onCapture={async input=>{const result=await workspace.capture(input);await refresh();if(result.index!=='READY')setStatus('Saved locally. Indexing pending.');}}/>
-   <form onSubmit={e=>{e.preventDefault();void search();}}><label>Search local knowledge<input value={query} onChange={e=>{generation.current++;setSearchView(null);setQuery(e.target.value);}} maxLength={512}/></label><button>Search</button><button type="button" onClick={()=>void refresh()}>Show all</button></form>
+   <form onSubmit={e=>{e.preventDefault();void search();}}><label>Search local knowledge<input value={query} onChange={e=>{searchGeneration.current++;setSearchView(null);setQuery(e.target.value);}} maxLength={512}/></label><button>Search</button><button type="button" onClick={()=>void refresh()}>Show all</button></form>
    <button type="button" onClick={()=>void workspace.recoverCleanup().then(result=>setStatus(result.pending?'Cleanup still pending.':'Local cleanup recovered.')).catch(()=>setStatus('Cleanup unavailable.'))}>Resume local cleanup</button>
    <button type="button" onClick={()=>void workspace.repairIndex().then(()=>setStatus('Index recovery requested.')).catch(()=>setStatus('Index recovery unavailable.'))}>Repair local index</button>
    <button type="button" onClick={()=>void workspace.newChat('New chat').then(async r=>{await refresh();setSelected(r.id);}).catch(()=>setStatus('Unable to create chat.'))}>New local chat</button>
