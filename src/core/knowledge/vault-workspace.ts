@@ -195,7 +195,7 @@ export class VaultWorkspace{
   if(!['note','secret'].includes(value.metadata.kind))throw new Error('POLICY_DENIED');
   return this.run('mutate',ctx=>this.#repo.replace(ctx,value.metadata.id,value.metadata.revision,
    {...value,metadata:{...value.metadata,revision:revision.parse(value.metadata.revision+1),updatedAt:new Date().toISOString()},
-    payload:{...value.payload,title,fields:{text}}},true));
+    payload:{...value.payload,title,fields:{text}}},true),true);
  }
  appendChat(value:VaultRecord,text:string){
   if(value.metadata.kind!=='chat'||!text.trim())throw new Error('INVALID_INPUT');
@@ -204,8 +204,9 @@ export class VaultWorkspace{
    role:'user',text,status:'complete',evidence:[]}];
   return this.run('mutate',ctx=>this.#repo.replace(ctx,value.metadata.id,value.metadata.revision,
    {...value,metadata:{...value.metadata,revision:revision.parse(value.metadata.revision+1),updatedAt:new Date().toISOString()},
-    payload:{...value.payload,fields:{text:turns.map(t=>t.text).join('\n'),turns}}},true));
+    payload:{...value.payload,fields:{text:turns.map(t=>t.text).join('\n'),turns}}},true),true);
  }
+ setBackupPermission(id:string,expected:number,enabled:boolean,confirmed:boolean){return this.run('mutate',ctx=>this.#repo.setBackupPermission(ctx,id,expected,enabled,confirmed),true);}
  async previewAttachment(recordId:string,sourceId:string,confirmed:boolean){
   return this.run('retrieve',async ctx=>{
    const bytes=await this.#repo.readAttachment(ctx,recordId,sourceId,confirmed);
@@ -221,6 +222,6 @@ export class VaultWorkspace{
    finally{bytes.fill(0);}
   });
  }
- remove(id:string,rev:number,confirmed:boolean){return this.run('mutate',ctx=>this.#repo.remove(ctx,id,rev,confirmed));}
+ remove(id:string,rev:number,confirmed:boolean){return this.run('mutate',ctx=>this.#repo.remove(ctx,id,rev,confirmed),true);}
  close(){if(this.#closed)return;this.#closed=true;this.#lock.close();this.#active.clear();this.#listeners.clear();}
 }

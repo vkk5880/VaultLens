@@ -59,6 +59,11 @@ export function VaultRecords({vault,moveEnabled,onReverse,onResume}:{vault:Vault
      void execute(async()=>{const ticket=generation.current,result=await vault.previewAttachment(recordId,id,true);if(current(ticket))setPreview(result);});
     }}>Preview text attachment</button>)}
    {preview&&<pre>{preview}</pre>}
+   {selected&&selected.metadata.policy.sync==='NEVER'&&<button type="button" disabled={busy} onClick={()=>{
+    const enabled=selected.metadata.policy.egress==='NEVER';
+    if(!window.confirm(enabled?(selected.metadata.kind==='secret'?'Permit this exact secret revision in a separately approved encrypted backup?':'Permit this exact revision in an encrypted backup?'):'Revoke future encrypted backup permission?'))return;
+    const {id,revision}=selected.metadata;clear();void execute(async()=>{await vault.setBackupPermission(id,revision,enabled,true);});
+   }}>{selected.metadata.policy.egress==='NEVER'?'Permit encrypted backup':'Revoke encrypted backup'}</button>}
    {selected&&selected.metadata.kind!=='secret'&&<button type="button" disabled={busy||!moveEnabled} onClick={()=>{
     if(!window.confirm('Move to unencrypted local storage? Cloud and sync stay off.'))return;
     const {id,revision}=selected.metadata;clear();void execute(()=>onReverse(id,revision));
