@@ -20,7 +20,7 @@ export class LocalEvidence {
   const hash=await digestBytes(new TextEncoder().encode(snippet));
   await this.repo.assertEpoch(this.ctx);
   const handle=crypto.randomUUID();
-  this.items.set(handle,{source:source.parse({id,profileId:this.ctx.profileId,revision,policyVersion:record.metadata.policy.version,...locator,offsets:{start,end}}),hash});
+  this.items.set(handle,{source:source.parse({id,profileId:this.ctx.profileId,revision,policyVersion:record.metadata.policy.version,page:locator.page,extractionVersion:locator.extractionVersion,chunkVersion:locator.chunkVersion,contentHash:locator.contentHash,offsets:{start,end}}),hash});
   return {handle,snippet};
  }
  async resolve(handle:string):Promise<{source:Source;snippet:string}|null>{
@@ -35,7 +35,7 @@ export class LocalEvidence {
   const snippet=text.slice(offsets.start,offsets.end);
   if(await digestBytes(new TextEncoder().encode(snippet))!==item.hash)return null;
   await this.repo.assertEpoch(this.ctx);
-  return {source:item.source,snippet};
+  return {source:source.parse(item.source),snippet};
  }
  clear(){this.items.clear();}
 }

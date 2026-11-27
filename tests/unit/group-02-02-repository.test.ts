@@ -14,6 +14,10 @@ import {ChatDrafts} from '../../src/core/knowledge/drafts';
 import {createThread,appendTurn} from '../../src/core/knowledge/chats';
 import {resumeLocalDeletion} from '../../src/core/knowledge/cleanup';
 import {createOperation} from '../../src/core/contracts/runtime';
+import {LocalEvidence} from '../../src/core/knowledge/evidence';
+import {SummaryStore} from '../../src/core/knowledge/summary-store';
+import {retrieveApprovedPublic} from '../../src/core/knowledge/cloud-retrieval';
+import type {Source} from '../../src/core/contracts/domain';
 
 let db:KnowledgeDb;
 const profile='d4c4d89d-5664-4b54-9bac-3c2a62bf4280';
@@ -98,4 +102,46 @@ it('leaves fenced content inaccessible until cleanup participants acknowledge',a
  expect(await resumeLocalDeletion(db,ctx,deleted.operationId,{current:authority.current,purgeExternal:async()=>true})).toBe('cleaned');
  expect(await db.normalRecords.get([profile,root.metadata.id])).toBeUndefined();
  expect(await db.revisions.where('[profileId+id]').equals([profile,root.metadata.id]).count()).toBe(0);
+});
+
+it('keeps approved retrieval scope identical across asynchronous revalidation',async()=>{
+ const value=captureValue(profile,{kind:'note',title:'public',tags:[],fields:{text:'public example'}});
+ value.metadata.policy.egress='APPROVED_CLOUD';
+ let approved:Source[]=[];
+ const repo=new KnowledgeRepository(db,{current:()=>true,allows:()=>true,allowsCloudScope:(_ctx,refs)=>{
+  if(!approved.length)approved=[...refs];
+  return refs.length===1&&refs[0]?.id===value.metadata.id;
+ }});
+ await repo.save(context(profile,await readEpoch(db)),value,null);
+ const ctx=context(profile,await readEpoch(db));
+ const refs:Source[]=[{id:value.metadata.id,profileId:profile,revision:1,policyVersion:1}];
+ const pending=retrieveApprovedPublic(repo,ctx,refs,'public');
+ refs[0]!.id=other;
+ expect((await pending).map(row=>row.source.id)).toEqual([value.metadata.id]);
+ expect(approved[0]?.id).toBe(value.metadata.id);
+});
+it('keeps minted evidence identity and offsets isolated from caller mutation',async()=>{
+ const repo=new KnowledgeRepository(db,{current:()=>true,allows:()=>true});
+ const value=captureValue(profile,{kind:'note',title:'synthetic',tags:[],fields:{text:'alpha beta'}});
+ await repo.save(context(profile,await readEpoch(db)),value,null);
+ const evidence=new LocalEvidence(repo,context(profile,await readEpoch(db)));
+ const forgedLocator={id:other,chunkVersion:1};
+ const {handle}=await evidence.mint(value.metadata.id,1,0,5,forgedLocator);
+ const resolved=await evidence.resolve(handle);
+ expect(resolved?.source.id).toBe(value.metadata.id);
+ resolved!.source.offsets!.end=10;
+ expect((await evidence.resolve(handle))?.snippet).toBe('alpha');
+});
+it('rejects protected summary metadata and invalid source spans in Normal storage',async()=>{
+ const repo=new KnowledgeRepository(db,{current:()=>true,allows:()=>true});
+ const thread=await createThread(repo,context(profile,await readEpoch(db)),'synthetic');
+ const note=captureValue(profile,{kind:'note',title:'source',tags:[],fields:{text:'alpha'}});
+ await repo.save(context(profile,await readEpoch(db)),note,null);
+ const ctx=context(profile,await readEpoch(db));
+ const summaries=new SummaryStore(db,repo);
+ const ref={id:note.metadata.id,profileId:profile,revision:1,policyVersion:1};
+ const summary={text:'alpha',sources:[ref],policy:note.metadata.policy,epoch:ctx.policyEpoch,modelVersion:'test'};
+ await expect(summaries.save(ctx,thread.id,1,{...summary,policy:{...summary.policy,storage:'VAULT'}})).rejects.toThrow('POLICY_DENIED');
+ await expect(summaries.save(ctx,thread.id,1,{...summary,sources:[{...ref,offsets:{start:0,end:100}}]})).rejects.toThrow('STALE_OPERATION');
+ expect(await db.localSummaries.count()).toBe(0);
 });

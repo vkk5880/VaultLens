@@ -5,6 +5,8 @@ import type {KnowledgeDb} from '../storage/db';
 import type {KnowledgeRepository} from './repository';
 import {withWriter} from '../storage/writer-lock';
 import {intersectPolicies} from '../contracts/lineage';
+import {currentLineage} from './lineage';
+import {validateSourceLocator} from './provenance';
 
 const summarySchema=z.object({text:z.string().min(1).max(8192),sources:z.array(source).min(1).max(128),policy,epoch,modelVersion:z.string().min(1).max(128)}).strict();
 export class SummaryStore{
@@ -15,12 +17,16 @@ export class SummaryStore{
   const thread=await this.db.normalRecords.get([ctx.profileId,threadId]);
   if(!thread||thread.value.metadata.kind!=='chat'||thread.value.metadata.revision!==expected||
     !await this.repo.allowed(ctx,thread.value.metadata,'read')||summary.epoch!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
-  const policies=[thread.value.metadata.policy];
+  const threadPolicy=await currentLineage(this.db,thread.value.metadata);
+  if(!threadPolicy||summary.policy.storage!=='NORMAL')throw new Error('POLICY_DENIED');
+  const policies=[threadPolicy];
   for(const ref of summary.sources){
    const row=await this.db.normalRecords.get([ctx.profileId,ref.id]);
    if(ref.profileId!==ctx.profileId||!row||row.value.metadata.revision!==ref.revision||row.value.metadata.policy.version!==ref.policyVersion||
-      !await this.repo.allowed(ctx,row.value.metadata,'read'))throw new Error('STALE_OPERATION');
-   policies.push(row.value.metadata.policy);
+      !validateSourceLocator(row.value,ref)||!await this.repo.allowed(ctx,row.value.metadata,'read'))throw new Error('STALE_OPERATION');
+   const effective=await currentLineage(this.db,row.value.metadata);
+   if(!effective||effective.storage!=='NORMAL')throw new Error('POLICY_DENIED');
+   policies.push(effective);
   }
   const effective=intersectPolicies(policies,summary.policy.version);
   if(!effective||effective.storage!=='NORMAL'||effective.egress!==summary.policy.egress||effective.sync!==summary.policy.sync)throw new Error('POLICY_DENIED');
