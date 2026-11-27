@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { boundedData } from '../contracts/worker-wire';
 import { dateOnly, instant, record, epoch, identity, source } from '../contracts/domain';
 
 const text = z.string().max(131072);
@@ -30,16 +31,8 @@ const fields = {
   dataset: z.object({ text, attachmentId: identity, rows: z.number().int().min(0).max(100000) }).strict(),
   chat: threadSchema,
 } as const;
-function plainData(value:unknown,depth=0):boolean {
- if(depth>16)return false;
- if(value===null||typeof value==='string'||typeof value==='boolean')return true;
- if(typeof value==='number')return Number.isFinite(value);
- if(Array.isArray(value))return value.length<=100000&&value.every(v=>plainData(v,depth+1));
- if(typeof value!=='object'||Object.getPrototypeOf(value)!==Object.prototype)return false;
- return Object.keys(value).every(k=>!['__proto__','prototype','constructor'].includes(k)&&plainData((value as Record<string,unknown>)[k],depth+1));
-}
 const payload = z.object({ title: short, tags: z.array(z.string().max(64)).max(32), capturedAt: instant,
-  mime: z.string().max(128).nullable(), hash: z.string().regex(/^[a-f0-9]{64}$/).nullable(), fields: z.unknown().refine(v=>plainData(v),'Invalid plain data') }).strict();
+  mime: z.string().max(128).nullable(), hash: z.string().regex(/^[a-f0-9]{64}$/).nullable(), fields: z.unknown().refine(v=>boundedData(v),'Invalid plain data') }).strict();
 export const normalRecord = z.object({ metadata: record, payload }).strict().superRefine((v, ctx) => {
   const reject = () => ctx.addIssue({code:'custom', message:'Invalid Normal record'});
   if (v.metadata.policy.storage !== 'NORMAL' || v.metadata.kind === 'secret') { reject(); return; }
