@@ -6,6 +6,7 @@ import {StorageDashboard} from './StorageDashboard';
 export function WorkspaceStorage({workspace,onChanged}:{workspace:LocalWorkspace;onChanged:()=>Promise<void>}){
  const [usage,setUsage]=useState<number|null>(null),[quota,setQuota]=useState<number|null>(null);
  const [persisted,setPersisted]=useState(false),[status,setStatus]=useState('');
+ const [activity,setActivity]=useState<Awaited<ReturnType<LocalWorkspace['storageActivity']>>|undefined>();
  const [showBackup,setShowBackup]=useState(false);
  const [file,setFile]=useState<File|null>(null),[busy,setBusy]=useState(false);
  useEffect(()=>{
@@ -17,6 +18,13 @@ export function WorkspaceStorage({workspace,onChanged}:{workspace:LocalWorkspace
  return <>
   <StorageDashboard usage={usage} quota={quota} persisted={persisted} recoveryEnabled={workspace.recoveryEnabled&&!busy}
    onRequestPersistence={async()=>{try{setPersisted(await navigator.storage.persist());}catch{setStatus('Persistence request unavailable.');}}}
+   activity={activity} onActivity={busy?undefined:async()=>{try{setActivity(await workspace.storageActivity());}catch{setActivity(undefined);setStatus('Privacy activity unavailable.');}}}
+   onRemoveListed={busy||showBackup||workspace.onlineAllowed?undefined:async()=>{
+    setBusy(true);
+    try{const result=await workspace.removeListedNormal(async count=>window.confirm('Remove '+count+' listed Normal records locally? Vault data, remote copies and earlier backups are not deleted by this action.'));
+     await onChanged();setStatus('Local removals: '+result.removed+'. Cleanup pending: '+result.pending+'. Not removed or changed: '+result.failed+'.');
+    }catch{setStatus('Local removal refused or unavailable.');}finally{setBusy(false);}
+   }}
    onBackup={async()=>{setShowBackup(true);setStatus('');}}
    onRestore={async selected=>{setFile(selected);setStatus('');}}/>
   {showBackup&&<BackupPanel workspace={workspace} onClose={()=>setShowBackup(false)}/>}

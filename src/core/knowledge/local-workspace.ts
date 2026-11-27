@@ -1,3 +1,4 @@
+import {storageActivity} from '../storage/storage-management';
 import {withWriter} from '../storage/writer-lock';
 import {listPortableTombstones} from '../storage/backup-tombstones';
 import type {BackupSelection} from '../storage/backup-export';
@@ -190,6 +191,22 @@ export class LocalWorkspace {
    return vault.exportBackup(this.online.sync,ids,password,includeSecrets,includeHistory,confirmed,this.lifetime.signal);
   }
   return this.online.sync.exportBackup(ids,password,{tier:'NORMAL',namespace:crypto.randomUUID(),includeHistory},confirmed,this.lifetime.signal);
+ }
+ storageActivity(){return this.run('retrieve',ctx=>storageActivity(this.db,ctx,()=>this.isCurrent(ctx)));}
+ /** Delete only the bounded, explicitly reviewed local Normal revisions through canonical cleanup. */
+ async removeListedNormal(approve:(count:number)=>Promise<boolean>){
+  if(this.onlineAllowed||this.syncSelected)throw new Error('POLICY_DENIED');
+  const snapshot=await this.list();
+  if(snapshot.partial)throw new Error('QUOTA');
+  const selection=snapshot.records.map(({metadata:m})=>({id:m.id,revision:m.revision}));
+  if(!selection.length||!await approve(selection.length))return {removed:0,pending:0,failed:0};
+  let removed=0,pending=0,failed=0;
+  for(const item of selection){
+   if(this.lifetime.signal.aborted||this.onlineAllowed||this.syncSelected){failed+=selection.length-removed-failed;break;}
+   try{const result=await this.delete(item.id,item.revision);removed++;if(result.cleanup!=='cleaned')pending++;}
+   catch{failed++;}
+  }
+  return {removed,pending,failed};
  }
  async backupCandidates(tier:Tier){
   if(tier==='VAULT'){const vault=await this.openVault();return vault.list(true);}
