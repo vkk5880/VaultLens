@@ -45,3 +45,43 @@ test('connected local workspace does not transmit synthetic note canaries', asyn
     } finally { await recorder.dispose(); }
   } finally { await launched.dispose(); }
 });
+
+test('local network recorder detects deliberately transmitted synthetic canaries', async ({ baseURL }, info) => {
+  test.skip(info.project.name !== 'chromium', 'Loopback-only positive control');
+  if (!baseURL) throw new Error('Explicit local target required');
+  const target = new URL(baseURL);
+  if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1' || target.port !== '4173') {
+    throw new Error('Positive control must never transmit to a hosted target');
+  }
+  test.setTimeout(60_000);
+  const launched = await launchCaptureBrowser();
+  try {
+    const recorder = await openNetworkRecorder(launched.endpoint, target.origin, containsPrivateCanary);
+    try {
+      const browser = await chromium.connectOverCDP(launched.endpoint);
+      try {
+        const context = browser.contexts()[0];
+        if (!context) throw new Error('Missing isolated context');
+        const page = await context.newPage();
+        await page.goto(target.origin);
+        await expect(page.getByRole('main', { name: 'VaultLens workspace' })).toBeVisible();
+        expect(recorder.canaryHits).toBe(0);
+        expect(recorder.coverage.has('page')).toBe(true);
+        await page.evaluate(async canary => {
+          await fetch('/manifest.json?probe=' + encodeURIComponent(canary), { cache: 'no-store' });
+        }, privateCanaries[0]);
+        await expect.poll(() => recorder.canaryHits).toBeGreaterThan(0);
+        const first = recorder.canaryHits;
+        await page.evaluate(async canary => {
+          await fetch('/manifest.json', {
+            method: 'POST', cache: 'no-store',
+            headers: { 'Content-Type': 'text/plain' }, body: btoa(canary),
+          });
+        }, privateCanaries[1]);
+        await expect.poll(() => recorder.canaryHits).toBeGreaterThan(first);
+        expect(recorder.observations.some(entry => entry.method === 'POST')).toBe(true);
+        expect(recorder.gaps).toBe(0);
+      } finally { await browser.close(); }
+    } finally { await recorder.dispose(); }
+  } finally { await launched.dispose(); }
+});
