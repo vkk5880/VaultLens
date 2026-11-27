@@ -1,9 +1,23 @@
 import { z } from 'zod';
-import { dateOnly, instant, record, epoch, identity } from '../contracts/domain';
+import { dateOnly, instant, record, epoch, identity, source } from '../contracts/domain';
 
 const text = z.string().max(131072);
 const short = z.string().max(256);
 const money = z.object({ minor: z.number().int().safe(), currency: z.string().regex(/^[A-Z]{3}$/) }).strict();
+export const turnSchema = z.object({
+ id:identity,parentId:identity.nullable(),branchId:identity,role:z.enum(['user','assistant']),
+ text:z.string().min(1).max(32768),status:z.literal('complete'),evidence:z.array(source).max(32),
+}).strict();
+export type Turn = z.infer<typeof turnSchema>;
+export const threadSchema = z.object({text:z.string().max(131072),turns:z.array(turnSchema).max(256)}).strict()
+ .superRefine((v,ctx)=>{
+   const ids = new Set<string>();
+   for (const t of v.turns) {
+     if (ids.has(t.id) || (t.parentId !== null && !ids.has(t.parentId))) ctx.addIssue({code:'custom',message:'Invalid thread graph'});
+     ids.add(t.id);
+   }
+ });
+
 const fields = {
   note: z.object({ text }).strict(),
   fact: z.object({ text, subject: short, predicate: short, value: text }).strict(),
@@ -14,7 +28,7 @@ const fields = {
   project: z.object({ text, status: short }).strict(),
   document: z.object({ text, attachmentIds: z.array(identity).max(10) }).strict(),
   dataset: z.object({ text, attachmentId: identity, rows: z.number().int().min(0).max(100000) }).strict(),
-  chat: z.object({ text }).strict(),
+  chat: threadSchema,
 } as const;
 const payload = z.object({ title: short, tags: z.array(z.string().max(64)).max(32), capturedAt: instant,
   mime: z.string().max(128).nullable(), hash: z.string().regex(/^[a-f0-9]{64}$/).nullable(), fields: z.unknown() }).strict();

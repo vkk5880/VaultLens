@@ -1,0 +1,23 @@
+import type { OperationContext } from '../contracts/runtime';
+import type { KnowledgeRepository } from './repository';
+import { captureValue } from './capture';
+import { normalRecord, turnSchema, threadSchema } from '../storage/schema';
+
+export { turnSchema, threadSchema } from '../storage/schema';
+export type { Turn } from '../storage/schema';
+export async function createThread(repo: KnowledgeRepository,ctx: OperationContext,title:string) {
+ return repo.save(ctx,captureValue(ctx.profileId,{kind:'chat',title,tags:[],fields:{text:'',turns:[]}}),null);
+}
+export async function appendTurn(repo: KnowledgeRepository,ctx: OperationContext,threadId:string,expected:number,input:unknown) {
+ const turn=turnSchema.parse(input);
+ const current=await repo.read(ctx,threadId);
+ if (!current || current.metadata.kind!=='chat' || current.metadata.revision!==expected) throw new Error('CONFLICT');
+ const thread=threadSchema.parse(current.payload.fields);
+ const turns=[...thread.turns,turn];
+ const fields=threadSchema.parse({text:turns.map(t=>t.text).join('\n'),turns});
+ const lineage=[...current.metadata.lineage,...turn.evidence];
+ const unique=[...new Map(lineage.map(s=>[JSON.stringify(s),s])).values()];
+ return repo.save(ctx,normalRecord.parse({...current,metadata:{...current.metadata,revision:expected+1,
+   updatedAt:new Date().toISOString(),lineage:unique,origin:unique.length?'derived':'captured'},
+   payload:{...current.payload,fields}}),expected);
+}
