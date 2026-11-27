@@ -1,0 +1,9 @@
+* { box-sizing: border-box; }
+:root { font-family: system-ui, sans-serif; color-scheme: light dark; }
+body { margin: 0; }
+main { max-width: 48rem; margin: 0 auto; padding: 2rem 1rem; }
+header { margin-bottom: 2rem; }
+section { display: grid; gap: .75rem; }
+textarea { width: 100%; min-height: 8rem; font: inherit; padding: .75rem; }
+button { justify-self: start; font: inherit; padding: .5rem 1rem; }
+:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
