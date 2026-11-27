@@ -20,7 +20,7 @@ function fixture() {
 }
 it('separates consistent synthetic evidence from actual release authorization', () => {
   expect(validateReleaseEvidence(fixture(), actual, target)).toEqual({
-    candidateEvidence: 'consistent', fullP0Eligible: false, releaseAuthorization: 'NOT_GRANTED',
+    candidateEvidence: 'consistent', f09Verified: false, releaseAuthorization: 'NOT_GRANTED',
   });
 });
 it('rejects changed identity, target, missing evidence and unsafe flags', () => {
