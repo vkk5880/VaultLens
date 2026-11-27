@@ -34,8 +34,8 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
    <SaveNote workspace={workspace} thread={id} revision={revision} turn={turn} onSaved={onChanged} disabled={busy||cloudActive||setup||!!proposal}/>
    {turn.role==='user'&&<button type="button" disabled={busy||cloudActive||setup||!!proposal} onClick={()=>setDraft(turn.text)}>Reuse as new draft</button>}
   </article>)}
-  <VoiceControls workspace={workspace} id={id} revision={revision} lastResponse={turns.filter(t=>t.role==='assistant'&&t.status==='complete').at(-1)?.id} disabled={!ready||busy||cloudActive||setup||!!proposal} onTranscript={text=>setDraft(old=>[old,text].filter(Boolean).join(' ').slice(0,32768))}/>
-  <label>Draft<textarea value={draft} onChange={e=>setDraft(e.target.value)} maxLength={32768} disabled={!ready||busy||cloudActive}/></label>
+  <VoiceControls workspace={workspace} id={id} revision={revision} lastResponse={turns.filter(t=>t.role==='assistant'&&t.status==='complete').at(-1)?.id} disabled={!ready||busy||cloudActive||setup||!!proposal} onTranscript={text=>setDraft(old=>[old,text].filter(Boolean).join(' ').slice(0,4000))}/>
+  <label>Draft<textarea value={draft} onChange={e=>setDraft(e.target.value)} maxLength={4000} disabled={!ready||busy||cloudActive}/></label>
   <button type="button" disabled={!ready||busy||cloudActive} onClick={()=>{setBusy(true);void workspace.draft(id,revision,draft).then(()=>setStatus('Draft saved.')).catch(()=>setStatus('Draft not saved.')).finally(()=>setBusy(false));}}>Save draft</button>
   <button type="button" disabled={!ready||busy||cloudActive||setup||!draft.trim()} onClick={()=>{setBusy(true);void workspace.addUserTurn(id,revision,draft,last?.id??null,last?.branchId??crypto.randomUUID()).then(()=>onChanged()).catch(()=>setStatus('Message not saved.')).finally(()=>setBusy(false));}}>Save message</button>
   {workspace.modelDownloadAvailable&&deviceState!=='ready'&&<section aria-label="Model download">
@@ -57,7 +57,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
      .then(()=>setStatus('Local model ready.')).catch(()=>setStatus('Model preparation unavailable.')).finally(()=>{setDeviceState(workspace.aiState);setBusy(false);});
    }}>Prepare on-device model</button>
    <label><input type="checkbox" checked={tools} disabled={busy||cloudActive} onChange={e=>setTools(e.target.checked)}/>Use local knowledge tools</label>
-   <button type="button" disabled={busy||cloudActive||setup||!ready||!draft.trim()||deviceState!=='ready'||!!proposal} onClick={()=>{
+   <button type="button" disabled={busy||cloudActive||setup||!ready||!draft.trim()||draft.length>4000||deviceState!=='ready'||!!proposal} onClick={()=>{
     const controller=new AbortController();active.current=controller;setBusy(true);setPartial('');
     void workspace.answerChat(id,revision,draft,controller.signal,tools,value=>{if(!controller.signal.aborted)setPartial(old=>(old+value).slice(0,49152));}).then(async answer=>{
      if(controller.signal.aborted)return;
@@ -71,7 +71,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
   </>}
   {partial&&<section aria-label="Uncommitted partial response"><p>Generating locally — not yet saved</p><SafeMarkdown text={partial}/></section>}
   <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} disabled={busy||setup||!!proposal||!ready} onActive={setCloudActive} onChanged={onChanged}/>
-  <CloudDrafts workspace={workspace} thread={id} revision={revision} turns={turns.map(turn=>turn.id)} disabled={busy||cloudActive||setup||!!proposal} onDeferred={()=>setDraft('')}/>
+  <CloudDrafts workspace={workspace} thread={id} revision={revision} turns={turns.map(turn=>turn.id)} disabled={busy||cloudActive||setup||!!proposal} onDeferred={()=>{}}/>
   <p role="status">{status}</p>
  </section>;
 }
