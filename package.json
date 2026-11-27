@@ -25,6 +25,7 @@
   },
   "devDependencies": {
     "@playwright/test": "1.55.0",
+    "@sqlite.org/sqlite-wasm": "3.50.4-build1",
     "@types/node": "22.15.30",
     "@types/react": "19.1.12",
     "@types/react-dom": "19.1.9",

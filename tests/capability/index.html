@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>VaultLens isolated capability probe</title></head>
+<body>
+<main>
+  <h1>Disposable synthetic capability probe</h1>
+  <p>Test-only. No user content. One explicit operation per page; reload to run another.</p>
+  <label>Inference mode <select id="mode">
+    <option>ONLY_ON_DEVICE</option><option>ONLY_IN_CLOUD</option>
+    <option>PREFER_ON_DEVICE</option><option>PREFER_IN_CLOUD</option>
+  </select></label>
+  <label>Fixture <select id="fixture">
+    <option>text</option><option>stream</option><option>cancel-stream</option><option>json</option><option>enum</option><option>png</option><option>jpeg</option><option>private-canary</option><option>search</option><option>url-context</option><option>function-call</option>
+  </select></label>
+  <label>Scenario <select id="scenario">
+    <option>normal</option><option>prepared-only</option><option>unsupported</option><option>missing-attestation</option><option>invalid-attestation</option>
+  </select></label>
+  <button id="prepare" disabled>Prepare approved synthetic probe</button>
+  <button id="run" disabled>Run approved synthetic probe</button>
+  <button id="cancel" disabled>Cancel probe</button>
+  <progress id="progress" max="1" hidden></progress>
+  <pre id="result" role="status">Not run</pre>
+</main>
+<script type="module" src="./entry.ts"></script>
+</body>
+</html>

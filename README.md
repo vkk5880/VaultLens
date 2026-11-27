@@ -2,7 +2,7 @@
 
 VaultLens is a planned privacy-first AI workspace for field workers and anyone who needs to make sense of notes, receipts, documents, and spreadsheets on a laptop. It starts on desktop Chrome. You can ask questions, save the answers as editable notes, and decide when VaultLens can use a cloud model.
 
-**Project status** · The product and implementation plan are ready for development.
+**Project status** · Foundation source and test definitions have been authored on the draft implementation branch. Runtime, security, model and deployment verification remain open. Features below describe the planned product, not a released application.
 
 ## A typical session
 
@@ -47,4 +47,14 @@ The hackathon build centers on real on-device and cloud responses through Fireba
 
 The web app uses React and TypeScript. Gemini Nano 4 handles supported on-device tasks on eligible Chrome installations, and cloud Gemini handles approved online tasks. IndexedDB stores local data. Firebase provides AI Logic, App Check, Remote Config, optional Google sign-in, Firestore sync, and Hosting.
 
-See the [implementation plan](/docs/plans/VAULTLENS.md) for architecture, task order, and release checks. The [continuation backlog](/later-used.md) covers ideas such as passkey unlock, semantic search, and additional platforms.
+See the [execution index](/plans/00_EXECUTION_INDEX.md) for architecture, task order, and release checks. The [continuation backlog](/later-used.md) covers ideas such as passkey unlock, semantic search, and additional platforms.
+
+## Local setup (after implementation)
+
+- Use Node 22.16.0 and npm 10.9.2 as pinned in the repository.
+- The lockfile is currently missing. Resolve the exact pinned dependencies with `npm install` in a registry-enabled environment, review peer resolution and commit the generated lockfile. Use `npm ci` for subsequent clean installs. Never force peer resolution.
+- Copy `.env.example` to `.env.local` only after separate development and production Firebase web applications are registered. Use public web identifiers, never server credentials, Gemini secrets or App Check debug tokens.
+- Start the static shell with `npm run dev`. It deliberately does not initialize online services or accept chat requests.
+- When verification begins, run `npm run typecheck`, `npm run lint`, `npm run test`, `npm run build` and `npm run test:e2e`. Install the Playwright browser using the pinned local CLI first.
+- Real model probes require an isolated authorized test project, eligible desktop Chrome with the required built-in AI capabilities and sufficient model storage. Follow [capability evidence](/docs/test-evidence/capabilities.md). Production model access is not enabled.
+- Configure actual Firebase aliases and review the open-source license and notices before attempting a preview. See [Hosting evidence](/docs/test-evidence/hosting.md). Do not publish the probe harness.

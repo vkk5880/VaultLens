@@ -15,7 +15,7 @@ describe('foundation', () => {
   });
   it('pins direct dependency versions', () => {
     for (const version of Object.values({...manifest.dependencies, ...manifest.devDependencies})) {
-      expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+      expect(version).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
     }
   });
 });

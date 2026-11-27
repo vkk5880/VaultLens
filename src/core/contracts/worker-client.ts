@@ -2,37 +2,50 @@ import { failure } from './errors';
 import type { SafeError } from './errors';
 import { isCurrent, remainingMs } from './runtime';
 import type { OperationContext, OperationSnapshot } from './runtime';
-import { parseWire, sameWireIdentity } from './worker-wire';
-import type { WireIdentity } from './worker-wire';
+import { parseWire, sameWireIdentity, defaultWireLimits, payloadTransfer } from './worker-wire';
+import type { WireIdentity, WireLimits } from './worker-wire';
 
 const MAX_ACTIVE_WORKERS = 8;
-let activeWorkers = 0;
+const CANCEL_GRACE_MS = 25;
+const activeOperations = new Set<string>();
+export type WorkerOutcome<Result = unknown> = { ok: true; value: Result } | { ok: false; error: SafeError };
+type Outcome = WorkerOutcome;
+type Validator = (value: unknown) => boolean;
 
-type Outcome = { ok: true; value: unknown } | { ok: false; error: SafeError };
-
-/** Dedicated disposable worker; no canonical transaction or shared worker. */
+/** Dedicated disposable worker; Bounded transport, no shared transaction worker. Binary is opt-in. */
 export function runWorker(
   createWorker: () => Worker, context: OperationContext,
   current: () => OperationSnapshot, payload: unknown,
-  validateResult: (value: unknown) => boolean,
+  validateResult: Validator, validateRequest: Validator, limits: WireLimits = defaultWireLimits,
 ): Promise<Outcome> {
+  limits = Object.freeze({ ...limits });
   const denied = (code: SafeError['code']): Outcome => ({ ok: false, error: failure(code) });
-  const active = () => {
-    try { return isCurrent(context, current()); } catch { return false; }
+  const invalidation = (): SafeError['code'] | null => {
+    if (context.signal.aborted) return 'CANCELLED';
+    if (remainingMs(context) === 0) return 'TIMEOUT';
+    try { return isCurrent(context, current()) ? null : 'STALE_OPERATION'; }
+    catch { return 'STALE_OPERATION'; }
   };
-  if (!active()) return Promise.resolve(denied('STALE_OPERATION'));
-  if (activeWorkers >= MAX_ACTIVE_WORKERS) return Promise.resolve(denied('QUOTA'));
-  const identity: WireIdentity = {
-    version: 1, requestId: crypto.randomUUID(), operationId: context.operationId,
-    profileId: context.profileId, policyEpoch: context.policyEpoch,
-  };
-  const request = parseWire({ ...identity, type: 'REQUEST', remainingMs: remainingMs(context), payload });
-  if (!request) return Promise.resolve(denied('INVALID_INPUT'));
+  const invalid = invalidation();
+  if (invalid) return Promise.resolve(denied(invalid));
+  if (activeOperations.has(context.operationId)) return Promise.resolve(denied('CONFLICT'));
+  if (activeOperations.size >= MAX_ACTIVE_WORKERS) return Promise.resolve(denied('QUOTA'));
+  let identity: WireIdentity;
+  try {
+    identity = { version: 1, requestId: crypto.randomUUID(), operationId: context.operationId,
+      profileId: context.profileId, policyEpoch: context.policyEpoch };
+  } catch { return Promise.resolve(denied('INTERNAL')); }
+  const request = parseWire({ ...identity, type: 'REQUEST', remainingMs: remainingMs(context), payload }, limits);
+  try {
+    if (!request || !validateRequest(payload)) return Promise.resolve(denied('INVALID_INPUT'));
+  } catch { return Promise.resolve(denied('INVALID_INPUT')); }
+  activeOperations.add(context.operationId);
   return new Promise(resolve => {
     let worker: Worker;
-    activeWorkers++;
-    try { worker = createWorker(); } catch { activeWorkers--; resolve(denied('INTERNAL')); return; }
+    try { worker = createWorker(); }
+    catch { activeOperations.delete(context.operationId); resolve(denied('INTERNAL')); return; }
     let terminal = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (outcome: Outcome, cancel = false) => {
       if (terminal) return;
       terminal = true;
@@ -44,25 +57,40 @@ export function runWorker(
       if (cancel) {
         try { worker.postMessage({ ...identity, type: 'CANCEL' }); } catch { /* disposable */ }
       }
-      try { worker.terminate(); } finally { activeWorkers--; resolve(outcome); }
+      const release = () => {
+        try { worker.terminate(); } catch { /* no result from disposed worker */ }
+        activeOperations.delete(context.operationId);
+        resolve(outcome);
+      };
+      if (cancel) setTimeout(release, CANCEL_GRACE_MS);
+      else release();
     };
     const onAbort = () => finish(denied('CANCELLED'), true);
     const onError = () => finish(denied('INTERNAL'), true);
     const onMessage = (event: MessageEvent<unknown>) => {
-      const msg = parseWire(event.data);
-      if (!msg || !sameWireIdentity(identity, msg)) { finish(denied('INVALID_INPUT'), true); return; }
-      if (!active()) { finish(denied('STALE_OPERATION'), true); return; }
+      const msg = parseWire(event.data, limits);
+      if (event.ports.length || !msg || !sameWireIdentity(identity, msg)) {
+        finish(denied('INVALID_INPUT'), true); return;
+      }
+      const reason = invalidation();
+      if (reason) { finish(denied(reason), true); return; }
       if (msg.type === 'ERROR') { finish({ ok: false, error: msg.error }); return; }
       if (msg.type !== 'RESULT') { finish(denied('INVALID_INPUT'), true); return; }
-      try { finish(validateResult(msg.payload) ? { ok: true, value: msg.payload } : denied('INVALID_INPUT')); }
-      catch { finish(denied('INVALID_INPUT')); }
+      try {
+        if (!validateResult(msg.payload)) { finish(denied('INVALID_INPUT')); return; }
+        const late = invalidation();
+        finish(late ? denied(late) : { ok: true, value: msg.payload }, !!late);
+      } catch { finish(denied('INVALID_INPUT')); }
     };
-    const timer = setTimeout(() => finish(denied('TIMEOUT'), true), remainingMs(context));
     context.signal.addEventListener('abort', onAbort, { once: true });
     worker.addEventListener('message', onMessage);
     worker.addEventListener('error', onError);
     worker.addEventListener('messageerror', onError);
-    if (!active()) { finish(denied('STALE_OPERATION'), true); return; }
-    try { worker.postMessage(request); } catch { onError(); }
+    const reason = invalidation();
+    if (reason) { finish(denied(reason), true); return; }
+    const budget = remainingMs(context);
+    if (!budget) { finish(denied('TIMEOUT'), true); return; }
+    timer = setTimeout(() => finish(denied('TIMEOUT'), true), budget);
+    try { worker.postMessage({ ...request, remainingMs: budget }, payloadTransfer(payload, limits)); } catch { onError(); }
   });
 }

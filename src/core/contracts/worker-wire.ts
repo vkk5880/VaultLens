@@ -13,8 +13,15 @@ const message = z.discriminatedUnion('type', [
 export type WireMessage = z.infer<typeof message>;
 export type WireIdentity = Pick<WireMessage, 'version' | 'requestId' | 'operationId' | 'profileId' | 'policyEpoch'>;
 
-export function boundedData(input: unknown): boolean {
-  let budget = 262_144;
+export type WireLimits = Readonly<{ jsonBytes: number; binaryBytes: number }>;
+export const defaultWireLimits: WireLimits = Object.freeze({ jsonBytes: 262_144, binaryBytes: 0 });
+export function validWireLimits(limits: WireLimits): boolean {
+  return Number.isSafeInteger(limits.jsonBytes) && limits.jsonBytes >= 512 && limits.jsonBytes <= 262_144 &&
+    Number.isSafeInteger(limits.binaryBytes) && limits.binaryBytes >= 0 && limits.binaryBytes <= 16_777_216;
+}
+export function boundedData(input: unknown, maxBytes = defaultWireLimits.jsonBytes): boolean {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > defaultWireLimits.jsonBytes) return false;
+  let budget = maxBytes;
   const seen = new WeakSet<object>();
   const visit = (value: unknown, depth: number): boolean => {
     if (depth > 16 || (budget -= 16) < 0) return false;
@@ -23,24 +30,58 @@ export function boundedData(input: unknown): boolean {
     if (typeof value === 'string') return (budget -= value.length * 2) >= 0;
     if (typeof value !== 'object' || seen.has(value)) return false;
     seen.add(value);
-    if (Array.isArray(value)) return value.length <= 4096 && value.every(v => visit(v, depth + 1));
+    if (Array.isArray(value)) {
+      if (value.length > 4096 || Reflect.ownKeys(value).length !== value.length + 1) return false;
+      for (let i = 0; i < value.length; i++) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+        if (!descriptor?.enumerable || !('value' in descriptor) || !visit(descriptor.value, depth + 1)) return false;
+      }
+      return true;
+    }
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return false;
-    const keys = Object.keys(value);
+    const keys = Reflect.ownKeys(value);
     if (keys.length > 256) return false;
     return keys.every(key => {
-      if (['__proto__','constructor','prototype'].includes(key) || (budget -= key.length * 2) < 0) return false;
+      if (typeof key !== 'string' || ['__proto__','constructor','prototype'].includes(key) || (budget -= key.length * 2) < 0) return false;
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      return !!descriptor && 'value' in descriptor && visit(descriptor.value, depth + 1);
+      return !!descriptor?.enumerable && 'value' in descriptor && visit(descriptor.value, depth + 1);
     });
   };
   try { return visit(input, 0); } catch { return false; }
 }
 
-export function parseWire(input: unknown): WireMessage | null {
-  if (!boundedData(input)) return null;
-  const parsed = message.safeParse(input);
-  return parsed.success ? parsed.data : null;
+/** Only a direct, explicitly budgeted ArrayBuffer payload may be transferred.
+ * Nested buffers, views, shared memory, ports and other transferable objects are denied.
+ */
+function validBuffer(payload: unknown, limits: WireLimits): payload is ArrayBuffer {
+  return payload instanceof ArrayBuffer && Object.getPrototypeOf(payload) === ArrayBuffer.prototype &&
+    payload.byteLength >= 1 && payload.byteLength <= limits.binaryBytes &&
+    Reflect.ownKeys(payload).length === 0 && !('resizable' in payload && payload.resizable);
+}
+export function payloadTransfer(payload: unknown, limits: WireLimits): ArrayBuffer[] {
+  return validWireLimits(limits) && validBuffer(payload, limits) ? [payload] : [];
+}
+export function parseWire(input: unknown, limits = defaultWireLimits): WireMessage | null {
+  try {
+    if (!validWireLimits(limits)) return null;
+    if (!boundedData(input, limits.jsonBytes)) {
+      if (!limits.binaryBytes || !input || typeof input !== 'object' ||
+          Object.getPrototypeOf(input) !== Object.prototype) return null;
+      const payload = Object.getOwnPropertyDescriptor(input, 'payload');
+      if (!payload?.enumerable || !('value' in payload) || !validBuffer(payload.value, limits)) return null;
+      const control: Record<string, unknown> = {};
+      for (const key of Reflect.ownKeys(input)) {
+        if (typeof key !== 'string' || ['__proto__','constructor','prototype'].includes(key)) return null;
+        const field = Object.getOwnPropertyDescriptor(input, key);
+        if (!field?.enumerable || !('value' in field)) return null;
+        control[key] = key === 'payload' ? null : field.value;
+      }
+      if (!boundedData(control, limits.jsonBytes)) return null;
+    }
+    const parsed = message.safeParse(input);
+    return parsed.success ? parsed.data : null;
+  } catch { return null; }
 }
 export function sameWireIdentity(a: WireIdentity, b: WireIdentity): boolean {
   return a.version === b.version && a.requestId === b.requestId && a.operationId === b.operationId &&
