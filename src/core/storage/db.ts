@@ -1,0 +1,65 @@
+import Dexie from 'dexie';
+import type { Table } from 'dexie';
+import { v1Stores, v2Stores, v3Stores } from './migrations';
+import type { StoredRecord, RevisionRow, DirtyRow, ReceiptRow, LineageRow, JournalRow, SettingRow, ScopedRow, ChunkRow, BlobManifest, BlobChunk, JobRow, VaultEnvelope, DraftRow, ProposalRow, SummaryRow, IndexDocument, IndexGeneration, VectorRow } from './schema';
+
+export class KnowledgeDb extends Dexie {
+  normalRecords!: Table<StoredRecord, [string,string]>;
+  vaultEnvelopes!: Table<VaultEnvelope, [string,string]>;
+  normalChunks!: Table<ChunkRow, [string,string]>;
+  blobManifest!: Table<BlobManifest, [string,string]>;
+  blobChunks!: Table<BlobChunk, [string,string,number]>;
+  jobs!: Table<JobRow, [string,string]>;
+  settings!: Table<SettingRow, string>;
+  revisions!: Table<RevisionRow, [string,string,number]>;
+  indexState!: Table<IndexGeneration, [string,string]>;
+  outbox!: Table<ScopedRow, [string,string]>;
+  audit!: Table<ScopedRow, [string,string]>;
+  chatThreads!: Table<ScopedRow, [string,string]>;
+  chatMessages!: Table<ScopedRow, [string,string]>;
+  mutationJournal!: Table<JournalRow, [string,string]>;
+  datasetManifest!: Table<ScopedRow, [string,string]>;
+  reverseLineage!: Table<LineageRow, [string,string,number,string]>;
+  dirty!: Table<DirtyRow, [string,string]>;
+  receipts!: Table<ReceiptRow, [string,string]>;
+  budgets!: Table<ScopedRow, [string,string]>;
+  drafts!: Table<DraftRow,[string,string]>;
+  proposals!: Table<ProposalRow,[string,string]>;
+  localSummaries!: Table<SummaryRow,[string,string]>;
+  indexDocuments!: Table<IndexDocument,[string,string]>;
+  normalVectors!: Table<VectorRow,[string,string]>;
+  constructor() {
+    super('vaultlens-knowledge');
+    this.version(1).stores(v1Stores);
+    this.version(2).stores(v2Stores);
+    this.version(3).stores(v3Stores);
+    this.on('versionchange', () => this.close());
+  }
+}
+export const POLICY_EPOCH = 'origin:policyEpoch';
+export const DEVICE_ONLY = 'origin:deviceOnly';
+export async function openKnowledgeDb(onBlocked: () => void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>): Promise<KnowledgeDb> {
+  if(await Dexie.exists('vaultlens-knowledge')){
+    const previous=new Dexie('vaultlens-knowledge');
+    let version:number;
+    try{await previous.open();version=previous.verno;}finally{previous.close();}
+    if(version>3)throw new Error('STORAGE_UNAVAILABLE');
+    if(version<3&&(!beforeUpgrade||!await beforeUpgrade(version,3)))throw new Error('MIGRATION_CONFIRMATION_REQUIRED');
+  }
+  const db = new KnowledgeDb();
+  db.on('blocked', onBlocked);
+  try {
+    await db.open();
+    await db.transaction('rw',[db.settings,db.normalRecords,db.vaultEnvelopes,db.receipts],async () => {
+      const epochRow=await db.settings.get(POLICY_EPOCH), strict=await db.settings.get(DEVICE_ONLY);
+      if(!epochRow&&!strict){
+        if(await db.normalRecords.count()||await db.vaultEnvelopes.count()||await db.receipts.count())throw new Error('STORAGE_UNAVAILABLE');
+        await db.settings.add({key:POLICY_EPOCH,value:0});
+        await db.settings.add({key:DEVICE_ONLY,value:true});
+      } else if(!epochRow||!strict||typeof epochRow.value!=='number'||!Number.isSafeInteger(epochRow.value)||epochRow.value<0||typeof strict.value!=='boolean') {
+        throw new Error('STORAGE_UNAVAILABLE');
+      }
+    });
+    return db;
+  } catch { db.close(); throw new Error('STORAGE_UNAVAILABLE'); }
+}

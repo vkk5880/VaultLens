@@ -7,7 +7,7 @@ test('fresh local shell and reload do not request third parties', async ({ page,
   try {
     await page.goto('/');
     await expect(page.getByRole('main', { name: 'VaultLens workspace' })).toBeVisible();
-    await expect(page.getByRole('status')).toContainText('Device Only: on');
+    await expect(page.getByRole('status').filter({hasText:'Device Only: on'})).toBeVisible();
     await expect(page.getByRole('button', { name: 'Send' })).toBeDisabled();
     await page.reload();
     await expect(page.getByRole('main')).toBeVisible();

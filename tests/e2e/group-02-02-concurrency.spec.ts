@@ -1,0 +1,20 @@
+import {test,expect} from '@playwright/test';
+test('real tabs share a local profile and invalidate fenced revisions',async({page,context})=>{
+ await page.goto('/');
+ const first=page.getByRole('region',{name:'Local knowledge'});
+ await expect(first.getByText('Local storage ready.')).toBeVisible();
+ await first.getByLabel('Title',{exact:true}).fill('Shared synthetic');
+ await first.getByLabel('Note',{exact:true}).fill('canary content');
+ await first.getByRole('button',{name:'Save note'}).click();
+ await expect(first.getByRole('button',{name:'Shared synthetic (note)'})).toBeVisible();
+ const other=await context.newPage();await other.goto('/');
+ const second=other.getByRole('region',{name:'Local knowledge'});
+ await second.getByRole('button',{name:'Shared synthetic (note)'}).click();
+ await expect(second.getByLabel('Content')).toHaveValue('canary content');
+ await first.getByRole('button',{name:'Shared synthetic (note)'}).click();
+ page.once('dialog',dialog=>void dialog.accept());
+ await first.getByRole('button',{name:'Delete selected record'}).click();
+ await expect(second.getByRole('button',{name:'Shared synthetic (note)'})).toHaveCount(0);
+ await expect(second.getByLabel('Content')).toHaveCount(0);
+ await other.close();
+});
