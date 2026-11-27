@@ -100,3 +100,11 @@ export function effectMatches(adapter:EffectAdapter,effect:ScopedEffect,bytes:nu
   ('destination' in effect?adapter.destination===effect.destination:adapter.destination===undefined)&&
   (effect.purpose==='user-transfer'?adapter.operation===effect.operation:adapter.operation===undefined);
 }
+
+const acknowledgement=z.object({status:z.enum(['complete','pending','denied']),
+ receipt:opaque.optional(),revision:z.number().int().positive().safe().optional()}).strict();
+export function effectAcknowledgement(input:unknown){
+ const parsed=acknowledgement.safeParse(input);
+ if(!parsed.success)throw new Error('INVALID_INPUT');
+ return parsed.data;
+}

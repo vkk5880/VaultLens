@@ -42,3 +42,20 @@ export function validatedToolResult(input:unknown,approvedSchema:(value:unknown)
   return approvedSchema(copy)===true&&boundedData(copy,65536)?copy:null;
  }catch{return null;}
 }
+
+/** Aggregate suppression is separate from model tool execution. The analytics owner supplies a
+ * verified minimum cell size and proves the corpus is independently public and explicitly scoped.
+ * Population counts are used only for suppression and never emitted as hidden metadata.
+ */
+export function discloseAggregate(input:unknown,minimumCellSize:number,eligiblePublic:boolean,reviewed:boolean):readonly {label:string;value:number}[]|null{
+ if(eligiblePublic!==true||reviewed!==true||!Number.isSafeInteger(minimumCellSize)||minimumCellSize<2||
+  !Array.isArray(input)||input.length<1||input.length>100||!boundedData(input,65536))return null;
+ const result:{label:string;value:number}[]=[];
+ for(const row of input){
+  if(!row||typeof row!=='object'||Object.keys(row).sort().join(',')!=='label,population,value'||
+   typeof row.label!=='string'||!row.label.trim()||row.label.length>128||typeof row.value!=='number'||
+   !Number.isFinite(row.value)||!Number.isSafeInteger(row.population)||row.population<minimumCellSize)return null;
+  result.push({label:row.label,value:row.value});
+ }
+ return result;
+}

@@ -27,6 +27,7 @@ export class ReviewSession {
   if(!activeOperation(context,scope.fence)||context.purpose!=='infer'||
    !this.authority.current(context,scope))throw new Error('POLICY_DENIED');
   const candidate=freezePayload(input,adapterMaxBytes);
+  if(scope.sources.some(ref=>candidate.serialized.includes(ref.id)||candidate.serialized.includes(ref.profileId)))throw new Error('POLICY_DENIED');
   const budget=Object.freeze(repeat?{...repeat}:{uses:1,bytes:candidate.bytes,durationMs:maxGrantMs});
   if(!Number.isSafeInteger(budget.uses)||budget.uses<1||budget.uses>10||
    !Number.isSafeInteger(budget.bytes)||budget.bytes<candidate.bytes||budget.bytes>adapterMaxBytes||

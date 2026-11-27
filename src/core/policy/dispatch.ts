@@ -8,7 +8,7 @@ import type {Revocation,RequestTicket} from './revocation';
 import {abortable,StreamBudget} from './stream';
 import type {AuthorizedEvent,TransportEvent} from './stream';
 import {ResultCommitGuard} from './result-commit';
-import {readEffect,effectMatches} from './scoped-effect';
+import {readEffect,effectMatches,effectAcknowledgement} from './scoped-effect';
 import type {EffectAdapter,EffectConsent,EffectRequest,ScopedEffect} from './scoped-effect';
 import {LiveAdmission} from './live-admission';
 import type {LiveRuntime} from './live-admission';
@@ -151,7 +151,7 @@ export class EgressBroker {
    });
    const response=await abortable(handed.pending,handed.ticket.signal);
    // Adapter acknowledges with a bounded content-free value, never raw protected bytes.
-   const data=new StreamBudget(4096,1).accept({sequence:0,kind:'complete',data:response},handed.ticket).data;
+   const data=effectAcknowledgement(new StreamBudget(4096,1).accept({sequence:0,kind:'complete',data:response},handed.ticket).data);
    await this.admission.run(handed.ticket.signal,async()=>{
     if(!await runtime.authorize(request,effect)||!runtime.current(request)||
      !this.revocation.consume(handed.ticket,request.binding.fence,0))throw new Error('CANCELLED');
@@ -171,7 +171,7 @@ export class EgressBroker {
  receiveLive(request:LiveRequest,event:TransportEvent,apply:(event:AuthorizedEvent)=>void):Promise<boolean>{return this.#live?.receive(request,event,apply)??Promise.resolve(false);}
  closeLive(token:string):void{this.#live?.close(token);}
  cancelGrant(token:string):void{
-  this.grants.revoke(token);this.effects?.grants.revoke(token);
+  this.grants.revoke(token);this.effects?.grants.revoke(token);this.#live?.close(token);
   for(const ticket of this.#active.get(token)??[])this.revocation.finish(ticket);
   this.#active.delete(token);
  }

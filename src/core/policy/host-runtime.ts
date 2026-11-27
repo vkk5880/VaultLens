@@ -16,7 +16,10 @@ import type {OnlineLifecycle,HostSession} from './strict-mode';
 import {sameFence,advanceGeneration} from './epoch';
 import type {RuntimeFence} from './epoch';
 import {LocalAudit} from '../telemetry/audit';
-import {exactSnippetsCurrent} from './eligible-retrieval';
+import {exactSnippetsCurrent,EligibleScope} from './eligible-retrieval';
+import type {RetrievalApproval} from './eligible-retrieval';
+import {KnowledgeRepository} from '../knowledge/repository';
+import {retrieveApprovedPublic} from '../knowledge/cloud-retrieval';
 import {EffectConsent,freezeEffect,readEffect} from './scoped-effect';
 import type {EffectAdapter,EffectApproval,ScopedEffect,EffectRequest} from './scoped-effect';
 import type {ProtectedEffectAuthority} from './effect-authority';
@@ -149,6 +152,17 @@ export class PrivacyRuntime {
    ctx.configVersion===host.configVersion&&ctx.capabilityVersion===host.capabilityVersion&&
    sameFence(binding.fence,host.fence)&&binding.sessionId===host.sessionId&&binding.chatId===host.chatId&&
    binding.configVersion===host.configVersion&&binding.capabilityVersion===host.capabilityVersion;
+ }
+ async retrievePublic(ctx:OperationContext,selected:readonly Source[],query:string,approval:RetrievalApproval){
+  const binding=this.binding(ctx,selected);
+  if(this.strict.state!=='ONLINE_ALLOWED'||this.#identity.chatLocalOnly||!this.deps.transportVerified())throw new Error('POLICY_DENIED');
+  const scope=new EligibleScope(ctx,binding.fence,binding.sources,query,approval);
+  const current=()=>this.current(ctx,binding)&&this.strict.state==='ONLINE_ALLOWED'&&!this.#identity.chatLocalOnly;
+  const repo=new KnowledgeRepository(this.db,{current:candidate=>candidate===ctx&&current(),
+   allows:(candidate,meta,operation,effective)=>candidate===ctx&&current()&&operation==='read'&&
+    meta.profileId===ctx.profileId&&effective.storage==='NORMAL'&&effective.egress==='APPROVED_CLOUD',
+   allowsCloudScope:(candidate,refs,text)=>candidate===ctx&&current()&&scope.allows(candidate,this.fence(),refs,text)});
+  try{return await retrieveApprovedPublic(repo,ctx,binding.sources,query);}finally{scope.revoke();}
  }
  async approveEffect(ctx:OperationContext,binding:GrantBinding,input:unknown,maxBytes:number,confirmed:boolean):Promise<EffectRequest|null>{
   if(confirmed!==true||!this.deps.effects||!this.current(ctx,binding)||this.strict.state!=='ONLINE_ALLOWED')return null;
