@@ -119,7 +119,7 @@ export class CloudWorkspace{
    if(combined.aborted)throw new Error('CANCELLED');
    const gated:AggregateRelease={minimumContributors:release.minimumContributors,publicSource:(...args)=>release.publicSource(...args),
     current:m=>this.release.current()&&this.release.providerTerms()&&release.current(m)};
-   const session=new CloudAggregateSession(this.db,this.runtime,gated,this.adapters,payload=>onlineAggregateAdapter(this.controller,{destination:payload.destination,backend:payload.backend,project:payload.project,model:payload.model,current:()=>gated.current(payload.model)}));
+   const session=new CloudAggregateSession(this.db,this.runtime,gated,this.adapters,payload=>onlineAggregateAdapter(this.controller,{destination:payload.destination,backend:payload.backend,project:payload.project,model:payload.model,temperature:payload.config.temperature,maxOutputTokens:payload.config.maxOutputTokens,current:()=>gated.current(payload.model)}));
    this.#aggregate=session;
    const base:Payload={purpose:'tool-followup',destination:this.release.destination,backend:this.release.backend,project:this.release.project,model,query:question,system:'',history:[],snippets:[],attachments:[],tools:[],toolResults:[],urls:[],headers:{},config:{mode:'ONLY_IN_CLOUD',temperature:0,maxOutputTokens:1024,grounding:'none'}};
    const value=await session.prepare(base,selection,combined);
