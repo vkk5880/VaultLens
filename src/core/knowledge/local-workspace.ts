@@ -424,13 +424,14 @@ export class LocalWorkspace {
    return {...repair,partial:repair.partial||remaining>0||ingestionPending>0||persistentPending};
   });
  }
+ get cloudMediaAvailable(){return this.online.cloudMediaAvailable;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
- async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal){
+ async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection){
   if(this.vault?.snapshot().unlocked)await this.vault.lock();
   const row=await this.read(thread);
   if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected||signal.aborted)throw new Error('STALE_OPERATION');
   this.inference?.stop();
-  return this.online.prepareInference(thread,expected,text,mode,AbortSignal.any([this.lifetime.signal,signal]),this.inference?.device);
+  return this.online.prepareInference(thread,expected,text,mode,AbortSignal.any([this.lifetime.signal,signal]),this.inference?.device,media);
  }
  editPublicQuestion(text:string){return this.online.editPublicQuestion(text);}
  reviewPublicQuestion(){return this.online.reviewPublicQuestion();}

@@ -3,12 +3,13 @@ import type {Payload} from '../policy/payload';
 import {freezePayload,readPayload} from '../policy/payload';
 export type CloudMediaMime=Payload['attachments'][number]['mime'];
 export type MediaInspection=Readonly<{mime:CloudMediaMime;digest:string;pages?:number;duration?:number;decodedPixels?:number}>;
+export type CloudMediaSelection=Readonly<{files:readonly File[];publicConfirmed:boolean}>;
 export interface CloudMediaCapability{
  current(model:string,mime:CloudMediaMime):boolean;
  /** Real local media inspection, bound to the exact bytes and public provenance. */
  inspect(bytes:Uint8Array,mime:CloudMediaMime,signal:AbortSignal):Promise<MediaInspection>;
 }
-const MAX_INLINE=135000; // Existing broker has a stricter per-part 180000 base64 limit.
+export const MAX_INLINE=135000; // Existing broker has a stricter per-part 180000 base64 limit.
 const encoder=new TextEncoder();
 export async function prepareCloudMedia(base:Payload,files:readonly {bytes:Uint8Array;mime:CloudMediaMime}[],
  capability:CloudMediaCapability,signal:AbortSignal,publicConfirmed:boolean,maxBytes=262144){

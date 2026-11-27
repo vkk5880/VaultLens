@@ -1,4 +1,6 @@
 import {z} from 'zod';
+import {prepareCloudMedia,MAX_INLINE} from './media-capability';
+import type {CloudMediaCapability,CloudMediaSelection,CloudMediaMime} from './media-capability';
 import type {KnowledgeDb} from '../storage/db';
 import type {PrivacyRuntime} from '../policy/host-runtime';
 import {dispatchControl} from '../../firebase/control-adapter';
@@ -30,6 +32,7 @@ export interface CloudModelRelease{
  fallbackVerified(mode:Payload['config']['mode']):boolean;
  providerHandling:string;
  hybridSetupDestination?:string;
+ media?:CloudMediaCapability;
 }
 type PublicMode=ComposerMode;
 type Review=Extract<ReviewState,{status:'review'}>;
@@ -50,6 +53,7 @@ export class CloudWorkspace{
  attachDevice(device:DeviceHost){this.#device=device;}
  private async current(p:Pending){
   return this.#pending===p&&!p.context.signal.aborted&&this.release.current()&&this.release.providerTerms()&&
+   (!p.payload?.attachments.length||p.payload.attachments.every(a=>this.release.media?.current(p.payload!.model,a.mime)===true))&&
    this.runtime.current(p.context,p.binding)&&await readEpoch(this.db)===p.context.policyEpoch&&!await configKilled(this.db);
  }
  async verify(payload:Payload,binding:GrantBinding):Promise<Omit<ReviewApproval,'humanConfirmed'>|null>{
@@ -60,10 +64,11 @@ export class CloudWorkspace{
   const dual=payload.config.mode!=='ONLY_IN_CLOUD';
   if(dual&&!this.release.fallbackVerified(payload.config.mode))return null;
   return {independentPublic:true,nonPersonal:true,nonConfidential:true,providerTermsVerified:true,
-   adapterVerified:true,dualEligible:dual,groundingVerified:false,mediaVerified:false};
+   adapterVerified:true,dualEligible:dual,groundingVerified:false,mediaVerified:payload.attachments.length>0&&payload.config.mode==='ONLY_IN_CLOUD'&&payload.attachments.every(a=>this.release.media?.current(payload.model,a.mime)===true)};
  }
- async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal):Promise<CloudPreview>{
+ async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal,media?:CloudMediaSelection):Promise<CloudPreview>{
   if(this.#pending||this.#opening||signal.aborted||!this.release.current()||!this.release.providerTerms()||!question.trim()||question.length>4000)throw new Error('POLICY_DENIED');
+  if(media&&(!this.release.media||mode!=='cloud-only'||!media.publicConfirmed||media.files.length<1||media.files.length>8))throw new Error('POLICY_DENIED');
   const opening=new AbortController();this.#opening=opening;
   let context:OperationContext|undefined,p:Pending|undefined;
   try{
@@ -86,7 +91,7 @@ export class CloudWorkspace{
     }catch{if(!await this.current(p))throw new Error('STALE_OPERATION');}
     return {kind:'redaction',value:{original:question,question:'',warning:'Local rewrite unavailable. Write an independent public question manually or cancel.'}};
    }
-   return await this.review(p,question);
+   return await this.review(p,question,media);
   }catch(error){
    if(p&&this.#pending===p)this.close();else if(context)this.runtime.finish(context);
    throw error;
@@ -102,7 +107,7 @@ export class CloudWorkspace{
   if(!p||!value||this.#sending===p||!await this.current(p))throw new Error('POLICY_DENIED');
   return this.review(p,value.question);
  }
- private async review(p:Pending,question:string):Promise<CloudPreview>{
+ private async review(p:Pending,question:string,media?:CloudMediaSelection):Promise<CloudPreview>{
   if(!publicQuestion(question,[])||!await this.current(p))throw new Error('POLICY_DENIED');
   const snapshot=await loadConfigSnapshot(this.db,this.release.project);
   const config=effectiveConfig(snapshot,this.release.project,Date.now(),{
@@ -113,10 +118,28 @@ export class CloudWorkspace{
   let mode:Payload['config']['mode']='ONLY_IN_CLOUD';
   const requested=p.mode==='prefer-cloud'?'PREFER_IN_CLOUD':p.mode==='prefer-device'?'PREFER_ON_DEVICE':null;
   if(requested&&this.release.hybridSetupDestination&&this.release.fallbackVerified(requested)&&this.#device?.state==='ready')mode=requested;
-  const payload:Payload={purpose:'inference',destination:this.release.destination,backend:this.release.backend,
+  let payload:Payload={purpose:'inference',destination:this.release.destination,backend:this.release.backend,
    project:this.release.project,model:config.config.cloud_model,system:'',query:question,history:[],snippets:[],
    attachments:[],tools:[],toolResults:[],urls:[],headers:{},
    config:{temperature:0.2,maxOutputTokens:1024,mode,grounding:'none'}};
+  if(media){
+   const capability=this.release.media;if(!capability||mode!=='ONLY_IN_CLOUD')throw new Error('POLICY_DENIED');
+   const files=[];
+   for(const file of media.files){
+    if(!await this.current(p)||file.size<1||file.size>MAX_INLINE||!['image/png','image/jpeg','application/pdf','audio/wav','video/mp4'].includes(file.type)||!capability.current(payload.model,file.type as CloudMediaMime))throw new Error('MODEL_UNAVAILABLE');
+    files.push({bytes:new Uint8Array(await file.arrayBuffer()),mime:file.type as CloudMediaMime});
+   }
+   payload=await prepareCloudMedia(payload,files,capability,p.context.signal,media.publicConfirmed);
+   const {onlineCloudMediaAdapter}=await import('./adapters/cloud-media');
+   if(!await this.current(p))throw new Error('STALE_OPERATION');
+   const adapterId='group05:media:'+payload.model;
+   const adapter=onlineCloudMediaAdapter(this.controller,{destination:payload.destination,backend:payload.backend,project:payload.project,model:payload.model,
+    maxBytes:262144,temperature:payload.config.temperature,maxOutputTokens:payload.config.maxOutputTokens,current:()=>this.release.current()&&this.release.providerTerms(),capability});
+   this.adapters.set(adapterId,adapter);p.adapter=adapter;p.payload=payload;p.adapterId=adapterId;
+   const review=this.runtime.review.prepare(p.context,p.binding,payload,262144);
+   if(review.status!=='review')throw new Error('POLICY_DENIED');p.reviewId=review.id;
+   return {kind:'review',value:review,providerHandling:this.release.providerHandling,prepareRequired:false};
+  }
   const adapterId='group04:'+mode+':'+payload.model;
   const {onlineCloudAdapter}=await import('./adapters/cloud');
   if(!await this.current(p))throw new Error('STALE_OPERATION');

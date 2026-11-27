@@ -86,8 +86,9 @@ export class WorkspaceOnlineRuntime{
    });
   }finally{this.#runtime.finish(ctx);await this.endInference().catch(()=>{});}
  }
+ get cloudMediaAvailable(){return this.cloudAvailable&&!!this.release?.inference?.cloud?.media;}
  get cloudAvailable(){return this.release?.inference?.cloud?.current()===true&&this.release?.inference?.cloud?.providerTerms()===true;}
- async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost){
+ async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection){
   const target=this.release?.target,release=this.release?.inference?.cloud;
   if(!target||!release||!this.cloudAvailable||this.#closed||this.#running||this.#connecting||this.#backupSession||
    this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.sync.selection||this.onlineAllowed||
@@ -109,7 +110,7 @@ export class WorkspaceOnlineRuntime{
    await controller.start(true,combined);
    this.#cloud=new CloudWorkspace(this.db,this.#runtime,release,this.#adapters,controller,this.#quota);
    if(device)this.#cloud.attachDevice(device);
-   return await this.#cloud.prepare(thread,revision,question,mode,combined);
+   return await this.#cloud.prepare(thread,revision,question,mode,combined,media);
   }catch(error){await this.endInference().catch(()=>{});throw error;}
  }
  editPublicQuestion(question:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.editPublic(question);}

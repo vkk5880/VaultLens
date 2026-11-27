@@ -1,17 +1,20 @@
 import {getAI,GoogleAIBackend,getGenerativeModel,InferenceMode} from 'firebase/ai';
 import type {FirebaseOnlineController} from '../../../firebase/online-controller';
-import type {TransportAdapter} from '../../policy/egress';
+import type {PreparedCloudTransport} from './cloud';
+import type {TransportEvent} from '../../policy/stream';
 import type {Payload} from '../../policy/payload';
 import {generate} from './hybrid';
 import type {CloudMediaCapability} from '../media-capability';
 export interface CloudMediaTarget{destination:string;backend:string;project:string;model:string;maxBytes:number;
  temperature:number;maxOutputTokens:number;current():boolean;capability:CloudMediaCapability}
 /** The broker owns review, grant, admission and cancellation. No SDK handles are initialized here. */
-export function onlineCloudMediaAdapter(controller:FirebaseOnlineController,target:CloudMediaTarget):TransportAdapter{
+export function onlineCloudMediaAdapter(controller:FirebaseOnlineController,target:CloudMediaTarget):PreparedCloudTransport{
  const config=Object.freeze({...target});
- return Object.freeze({destination:config.destination,backend:config.backend,project:config.project,model:config.model,
+ const adapter:PreparedCloudTransport={destination:config.destination,backend:config.backend,project:config.project,model:config.model,
   maxBytes:Math.min(config.maxBytes,262144),purposes:['inference'] as const,mode:'ONLY_IN_CLOUD' as const,
   grounding:'none' as const,tools:[],media:true,
+  prepared:()=>config.current(),
+  async prepare(){if(!config.current())throw new Error('POLICY_DENIED');},
   begin(payload:Payload,signal:AbortSignal){
    if(signal.aborted||!config.current()||payload.purpose!=='inference'||payload.config.mode!=='ONLY_IN_CLOUD'||
     payload.destination!==config.destination||payload.model!==config.model||payload.project!==config.project||payload.backend!==config.backend||
@@ -30,5 +33,10 @@ export function onlineCloudMediaAdapter(controller:FirebaseOnlineController,targ
     });
    });
   },
- });
+  beginStream(payload:Payload,signal:AbortSignal):AsyncIterable<TransportEvent>{
+   const pending=adapter.begin(payload,signal);void pending.catch(()=>{});
+   return (async function*(){yield {sequence:0,kind:'complete',data:await pending};})();
+  },
+ };
+ return Object.freeze(adapter);
 }
