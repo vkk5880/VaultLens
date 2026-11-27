@@ -78,11 +78,12 @@ export class ConsentStore {
   try{
    const grant=this.#grants.get(token);
    if(!grant)return null;
-   if(performance.now()>=grant.expires||grant.remainingUses<1||grant.remainingBytes<candidate.bytes){
+   if(performance.now()>=grant.expires||grant.remainingUses<1){
     this.#grants.delete(token);return null;
    }
-   return grant.context===context&&activeOperation(context,grant.binding.fence)&&
-    grant.candidate===candidate&&sameBinding(grant.binding,snapshotBinding(binding))?grant.expires:null;
+   if(grant.context!==context||grant.candidate!==candidate||
+    !sameBinding(grant.binding,snapshotBinding(binding)))return null;
+   return activeOperation(context,grant.binding.fence)&&grant.remainingBytes>=grant.candidate.bytes?grant.expires:null;
   }catch{return null;}
  }
  reserve(token:GrantToken,context:OperationContext,candidate:FrozenPayload,binding:GrantBinding):void {
