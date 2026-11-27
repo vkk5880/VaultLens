@@ -2,20 +2,32 @@ import {useEffect,useRef,useState} from 'react';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 import type {NormalRecord} from '../core/storage/schema';
 import {SyncAccount} from './SyncAccount';
+import {SyncConflictReview} from './SyncConflictReview';
+import type {ConflictChoice,ConflictPreview,ReviewConflict} from '../core/sync/conflict-review';
 import {SyncSettings} from './SyncSettings';
 type Queue=Awaited<ReturnType<LocalWorkspace['syncQueue']>>;
 export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;selected:NormalRecord|null}){
  const [busy,setBusy]=useState(false),[outcome,setOutcome]=useState<'selected'|'cancelled'|'collision'|'unavailable'|null>(null),[status,setStatus]=useState('');
  const [actions,setActions]=useState<Awaited<ReturnType<LocalWorkspace['pendingSyncActions']>>>([]);
  const [queue,setQueue]=useState<Queue>([]),[retention,setRetention]=useState<{secret:string;envelope:string}|null>(null);
+ const [conflict,setConflict]=useState<ConflictPreview|null>(null);
+ const conflictChoice=useRef<((value:ConflictChoice|null)=>void)|null>(null);
+ const reviewConflict:ReviewConflict=(preview,signal)=>new Promise(resolve=>{
+  if(signal.aborted){resolve(null);return;}
+  const finish=(value:ConflictChoice|null)=>{
+   signal.removeEventListener('abort',cancel);conflictChoice.current=null;setConflict(null);resolve(value);
+  };
+  const cancel=()=>finish(null);
+  conflictChoice.current=finish;signal.addEventListener('abort',cancel,{once:true});setConflict(preview);
+ });
  const retain=useRef<((value:boolean)=>void)|null>(null);
  const [,refresh]=useState(0);
  useEffect(()=>{
   const unsubscribe=workspace.syncSubscribe(()=>{
-   if(!workspace.syncSelected){retain.current?.(false);retain.current=null;setRetention(null);setQueue([]);setActions([]);}
+   if(!workspace.syncSelected){conflictChoice.current?.(null);retain.current?.(false);retain.current=null;setRetention(null);setQueue([]);setActions([]);}
    refresh(n=>n+1);
   });
-  return()=>{unsubscribe();retain.current?.(false);retain.current=null;};
+  return()=>{unsubscribe();conflictChoice.current?.(null);retain.current?.(false);retain.current=null;};
  },[workspace]);
  const run=async(action:()=>Promise<void>)=>{setBusy(true);setStatus('');try{await action();}catch{setStatus('Sync refused or unavailable. Local records were preserved.');}finally{setBusy(false);}};
  const tiers=workspace.syncTiers;
@@ -45,8 +57,18 @@ export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;sel
    }}><label>Normal recovery secret<input type="password" name="secret" autoComplete="off" required disabled={busy||!tiers.normal}/></label>
     <button disabled={busy||!tiers.normal}>Stage selected Normal record</button></form>}
    <button type="button" disabled={busy} onClick={()=>void run(async()=>setQueue(await workspace.syncQueue()))}>Refresh encrypted queue</button>
+   {conflict&&<SyncConflictReview preview={conflict} onChoose={choice=>conflictChoice.current?.(choice)}/>}
    <ul>{queue.map(row=><li key={row.id}>{row.tier} revision {row.revision}: {row.state}
     {row.needsReview&&['pending','uncertain'].includes(row.state)&&<span> — fresh review required</span>}
+    {row.state==='conflict'&&<form onSubmit={event=>{
+     event.preventDefault();const form=event.currentTarget,secret=String(new FormData(form).get('secret')??'');form.reset();
+     if(!window.confirm('Read the current and conflicting encrypted revisions for explicit review?'))return;
+     void run(async()=>{await workspace.resolveSyncConflict(row.id,secret,reviewConflict,true);
+      setStatus('Conflict resolution staged. Reconnect and review before dispatch.');setQueue(await workspace.syncQueue());});
+    }}>
+     {row.tier==='NORMAL'?<label>Normal recovery secret<input type="password" name="secret" autoComplete="off" required disabled={busy}/></label>:<p>Unlock Vault to review the conflict.</p>}
+     <button disabled={busy||!(row.tier==='NORMAL'?tiers.normal:tiers.vault)}>Review encrypted conflict</button>
+    </form>}
     {(row.state==='pending'||row.state==='uncertain')&&<form onSubmit={event=>{
      event.preventDefault();const form=event.currentTarget,secret=String(new FormData(form).get('secret')??'');form.reset();
      if(!window.confirm(row.state==='uncertain'?'Check the existing server receipt only? An absent receipt does not authorize replay.':'Review the current canonical revision and send this exact encrypted operation?'))return;

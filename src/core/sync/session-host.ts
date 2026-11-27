@@ -22,7 +22,7 @@ import {parseBrokerEnvelope} from './sync-envelope';
 import {readEpoch} from '../storage/transactions';
 import {readQueued,rowSchema,reviewedWire} from './outbox';
 import {reviewQueueRow,verifyNormalQueue,commitQueueReview} from './queue-review';
-import {parseOperation} from './sync-envelope';
+import {parseOperation,syncHeader} from './sync-envelope';
 import {withWriter} from '../storage/writer-lock';
 import {SyncEngine} from './engine';
 import {readRevocation,pendingSyncActions} from './revocation';
@@ -334,7 +334,7 @@ export class SyncSessionHost{
   const sibling=await this.readRemote({...input,conflictId:op.operationId},true,access.signal);
   if(!current()||canonical.operations.length!==1||sibling.operations.length!==1)throw new Error('CONFLICT');
   const head=canonical.operations[0]!,other=sibling.operations[0]!;
-  const value=await reviewConflict(local,op,head,other,{...access,current},review);
+  const value=await reviewConflict(local,op,head,other,{...access,signal:AbortSignal.any([access.signal,s.signal]),current},review);
   if(!current()||!await this.durableEpochCurrent(s))throw new Error('STALE_OPERATION');
   const binding=await this.enrollWriter(op.tier,access,true);
   if(binding.generation!==remote.generation||binding.deviceId!==op.deviceId||!current())throw new Error('CONFLICT');
