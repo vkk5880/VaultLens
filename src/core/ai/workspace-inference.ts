@@ -63,6 +63,7 @@ export class WorkspaceInference{
    },m,effective,op==='write'?'mutate':write?'local-read':'model-read').allowed,
   });
  }
+ get busy(){return this.#starting||!!this.#active||!!this.#review;}
  get analyticsPlannerAvailable(){return this.device.enabled&&this.device.state==='ready';}
  async planAnalytics(manifest:DatasetManifest,question:string,signal:AbortSignal){
   if(!this.analyticsPlannerAvailable||this.#starting||this.#active)throw new Error('MODEL_UNAVAILABLE');
@@ -93,7 +94,7 @@ export class WorkspaceInference{
    await repo.assertEpoch(ctx);return {text:output.text,source:image.source,observed:'ON_DEVICE' as const};
   }finally{this.runtime.finish(ctx);this.#active=undefined;}
  }
- async answer(threadId:string,revision:number,question:string,signal:AbortSignal,useTools:boolean,onChunk?:(value:string)=>void):Promise<LocalAnswer>{
+ async answer(threadId:string,revision:number,question:string,signal:AbortSignal,useTools:boolean,onChunk?:(value:string)=>void,parentId?:string|null):Promise<LocalAnswer>{
   if(this.#starting||this.#active||!this.device.enabled||this.device.state!=='ready'||!question.trim()||question.length>4000)throw new Error('MODEL_UNAVAILABLE');
   this.cancelReview();
   this.#starting=true;
@@ -109,7 +110,8 @@ export class WorkspaceInference{
    if(!Number.isSafeInteger(limit)||limit<4096||limit>32768)throw new Error('MODEL_UNAVAILABLE');
    const turns=threadSchema.parse(thread.payload.fields).turns;
    // Reconstruct only the selected branch ending at the current turn; no provider chat object.
-   const branch=[];let cursor=turns.at(-1);
+   const branch=[];let cursor=parentId===undefined?turns.at(-1):parentId===null?undefined:turns.find(t=>t.id===parentId);
+   if(parentId!==undefined&&parentId!==null&&!cursor)throw new Error('STALE_OPERATION');
    while(cursor){branch.unshift(cursor);const parent=cursor.parentId;cursor=parent?turns.find(t=>t.id===parent):undefined;}
    const selected=assembleLocalContext(branch,[],{inputLimit:limit,outputReserve:2048,fixedOverhead:question.length+512,measure:s=>s.length});
    const history=selected.turns.map(t=>({role:t.role,text:t.text}));
