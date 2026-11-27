@@ -14,6 +14,7 @@ export const searchIntent=z.object({
  ids:z.array(identity).max(20).default([]),tags:z.array(z.string().max(64)).max(32).default([]),
  aliases:z.array(z.string().min(1).max(256)).max(20).default([]),
  filters:z.array(filter).max(16).default([]),updatedFrom:instant.optional(),updatedBefore:instant.optional(),
+ egress:z.enum(['NEVER','CIPHERTEXT_ONLY','APPROVED_CLOUD']).optional(),
  effectiveAt:instant.optional(),expandLinked:z.boolean().default(false),sort:z.enum(['relevance','updated']).default('relevance'),
  limit:z.number().int().min(1).max(20).default(8),
  cursor:z.object({epoch:z.number().int().min(0).safe(),scope:z.string().regex(/^[a-f0-9]{64}$/),id:identity}).strict().optional(),
@@ -23,7 +24,7 @@ const normalize=(s:string)=>s.normalize('NFC').toLocaleLowerCase('und').trim();
 function compare(a:number|string,b:number|string,op:'eq'|'gte'|'lt'){return op==='eq'?a===b:op==='gte'?a>=b:a<b;}
 export function matchesTyped(record:NormalRecord,query:SearchIntent){
  const m=record.metadata,fields=record.payload.fields as Record<string,unknown>;
- if(m.kind==='secret'||m.state!=='active'||(query.kinds.length&&!query.kinds.some(k=>k===m.kind))||
+ if(m.kind==='secret'||m.state!=='active'||(query.egress&&m.policy.egress!==query.egress)||(query.kinds.length&&!query.kinds.some(k=>k===m.kind))||
   (query.ids.length&&!query.ids.includes(m.id))||!query.tags.every(tag=>record.payload.tags.includes(tag))||
   (query.updatedFrom&&Date.parse(m.updatedAt)<Date.parse(query.updatedFrom))||(query.updatedBefore&&Date.parse(m.updatedAt)>=Date.parse(query.updatedBefore)))return false;
  if(query.effectiveAt){

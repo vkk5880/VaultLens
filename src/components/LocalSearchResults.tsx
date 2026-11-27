@@ -21,6 +21,7 @@ export function LocalSearchResults({view,onOpen}:{view:LocalSearchView;onOpen:(h
    <p style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{hit.text}</p>
    <small>Revision {hit.revision}</small>
   </li>)}</ul>
+  {view.conflictingFacts.length>0&&<section aria-label="Potential fact conflicts"><h4>Conflicting values found</h4><ul>{view.conflictingFacts.map(([subject,predicate],index)=><li key={index}>{subject} · {predicate}</li>)}</ul></section>}
   {view.nextCursor&&<p>More results exist. Refine the search to narrow this view.</p>}
  </section>;
 }

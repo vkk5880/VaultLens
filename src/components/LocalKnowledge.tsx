@@ -8,6 +8,8 @@ import {WorkspaceStorage} from './WorkspaceStorage';
 import {VaultPanel} from './VaultPanel';
 import {Settings} from './Settings';
 import {PrivacyActivity} from './PrivacyActivity';
+import {KnowledgeBrowser,browserQuery,defaultBrowserFilters} from './KnowledgeBrowser';
+import type {BrowserFilters} from './KnowledgeBrowser';
 import {ChatSidebar} from './ChatSidebar';
 import {OfflineSetup} from './OfflineSetup';
 import {KnowledgeCapture} from './KnowledgeCapture';
@@ -23,6 +25,7 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
  const [records,setRecords]=useState<NormalRecord[]>([]);
  const [selected,setSelected]=useState<string|null>(null),[status,setStatus]=useState('Opening local storage…');
  const [view,setView]=useState<'all'|'chat'|'note'>('all');
+ const [filters,setFilters]=useState<BrowserFilters>(defaultBrowserFilters);
  const [query,setQuery]=useState(''),[searchView,setSearchView]=useState<LocalSearchView|null>(null);
  const current=useRef<LocalWorkspace|null>(null),generation=useRef(0),searchGeneration=useRef(0);
  const refresh=useCallback(async()=>{
@@ -44,7 +47,7 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
  async function search(){
   if(!workspace||current.current!==workspace)return;
   const ticket=++searchGeneration.current;setSearchView(null);setSelected(null);
-  try{const result=await workspace.search({text:query});if(ticket!==searchGeneration.current||current.current!==workspace)return;
+  try{const result=await workspace.search(browserQuery(query,filters));if(ticket!==searchGeneration.current||current.current!==workspace)return;
    setSearchView(result);setStatus(result.status==='partial'?'Partial search results.':result.status==='no-match'?'No matching records.':'Local search results.');}
   catch{if(ticket===searchGeneration.current&&current.current===workspace)setStatus('Search unavailable.');}
  }
@@ -70,13 +73,13 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
    <section id="workspace-settings"><Settings workspace={workspace}/><OfflineSetup workspace={workspace}/><WorkspaceStorage workspace={workspace} onChanged={refresh}/><WorkspaceSync workspace={workspace} selected={item??null}/><PrivacyActivity workspace={workspace}/></section>
    <h2 id="workspace-knowledge">Knowledge</h2>
    <KnowledgeCapture onCapture={async input=>{const result=await workspace.capture(input);await refresh();if(result.index!=='READY')setStatus('Saved locally. Indexing pending.');}}/>
-   <form onSubmit={e=>{e.preventDefault();void search();}}><label>Search local knowledge<input value={query} onChange={e=>{searchGeneration.current++;setSearchView(null);setQuery(e.target.value);}} maxLength={512}/></label><button>Search</button><button type="button" onClick={()=>void refresh()}>Show all</button></form>
+   <KnowledgeBrowser query={query} filters={filters} onQuery={value=>{searchGeneration.current++;setSearchView(null);setQuery(value);}} onFilters={value=>{searchGeneration.current++;setSearchView(null);setSelected(null);setFilters(value);}} onSearch={()=>void search()} onReset={()=>{setQuery('');setFilters(defaultBrowserFilters);void refresh();}}/>
    <button type="button" onClick={()=>void workspace.recoverCleanup().then(result=>setStatus(result.pending?'Cleanup still pending.':'Local cleanup recovered.')).catch(()=>setStatus('Cleanup unavailable.'))}>Resume local cleanup</button>
    <button type="button" onClick={()=>void workspace.repairIndex().then(()=>setStatus('Index recovery requested.')).catch(()=>setStatus('Index recovery unavailable.'))}>Repair local index</button>
    <section id="workspace-notes"><h2>Saved records and notes</h2><label>Record kind<select value={view} onChange={e=>{setView(e.target.value as typeof view);setSearchView(null);setSelected(null);}}><option value="all">All records</option><option value="chat">Chats</option><option value="note">Notes</option></select></label></section>
    {searchView?<LocalSearchResults view={searchView} onOpen={hit=>void openSearchHit(hit)}/>:
    <ul>{records.filter(r=>view==='all'||r.metadata.kind===view).map(r=><li key={r.metadata.id}><button type="button" onClick={()=>setSelected(r.metadata.id)}>{r.payload.title||'Untitled'} ({r.metadata.kind})</button></li>)}</ul>}
-   {item&&<div key={item.metadata.id+':'+item.metadata.revision}>
+   {item&&<div key={item.metadata.id+':'+item.metadata.revision}><p>Revision {item.metadata.revision} · {item.metadata.policy.egress} · {item.metadata.origin}</p>
     {item.metadata.kind==='chat'?<LocalChat workspace={workspace} record={item} onChanged={refresh}/>:<LocalRecordEditor workspace={workspace} record={item} onChanged={refresh}/>}
     {item.metadata.kind==='document'&&<AttachmentPanel workspace={workspace} record={item} onChanged={refresh}/>}
     {item.metadata.kind==='chat'&&<button type="button" onClick={()=>{const title=window.prompt('Rename chat',item.payload.title);if(title?.trim())void workspace.renameChat(item.metadata.id,item.metadata.revision,title).then(()=>refresh()).catch(()=>setStatus('Unable to rename chat.'));}}>Rename chat</button>}
