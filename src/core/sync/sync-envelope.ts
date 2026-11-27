@@ -6,10 +6,12 @@ import {decodeBytes,encodeBytes,webCrypto} from '../crypto/kdf';
 // The broker has a stricter transport limit than Firestore. Never split an operation.
 export const MAX_SYNC_WIRE_BYTES=128*1024;
 const uid=z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
-const operation=z.object({version:z.literal(1),operationId:identity,uid,namespace:identity,
+export const syncHeader=z.object({version:z.literal(1),operationId:identity,uid,namespace:identity,
  tier:z.enum(['NORMAL','VAULT']),deviceId:identity,generation:revision,policyEpoch:epoch,
  recordId:identity,localRevision:revision,baseRevision:identity.nullable(),targetRevision:identity,
- tombstone:z.boolean(),sealed:ciphertextEnvelope}).strict().superRefine((o,ctx)=>{
+ tombstone:z.boolean()}).strict();
+export type SyncHeader=z.infer<typeof syncHeader>;
+const operation=syncHeader.extend({sealed:ciphertextEnvelope}).strict().superRefine((o,ctx)=>{
  const s=o.sealed.identity;
  if(s.purpose!=='sync'||s.namespace!==o.namespace||s.tier!==o.tier||s.id!==o.recordId||
  s.revision!==o.localRevision||o.targetRevision===o.baseRevision)
