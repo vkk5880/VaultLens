@@ -56,7 +56,7 @@ export class WorkspaceInference{
   this.cancelReview();
   const ctx=await this.runtime.operation('infer',120000,signal);this.#active=ctx;
   const repo=this.repository(ctx),budget=new InferenceBudget(ctx),evidence=new LocalEvidence(repo,ctx);
-  let proposal:Proposal|undefined;
+  const staged:{proposal?:Proposal}={};
   try{
    const thread=await repo.read(ctx,threadId);
    if(!thread||thread.metadata.kind!=='chat'||thread.metadata.revision!==revision)throw new Error('CONFLICT');
@@ -75,13 +75,13 @@ export class WorkspaceInference{
     if(!this.release.device.structured())throw new Error('MODEL_UNAVAILABLE');
     const tools=new ToolRegistry(ctx,repo,{current:c=>this.current(c),modelReadVerified:()=>this.release.device.structured(),
      propose:async(_c,name,args)=>{
-      if(proposal)throw new Error('CONFLICT');
-      if(name==='propose_save'){proposal={action:'create',draft:toolArguments.propose_save.parse(args),lineage:[]};return;}
+      if(staged.proposal)throw new Error('CONFLICT');
+      if(name==='propose_save'){staged.proposal={action:'create',draft:toolArguments.propose_save.parse(args),lineage:[]};return;}
       // Resolve only operation-scoped handles from the registry; no model-supplied canonical ID.
       const parsed=name==='propose_update'?toolArguments.propose_update.parse(args):toolArguments.propose_delete.parse(args);
       const refs=await tools.citations([parsed.handle]),target=refs[0];
       if(!target||target.revision!==parsed.expectedRevision)throw new Error('STALE_OPERATION');
-      proposal=name==='propose_update'?{action:'update',target,draft:toolArguments.propose_update.parse(args).draft}:{action:'delete',target};
+      staged.proposal=name==='propose_update'?{action:'update',target,draft:toolArguments.propose_update.parse(args).draft}:{action:'delete',target};
      }},this.release.analytics);
     const result=await new BoundedAgent({context:ctx,budget,tools,current:()=>this.current(ctx),local}).run(question);
     if(result.status==='clarify'){text=result.question;partial=true;}
@@ -101,8 +101,8 @@ export class WorkspaceInference{
    }
    await repo.assertEpoch(ctx);
    let preview:MutationPreview|null=null;
-   if(proposal){
-    if(proposal.action==='create')proposal={...proposal,lineage:sources};
+   if(staged.proposal){
+    const proposal=staged.proposal.action==='create'?{...staged.proposal,lineage:sources}:staged.proposal;
     const mutation=await this.runtime.operation('mutate',60000,signal);
     const binding=this.runtime.binding(mutation,[]);
     const session=new MutationReviewSession(mutation,this.repository(mutation,true),{

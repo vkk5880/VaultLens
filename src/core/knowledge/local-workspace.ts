@@ -37,7 +37,9 @@ import { SearchService } from './search-service';
 import { PersistentIndex } from './persistent-index';
 import { canUse } from '../contracts/capabilities';
 import type { Capability } from '../contracts/capabilities';
-import { createThread,appendTurn } from './chats';
+import {WorkspaceInference} from '../ai/workspace-inference';
+import type {LocalAnswer} from '../ai/workspace-inference';
+import { createThread,appendTurn,appendExchange } from './chats';
 import {resumeLocalDeletion} from './cleanup';
 import {reconcileIndex} from './index-recovery';
 import {indexRecord} from './indexing';
@@ -53,6 +55,7 @@ export class LocalWorkspace {
  private vault:VaultWorkspace|undefined;
  private vaultOpening:Promise<VaultWorkspace>|undefined;
  private readonly online:WorkspaceOnlineRuntime;
+ private readonly inference:WorkspaceInference|undefined;
  private preparingOffline=false;
  private setupTask:Promise<void>|undefined;
  private readonly active=new Set<string>();
@@ -67,9 +70,10 @@ export class LocalWorkspace {
  private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void,
   private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean,private readonly recoveryVerified:()=>boolean,release?:WorkspaceRelease){
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
-   ctx.signal===this.lifetime.signal&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
+   !ctx.signal.aborted&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
   this.online=new WorkspaceOnlineRuntime(db,profileId,release);
+  this.inference=release?.inference?new WorkspaceInference(db,this.online.inferenceRuntime(),release.inference,async receipt=>this.cleanup(receipt.operationId)):undefined;
   this.repo=new KnowledgeRepository(db,{current,allowsReceipt:(ctx,receipt)=>current(ctx)&&ctx.profileId===receipt.profileId&&ctx.operationId===receipt.operationId&&ctx.purpose==='mutate',allows:(ctx,meta,op,effective)=>
    current(ctx)&&meta.profileId===profileId&&meta.policy.storage==='NORMAL'&&effective.storage==='NORMAL'&&
    (op==='read'||ctx.purpose==='capture'||ctx.purpose==='mutate')&&authorizeResolved(ctx,{
@@ -98,7 +102,7 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
+ close(){this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async openVault(){
   if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
@@ -278,14 +282,14 @@ export class LocalWorkspace {
   try{return await this.setupTask;}
   finally{this.preparingOffline=false;this.setupTask=undefined;}
  }
- private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>){
+ private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>,signal?:AbortSignal){
   if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
   const operationId=crypto.randomUUID();this.active.add(operationId);
   try{
    const policyEpoch=await readEpoch(this.db);
    if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
    const ctx=createOperation({operationId,profileId:this.profileId,policyEpoch,
-    configVersion:1,capabilityVersion:1,purpose},90000,this.lifetime.signal);
+    configVersion:1,capabilityVersion:1,purpose},90000,signal?AbortSignal.any([this.lifetime.signal,signal]):this.lifetime.signal);
    return await work(ctx);
   }finally{this.active.delete(operationId);}
  }
@@ -385,6 +389,31 @@ export class LocalWorkspace {
    return {...repair,partial:repair.partial||remaining>0||ingestionPending>0||persistentPending};
   });
  }
+ get aiAvailable(){return this.inference?.device.enabled===true;}
+ get aiState(){return this.inference?.device.state??'unavailable';}
+ async prepareAI(signal:AbortSignal,progress:(n:number)=>void){
+  if(!this.inference||this.online.onlineAllowed||this.preparingOffline)throw new Error('POLICY_DENIED');
+  return this.inference.device.prepare(AbortSignal.any([signal,this.lifetime.signal]),progress);
+ }
+ async answerChat(thread:string,expected:number,text:string,signal:AbortSignal,tools:boolean):Promise<LocalAnswer>{
+  if(!this.inference||this.preparingOffline)throw new Error('MODEL_UNAVAILABLE');
+  const combined=AbortSignal.any([signal,this.lifetime.signal]);
+  const answer=await this.inference.answer(thread,expected,text,combined,tools);
+  if(combined.aborted||await readEpoch(this.db)!==answer.epoch)throw new Error('STALE_OPERATION');
+  // A pending mutation remains inert; saving the conversation would advance its epoch.
+  if(answer.proposal)return answer;
+  const receipt=await this.run('mutate',async ctx=>{
+   if(ctx.policyEpoch!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
+   return appendExchange(this.repo,ctx,thread,expected,text,answer);
+  },combined);
+  this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
+  return answer;
+ }
+ async confirmAI(id:string,digest:string){
+  if(!this.inference)throw new Error('POLICY_DENIED');
+  const result=await this.inference.confirm(id,digest);this.changed();return result;
+ }
+ cancelAI(){this.inference?.stop();}
  async newChat(title:string){
   const receipt=await this.run('capture',ctx=>createThread(this.repo,ctx,title));
   this.changed();return receipt;

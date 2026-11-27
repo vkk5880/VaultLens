@@ -14,11 +14,14 @@ import { workerManifest,workerAsset } from './worker-transport';
 import { schemaCompatible } from '../core/storage/migration-gate';
 import { KNOWLEDGE_SCHEMA_VERSION } from '../core/storage/migrations';
 import { cacheReady } from './cache-stage';
+import type {InferenceRelease} from '../core/ai/workspace-inference';
+import type {PrivacyRuntime as InferenceRuntime} from '../core/policy/host-runtime';
 import type { OfflineManifest } from './cache-manifest';
 
 /** Verified evidence is supplied by the release host, never inferred from configuration. */
 export interface WorkspaceRelease extends SyncRelease {
  target:VerifiedOnlineTarget;
+ inference?:InferenceRelease;
  transportCurrent():boolean;
  teardownCurrent():boolean;
 }
@@ -46,6 +49,8 @@ export class WorkspaceOnlineRuntime{
   });
   this.sync.attach(this.#runtime);
  }
+ /** Trusted local host only; never exposed to React. */
+ inferenceRuntime():InferenceRuntime{return this.#runtime;}
  get backupActive(){return !!this.#backupSession&&!this.#backupSession.signal.aborted&&this.onlineAllowed;}
  get onlineAllowed(){return this.#runtime.strict.state==='ONLINE_ALLOWED';}
  async connectSync(confirmed:boolean,signal:AbortSignal){
