@@ -10,6 +10,8 @@ import {assembleLocalContext} from '../knowledge/context';
 import {ToolRegistry} from '../tools/registry';
 import type {AnalyticsDelegate} from '../tools/registry';
 import {BoundedAgent} from './agent';
+import {localAssessmentSchema} from './local-assessment';
+import {validateStructured} from './structured-output';
 import {InferenceBudget} from './budget';
 import {DeviceHost} from './device-host';
 import type {CloudModelRelease} from './cloud-workspace';
@@ -88,7 +90,12 @@ export class WorkspaceInference{
       if(!target||target.revision!==parsed.expectedRevision)throw new Error('STALE_OPERATION');
       staged.proposal=name==='propose_update'?{action:'update',target,draft:toolArguments.propose_update.parse(args).draft}:{action:'delete',target};
      }},this.release.analytics);
-    const result=await new BoundedAgent({context:ctx,budget,tools,current:()=>this.current(ctx),local}).run(question);
+    budget.dispatch();
+    const classified=await this.device.runStructured(ctx,'assessment',JSON.stringify({instruction:'Classify the local request. Never authorize egress.',question}),ctx.signal,budget.stepTimeout(false));
+    const assessment=validateStructured(classified,localAssessmentSchema);
+    if(assessment.status!=='valid')partial=true;
+    const planner=(c:OperationContext,p:string,s:AbortSignal,t:number)=>this.device.runStructured(c,'plan',p,s,t);
+    const result=await new BoundedAgent({context:ctx,budget,tools,current:()=>this.current(ctx),local:planner}).run(question);
     if(result.status==='clarify'){text=result.question;partial=true;}
     else if(result.status==='complete'||result.status==='partial'){text=result.text;sources=result.citations;partial||=result.status==='partial';inference=result.inference;}
     else throw new Error('MODEL_UNAVAILABLE');

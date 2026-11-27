@@ -1,12 +1,11 @@
 import {getGenerativeModel,InferenceMode,Schema} from 'firebase/ai';
-import type {AI} from 'firebase/ai';
+import type {AI,OnDeviceParams} from 'firebase/ai';
 import type {OperationContext} from '../../contracts/runtime';
 import {remainingMs} from '../../contracts/runtime';
 import {abortable} from '../../policy/stream';
 import {generate,checkSignal,normalizeResponse} from './hybrid';
 import type {Model} from './hybrid';
 
-type DeviceOptions=Extract<Parameters<typeof getGenerativeModel>[1],{mode:unknown}>;
 export type DevicePrompt=string|{text:string;image:{mimeType:'image/png'|'image/jpeg';data:string}};
 export type DeviceState='unavailable'|'downloadable'|'downloading'|'ready'|'error';
 export interface DeviceAuthority{
@@ -16,7 +15,7 @@ export interface DeviceAuthority{
 }
 export class DeviceAdapter{
  #model:Model;#state:DeviceState='unavailable';#generation=0;
- constructor(ai:AI,private readonly authority:DeviceAuthority,onDeviceParams?:DeviceOptions['onDeviceParams']){
+ constructor(ai:AI,private readonly authority:DeviceAuthority,onDeviceParams?:OnDeviceParams){
   this.#model=getGenerativeModel(ai,{mode:InferenceMode.ONLY_ON_DEVICE,...(onDeviceParams?{onDeviceParams}:{})});
  }
  get state(){return this.#state;}
@@ -78,6 +77,7 @@ export class DeviceAdapter{
 
 /** Provider constraints are deliberately narrower than the authoritative host Zod schema. */
 export const deviceConstraints={
+ plan:Schema.object({properties:{action:Schema.enumString({enum:['tool','finish','clarify']}),tool:Schema.string(),argsJson:Schema.string(),reason:Schema.string(),answer:Schema.string(),citations:Schema.array({items:Schema.string()}),question:Schema.string()},optionalProperties:['tool','argsJson','reason','answer','citations','question']}),
  assessment:Schema.object({properties:{intent:Schema.string(),searchTerms:Schema.array({items:Schema.string()}),
  filters:Schema.array({items:Schema.object({properties:{field:Schema.string(),value:Schema.string()}})}),
  needsCurrentInfo:Schema.boolean(),needsTool:Schema.boolean(),sensitivity:Schema.string(),advisoryConfidence:Schema.integer(),rationale:Schema.string()}}),
