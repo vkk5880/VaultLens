@@ -63,3 +63,8 @@ export interface BlobManifest extends ScopedRow { recordId: string; revision: nu
 export interface BlobChunk { profileId: string; id: string; offset: number; bytes: Uint8Array }
 export interface JobRow extends ScopedRow { recordId: string; revision: number; policyEpoch: number; stage: string; attempts: number; leaseUntil: number; claim: string }
 export interface VaultEnvelope extends ScopedRow { revision: number; envelopeVersion: number; ciphertext: Uint8Array }
+
+export interface DraftRow extends ScopedRow { recordId:string; revision:number; policyEpoch:number; text:string; updatedAt:string }
+export interface ProposalRow extends ScopedRow { recordId:string; revision:number; policyEpoch:number; value:unknown }
+export interface SummaryRow extends ScopedRow { recordId:string; revision:number; policyEpoch:number; value:unknown }
+export interface IndexDocument extends ScopedRow { revision:number; policyVersion:number; sequence:number; indexVersion:number; chunks:number }

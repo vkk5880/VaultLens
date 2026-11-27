@@ -18,7 +18,7 @@ export class KnowledgeRepository {
   private assertCurrent(ctx: OperationContext) {
     if (ctx.signal.aborted || performance.now() >= ctx.deadline || !this.authority.current(ctx)) throw new Error('STALE_OPERATION');
   }
-  private async allowed(ctx: OperationContext, metadata: RecordMetadata, operation: 'read'|'write') {
+  async allowed(ctx: OperationContext, metadata: RecordMetadata, operation: 'read'|'write') {
     if (metadata.profileId !== ctx.profileId || metadata.policy.storage !== 'NORMAL' || metadata.kind === 'secret') return false;
     const effective = await currentLineage(this.db,metadata);
     if (!effective || effective.storage !== 'NORMAL') return false;
@@ -70,10 +70,18 @@ export class KnowledgeRepository {
     ],async()=>{
       const current=await readEpoch(this.db);
       if(current!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
+      const prior=await this.db.receipts.get([ctx.profileId,ctx.operationId]);
+      if(prior){
+        if(prior.digest!==digest||prior.id!==id)throw new Error('CONFLICT');
+        const journal=await this.db.mutationJournal.get([ctx.profileId,ctx.operationId]);
+        if(!journal||journal.kind!=='delete'||journal.id!==id||journal.revision!==prior.revision)throw new Error('POLICY_DENIED');
+        // A deleted record has no readable metadata; do not disclose a historical receipt to a new session.
+        this.assertCurrent(ctx);
+        throw new Error('CONFLICT');
+      }
       const old=await this.db.normalRecords.get([ctx.profileId,id]);
       if(!old||!await this.allowed(ctx,old.value.metadata,'write'))throw new Error('POLICY_DENIED');
       if(old.value.metadata.revision!==expected)throw new Error('CONFLICT');
-      if(await this.db.receipts.get([ctx.profileId,ctx.operationId]))throw new Error('CONFLICT');
       this.assertCurrent(ctx);
       const nextRevision=revision.parse(expected+1);
       const policyEpoch=await bumpEpoch(this.db,current);
@@ -104,7 +112,7 @@ export class KnowledgeRepository {
       const old = await this.db.normalRecords.get([ctx.profileId,meta.id]);
       if (!await this.allowed(ctx,meta,'write') || (old && !await this.allowed(ctx,old.value.metadata,'write'))) throw new Error('POLICY_DENIED');
       const prior = await this.db.receipts.get([ctx.profileId,ctx.operationId]);
-      if (prior) { if (prior.digest !== digest) throw new Error('CONFLICT'); return prior; }
+      if (prior) { if (prior.digest !== digest || prior.id !== meta.id || old?.value.metadata.revision !== prior.revision) throw new Error('CONFLICT'); this.assertCurrent(ctx); return prior; }
       if (!old && await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,meta.id]).filter(j => j.kind === 'delete' || j.kind === 'transition').first()) throw new Error('POLICY_DENIED');
       if ((old?.value.metadata.revision ?? null) !== expected) throw new Error('CONFLICT');
       // Policy transitions require the dedicated fence/encryption path, never ordinary edit.

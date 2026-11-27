@@ -21,3 +21,11 @@ export const v1Stores = {
  receipts: '[profileId+operationId],profileId',
  budgets: '[profileId+id],profileId',
 };
+
+export const v2Stores = {
+ ...v1Stores,
+ drafts: '[profileId+id],[profileId+recordId],profileId',
+ proposals: '[profileId+id],[profileId+recordId],profileId',
+ localSummaries: '[profileId+id],[profileId+recordId],profileId',
+ indexDocuments: '[profileId+id],profileId',
+};
