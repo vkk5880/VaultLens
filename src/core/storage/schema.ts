@@ -7,15 +7,24 @@ const short = z.string().max(256);
 const money = z.object({ minor: z.number().int().safe(), currency: z.string().regex(/^[A-Z]{3}$/) }).strict();
 export const turnSchema = z.object({
  id:identity,parentId:identity.nullable(),branchId:identity,role:z.enum(['user','assistant']),
- text:z.string().min(1).max(32768),status:z.literal('complete'),evidence:z.array(source).max(32),
+ text:z.string().min(1).max(49152 + 64),status:z.literal('complete'),evidence:z.array(source).max(32),
 }).strict();
 export type Turn = z.infer<typeof turnSchema>;
 export const threadSchema = z.object({text:z.string().max(131072),turns:z.array(turnSchema).max(256)}).strict()
  .superRefine((v,ctx)=>{
-   const ids = new Set<string>();
+   const ids = new Map<string, Turn>();
+   const branchTips = new Map<string, string>();
    for (const t of v.turns) {
-     if (ids.has(t.id) || (t.parentId !== null && !ids.has(t.parentId))) ctx.addIssue({code:'custom',message:'Invalid thread graph'});
-     ids.add(t.id);
+     const parent = t.parentId === null ? undefined : ids.get(t.parentId);
+     const tip = branchTips.get(t.branchId);
+     if (ids.has(t.id) || (t.parentId !== null && !parent) ||
+         (tip !== undefined && tip !== t.parentId) ||
+         (tip === undefined && parent?.branchId === t.branchId) ||
+         (t.role === 'assistant' && parent?.role !== 'user')) {
+       ctx.addIssue({code:'custom',message:'Invalid thread graph'});
+     }
+     ids.set(t.id,t);
+     branchTips.set(t.branchId,t.id);
    }
  });
 
