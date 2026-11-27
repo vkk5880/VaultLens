@@ -30,14 +30,14 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
  const current=useRef<LocalWorkspace|null>(null),generation=useRef(0),searchGeneration=useRef(0);
  const refresh=useCallback(async()=>{
   const w=current.current;if(!w)return;
-  const ticket=++generation.current;searchGeneration.current++;setRecords([]);setSearchView(null);
+  const ticket=++generation.current;searchGeneration.current++;setSearchView(null);
   try{const result=await w.list();if(ticket!==generation.current)return;setRecords(result.records);setStatus(result.partial?'Showing a bounded subset of saved records.':'Local storage ready.');}
-  catch{if(ticket===generation.current)setStatus('Storage unavailable or changed. Reload to retry.');}
+  catch{if(ticket===generation.current){setRecords([]);setSelected(null);setStatus('Storage unavailable or changed. Reload to retry.');}}
  },[]);
  useEffect(()=>{
   let disposed=false;let opened:LocalWorkspace|null=null;
   setWorkspace(null);setRecords([]);setSelected(null);setSearchView(null);
-  void LocalWorkspace.open(()=>{if(!disposed){setSelected(null);void refresh();}},()=>{if(!disposed)setStatus('Close other VaultLens tabs to finish the database upgrade.');},async(from,to)=>!disposed&&window.confirm('Upgrade local database from version '+from+' to '+to+'? Device Only is on; a recovery export is not authorized in this mode. Cancel to keep the existing database.'),undefined,transitionVerified,recoveryVerified,release)
+  void LocalWorkspace.open(()=>{if(!disposed){setRecords([]);setSelected(null);void refresh();}},()=>{if(!disposed)setStatus('Close other VaultLens tabs to finish the database upgrade.');},async(from,to)=>!disposed&&window.confirm('Upgrade local database from version '+from+' to '+to+'? Device Only is on; a recovery export is not authorized in this mode. Cancel to keep the existing database.'),undefined,transitionVerified,recoveryVerified,release)
    .then(w=>{if(disposed){w.close();return;}opened=w;current.current=w;setWorkspace(w);void refresh();
     void w.recoverStartup().then(result=>{if(!disposed&&(result.cleanupPending||result.blobPending||result.indexPartial))setStatus('Local recovery has pending work.');}).catch(()=>{if(!disposed)setStatus('Some local recovery work is pending.');});})
    .catch(()=>{if(!disposed)setStatus('Local storage unavailable. No records were changed.');});
