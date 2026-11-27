@@ -3,6 +3,7 @@ import { cacheName,cacheRequestPath,readManifest,STRICT_CSP } from './cache-mani
 import { workerStaticFetch } from './worker-setup';
 import { ClientBarrier } from './client-barrier';
 import { cacheReady } from './cache-stage';
+import { workerUpdateStatus } from './worker-update';
 
 const scope=globalThis as unknown as ServiceWorkerGlobalScope & {__VAULTLENS_OFFLINE_MANIFEST__?:unknown};
 const barrier=new ClientBarrier();
@@ -34,6 +35,22 @@ scope.addEventListener('message',event=>{
   const source=event.source;
   if(!source||!('id' in source)||!('type' in source)||source.type!=='window'){event.ports[0].postMessage({ok:false});event.ports[0].close();return;}
   event.waitUntil(workerStaticFetch(event.data,source.id,scope.location.origin,event.ports[0]));return;
+ }
+ if(event.data?.type==='UPDATE_STATUS'&&event.ports[0]){
+  const port=event.ports[0],source=event.source;
+  event.waitUntil((async()=>{
+   try{
+    if(!source||!('id' in source)||!('type' in source)||source.type!=='window'){
+     port.postMessage({status:'blocked-contexts'});return;
+    }
+    const m=manifest();
+    if(!await cacheReady(m,scope.location.origin)){port.postMessage({status:'blocked-contexts'});return;}
+    const clients=await scope.clients.matchAll({type:'all',includeUncontrolled:true});
+    const status=await workerUpdateStatus(source.id,event.data.report,clients,m.schema);
+    port.postMessage({status});
+   }catch{port.postMessage({status:'blocked-contexts'});}
+   finally{port.close();}
+  })());return;
  }
  if(!event.ports[0]||!['SHELL_STATUS','SHELL_BARRIER'].includes(event.data?.type))return;
  const port=event.ports[0];

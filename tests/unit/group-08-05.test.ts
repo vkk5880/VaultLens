@@ -1,6 +1,6 @@
 import { describe,expect,it } from 'vitest';
 import { additiveUpgrade,schemaCompatible } from '../../src/core/storage/migration-gate';
-import { updateStatus } from '../../src/sw/update-coordinator';
+import { updateStatus,UpdateContextRegistry } from '../../src/sw/update-coordinator';
 const range={min:3,max:3};
 const safe={acknowledged:true,activeJobs:0,pendingWrites:0,closed:false};
 describe('update and migration gates',()=>{
@@ -18,5 +18,25 @@ describe('update and migration gates',()=>{
   expect(updateStatus(true,4,range,[safe])).toBe('blocked-schema');
   expect(updateStatus(true,3,range,[safe])).toBe('close-tabs');
   expect(updateStatus(true,3,range,[{...safe,closed:true}])).toBe('waiting');
+ });
+});
+
+describe('waiting worker context reports',()=>{
+ const report={epoch:4,dbVersion:3,acknowledged:true,activeJobs:0,pendingWrites:0};
+ const clients=[{id:'a',type:'window'},{id:'b',type:'window'}],now=1700000000000;
+ it('requires every open context to report current schema and epoch',()=>{
+  const registry=new UpdateContextRegistry();
+  expect(registry.report('a',report,4,now)).toBe(true);
+  expect(registry.status(clients,4,range,now)).toBe('blocked-contexts');
+  expect(registry.report('b',{...report,epoch:3},4,now)).toBe(false);
+  registry.report('b',{...report,dbVersion:2},4,now);
+  expect(registry.status(clients,4,range,now)).toBe('blocked-schema');
+  registry.report('b',{...report,activeJobs:1},4,now);
+  expect(registry.status(clients,4,range,now)).toBe('blocked-jobs');
+  registry.report('b',report,4,now);
+  expect(registry.status(clients,4,range,now)).toBe('close-tabs');
+  expect(registry.status([...clients,{id:'worker',type:'worker'}],4,range,now)).toBe('blocked-contexts');
+  expect(registry.status(clients,4,range,now+10000)).toBe('blocked-contexts');
+  expect(registry.status(clients,5,range,now)).toBe('blocked-contexts');
  });
 });
