@@ -122,6 +122,7 @@ export class VaultTransition{
       if(!j||j.kind!=='transition'||!['FENCED','STAGED','COMMITTED'].includes(j.state))throw new Error('POLICY_DENIED');
       const row=await this.db.normalRecords.get([ctx.profileId,j.id]);
       if(!row||row.value.metadata.state!=='superseded'||row.value.metadata.revision!==j.revision)throw new Error('CONFLICT');
+      if(j.state==='COMMITTED')return {j,row,history:[],sealed:undefined,originals:[]};
       const history=await this.db.revisions.where('[profileId+id]').equals([ctx.profileId,j.id]).limit(257).toArray();
       if(history.length>256)throw new Error('QUOTA');
       return {j,row,history:history.map(h=>h.value),sealed:await this.db.vaultEnvelopes.get([ctx.profileId,j.id]),

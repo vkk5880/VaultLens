@@ -36,6 +36,7 @@ export function VaultRecords({vault}:{vault:VaultWorkspace}){
   <p>Vault records stay encrypted on this device. Browser extensions or compromised application code can access unlocked content. Memory clearing is best effort.</p>
   <ul>{items.map(item=><li key={item.id}><button type="button" disabled={busy} onClick={()=>select(item)}>{item.title||'Untitled'} ({item.kind})</button></li>)}</ul>
   <button type="button" disabled={busy} onClick={clear}>New protected record</button>
+  <label>Store encrypted attachment<input type="file" disabled={busy} onChange={event=>{const file=event.currentTarget.files?.[0];event.currentTarget.value='';if(file)void execute(async()=>{await vault.captureDocument(file);},true);}}/></label>
   <form onSubmit={event=>{
    event.preventDefault();
    const value=selected,name=title,body=text,type=kind;clear();
@@ -48,7 +49,7 @@ export function VaultRecords({vault}:{vault:VaultWorkspace}){
    <label>Title<input value={title} maxLength={256} disabled={busy||selected?.metadata.kind==='chat'} onChange={e=>setTitle(e.target.value)}/></label>
    {selected?.metadata.kind==='chat'&&<pre>{selected.payload.fields.text}</pre>}
    <label>{selected?.metadata.kind==='chat'?'New message':'Content'}<textarea value={text} maxLength={selected?.metadata.kind==='chat'||kind==='chat'?32768:131072} disabled={busy} onChange={e=>setText(e.target.value)}/></label>
-   <button disabled={busy} type="submit">{selected?'Save revision':'Save encrypted record'}</button>
+   <button disabled={busy||!!selected&&!['note','chat','secret'].includes(selected.metadata.kind)} type="submit">{selected?'Save revision':'Save encrypted record'}</button>
    {selected&&<button disabled={busy} type="button" onClick={()=>{
     if(!window.confirm('Permanently delete this local Vault record and its local history? Existing backups are unaffected.'))return;
     const {id,revision}=selected.metadata;clear();void execute(()=>vault.remove(id,revision,true),true);

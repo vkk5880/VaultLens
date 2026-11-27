@@ -32,11 +32,11 @@ export const vaultPackage=z.object({value:vaultRecord,history:z.array(z.union([n
     attachments.some(a=>a.revision>m.revision))
     ctx.addIssue({code:'custom',message:'Invalid protected history'});
   if(m.kind==='document'){
-    const d=documentFields.safeParse(v.value.payload.fields);
-    if(!d.success||d.data.attachmentIds.some(id=>!attachments.some(a=>a.sourceId===id)))
+    const values=[v.value,...v.history];
+    if(values.some(value=>{const d=documentFields.safeParse(value.payload.fields);return !d.success||d.data.attachmentIds.some(id=>!attachments.some(a=>a.sourceId===id));}))
       ctx.addIssue({code:'custom',message:'Missing protected attachment'});
   }else if(m.kind==='dataset'){
-    if(!attachments.some(a=>a.sourceId===v.value.payload.fields.attachmentId))
+    if([v.value,...v.history].some(value=>!attachments.some(a=>a.sourceId===(value.payload.fields as {attachmentId?:unknown}).attachmentId)))
       ctx.addIssue({code:'custom',message:'Missing protected attachment'});
   }else if(attachments.length)ctx.addIssue({code:'custom',message:'Unexpected protected attachment'});
 });
