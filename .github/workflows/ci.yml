@@ -7,7 +7,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 50
     env:
       CI: 'true'
       GCLOUD_PROJECT: demo-vaultlens
@@ -28,6 +28,11 @@ jobs:
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
           node -e 'const c=require("./firebase.json");if(!c.firestore?.rules||!require("node:fs").existsSync(c.firestore.rules))process.exit(1)'
+      - name: Resolve installed inventory without lifecycle scripts
+        timeout-minutes: 8
+        run: npm ci --ignore-scripts
+      - name: Require reviewed dependency licenses and install scripts
+        run: node tests/integration/dependency-review.mjs
       - name: Clean install
         timeout-minutes: 8
         run: npm ci
@@ -35,8 +40,15 @@ jobs:
         timeout-minutes: 4
         run: npm audit --audit-level=high
       - name: Static, unit, integration, emulator and build checks
-        timeout-minutes: 12
-        run: npm run check
+        timeout-minutes: 15
+        run: |
+          mkdir -p test-results/ci
+          npm run lint
+          npm run typecheck
+          npm test -- --reporter=json --outputFile=test-results/ci/unit.json
+          npm run test:integration -- --reporter=json --outputFile=test-results/ci/integration.json
+          VAULTLENS_RULES_REPORT=test-results/ci/rules.json npm run test:rules
+          npm run build
       - name: Check built artifact for accidental disclosures
         run: node tests/integration/artifact-identity.mjs
       - name: Install browser
@@ -44,6 +56,10 @@ jobs:
         run: ./node_modules/.bin/playwright install --with-deps chromium
       - name: Browser verification
         timeout-minutes: 10
-        run: npm run test:e2e -- --project=chromium
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_NAME: test-results/ci/browser.json
+        run: npm run test:e2e -- --project=chromium --reporter=json --output=test-results/browser
+      - name: Require all mandatory cases to pass
+        run: node tests/integration/ci-report.mjs
       - name: Lockfile unchanged
         run: git diff --exit-code -- package-lock.json
