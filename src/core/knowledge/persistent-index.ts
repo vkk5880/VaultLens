@@ -10,7 +10,7 @@ import {generationCodec} from './persistent-index-codec';
 import type {GenerationRequest} from './persistent-index-codec';
 import {withWriter} from '../storage/writer-lock';
 import {digestBytes} from '../storage/transactions';
-import {recordText} from './fallback-index';
+import {projectIndexRecord} from './index-projection';
 import {INDEX_VERSION} from './index-schema';
 
 export class PersistentIndex {
@@ -29,9 +29,19 @@ export class PersistentIndex {
  async rebuild(ctx:OperationContext){
   const snapshot=await this.repo.scanLocal(ctx);
   if(snapshot.partial)throw new Error('INDEX_BUDGET');
-  const rows=snapshot.records.map(r=>({id:r.metadata.id,revision:r.metadata.revision,title:r.payload.title,body:recordText(r),tags:r.payload.tags}));
+  const eligible=new Map(snapshot.records.map(row=>[row.metadata.id,row]));
+  const rows=[];
+  let projectedBytes=0;
+  for(const record of snapshot.records){
+   await this.repo.assertEpoch(ctx);
+   const row=await projectIndexRecord(record,eligible);
+   projectedBytes+=new TextEncoder().encode(JSON.stringify(row)).length;
+   if(projectedBytes>defaultWireLimits.jsonBytes-2048)throw new Error('INDEX_BUDGET');
+   rows.push(row);
+  }
   const generation=crypto.randomUUID(),scopeHash=await this.fingerprint(snapshot.records);
-  const request:GenerationRequest={action:'build',generation,rows};
+  const scope={profileId:ctx.profileId,policyEpoch:ctx.policyEpoch,scopeHash};
+  const request:GenerationRequest={action:'build',generation,...scope,rows};
   if(!boundedData(request,defaultWireLimits.jsonBytes-2048))throw new Error('INDEX_BUDGET');
   const staged:IndexGeneration={profileId:ctx.profileId,id:generation,generation,scopeHash,policyEpoch:ctx.policyEpoch,rows:rows.length,state:'STAGED',version:INDEX_VERSION};
   return navigator.locks.request('vaultlens:index:'+ctx.profileId,{mode:'exclusive',signal:ctx.signal},async()=>{
@@ -43,7 +53,7 @@ export class PersistentIndex {
    const result=await this.run(ctx,request);
    if(result.action!=='build'||result.count!==rows.length)throw new Error('INDEX_INVALID');
    // Reopen and validate the generation on disk before publishing.
-   const reopened=await this.run(ctx,{action:'search',generation,query:'',limit:1,count:rows.length});
+   const reopened=await this.run(ctx,{action:'search',generation,...scope,query:'',limit:1,count:rows.length});
    if(reopened.action!=='search')throw new Error('INDEX_INVALID');
    return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[this.db.settings,this.db.indexState],async()=>{
     await this.repo.assertEpoch(ctx);
@@ -63,7 +73,7 @@ export class PersistentIndex {
    await this.repo.assertEpoch(ctx);
    const state=(await this.db.indexState.where('profileId').equals(ctx.profileId).toArray()).find(row=>row.state==='ACTIVE');
    if(!state||state.version!==INDEX_VERSION||state.policyEpoch!==ctx.policyEpoch||state.scopeHash!==scopeHash||state.rows!==eligible.length)return null;
-   const result=await this.run(ctx,{action:'search',generation:state.generation,query,limit,count:state.rows});
+   const result=await this.run(ctx,{action:'search',generation:state.generation,profileId:ctx.profileId,policyEpoch:ctx.policyEpoch,scopeHash,query,limit,count:state.rows});
    const ids=new Set(eligible.map(r=>r.metadata.id));
    if(result.action!=='search'||result.rows.some(row=>!ids.has(row.id)))throw new Error('INDEX_INVALID');
    await this.repo.assertEpoch(ctx);

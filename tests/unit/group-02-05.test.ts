@@ -20,3 +20,11 @@ it('projects typed currency, normalized aliases and only eligible lineage endpoi
  const full=await projectIndexRecord(row,new Map([[row.metadata.id,row],[source.metadata.id,source]]));
  expect(full.edges).toEqual([{sourceId:source.metadata.id,sourceRevision:1,policyVersion:1}]);
 });
+
+import {generationCodec} from '../../src/core/knowledge/persistent-index-codec';
+it('requires a durable profile, epoch and scope fingerprint for persistent queries',()=>{
+ const generation='d4c4d89d-5664-4b54-9bac-3c2a62bf4280';
+ const request={action:'search',generation,query:'needle',limit:8,count:1};
+ expect(generationCodec.request(request)).toBe(false);
+ expect(generationCodec.request({...request,profileId:generation,policyEpoch:4,scopeHash:'a'.repeat(64)})).toBe(true);
+});
