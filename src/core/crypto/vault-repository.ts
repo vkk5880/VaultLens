@@ -2,30 +2,43 @@ import {z} from 'zod';
 import {identity,record,revision,instant} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
 import type {KnowledgeDb} from '../storage/db';
-import {normalRecord,threadSchema} from '../storage/schema';
+import {normalRecord,documentFields} from '../storage/schema';
 import {readEpoch} from '../storage/transactions';
 import {withWriter} from '../storage/writer-lock';
 import {VaultCipher,openEnvelope,MAX_ENVELOPE_BYTES} from './envelope';
 import type {EnvelopeIdentity} from './aad';
 import type {VaultAccess,VaultSession} from './vault-session';
+import {vaultAttachment,prepareVaultBlob,commitVaultBlob,readVaultBlob} from './vault-blob-store';
 
 const payload=z.object({title:z.string().max(256),tags:z.array(z.string().max(64)).max(32),
-  capturedAt:instant,mime:z.null(),hash:z.null(),fields:z.union([z.object({text:z.string().max(131072)}).strict(),threadSchema])}).strict();
+  capturedAt:instant,mime:z.string().max(128).nullable(),hash:z.string().regex(/^[a-f0-9]{64}$/).nullable(),
+  fields:z.object({text:z.string().max(131072)}).passthrough()}).strict();
 export const vaultRecord=z.object({metadata:record,payload}).strict().superRefine((v,ctx)=>{
   const m=v.metadata;
-  if(m.policy.storage!=='VAULT'||m.policy.egress!=='NEVER'||m.policy.sync!=='NEVER'||m.state!=='active'||
-     m.lineage.length||m.origin!=='captured'||!['note','chat','secret'].includes(m.kind)||
-     (m.kind==='chat'?!threadSchema.safeParse(v.payload.fields).success||!('turns' in v.payload.fields)||v.payload.fields.turns.some(t=>t.evidence.length>0)||v.payload.fields.text!==v.payload.fields.turns.map(t=>t.text).join('\n'):
-       !z.object({text:z.string().max(131072)}).strict().safeParse(v.payload.fields).success))
+  const shape=m.kind==='secret'
+    ? m.lineage.length===0&&m.origin==='captured'&&v.payload.mime===null&&v.payload.hash===null&&
+      z.object({text:z.string().max(131072)}).strict().safeParse(v.payload.fields).success
+    : normalRecord.safeParse({...v,metadata:{...m,policy:{...m.policy,storage:'NORMAL',egress:'NEVER',sync:'NEVER'}}}).success;
+  if(m.policy.storage!=='VAULT'||m.policy.egress==='APPROVED_CLOUD'||m.state!=='active'||!shape)
     ctx.addIssue({code:'custom',message:'Unsupported protected record'});
 });
 export type VaultRecord=z.infer<typeof vaultRecord>;
-export const vaultPackage=z.object({value:vaultRecord,history:z.array(z.union([normalRecord,vaultRecord])).max(256)}).strict().superRefine((v,ctx)=>{
-  const m=v.value.metadata;
+export const vaultPackage=z.object({value:vaultRecord,history:z.array(z.union([normalRecord,vaultRecord])).max(256),
+  attachments:z.array(vaultAttachment).max(10).optional()}).strict().superRefine((v,ctx)=>{
+  const m=v.value.metadata,attachments=v.attachments??[];
   if(v.history.some(h=>h.metadata.id!==m.id||h.metadata.profileId!==m.profileId||h.metadata.revision>=m.revision||
-    h.metadata.kind!==m.kind||h.metadata.lineage.length||h.payload.mime!==null||h.payload.hash!==null)||
-    new Set(v.history.map(h=>h.metadata.revision)).size!==v.history.length)
+    h.metadata.kind!==m.kind)||new Set(v.history.map(h=>h.metadata.revision)).size!==v.history.length||
+    new Set(attachments.map(a=>a.id)).size!==attachments.length||new Set(attachments.map(a=>a.sourceId)).size!==attachments.length||
+    attachments.some(a=>a.revision>m.revision))
     ctx.addIssue({code:'custom',message:'Invalid protected history'});
+  if(m.kind==='document'){
+    const d=documentFields.safeParse(v.value.payload.fields);
+    if(!d.success||d.data.attachmentIds.some(id=>!attachments.some(a=>a.sourceId===id)))
+      ctx.addIssue({code:'custom',message:'Missing protected attachment'});
+  }else if(m.kind==='dataset'){
+    if(!attachments.some(a=>a.sourceId===v.value.payload.fields.attachmentId))
+      ctx.addIssue({code:'custom',message:'Missing protected attachment'});
+  }else if(attachments.length)ctx.addIssue({code:'custom',message:'Unexpected protected attachment'});
 });
 export type VaultPackage=z.infer<typeof vaultPackage>;
 export function recordPointer(access:VaultAccess,id:string,rev:number):EnvelopeIdentity{
@@ -75,7 +88,7 @@ export class VaultRepository{
     if(!confirmed||ctx.purpose!=='capture')throw new Error('POLICY_DENIED');
     const access=await this.session.access();this.check(ctx,access);
     const value=vaultRecord.parse(structuredClone(input)),m=value.metadata;
-    if(m.profileId!==ctx.profileId||m.revision!==1)throw new Error('INVALID_INPUT');
+    if(m.profileId!==ctx.profileId||m.revision!==1||m.policy.egress!=='NEVER'||m.policy.sync!=='NEVER')throw new Error('INVALID_INPUT');
     const ciphertext=await sealPackage(this.cipher,access,{value,history:[]});
     await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
       this.db.settings,this.db.vaultEnvelopes,this.db.normalRecords,this.db.mutationJournal],async()=>{
@@ -88,6 +101,43 @@ export class VaultRepository{
       this.check(ctx,access);
     }));
     return m.id;
+  }
+  async createDocument(ctx:OperationContext,title:string,mime:string,bytes:Uint8Array,confirmed:boolean){
+    if(!confirmed||ctx.purpose!=='capture')throw new Error('POLICY_DENIED');
+    const access=await this.session.access();this.check(ctx,access);
+    const id=crypto.randomUUID(),sourceId=crypto.randomUUID(),now=new Date().toISOString();
+    const prepared=await prepareVaultBlob(this.cipher,access,id,sourceId,1,bytes);
+    try{
+      const value=vaultRecord.parse({metadata:{schemaVersion:1,id,profileId:ctx.profileId,revision:1,kind:'document',
+       policy:{storage:'VAULT',egress:'NEVER',sync:'NEVER',version:1},createdAt:now,updatedAt:now,state:'active',lineage:[],origin:'captured'},
+       payload:{title,tags:[],capturedAt:now,mime,hash:prepared.plainDigest,fields:{text:'',attachmentIds:[sourceId]}}});
+      const ciphertext=await sealPackage(this.cipher,access,{value,history:[],attachments:[prepared.pointer]});
+      await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
+        this.db.settings,this.db.vaultEnvelopes,this.db.normalRecords,this.db.mutationJournal,this.db.blobManifest,this.db.blobChunks],async()=>{
+        this.check(ctx,access);
+        if(await readEpoch(this.db)!==ctx.policyEpoch||await this.db.normalRecords.get([ctx.profileId,id])||
+          await this.db.vaultEnvelopes.get([ctx.profileId,id]))throw new Error('CONFLICT');
+        await reserveVaultBytes(this.db,ctx.profileId,ciphertext.length);
+        await commitVaultBlob(this.db,prepared);
+        await this.db.vaultEnvelopes.add({profileId:ctx.profileId,id,revision:1,envelopeVersion:1,ciphertext});
+        this.check(ctx,access);
+      }));
+      return id;
+    }finally{prepared.encoded.fill(0);}
+  }
+  async readAttachment(ctx:OperationContext,id:string,sourceId:string,confirmed:boolean){
+    if(!confirmed||ctx.purpose!=='retrieve')throw new Error('POLICY_DENIED');
+    identity.parse(id);identity.parse(sourceId);
+    const access=await this.session.access();this.check(ctx,access);
+    const row=await this.db.vaultEnvelopes.get([ctx.profileId,id]);
+    if(!row||row.envelopeVersion!==1)throw new Error('POLICY_DENIED');
+    await this.recheck(ctx,access,id,row.revision);
+    const value=await openPackage(access,id,row.revision,row.ciphertext);
+    const pointer=value.attachments?.find(a=>a.sourceId===sourceId);
+    if(!pointer||value.value.metadata.kind==='secret')throw new Error('POLICY_DENIED');
+    const bytes=await readVaultBlob(this.db,access,id,pointer);
+    try{await this.recheck(ctx,access,id,row.revision);return bytes;}
+    catch(e){bytes.fill(0);throw e;}
   }
   async read(ctx:OperationContext,id:string,intent:'manual'|'local-model',confirmed=false):Promise<VaultRecord>{
     identity.parse(id);
@@ -155,9 +205,10 @@ export class VaultRepository{
     const old=await openPackage(access,id,expected,before.ciphertext);
     const value=vaultRecord.parse(structuredClone(input)),m=value.metadata,previous=old.value.metadata;
     if(m.id!==id||m.profileId!==ctx.profileId||m.revision!==revision.parse(expected+1)||
-      m.kind!==previous.kind||m.createdAt!==previous.createdAt||JSON.stringify(m.policy)!==JSON.stringify(previous.policy))
+      m.kind!==previous.kind||m.createdAt!==previous.createdAt||JSON.stringify(m.policy)!==JSON.stringify(previous.policy)||
+      (old.attachments?.length&&JSON.stringify(value.payload.fields)!==JSON.stringify(old.value.payload.fields)))
       throw new Error('INVALID_INPUT');
-    const ciphertext=await sealPackage(this.cipher,access,{value,history:[...old.history,old.value]});
+    const ciphertext=await sealPackage(this.cipher,access,{value,history:[...old.history,old.value],...(old.attachments?{attachments:old.attachments}:{})});
     await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
       this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
       await this.assertMutation(ctx,access,id,expected);
@@ -173,8 +224,11 @@ export class VaultRepository{
     const access=await this.session.access();this.check(ctx,access);
     identity.parse(id);revision.parse(expected);
     await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
-      this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
+      this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal,this.db.blobManifest,this.db.blobChunks],async()=>{
       const row=await this.assertMutation(ctx,access,id,expected);
+      const blobs=await this.db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).toArray();
+      if(blobs.some(b=>b.partition!=='VAULT'||b.backend!=='idb'))throw new Error('POLICY_DENIED');
+      for(const blob of blobs){await this.db.blobChunks.where('[profileId+id]').equals([ctx.profileId,blob.id]).delete();await this.db.blobManifest.delete([ctx.profileId,blob.id]);}
       await reserveVaultBytes(this.db,ctx.profileId,-row.ciphertext.length);
       await this.db.vaultEnvelopes.delete([ctx.profileId,id]);
       await this.db.mutationJournal.add({profileId:ctx.profileId,id,operationId:ctx.operationId,

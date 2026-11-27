@@ -7,6 +7,7 @@ import {withWriter} from '../storage/writer-lock';
 import {VaultSession} from '../crypto/vault-session';
 import {VaultLockCoordinator} from '../crypto/lock-coordinator';
 import {VaultRepository} from '../crypto/vault-repository';
+import {threadSchema} from '../storage/schema';
 import type {VaultRecord} from '../crypto/vault-repository';
 
 export type VaultView=Readonly<{configured:boolean;unlocked:boolean;generation:number}>;
@@ -84,19 +85,27 @@ export class VaultWorkspace{
   });
  }
  replace(value:VaultRecord,title:string,text:string){
-  if(value.metadata.kind==='chat')throw new Error('POLICY_DENIED');
+  if(!['note','secret'].includes(value.metadata.kind))throw new Error('POLICY_DENIED');
   return this.run('mutate',ctx=>this.#repo.replace(ctx,value.metadata.id,value.metadata.revision,
    {...value,metadata:{...value.metadata,revision:revision.parse(value.metadata.revision+1),updatedAt:new Date().toISOString()},
     payload:{...value.payload,title,fields:{text}}},true));
  }
  appendChat(value:VaultRecord,text:string){
-  if(value.metadata.kind!=='chat'||!('turns' in value.payload.fields)||!text.trim())throw new Error('INVALID_INPUT');
-  const previous=value.payload.fields.turns, parent=previous.at(-1);
+  if(value.metadata.kind!=='chat'||!text.trim())throw new Error('INVALID_INPUT');
+  const previous=threadSchema.parse(value.payload.fields).turns, parent=previous.at(-1);
   const turns=[...previous,{id:crypto.randomUUID(),parentId:parent?.id??null,branchId:parent?.branchId??crypto.randomUUID(),
    role:'user',text,status:'complete',evidence:[]}];
   return this.run('mutate',ctx=>this.#repo.replace(ctx,value.metadata.id,value.metadata.revision,
    {...value,metadata:{...value.metadata,revision:revision.parse(value.metadata.revision+1),updatedAt:new Date().toISOString()},
     payload:{...value.payload,fields:{text:turns.map(t=>t.text).join('\n'),turns}}},true));
+ }
+ async captureDocument(file:File){
+  if(file.size<1||file.size>15*1024*1024)throw new Error('QUOTA');
+  return this.run('capture',async ctx=>{
+   const bytes=new Uint8Array(await file.arrayBuffer());
+   try{return await this.#repo.createDocument(ctx,file.name,file.type||'application/octet-stream',bytes,true);}
+   finally{bytes.fill(0);}
+  });
  }
  remove(id:string,rev:number,confirmed:boolean){return this.run('mutate',ctx=>this.#repo.remove(ctx,id,rev,confirmed));}
  close(){if(this.#closed)return;this.#closed=true;this.#lock.close();this.#active.clear();this.#listeners.clear();}
