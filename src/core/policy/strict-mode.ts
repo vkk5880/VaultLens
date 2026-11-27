@@ -7,6 +7,10 @@ import type {AdmissionCoordinator,AdmissionRequest} from './egress';
 import {isControlPayload} from './payload';
 import type {Payload} from './payload';
 import {TabCoordinator} from './tab-coordinator';
+import type {EffectRequest,ScopedEffect} from './scoped-effect';
+import {effectPurposeMatches} from './scoped-effect';
+import {authorizeEffectData} from './effect-authority';
+import type {ProtectedEffectAuthority} from './effect-authority';
 
 export type TeardownReceipt=Readonly<{epoch:number;allContextsClosed:boolean;strictShellReady:boolean}>;
 export interface OnlineLifecycle {
@@ -28,7 +32,8 @@ export class StrictMode implements AdmissionCoordinator {
   this.#generation++;this.#state='STRICT_PENDING';this.#epoch=-1;this.revoke();
  };
  constructor(private readonly db:KnowledgeDb,private readonly host:()=>HostSession,
-  private readonly lifecycle:OnlineLifecycle,private readonly revoke:()=>void){
+  private readonly lifecycle:OnlineLifecycle,private readonly revoke:()=>void,
+  private readonly protectedEffects?:ProtectedEffectAuthority){
   this.#tabs=new TabCoordinator(db,this.#invalidate);
   if(typeof window!=='undefined'){
    window.addEventListener('pageshow',this.#invalidate);
@@ -91,16 +96,33 @@ export class StrictMode implements AdmissionCoordinator {
   this.#invalidate();
   try{await this.#tabs.invalidate(signal);}catch{/* Remain closed on durable failure. */}
  }
- current(request:AdmissionRequest):boolean{
+ private currentBinding(request:Pick<AdmissionRequest,'context'|'binding'>):boolean{
   try{
    const host=this.host(),binding=request.binding;
    return !this.#disposed&&this.#tabs.supported&&this.#state==='ONLINE_ALLOWED'&&this.#epoch===binding.fence.policyEpoch&&
     host.transportVerified===true&&this.lifecycle.canEnable()&&
-    (request.context.purpose==='probe'||host.chatLocalOnly===false)&&
     activeOperation(request.context,host.fence)&&(host.activeOperation?.(request.context)??false)&&sameFence(binding.fence,host.fence)&&
     host.sessionId===binding.sessionId&&host.chatId===binding.chatId&&host.configVersion===binding.configVersion&&
     host.capabilityVersion===binding.capabilityVersion&&request.context.configVersion===binding.configVersion&&
-    request.context.capabilityVersion===binding.capabilityVersion&&['infer','probe'].includes(request.context.purpose);
+    request.context.capabilityVersion===binding.capabilityVersion;
+  }catch{return false;}
+ }
+ current(request:AdmissionRequest):boolean{
+  try{return this.currentBinding(request)&&(request.context.purpose==='probe'||
+   (request.context.purpose==='infer'&&this.host().chatLocalOnly===false));}catch{return false;}
+ }
+ currentEffect(request:EffectRequest):boolean{
+  return this.currentBinding(request)&&['probe','sync','export'].includes(request.context.purpose);
+ }
+ async authorizeEffect(request:EffectRequest,effect:ScopedEffect):Promise<boolean>{
+  try{
+   if(!this.currentEffect(request)||!effectPurposeMatches(request.context,effect))return false;
+   return await this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.mutationJournal,
+    this.db.vaultEnvelopes,this.db.outbox,this.db.receipts,this.db.budgets],async()=>{
+    const current=await this.#tabs.read();
+    return !current.deviceOnly&&current.epoch===request.binding.fence.policyEpoch&&
+     await authorizeEffectData(this.db,request,effect,this.protectedEffects)&&this.currentEffect(request);
+   });
   }catch{return false;}
  }
  async authorize(request:AdmissionRequest,payload:Payload):Promise<boolean>{

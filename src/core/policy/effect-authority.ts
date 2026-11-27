@@ -4,6 +4,7 @@ import {readEpoch} from '../storage/transactions';
 import {normalRecord} from '../storage/schema';
 import {currentLineage} from '../knowledge/lineage';
 import {normalizedSourceText,validateSourceLocator} from '../knowledge/provenance';
+import {eligibleSourcesCurrent} from './eligible-retrieval';
 import {permits} from './classification';
 import type {PolicyScope} from './classification';
 
@@ -33,6 +34,7 @@ export async function authorizeEffectData(db:KnowledgeDb,request:EffectRequest,e
   if(effect.purpose!=='user-transfer')return false;
   if(effect.operation==='external-navigation')return request.binding.sources.length===0;
   if(!('content' in effect)||!request.binding.sources.length)return false;
+  if(!await eligibleSourcesCurrent(db,request.context,request.binding.sources))return false;
   const excerpts:string[]=[];
   for(const ref of request.binding.sources){
    if(ref.profileId!==request.context.profileId)return false;

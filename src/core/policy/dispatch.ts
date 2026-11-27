@@ -8,10 +8,14 @@ import type {Revocation,RequestTicket} from './revocation';
 import {abortable,StreamBudget} from './stream';
 import type {AuthorizedEvent,TransportEvent} from './stream';
 import {ResultCommitGuard} from './result-commit';
+import {readEffect,effectMatches} from './scoped-effect';
+import type {EffectAdapter,EffectConsent,EffectRequest,ScopedEffect} from './scoped-effect';
 
 export type DispatchOutcome=Readonly<{status:'applied'|'denied'|'cancelled'|'failed';potentiallySent:boolean}>;
 export type PersistResult=(data:unknown,guard:ResultCommitGuard)=>Promise<void>;
 type Delivery=Readonly<{kind:'single';apply:(result:unknown)=>void;persist?:PersistResult}|{kind:'stream';apply:(event:AuthorizedEvent)=>void;persist?:PersistResult}>;
+export type EffectRuntime=Readonly<{grants:EffectConsent;adapters:ReadonlyMap<string,EffectAdapter>;
+ authorize(request:EffectRequest,effect:ScopedEffect):Promise<boolean>;current(request:EffectRequest):boolean}>;
 type Handoff=Readonly<{ticket:RequestTicket;pending:Promise<unknown>|AsyncIterable<TransportEvent>}>;
 
 /** Single admission broker. No automatic retry, replay or model-driven dispatch. */
@@ -20,7 +24,7 @@ export class EgressBroker {
  #active=new Map<string,Set<RequestTicket>>();
  constructor(private readonly admission:AdmissionCoordinator,private readonly grants:ConsentStore,
   private readonly revocation:Revocation,private readonly audit:ConsentAudit,
-  private readonly adapters:ReadonlyMap<string,TransportAdapter>){}
+  private readonly adapters:ReadonlyMap<string,TransportAdapter>,private readonly effects?:EffectRuntime){}
  dispatch(request:AdmissionRequest,adapterId:string,apply:(result:unknown)=>void):Promise<DispatchOutcome>{
   return this.deliver(request,adapterId,{kind:'single',apply});
  }
@@ -117,10 +121,47 @@ export class EgressBroker {
    }
   }
  }
+ /** Non-inference effects share the same admission lock, request capacity, audit and cancellation. */
+ async dispatchEffect(request:EffectRequest,adapterId:string,apply:(result:unknown)=>void):Promise<DispatchOutcome>{
+  const runtime=this.effects;
+  if(!runtime||this.#pending>=16)return {status:'denied',potentiallySent:false};
+  this.#pending++;
+  let ticket:RequestTicket|undefined,potentiallySent=false;
+  try{
+   request=Object.freeze({...request,binding:snapshotBinding(request.binding)});
+   const effect=readEffect(request.candidate),adapter=runtime.adapters.get(adapterId);
+   if(!adapter||!effectMatches(adapter,effect,request.candidate.bytes))return {status:'denied',potentiallySent};
+   const handed=await this.admission.run(request.context.signal,async()=>{
+    if(!runtime.grants.valid(request)||!await runtime.authorize(request,effect))throw new Error('POLICY_DENIED');
+    await this.audit.record(request.binding.fence,effect.purpose);
+    if(!await runtime.authorize(request,effect)||!runtime.current(request)||!runtime.grants.valid(request)||
+     runtime.adapters.get(adapterId)!==adapter||!effectMatches(adapter,effect,request.candidate.bytes))throw new Error('POLICY_DENIED');
+    ticket=this.revocation.start(request.context,request.binding.fence);
+    if(ticket.signal.aborted)throw new Error('CANCELLED');
+    this.#active.set(request.token,new Set([ticket]));runtime.grants.reserve(request);
+    potentiallySent=true;
+    const pending=Promise.resolve(adapter.begin(readEffect(request.candidate),ticket.signal));pending.catch(()=>{});
+    return {pending,ticket};
+   });
+   const response=await abortable(handed.pending,handed.ticket.signal);
+   // Adapter acknowledges with a bounded content-free value, never raw protected bytes.
+   const data=new StreamBudget(4096,1).accept({sequence:0,kind:'complete',data:response},handed.ticket).data;
+   await this.admission.run(handed.ticket.signal,async()=>{
+    if(!await runtime.authorize(request,effect)||!runtime.current(request)||
+     !this.revocation.consume(handed.ticket,request.binding.fence,0))throw new Error('CANCELLED');
+    apply(data);
+   });
+   return {status:'applied',potentiallySent};
+  }catch(error){
+   return {status:potentiallySent?(ticket?.signal.aborted||(error instanceof Error&&error.message==='CANCELLED')?'cancelled':'failed'):'denied',potentiallySent};
+  }finally{
+   this.#pending--;this.#active.delete(request.token);if(ticket)this.revocation.finish(ticket);
+  }
+ }
  cancelGrant(token:string):void{
-  this.grants.revoke(token);
+  this.grants.revoke(token);this.effects?.grants.revoke(token);
   for(const ticket of this.#active.get(token)??[])this.revocation.finish(ticket);
   this.#active.delete(token);
  }
- revoke():void{this.grants.revokeAll();this.revocation.revokeAll();this.#active.clear();}
+ revoke():void{this.grants.revokeAll();this.effects?.grants.revokeAll();this.revocation.revokeAll();this.#active.clear();}
 }

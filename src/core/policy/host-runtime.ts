@@ -17,6 +17,9 @@ import {sameFence,advanceGeneration} from './epoch';
 import type {RuntimeFence} from './epoch';
 import {LocalAudit} from '../telemetry/audit';
 import {exactSnippetsCurrent} from './eligible-retrieval';
+import {EffectConsent,freezeEffect,readEffect} from './scoped-effect';
+import type {EffectAdapter,EffectApproval,ScopedEffect,EffectRequest} from './scoped-effect';
+import type {ProtectedEffectAuthority} from './effect-authority';
 
 type RuntimeIdentity=Readonly<{profileId:string;accountGeneration:number;unlockGeneration:number;
  configVersion:number;capabilityVersion:number;chatId:string|null;chatLocalOnly:boolean}>;
@@ -26,6 +29,8 @@ export interface PrivacyRuntimeDependencies {
  /** Actual verified capability and provider policy from Group 04/08/11. */
  transportVerified():boolean;
  verifyPublic(payload:Payload,binding:GrantBinding):Promise<Omit<ReviewApproval,'humanConfirmed'>|null>;
+ effects?:Readonly<{adapters:ReadonlyMap<string,EffectAdapter>;authority:ProtectedEffectAuthority;
+  verify(effect:ScopedEffect,binding:GrantBinding):Promise<Omit<EffectApproval,'humanConfirmed'>|null>}>;
  onInvalidate():void;
 }
 export class PrivacyRuntime {
@@ -36,6 +41,7 @@ export class PrivacyRuntime {
  #active=new Map<OperationContext,AbortController>();
  #closed=false;
  readonly grants=new ConsentStore();
+ readonly effectGrants=new EffectConsent();
  readonly revocation=new Revocation();
  readonly audit:LocalAudit;
  readonly strict:StrictMode;
@@ -44,8 +50,9 @@ export class PrivacyRuntime {
  constructor(private readonly db:KnowledgeDb,initial:RuntimeIdentity,private readonly deps:PrivacyRuntimeDependencies){
   this.#identity=this.validateIdentity(initial);
   this.audit=new LocalAudit(db);
-  this.strict=new StrictMode(db,()=>this.host(),deps.lifecycle,()=>this.invalidateLocal());
-  this.broker=new EgressBroker(this.strict,this.grants,this.revocation,this.audit,deps.adapters);
+  this.strict=new StrictMode(db,()=>this.host(),deps.lifecycle,()=>this.invalidateLocal(),deps.effects?.authority);
+  this.broker=new EgressBroker(this.strict,this.grants,this.revocation,this.audit,deps.adapters,deps.effects?{grants:this.effectGrants,adapters:deps.effects.adapters,
+   authorize:(request,effect)=>this.strict.authorizeEffect(request,effect),current:request=>this.strict.currentEffect(request)}:undefined);
   this.review=new ReviewSession(this.grants,{
    current:(ctx,binding)=>this.current(ctx,binding),
    verify:async(ctx,binding,payload)=>{
@@ -137,6 +144,15 @@ export class PrivacyRuntime {
    ctx.configVersion===host.configVersion&&ctx.capabilityVersion===host.capabilityVersion&&
    sameFence(binding.fence,host.fence)&&binding.sessionId===host.sessionId&&binding.chatId===host.chatId&&
    binding.configVersion===host.configVersion&&binding.capabilityVersion===host.capabilityVersion;
+ }
+ async approveEffect(ctx:OperationContext,binding:GrantBinding,input:unknown,maxBytes:number,confirmed:boolean):Promise<EffectRequest|null>{
+  if(confirmed!==true||!this.deps.effects||!this.current(ctx,binding)||this.strict.state!=='ONLINE_ALLOWED')return null;
+  try{
+   const candidate=freezeEffect(input,maxBytes),scope=snapshotBinding(binding),effect=readEffect(candidate);
+   const evidence=await this.deps.effects.verify(effect,scope);
+   if(!evidence||!this.current(ctx,scope)||this.strict.state!=='ONLINE_ALLOWED')return null;
+   return this.effectGrants.approve(ctx,scope,candidate,{...evidence,humanConfirmed:true});
+  }catch{return null;}
  }
  finish(ctx:OperationContext):void{this.#active.get(ctx)?.abort();this.#active.delete(ctx);}
  close():void{if(this.#closed)return;this.#closed=true;this.strict.close();}
