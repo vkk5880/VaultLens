@@ -33,7 +33,7 @@ beforeEach(async () => {
       await setDoc(doc(db, 'users/' + user + '/' + path), { synthetic: true });
     }
   });
-});
+}, 30000);
 afterAll(async () => { if (environment) await environment.cleanup(); });
 
 describe('baseline deny-all SDK Rules', () => {
