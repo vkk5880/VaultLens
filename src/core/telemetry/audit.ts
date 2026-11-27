@@ -41,8 +41,9 @@ export class LocalAudit implements ConsentAudit {
  async list(profileId:string):Promise<AuditEvent[]>{
   identity.parse(profileId);
   const now=Date.now(),rows=await this.db.audit.where('profileId').equals(profileId).limit(capacity).toArray();
-  return rows.flatMap(({profileId:_partition,...event})=>{
-   const parsed=eventSchema.safeParse(event);
+  return rows.flatMap(row=>{
+   const parsed=eventSchema.safeParse({id:row.id,category:row.category,outcome:row.outcome,timestamp:row.timestamp,
+    policyEpoch:row.policyEpoch,reason:row.reason});
    return parsed.success&&parsed.data.timestamp>=now-retention&&parsed.data.timestamp<=now?[parsed.data]:[];
   }).sort((a,b)=>b.timestamp-a.timestamp);
  }

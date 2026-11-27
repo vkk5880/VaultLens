@@ -22,6 +22,7 @@ export class StrictMode implements AdmissionCoordinator {
  #tabs:TabCoordinator;
  #generation=0;
  #disposed=false;
+ #wake=()=>{if(document.visibilityState==='visible')this.#invalidate();};
  #invalidate=()=>{
   this.#generation++;this.#state='STRICT_PENDING';this.#epoch=-1;this.revoke();
  };
@@ -33,6 +34,7 @@ export class StrictMode implements AdmissionCoordinator {
    window.addEventListener('pagehide',this.#invalidate);
    window.addEventListener('online',this.#invalidate);
    window.addEventListener('offline',this.#invalidate);
+   document.addEventListener('visibilitychange',this.#wake);
   }
  }
  get state():StrictState{return this.#state;}
@@ -118,6 +120,7 @@ export class StrictMode implements AdmissionCoordinator {
    window.removeEventListener('pagehide',this.#invalidate);
    window.removeEventListener('online',this.#invalidate);
    window.removeEventListener('offline',this.#invalidate);
+   document.removeEventListener('visibilitychange',this.#wake);
   }
  }
 }

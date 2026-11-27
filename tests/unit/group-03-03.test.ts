@@ -1,4 +1,8 @@
-import {describe,it,expect} from 'vitest';
+import {describe,it,expect,vi} from 'vitest';
+import {EgressBroker} from '../../src/core/policy/dispatch';
+import {ConsentStore} from '../../src/core/policy/consent';
+import {freezePayload} from '../../src/core/policy/payload';
+import type {AdmissionCoordinator,TransportAdapter} from '../../src/core/policy/egress';
 import {Revocation} from '../../src/core/policy/revocation';
 import {createOperation} from '../../src/core/contracts/runtime';
 
@@ -22,4 +26,51 @@ describe('03.03 revocation',()=>{
   expect(a.signal.aborted&&b.signal.aborted).toBe(true);
   expect(revocation.current(a,fence)).toBe(false);
  });
+});
+
+function fixture(){
+ const grants=new ConsentStore(),revocation=new Revocation();
+ const binding={fence,sessionId:'1c5788b4-12d3-48b6-b210-4aba0f509346',chatId:null,configVersion:1,capabilityVersion:1,sources:[]};
+ const candidate=freezePayload({purpose:'inference',destination:'https://example.com/generate',backend:'test',project:'test',
+ model:'test-model',system:'',query:'Public test',history:[],snippets:[],attachments:[],tools:[],toolResults:[],
+ config:{temperature:0,maxOutputTokens:32,mode:'ONLY_IN_CLOUD',grounding:'none'},urls:[],headers:{}},10000);
+ const token=grants.approve(candidate,binding,{humanConfirmed:true,independentPublic:true,nonPersonal:true,nonConfidential:true,
+ providerTermsVerified:true,adapterVerified:true,dualEligible:false,groundingVerified:false,mediaVerified:false});
+ let tail:Promise<unknown>=Promise.resolve(),locked=false,live=true;
+ const admission:AdmissionCoordinator={
+  run<T>(_signal:AbortSignal,work:()=>Promise<T>){
+   const next=tail.catch(()=>{}).then(async()=>{locked=true;try{return await work();}finally{locked=false;}});
+   tail=next;return next;
+  },authorize:async()=>live,current:()=>live,
+ };
+ let resolve:(value:unknown)=>void=()=>{};
+ const response=new Promise<unknown>(done=>{resolve=done;});
+ const begin=vi.fn(()=>{expect(locked).toBe(true);return response;});
+ const adapter:TransportAdapter={destination:'https://example.com/generate',backend:'test',project:'test',model:'test-model',
+  purposes:['inference'],maxBytes:10000,mode:'ONLY_IN_CLOUD',grounding:'none',tools:[],media:false,begin};
+ const audit={record:vi.fn(async()=>{})};
+ const broker=new EgressBroker(admission,grants,revocation,audit,new Map([['test',adapter]]));
+ return {broker,request:{context:ctx(),binding,candidate,token},begin,resolve,audit,close:()=>{live=false;},isLocked:()=>locked};
+}
+it('reserves one grant use and releases admission before awaiting transport',async()=>{
+ const f=fixture(),apply=vi.fn();
+ const first=f.broker.dispatch(f.request,'test',apply),second=f.broker.dispatch(f.request,'test',apply);
+ await vi.waitFor(()=>expect(f.begin).toHaveBeenCalledTimes(1));
+ expect(await second).toEqual({status:'denied',potentiallySent:false});
+ expect(f.isLocked()).toBe(false);f.resolve('public result');
+ expect(await first).toEqual({status:'applied',potentiallySent:true});
+ expect(apply).toHaveBeenCalledTimes(1);
+});
+it('revocation after handoff drops late results without refund',async()=>{
+ const f=fixture(),apply=vi.fn();
+ const pending=f.broker.dispatch(f.request,'test',apply);
+ await vi.waitFor(()=>expect(f.begin).toHaveBeenCalledTimes(1));
+ f.close();f.broker.cancelGrant(f.request.token);f.resolve('late');
+ expect(await pending).toEqual({status:'cancelled',potentiallySent:true});
+ expect(apply).not.toHaveBeenCalled();
+});
+it('required audit failure prevents handoff',async()=>{
+ const f=fixture();f.audit.record.mockRejectedValueOnce(new Error('storage'));
+ expect(await f.broker.dispatch(f.request,'test',()=>{})).toEqual({status:'denied',potentiallySent:false});
+ expect(f.begin).not.toHaveBeenCalled();
 });

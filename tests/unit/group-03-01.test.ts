@@ -34,3 +34,11 @@ describe('03.01 policy',()=>{
   expect(sameFence(a,{...a,unlockGeneration:1})).toBe(false);
  });
 });
+
+it('allows only separately opted-in encrypted secret backup, never sync or model access',()=>{
+ const p={storage:'VAULT',egress:'CIPHERTEXT_ONLY',sync:'NEVER',version:2};
+ expect(permits(p,true,'ciphertext-backup',{...online,vaultUnlocked:false})).toBe(true);
+ expect(permits(p,true,'ciphertext-backup',{...online,ciphertextOptIn:false})).toBe(false);
+ expect(permits(p,true,'ciphertext-sync',online)).toBe(false);
+ expect(permits(p,true,'model-read',online)).toBe(false);
+});

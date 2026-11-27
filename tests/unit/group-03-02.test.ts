@@ -35,3 +35,14 @@ describe('03.02 immutable consent',()=>{
   expect(store.valid(token,candidate,binding)).toBe(false);
  });
 });
+
+it('rejects obvious private identifiers and separates content-free setup grants',()=>{
+ const store=new ConsentStore();
+ const privateCandidate=freezePayload({...input,query:'Email me at person@example.com'},10000);
+ expect(()=>store.approve(privateCandidate,binding,approval)).toThrow();
+ const control=freezePayload({...input,purpose:'config',query:''},10000);
+ expect(()=>store.approveControl(control,binding,false)).toThrow();
+ const token=store.approveControl(control,binding,true);
+ expect(store.valid(token,control,binding)).toBe(true);
+ expect(()=>store.approveControl(freezePayload({...input,purpose:'config'},10000),binding,true)).toThrow();
+});

@@ -1,6 +1,6 @@
 import type { OperationContext } from '../contracts/runtime';
 import type { Policy, RecordMetadata, Source } from '../contracts/domain';
-import { identity, revision, source, matchesSource } from '../contracts/domain';
+import { identity, revision, source, matchesSource, policy } from '../contracts/domain';
 import { normalRecord,documentFields } from '../storage/schema';
 import type { NormalRecord, ReceiptRow, ProposalRow, BlobManifest } from '../storage/schema';
 import type { KnowledgeDb } from '../storage/db';
@@ -19,6 +19,8 @@ export interface RepositoryAuthority {
   /** Group 03 alone validates the frozen exact cloud retrieval scope. Default is deny. */
   allowsReceipt?(ctx:OperationContext,receipt:Readonly<ReceiptRow>):boolean;
   allowsCloudScope?(ctx:OperationContext,sources:readonly Source[],publicQuery:string):boolean;
+  /** Explicit host-reviewed policy edit, not ordinary mutation or model proposal. */
+  allowsPolicyChange?(ctx:OperationContext,before:RecordMetadata,after:RecordMetadata):boolean;
 }
 export class KnowledgeRepository {
   constructor(private readonly db: KnowledgeDb, private readonly authority: RepositoryAuthority) {}
@@ -134,7 +136,22 @@ export class KnowledgeRepository {
       return receipt;
     }));
   }
+  async changeNormalPolicy(ctx:OperationContext,id:string,expected:number,expectedPolicyVersion:number,
+    next:Pick<Policy,'egress'|'sync'>,confirmed:boolean):Promise<ReceiptRow>{
+    if(confirmed!==true||ctx.purpose!=='mutate'||!this.authority.allowsPolicyChange)throw new Error('POLICY_DENIED');
+    identity.parse(id);revision.parse(expected);revision.parse(expectedPolicyVersion);
+    const target=policy.parse({storage:'NORMAL',egress:next.egress,sync:next.sync,version:revision.parse(expectedPolicyVersion+1)});
+    const old=await this.read(ctx,id);
+    if(!old||old.metadata.revision!==expected||old.metadata.policy.version!==expectedPolicyVersion)throw new Error('CONFLICT');
+    if(old.metadata.policy.egress===target.egress&&old.metadata.policy.sync===target.sync)throw new Error('INVALID_INPUT');
+    return this.saveInternal(ctx,{...old,metadata:{...old.metadata,policy:target,revision:revision.parse(expected+1),
+      updatedAt:new Date().toISOString()}},expected,undefined,undefined,undefined,true);
+  }
   async save(ctx: OperationContext, input: unknown, expected: number | null, reviewed?:Readonly<{id:string;factIndex:number}>,attachment?:Readonly<{id:string;checksum:string}>,parsedOriginalHash?:string): Promise<ReceiptRow> {
+    return this.saveInternal(ctx,input,expected,reviewed,attachment,parsedOriginalHash,false);
+  }
+  private async saveInternal(ctx:OperationContext,input:unknown,expected:number|null,reviewed:Readonly<{id:string;factIndex:number}>|undefined,
+    attachment:Readonly<{id:string;checksum:string}>|undefined,parsedOriginalHash:string|undefined,policyEdit:boolean):Promise<ReceiptRow>{
     // Zod's unknown payload field retains references; snapshot before the first asynchronous digest.
     const value = normalRecord.parse(structuredClone(normalRecord.parse(input)));
     reviewed=reviewed?Object.freeze({...reviewed}):undefined;
@@ -196,8 +213,15 @@ export class KnowledgeRepository {
             old?.value.payload.mime!==value.payload.mime)throw new Error('POLICY_DENIED');
         }else if(fields.attachmentIds.length||fields.parser||value.payload.hash!==null)throw new Error('POLICY_DENIED');
       }else if(attachment||parsedOriginalHash!==undefined)throw new Error('INVALID_INPUT');
-      // Policy transitions require the dedicated fence/encryption path, never ordinary edit.
-      if (old && JSON.stringify(old.value.metadata.policy) !== JSON.stringify(meta.policy)) throw new Error('POLICY_DENIED');
+      // Normal permission-only edits reuse the canonical revision/epoch/dirty journal transaction.
+      // Vault storage transitions remain exclusively Group 06's encrypted path.
+      if(old&&JSON.stringify(old.value.metadata.policy)!==JSON.stringify(meta.policy)){
+        const before=old.value.metadata;
+        if(!policyEdit||ctx.purpose!=='mutate'||meta.policy.storage!=='NORMAL'||before.policy.storage!=='NORMAL'||
+          meta.policy.version!==before.policy.version+1||JSON.stringify(old.value.payload)!==JSON.stringify(value.payload)||
+          JSON.stringify(before.lineage)!==JSON.stringify(meta.lineage)||before.origin!==meta.origin||
+          !this.authority.allowsPolicyChange?.(ctx,before,meta))throw new Error('POLICY_DENIED');
+      }else if(policyEdit)throw new Error('POLICY_DENIED');
       if (old && (old.value.metadata.kind !== meta.kind || old.value.metadata.createdAt !== meta.createdAt)) throw new Error('INVALID_INPUT');
       this.assertCurrent(ctx);
       if (!old && await this.db.normalRecords.where('profileId').equals(ctx.profileId).count() >= 10000) throw new Error('STORAGE_FULL');

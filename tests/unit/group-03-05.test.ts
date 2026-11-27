@@ -1,4 +1,7 @@
+import 'fake-indexeddb/auto';
 import {describe,it,expect} from 'vitest';
+import {openKnowledgeDb} from '../../src/core/storage/db';
+import {LocalAudit} from '../../src/core/telemetry/audit';
 import {EligibleScope} from '../../src/core/policy/eligible-retrieval';
 import {DisclosureMap,externalDenial,validatedToolResult} from '../../src/core/policy/disclosure';
 import {createOperation} from '../../src/core/contracts/runtime';
@@ -30,4 +33,18 @@ describe('03.05 exact scope',()=>{
   expect(validatedToolResult({value:Infinity},()=>true)).toBeNull();
   expect(validatedToolResult({value:2},()=>true)).toEqual({value:2});
  });
+});
+
+it('stores bounded redacted local audit events and supports clear',async()=>{
+ const db=await openKnowledgeDb(()=>{});
+ try{
+  const audit=new LocalAudit(db);
+  await audit.record(fence,'inference');
+  const events=await audit.list(fence.profileId);
+  expect(events).toHaveLength(1);
+  expect(Object.keys(events[0]!).sort()).toEqual(['category','id','outcome','policyEpoch','reason','timestamp']);
+  await expect(audit.append(fence.profileId,{...events[0],prompt:'private'})).rejects.toThrow();
+  await audit.clear(fence.profileId);
+  expect(await audit.list(fence.profileId)).toEqual([]);
+ }finally{db.close();await db.delete();}
 });
