@@ -1,8 +1,10 @@
 /// <reference lib="webworker" />
 import { cacheName,cacheRequestPath,readManifest,STRICT_CSP } from './cache-manifest';
+import { ClientBarrier } from './client-barrier';
 import { cacheReady } from './cache-stage';
 
 const scope=globalThis as unknown as ServiceWorkerGlobalScope & {__VAULTLENS_OFFLINE_MANIFEST__?:unknown};
+const barrier=new ClientBarrier();
 const manifest=()=>readManifest(scope.__VAULTLENS_OFFLINE_MANIFEST__);
 const failure=(status=503)=>new Response('Local asset unavailable.',{status,headers:{
  'Content-Type':'text/plain; charset=utf-8','Content-Security-Policy':STRICT_CSP,'Cache-Control':'no-store',
@@ -20,16 +22,24 @@ scope.addEventListener('fetch',event=>{
    if(!await caches.has(cacheName(m)))return failure();
    const cache=await caches.open(cacheName(m));
    // Never fetch on miss; never serve a partially staged build.
-   if(!await cache.match(origin+'/.vaultlens-offline-ready'))return failure();
+   const marker=await cache.match(origin+'/.vaultlens-offline-ready');
+   if(!marker||await marker.text()!==m.buildId)return failure();
    return await cache.match(origin+path)??failure();
   }catch{return failure();}
  })());
 });
 scope.addEventListener('message',event=>{
- if(event.data?.type!=='SHELL_STATUS'||!event.ports[0])return;
+ if(!event.ports[0]||!['SHELL_STATUS','SHELL_BARRIER'].includes(event.data?.type))return;
  const port=event.ports[0];
  event.waitUntil((async()=>{
-  try{const m=manifest();port.postMessage({buildId:m.buildId,schema:m.schema,ready:await cacheReady(m,scope.location.origin)});}
+  try{
+   const m=manifest(),ready=await cacheReady(m,scope.location.origin);
+   if(event.data.type==='SHELL_STATUS'){port.postMessage({buildId:m.buildId,schema:m.schema,ready});return;}
+   const epoch=event.data.epoch,source=event.source;
+   if(!ready||!source||!('id' in source)||!barrier.acknowledge(source.id,epoch)){port.postMessage({epoch,allContextsClosed:false});return;}
+   const clients=await scope.clients.matchAll({type:'all',includeUncontrolled:true});
+   port.postMessage({epoch,allContextsClosed:barrier.allClosed(clients,epoch)});
+  }
   catch{port.postMessage({ready:false});}finally{port.close();}
  })());
 });

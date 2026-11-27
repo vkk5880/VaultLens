@@ -3,7 +3,8 @@ import { ADMISSION_LOCK, notifyPolicyEpoch } from '../storage/writer-lock';
 import { bumpEpoch, readEpoch } from '../storage/transactions';
 import type { ConfigSnapshot } from './config-snapshot';
 import { CONFIG_MAX_AGE } from './config-snapshot';
-const KEY='origin:configKill';
+export const CONFIG_KILL_KEY='origin:configKill';
+const KEY=CONFIG_KILL_KEY;
 export async function configKilled(db:KnowledgeDb):Promise<boolean>{
  try{
   const row=await db.settings.get(KEY);

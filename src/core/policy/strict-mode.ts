@@ -13,6 +13,7 @@ import {authorizeEffectData} from './effect-authority';
 import type {ProtectedEffectAuthority} from './effect-authority';
 import type {LiveRequest} from './live-consent';
 import {abortable} from './stream';
+import {configKilled} from './config-kill';
 
 export type TeardownReceipt=Readonly<{epoch:number;allContextsClosed:boolean;strictShellReady:boolean}>;
 export interface OnlineLifecycle {
@@ -153,7 +154,7 @@ export class StrictMode implements AdmissionCoordinator {
   try{
    if(!this.currentLive(request))return false;
    const pref=await this.db.transaction('r',this.db.settings,()=>this.#tabs.read());
-   return !pref.deviceOnly&&pref.epoch===request.binding.fence.policyEpoch&&this.currentLive(request);
+   return !pref.deviceOnly&&pref.epoch===request.binding.fence.policyEpoch&&!await configKilled(this.db)&&this.currentLive(request);
   }catch{return false;}
  }
  currentEffect(request:EffectRequest):boolean{
@@ -166,7 +167,7 @@ export class StrictMode implements AdmissionCoordinator {
     this.db.vaultEnvelopes,this.db.outbox,this.db.receipts,this.db.budgets],async()=>{
     const current=await this.#tabs.read();
     return !current.deviceOnly&&current.epoch===request.binding.fence.policyEpoch&&
-     await authorizeEffectData(this.db,request,effect,this.protectedEffects)&&this.currentEffect(request);
+     !await configKilled(this.db)&&await authorizeEffectData(this.db,request,effect,this.protectedEffects)&&this.currentEffect(request);
    });
   }catch{return false;}
  }
@@ -178,7 +179,8 @@ export class StrictMode implements AdmissionCoordinator {
    }else if(!['inference','grounding','tool-followup'].includes(payload.purpose))return false;
    return await this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.mutationJournal],async()=>{
     const state=await this.#tabs.read();
-    if(state.deviceOnly||state.epoch!==request.binding.fence.policyEpoch)return false;
+    if(state.deviceOnly||state.epoch!==request.binding.fence.policyEpoch||
+     (payload.purpose!=='config'&&await configKilled(this.db)))return false;
     return await exactSnippetsCurrent(this.db,request.context,request.binding.sources,payload.snippets)&&this.current(request);
    });
   }catch{return false;}
