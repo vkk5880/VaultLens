@@ -44,7 +44,7 @@ export function normalizeWorksheet(sheet:OfficeSheet,options:Readonly<{source:un
  }
  if(width!==options.columns.length||!byRow.has(1))throw new Error('INVALID_INPUT');
  const values=(row:Map<number,string|null>)=>Array.from({length:width},(_,i)=>row.get(i+1)??null);
- const last=Math.max(...byRow.keys()),rows:CsvRow[]=[],rejected:number[]=[];
+ const last=Array.from(byRow.keys()).reduce((a,b)=>Math.max(a,b),1),rows:CsvRow[]=[],rejected:number[]=[];
  for(let row=2;row<=last;row++){const cells=byRow.get(row);if(cells)rows.push({row,cells:values(cells)});else rejected.push(row);}
  const data=prepareDataset({header:values(byRow.get(1)!).map(v=>v??''),rows,rejected,delimiter:',',encoding:'utf-8'},options);
  return {...data,manifest:{...data.manifest,worksheet:{name:sheet.name,dateSystem:options.dateSystem,cachedFormulas:options.acceptFormulaCache}}};

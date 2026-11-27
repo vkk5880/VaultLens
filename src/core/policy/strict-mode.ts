@@ -223,7 +223,7 @@ export class StrictMode implements AdmissionCoordinator {
    if(request.context.purpose==='probe'){
     if(!isControlPayload(payload)||request.binding.sources.length!==0)return false;
    }else if(!['inference','grounding','tool-followup'].includes(payload.purpose))return false;
-   const resultDisclosure=payload.purpose==='tool-followup'&&payload.toolResults.length>0;
+   const resultDisclosure=payload.purpose==='tool-followup'&&payload.tools.some(t=>t.name==='public_aggregate')&&payload.toolResults.length>0;
    const payloadHash=resultDisclosure?await aggregateDigest(new TextEncoder().encode(request.candidate.serialized)):null;
    return await this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.mutationJournal,this.db.budgets],async()=>{
     const state=await this.#tabs.read();

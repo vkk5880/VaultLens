@@ -92,6 +92,6 @@ export async function exactSnippetsCurrent(db:KnowledgeDb,ctx:OperationContext,s
 
 /** Aggregate payloads bind a current public source without exporting its raw snippet. */
 export async function payloadSourcesCurrent(db:KnowledgeDb,ctx:OperationContext,selected:readonly Source[],payload:import('./payload').Payload){
- if(payload.purpose==='tool-followup')return selected.length===1&&aggregatePayloadShape(payload)&&await eligibleSourcesCurrent(db,ctx,selected);
+ if(payload.purpose==='tool-followup'&&payload.tools.some(tool=>tool.name==='public_aggregate'))return selected.length===1&&aggregatePayloadShape(payload)&&await eligibleSourcesCurrent(db,ctx,selected);
  return exactSnippetsCurrent(db,ctx,selected,payload.snippets);
 }
