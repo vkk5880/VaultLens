@@ -11,8 +11,9 @@ export type ModelResult=Readonly<{text:string;observed:Source;finish:string;bloc
 export function normalizeResponse(response:Response,mode:Mode,started:number):ModelResult{
  const observed:Source=response.inferenceSource===InferenceSource.ON_DEVICE?'ON_DEVICE':
   response.inferenceSource===InferenceSource.IN_CLOUD?'IN_CLOUD':'UNKNOWN';
+ if(observed==='UNKNOWN')throw new Error('MODEL_UNAVAILABLE');
  if(mode==='ONLY_ON_DEVICE'&&observed!=='ON_DEVICE'||mode==='ONLY_IN_CLOUD'&&observed!=='IN_CLOUD')
-  throw new Error(observed==='UNKNOWN'?'MODEL_UNAVAILABLE':'POLICY_DENIED');
+  throw new Error('POLICY_DENIED');
  const finish=String(response.candidates?.[0]?.finishReason??'UNKNOWN');
  const blocked=Boolean(response.promptFeedback?.blockReason)||['SAFETY','RECITATION','BLOCKLIST','PROHIBITED_CONTENT','SPII'].includes(finish);
  const text=blocked?'':response.text();

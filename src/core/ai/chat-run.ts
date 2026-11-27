@@ -4,6 +4,7 @@ import {remainingMs} from '../contracts/runtime';
 import type {SafeError} from '../contracts/errors';
 import {failure} from '../contracts/errors';
 import type {Source} from '../contracts/domain';
+import {readPayload} from '../policy/payload';
 import type {AdmissionRequest} from '../policy/egress';
 import type {EgressBroker,PersistResult} from '../policy/dispatch';
 import type {ModelResult} from './adapters/hybrid';
@@ -52,6 +53,7 @@ export class ChatRun{
  async cloud(broker:EgressBroker,request:AdmissionRequest,adapterId:string,persist:PersistResult){
   try{
    if(request.context!==this.ctx)throw new Error('POLICY_DENIED');
+   const mode=readPayload(request.candidate).config.mode;
    await this.start();let final:ModelResult|undefined;
    const cancel=()=>broker.cancelGrant(request.token);
    this.signal.addEventListener('abort',cancel,{once:true});
@@ -65,7 +67,7 @@ export class ChatRun{
      }
     },async(data,guard)=>{
      const parsed=finalSchema.safeParse(data);
-     if(!parsed.success||!this.valid(parsed.data)||parsed.data.observed!=='IN_CLOUD'||!await this.current())throw new Error('POLICY_DENIED');
+     if(!parsed.success||!this.valid(parsed.data)||(parsed.data.observed!=='IN_CLOUD'&&(mode==='ONLY_IN_CLOUD'||parsed.data.observed!=='ON_DEVICE'))||!await this.current())throw new Error('POLICY_DENIED');
      await persist(parsed.data,guard);final=parsed.data;
     });
     if(await this.current()){

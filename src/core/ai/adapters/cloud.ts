@@ -1,7 +1,8 @@
-import {getGenerativeModel,InferenceMode} from 'firebase/ai';
+import {getAI,GoogleAIBackend,getGenerativeModel,InferenceMode} from 'firebase/ai';
 import type {AI} from 'firebase/ai';
 import type {TransportAdapter} from '../../policy/egress';
 import type {Payload} from '../../policy/payload';
+import type {FirebaseOnlineController} from '../../../firebase/online-controller';
 import type {ServiceRegistry} from '../../../firebase/service-registry';
 import {generate,normalizeResponse,checkSignal} from './hybrid';
 import type {TransportEvent} from '../../policy/stream';
@@ -14,15 +15,15 @@ export interface CloudAdapterOptions{
 /** Ordinary reviewed text only. Grounding, media and tool follow-up have separate gates. */
 export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAdapterOptions):TransportAdapter{
  const config=Object.freeze({...options});
- if(!config.verified()||registry.signal.aborted||!config.model||config.mode!=='ONLY_IN_CLOUD')
+ if(!config.verified()||registry.signal.aborted||!config.model||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified()))
   throw new Error('POLICY_DENIED');
- const model=getGenerativeModel(ai,{mode:InferenceMode.ONLY_IN_CLOUD,inCloudParams:{model:config.model,
+ const model=getGenerativeModel(ai,{mode:InferenceMode[config.mode],inCloudParams:{model:config.model,
   generationConfig:{temperature:config.temperature,maxOutputTokens:config.maxOutputTokens}}});
  let ready=true;
  registry.add('group04-ai-'+config.mode+'-'+config.model,()=>{ready=false;});
  function prompt(payload:Payload,signal:AbortSignal){
   checkSignal(signal);
-  if(!ready||registry.signal.aborted||!config.verified()||payload.purpose!=='inference'||
+  if(!ready||registry.signal.aborted||!config.verified()||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified())||payload.purpose!=='inference'||
    payload.model!==config.model||payload.backend!==config.backend||payload.project!==config.project||payload.destination!==config.destination||
    payload.config.mode!==config.mode||payload.config.grounding!=='none'||payload.config.temperature!==config.temperature||
    payload.config.maxOutputTokens!==config.maxOutputTokens||payload.system||payload.history.length||payload.snippets.length||
@@ -52,5 +53,30 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
     yield {sequence,kind:'complete',data:normalizeResponse(response,config.mode,started)};
    })();
   },
+ });
+}
+
+/** Register this inert facade with the existing broker. Firebase handles and SDK
+ * model construction are acquired only during admitted synchronous handoff. */
+export function onlineCloudAdapter(controller:FirebaseOnlineController,options:CloudAdapterOptions):TransportAdapter{
+ const config=Object.freeze({...options});
+ const sessions=new WeakMap<ServiceRegistry,TransportAdapter>();
+ const use=<T>(signal:AbortSignal,work:(adapter:TransportAdapter)=>T):T=>{
+  if(!config.verified()||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified()))throw new Error('POLICY_DENIED');
+  return controller.withApp(signal,(app,registry)=>{
+   if(app.options.projectId!==config.project)throw new Error('POLICY_DENIED');
+   let adapter=sessions.get(registry);
+   if(!adapter){
+    adapter=cloudTextAdapter(getAI(app,{backend:new GoogleAIBackend()}),registry,config);
+    sessions.set(registry,adapter);
+   }
+   return work(adapter);
+  });
+ };
+ return Object.freeze({
+  destination:config.destination,backend:config.backend,project:config.project,model:config.model,
+  purposes:['inference'] as const,maxBytes:config.maxBytes,mode:config.mode,grounding:'none' as const,tools:[],media:false,
+  begin:(payload:Payload,signal:AbortSignal)=>use(signal,adapter=>adapter.begin(payload,signal)),
+  beginStream:(payload:Payload,signal:AbortSignal)=>use(signal,adapter=>adapter.beginStream!(payload,signal)),
  });
 }
