@@ -29,6 +29,8 @@ import { readEpoch } from '../storage/transactions';
 import { KnowledgeRepository } from './repository';
 import { captureValue } from './capture';
 import type { CaptureInput } from './capture';
+import {CloudDrafts,cloudIntentSchema} from './cloud-drafts';
+import {threadSchema} from '../storage/schema';
 import { ChatDrafts } from './drafts';
 import { IndexJobs } from './index-jobs';
 import { IngestionJobs } from './ingestion';
@@ -432,8 +434,23 @@ export class LocalWorkspace {
   const receipt=await this.run('capture',ctx=>createThread(this.repo,ctx,title));
   this.changed();return receipt;
  }
+ async deferCloudReview(threadId:string,expected:number,mode:ComposerMode,selectedTurns:readonly string[]){
+  const intent=cloudIntentSchema.parse({version:1,intent:'review-cloud',mode,tier:'NORMAL',selectedTurns});
+  return this.run('mutate',async ctx=>{
+   const row=await this.repo.read(ctx,threadId);
+   if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected)throw new Error('STALE_OPERATION');
+   const turns=threadSchema.parse(row.payload.fields).turns;
+   if(intent.selectedTurns.some(id=>!turns.some(turn=>turn.id===id)))throw new Error('STALE_OPERATION');
+   await new CloudDrafts(this.drafts).save(ctx,threadId,expected,intent);
+  });
+ }
+ loadCloudReview(threadId:string,expected:number){return this.run('retrieve',ctx=>new CloudDrafts(this.drafts).load(ctx,threadId,expected));}
  async draft(threadId:string,revision:number,text:string){return this.run('mutate',ctx=>this.drafts.save(ctx,threadId,revision,text));}
- async loadDraft(threadId:string,revision:number){return this.run('retrieve',ctx=>this.drafts.load(ctx,threadId,revision));}
+ async loadDraft(threadId:string,revision:number){return this.run('retrieve',async ctx=>{
+  const raw=await this.drafts.load(ctx,threadId,revision);
+  if(raw)try{if(cloudIntentSchema.safeParse(JSON.parse(raw)).success)return null;}catch{/* ordinary text draft */}
+  return raw;
+ });}
  async addUserTurn(threadId:string,revision:number,text:string,parentId:string|null,branchId:string){
   const receipt=await this.run('mutate',ctx=>appendTurn(this.repo,ctx,threadId,revision,
    {id:crypto.randomUUID(),parentId,branchId,role:'user',text,status:'complete',evidence:[]}));

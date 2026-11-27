@@ -17,6 +17,7 @@ import {VaultTransition} from '../crypto/vault-transition';
 import {reverseVaultRecord} from '../crypto/vault-reverse';
 import type {CommittedTransition} from './policy-transition';
 import {VaultRepository,openPackage} from '../crypto/vault-repository';
+import {cloudIntentSchema} from './cloud-drafts';
 import {threadSchema} from '../storage/schema';
 import {prepareVaultSync,openSyncOperation} from '../sync/sync-crypto';
 import type {SyncHeader} from '../sync/sync-envelope';
@@ -211,6 +212,15 @@ export class VaultWorkspace{
    {...value,metadata:{...value.metadata,revision:revision.parse(value.metadata.revision+1),updatedAt:new Date().toISOString()},
     payload:{...value.payload,title,fields:{text}}},true),true);
  }
+ async deferCloudReview(value:VaultRecord,selectedTurns:readonly string[]){
+  if(value.metadata.kind!=='chat'||value.metadata.policy.egress!=='NEVER'||value.metadata.policy.sync!=='NEVER')throw new Error('POLICY_DENIED');
+  const turns=threadSchema.parse(value.payload.fields).turns;
+  if(selectedTurns.some(id=>!turns.some(turn=>turn.id===id)))throw new Error('STALE_OPERATION');
+  const intent=cloudIntentSchema.parse({version:1,intent:'review-cloud',mode:'sanitize-cloud',tier:'VAULT',selectedTurns});
+  return this.run('mutate',ctx=>this.#repo.replace(ctx,value.metadata.id,value.metadata.revision,
+   {...value,metadata:{...value.metadata,revision:revision.parse(value.metadata.revision+1),updatedAt:new Date().toISOString()}},true,intent),true);
+ }
+ loadCloudReview(id:string,expected:number){return this.run('retrieve',ctx=>this.#repo.readCloudIntent(ctx,id,expected));}
  appendChat(value:VaultRecord,text:string){
   if(value.metadata.kind!=='chat'||!text.trim())throw new Error('INVALID_INPUT');
   const previous=threadSchema.parse(value.payload.fields).turns, parent=previous.at(-1);

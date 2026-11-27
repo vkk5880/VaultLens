@@ -2,7 +2,9 @@ import {z} from 'zod';
 import {identity,record,revision,instant} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
 import type {KnowledgeDb} from '../storage/db';
-import {normalRecord,documentFields} from '../storage/schema';
+import {cloudIntentSchema} from '../knowledge/cloud-drafts';
+import type {CloudDraft} from '../knowledge/cloud-drafts';
+import {normalRecord,documentFields,threadSchema} from '../storage/schema';
 import {readEpoch,bumpEpoch} from '../storage/transactions';
 import {withWriter,notifyPolicyEpoch} from '../storage/writer-lock';
 import {VaultCipher,openEnvelope,MAX_ENVELOPE_BYTES} from './envelope';
@@ -29,8 +31,13 @@ export const vaultRecord=z.object({metadata:record,payload}).strict().superRefin
 });
 export type VaultRecord=z.infer<typeof vaultRecord>;
 export const vaultPackage=z.object({value:vaultRecord,history:z.array(z.union([normalRecord,vaultRecord])).max(256),
-  attachments:z.array(vaultAttachment).max(10).optional()}).strict().superRefine((v,ctx)=>{
+  attachments:z.array(vaultAttachment).max(10).optional(),deferredCloudIntent:cloudIntentSchema.optional()}).strict().superRefine((v,ctx)=>{
   const m=v.value.metadata,attachments=v.attachments??[];
+  if(v.deferredCloudIntent){
+    const thread=threadSchema.safeParse(v.value.payload.fields);
+    if(m.kind!=='chat'||v.deferredCloudIntent.tier!=='VAULT'||!thread.success||
+      v.deferredCloudIntent.selectedTurns.some(id=>!thread.data.turns.some(turn=>turn.id===id)))ctx.addIssue({code:'custom',message:'Invalid encrypted deferred intent'});
+  }
   if(v.history.some(h=>h.metadata.id!==m.id||h.metadata.profileId!==m.profileId||h.metadata.revision>=m.revision||
     h.metadata.kind!==m.kind)||new Set(v.history.map(h=>h.metadata.revision)).size!==v.history.length||
     new Set(attachments.map(a=>a.id)).size!==attachments.length||new Set(attachments.map(a=>a.sourceId)).size!==attachments.length||
@@ -150,6 +157,14 @@ export class VaultRepository{
     catch(e){bytes.fill(0);throw e;}
   }
   async read(ctx:OperationContext,id:string,intent:'manual'|'local-model',confirmed=false):Promise<VaultRecord>{
+    return (await this.readPackage(ctx,id,intent,confirmed)).value;
+  }
+  async readCloudIntent(ctx:OperationContext,id:string,expected:number):Promise<CloudDraft|null>{
+    const pack=await this.readPackage(ctx,id,'manual');
+    if(pack.value.metadata.kind!=='chat'||pack.value.metadata.revision!==expected)throw new Error('STALE_OPERATION');
+    return pack.deferredCloudIntent??null;
+  }
+  private async readPackage(ctx:OperationContext,id:string,intent:'manual'|'local-model',confirmed=false):Promise<VaultPackage>{
     identity.parse(id);
     if(intent!=='manual'||ctx.purpose!=='retrieve')throw new Error('POLICY_DENIED');
     const access=await this.session.access();this.check(ctx,access);
@@ -166,7 +181,7 @@ export class VaultRepository{
     const result=await openPackage(access,id,snapshot.revision,snapshot.ciphertext);
     await this.checkLineage(ctx,access,result.value);
     if(result.value.metadata.kind==='secret'&&(intent!=='manual'||!confirmed))throw new Error('POLICY_DENIED');
-    return result.value;
+    return result;
   }
   private async checkLineage(ctx:OperationContext,access:VaultAccess,value:VaultRecord){
     const ancestors=await vaultLineage(this.db,access,value);
@@ -226,7 +241,7 @@ export class VaultRepository{
     })));
     await this.session.assertCurrent(access);this.check(ctx,access);return result;
   }
-  async replace(ctx:OperationContext,id:string,expected:number,input:unknown,confirmed:boolean){
+  async replace(ctx:OperationContext,id:string,expected:number,input:unknown,confirmed:boolean,deferredCloudIntent?:CloudDraft){
     if(!confirmed||ctx.purpose!=='mutate')throw new Error('POLICY_DENIED');
     const access=await this.session.access();this.check(ctx,access);
     identity.parse(id);revision.parse(expected);
@@ -239,7 +254,7 @@ export class VaultRepository{
       m.kind!==previous.kind||m.createdAt!==previous.createdAt||m.lineage.length||m.origin!=='captured'||previous.policy.egress!=='NEVER'||previous.policy.sync!=='NEVER'||JSON.stringify(m.policy)!==JSON.stringify(previous.policy)||
       (old.attachments?.length&&JSON.stringify(value.payload.fields)!==JSON.stringify(old.value.payload.fields)))
       throw new Error('INVALID_INPUT');
-    const ciphertext=await sealPackage(this.cipher,access,{value,history:[...old.history,old.value],...(old.attachments?{attachments:old.attachments}:{})});
+    const ciphertext=await sealPackage(this.cipher,access,{value,history:[...old.history,old.value],...(old.attachments?{attachments:old.attachments}:{}),...(deferredCloudIntent?{deferredCloudIntent:cloudIntentSchema.parse(deferredCloudIntent)}:{})});
     await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
       this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
       await this.assertMutation(ctx,access,id,expected);
