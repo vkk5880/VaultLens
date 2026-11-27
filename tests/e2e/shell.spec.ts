@@ -24,3 +24,24 @@ test('request classifier exposes no sensitive URL components', () => {
   expect(classifyRequest('https://example.test/private?token=synthetic', 'https://example.test')).toBe('same-origin-other');
   expect(classifyRequest('https://other.test/private', 'https://example.test')).toBe('external');
 });
+
+test('production build manifest references real assets and excludes probe harness', async ({ request }) => {
+  const response = await request.get('/manifest.json');
+  expect(response.ok()).toBe(true);
+  expect(response.headers()['content-type']).toContain('json');
+  const manifest = await response.json() as Record<string, { file: string; css?: string[]; isEntry?: boolean }>;
+  const entries = Object.entries(manifest);
+  expect(entries.length).toBeGreaterThan(0);
+  expect(entries.some(([name, entry]) => name === 'index.html' && entry.isEntry)).toBe(true);
+  for (const [name, entry] of entries) {
+    expect(name).not.toContain('tests/capability');
+    for (const asset of [entry.file, ...(entry.css ?? [])]) {
+      expect(asset).toMatch(/^assets\/[A-Za-z0-9_.-]+$/);
+      const artifact = await request.get('/' + asset);
+      expect(artifact.ok()).toBe(true);
+      expect(artifact.headers()['content-type']).not.toContain('text/html');
+    }
+  }
+  const excluded = await request.get('/tests/capability/index.html');
+  expect(excluded.status()).toBe(404);
+});

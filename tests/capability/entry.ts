@@ -18,19 +18,16 @@ if (button && mode && fixture && progress && output && import.meta.env.VITE_CAPA
     if (!selectedMode.success || !selectedFixture.success) { output.textContent = '{"status":"blocked"}'; return; }
     output.textContent = 'Running';
     let terminal = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
     try {
-      const execution = runProbe(import.meta.env, selectedMode.data, selectedFixture.data, value => {
-        if (!terminal && Number.isFinite(value) && value >= 0 && value <= 1) { progress.hidden = false; progress.value = value; }
-      });
-      const result = await Promise.race([execution, new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('timeout')), 600_000);
-      })]);
+      const result = await runProbe(import.meta.env, selectedMode.data, selectedFixture.data, value => {
+        if (!terminal && !controller.signal.aborted && Number.isFinite(value) && value >= 0 && value <= 1) { progress.hidden = false; progress.value = value; }
+      }, controller);
       output.textContent = JSON.stringify(result);
     } catch {
       output.textContent = '{"status":"blocked-or-error"}';
     } finally {
-      terminal = true; clearTimeout(timer); progress.hidden = true;
+      terminal = true; controller.abort(); progress.hidden = true;
     }
   });
 }
