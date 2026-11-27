@@ -1,0 +1,92 @@
+import { createOperation } from '../contracts/runtime';
+import type { OperationContext } from '../contracts/runtime';
+import type { NormalRecord } from '../storage/schema';
+import { normalRecord } from '../storage/schema';
+import { openKnowledgeDb } from '../storage/db';
+import type { KnowledgeDb } from '../storage/db';
+import { localProfile } from '../storage/local-state';
+import { readEpoch } from '../storage/transactions';
+import { KnowledgeRepository } from './repository';
+import { captureValue } from './capture';
+import type { CaptureInput } from './capture';
+import { ChatDrafts } from './drafts';
+import { IndexJobs } from './index-jobs';
+import { IngestionJobs } from './ingestion';
+import { ingestSavedText } from './ingest-text';
+import { retrieveLocal } from './retrieval';
+import { createThread,appendTurn } from './chats';
+
+/** Local capture only: no cloud, protected content, policy changes, model execution or sync. */
+export class LocalWorkspace {
+ private readonly lifetime=new AbortController();
+ private readonly active=new Set<string>();
+ private readonly repo:KnowledgeRepository;
+ private readonly drafts:ChatDrafts;
+ private readonly index:IndexJobs;
+ private readonly ingestion:IngestionJobs;
+ private readonly changes:BroadcastChannel;
+ private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void){
+  const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
+   ctx.signal===this.lifetime.signal&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
+  this.repo=new KnowledgeRepository(db,{current,allows:(ctx,meta,op,effective)=>
+   current(ctx)&&meta.profileId===profileId&&meta.policy.storage==='NORMAL'&&effective.storage==='NORMAL'&&
+   meta.policy.egress==='NEVER'&&meta.policy.sync==='NEVER'&&effective.egress==='NEVER'&&effective.sync==='NEVER'&&
+   (op==='read'||ctx.purpose==='capture'||ctx.purpose==='mutate')});
+  this.drafts=new ChatDrafts(db,this.repo,current);
+  this.index=new IndexJobs(db,current,this.repo);
+  this.ingestion=new IngestionJobs(db,current,this.repo);
+  this.changes=new BroadcastChannel('vaultlens:knowledge-changed');
+  this.changes.onmessage=()=>onChange();
+ }
+ static async open(onChange:()=>void,onBlocked:()=>void){
+  const db=await openKnowledgeDb(onBlocked);
+  try{return new LocalWorkspace(db,await localProfile(db),onChange);}
+  catch(error){db.close();throw error;}
+ }
+ close(){this.lifetime.abort();this.active.clear();this.changes.close();this.db.close();}
+ private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>){
+  if(this.lifetime.signal.aborted)throw new Error('STALE_OPERATION');
+  const ctx=createOperation({operationId:crypto.randomUUID(),profileId:this.profileId,policyEpoch:await readEpoch(this.db),
+   configVersion:1,capabilityVersion:1,purpose},90000,this.lifetime.signal);
+  this.active.add(ctx.operationId);
+  try{return await work(ctx);}finally{this.active.delete(ctx.operationId);}
+ }
+ private changed(){this.changes.postMessage({type:'invalidate'});}
+ private async indexSaved(id:string,revision:number){
+  try{return await this.run('retrieve',ctx=>ingestSavedText(this.repo,this.ingestion,this.index,ctx,id,revision));}
+  catch{return 'PARTIAL';}
+ }
+ async capture(input:CaptureInput){
+  const receipt=await this.run('capture',ctx=>this.repo.save(ctx,captureValue(ctx.profileId,input),null));
+  this.changed();
+  return {receipt,index:await this.indexSaved(receipt.id,receipt.revision)};
+ }
+ async list(){return this.run('retrieve',ctx=>this.repo.scanLocal(ctx));}
+ async search(input:unknown){return this.run('retrieve',ctx=>retrieveLocal(this.repo,ctx,input));}
+ async read(id:string){return this.run('retrieve',ctx=>this.repo.read(ctx,id));}
+ async edit(id:string,expected:number,input:{title:string;tags:string[];fields:unknown}){
+  const receipt=await this.run('mutate',async ctx=>{
+   const current=await this.repo.read(ctx,id);
+   if(!current||current.metadata.revision!==expected||current.metadata.kind==='chat')throw new Error('CONFLICT');
+   const next:NormalRecord=normalRecord.parse({...current,metadata:{...current.metadata,revision:expected+1,updatedAt:new Date().toISOString()},
+    payload:{...current.payload,...input}});
+   return this.repo.save(ctx,next,expected);
+  });
+  this.changed();return {receipt,index:await this.indexSaved(id,receipt.revision)};
+ }
+ async delete(id:string,expected:number){
+  const receipt=await this.run('mutate',ctx=>this.repo.fenceDelete(ctx,id,expected));
+  this.changed();return receipt;
+ }
+ async newChat(title:string){
+  const receipt=await this.run('capture',ctx=>createThread(this.repo,ctx,title));
+  this.changed();return receipt;
+ }
+ async draft(threadId:string,revision:number,text:string){return this.run('mutate',ctx=>this.drafts.save(ctx,threadId,revision,text));}
+ async loadDraft(threadId:string,revision:number){return this.run('retrieve',ctx=>this.drafts.load(ctx,threadId,revision));}
+ async addUserTurn(threadId:string,revision:number,text:string,parentId:string|null,branchId:string){
+  const receipt=await this.run('mutate',ctx=>appendTurn(this.repo,ctx,threadId,revision,
+   {id:crypto.randomUUID(),parentId,branchId,role:'user',text,status:'complete',evidence:[]}));
+  this.changed();return {receipt,index:await this.indexSaved(threadId,receipt.revision)};
+ }
+}
