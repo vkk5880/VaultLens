@@ -1,3 +1,4 @@
+import { VaultWorkspace } from './vault-workspace';
 import { recoverStaticSetup } from '../policy/static-recovery';
 import { WorkspaceOnlineRuntime } from '../../sw/offline-setup';
 import { createOperation } from '../contracts/runtime';
@@ -32,6 +33,8 @@ import type {NormalPermission,PolicyChangeReview} from '../policy/policy-change'
 /** Local capture only: no cloud, Vault content, model execution or sync. */
 export class LocalWorkspace {
  private readonly lifetime=new AbortController();
+ private vault:VaultWorkspace|undefined;
+ private vaultOpening:Promise<VaultWorkspace>|undefined;
  private readonly online:WorkspaceOnlineRuntime;
  private preparingOffline=false;
  private setupTask:Promise<void>|undefined;
@@ -76,11 +79,21 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.lifetime.abort();this.online.close();this.active.clear();this.policyReviews.clear();this.changes.close();
+ close(){this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.changes.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
+ async openVault(){
+  if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
+  if(this.vault)return this.vault;
+  if(!this.vaultOpening)this.vaultOpening=VaultWorkspace.open(this.db,this.profileId,this.lifetime.signal).then(vault=>{
+   if(this.lifetime.signal.aborted){vault.close();throw new Error('CANCELLED');}
+   this.vault=vault;return vault;
+  }).finally(()=>{this.vaultOpening=undefined;});
+  return this.vaultOpening;
+ }
  async prepareOffline(explicit:boolean,signal:AbortSignal){
   if(this.active.size||this.preparingOffline||this.lifetime.signal.aborted)throw new Error('BUSY');
   this.preparingOffline=true;
+  if(this.vault?.snapshot().unlocked)try{await this.vault.lock();}catch{this.preparingOffline=false;throw new Error('POLICY_DENIED');}
   this.setupTask=this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));
   try{return await this.setupTask;}
   finally{this.preparingOffline=false;this.setupTask=undefined;}

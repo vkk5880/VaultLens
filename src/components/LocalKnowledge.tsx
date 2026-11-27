@@ -1,6 +1,7 @@
 import {useCallback,useEffect,useRef,useState} from 'react';
 import type {NormalRecord} from '../core/storage/schema';
 import {LocalWorkspace} from '../core/knowledge/local-workspace';
+import {VaultPanel} from './VaultPanel';
 import {OfflineSetup} from './OfflineSetup';
 import {KnowledgeCapture} from './KnowledgeCapture';
 import {LocalRecordEditor} from './LocalRecordEditor';
@@ -39,6 +40,7 @@ export function LocalKnowledge(){
   <p role="status">{status}</p>
   {workspace&&<>
    <OfflineSetup workspace={workspace}/>
+   <VaultPanel workspace={workspace}/>
    <KnowledgeCapture onCapture={async input=>{const result=await workspace.capture(input);await refresh();if(result.index!=='READY')setStatus('Saved locally. Indexing pending.');}}/>
    <form onSubmit={e=>{e.preventDefault();void search();}}><label>Search local knowledge<input value={query} onChange={e=>setQuery(e.target.value)} maxLength={512}/></label><button>Search</button><button type="button" onClick={()=>void refresh()}>Show all</button></form>
    <button type="button" onClick={()=>void workspace.recoverCleanup().then(result=>setStatus(result.pending?'Cleanup still pending.':'Local cleanup recovered.')).catch(()=>setStatus('Cleanup unavailable.'))}>Resume local cleanup</button>
