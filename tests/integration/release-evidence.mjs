@@ -49,6 +49,6 @@ export function validateReleaseEvidence(manifest, actual, expectedTarget) {
   if (manifest.authorization !== 'PENDING_GROUP_11') {
     throw new Error('Group 09 cannot issue release authorization');
   }
-  return { candidateEvidence: 'consistent', fullP0Eligible: manifest.flags.f09 === 'verified',
+  return { candidateEvidence: 'consistent', f09Verified: manifest.flags.f09 === 'verified',
     releaseAuthorization: 'NOT_GRANTED' };
 }
