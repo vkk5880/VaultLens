@@ -4,6 +4,8 @@ import {decodeBytes,encodeBytes,webCrypto} from '../crypto/kdf';
 import type {VaultKeys} from '../crypto/keys';
 import {normalRecord} from '../storage/schema';
 import type {NormalRecord} from '../storage/schema';
+import {vaultRecord} from '../crypto/vault-repository';
+import type {VaultRecord} from '../crypto/vault-repository';
 import {canonicalOperation,parseOperation,syncHeader} from './sync-envelope';
 import type {SyncHeader,SyncOperation} from './sync-envelope';
 
@@ -29,9 +31,15 @@ const prepared=new WeakMap<PreparedSync,{value:string;profileId:string}>();
 /** Independent Normal key, exact canonical record, explicit scope. No cloud call. */
 export async function prepareNormalSync(keys:VaultKeys,access:SyncEncryptionAccess,headerInput:SyncHeader,
  input:unknown):Promise<PreparedSync>{
- const h=syncHeader.parse(headerInput),value=normalRecord.parse(structuredClone(input)),m=value.metadata;
+ return prepareRecordSync(keys,access,headerInput,normalRecord.parse(structuredClone(input)),'NORMAL');
+}
+export async function prepareVaultSync(keys:VaultKeys,access:SyncEncryptionAccess,headerInput:SyncHeader,input:unknown):Promise<PreparedSync>{
+ return prepareRecordSync(keys,access,headerInput,vaultRecord.parse(structuredClone(input)),'VAULT');
+}
+async function prepareRecordSync(keys:VaultKeys,access:SyncEncryptionAccess,headerInput:SyncHeader,value:NormalRecord|VaultRecord,tier:'NORMAL'|'VAULT'){
+ const h=syncHeader.parse(headerInput),m=value.metadata;
  assertKey(access.key);
- if(!access.current()||access.signal.aborted||h.tier!=='NORMAL'||h.tombstone||h.namespace!==access.namespace||
+ if(!access.current()||access.signal.aborted||h.tier!==tier||m.policy.storage!==tier||h.tombstone||h.namespace!==access.namespace||
   h.policyEpoch!==access.policyEpoch+1||m.profileId!==access.profileId||m.id!==h.recordId||m.revision!==h.localRevision||
   m.state!=='active'||m.policy.egress==='NEVER'||m.policy.sync!=='CIPHERTEXT_OPT_IN'||m.lineage.length||
   m.origin!=='captured'||!['note','chat'].includes(m.kind)||value.payload.mime!==null||value.payload.hash!==null)
@@ -48,9 +56,9 @@ export async function prepareNormalSync(keys:VaultKeys,access:SyncEncryptionAcce
   const result=Object.freeze({wire});prepared.set(result,{value:serialized,profileId:access.profileId});return result;
  }finally{bytes.fill(0);}
 }
-export function exactPreparedSync(candidate:PreparedSync,profileId:string,value:NormalRecord,policyEpoch:number):SyncOperation{
+export function exactPreparedSync(candidate:PreparedSync,profileId:string,value:NormalRecord|VaultRecord,policyEpoch:number):SyncOperation{
  const proof=prepared.get(candidate),op=parseOperation(candidate.wire);
- if(!proof||proof.profileId!==profileId||proof.value!==JSON.stringify(normalRecord.parse(value))||op.policyEpoch!==policyEpoch)
+ if(!proof||proof.profileId!==profileId||proof.value!==JSON.stringify(op.tier==='NORMAL'?normalRecord.parse(value):vaultRecord.parse(value))||op.policyEpoch!==policyEpoch)
   throw new Error('POLICY_DENIED');
  return op;
 }

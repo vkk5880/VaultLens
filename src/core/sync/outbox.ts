@@ -4,6 +4,7 @@ import {identity} from '../contracts/domain';
 import type {KnowledgeDb} from '../storage/db';
 import {DEVICE_ONLY} from '../storage/db';
 import type {NormalRecord} from '../storage/schema';
+import type {VaultRecord} from '../crypto/vault-repository';
 import {exactPreparedSync} from './sync-crypto';
 import type {PreparedSync} from './sync-crypto';
 import {readEpoch} from '../storage/transactions';
@@ -15,7 +16,7 @@ export type OutboxRow=z.infer<typeof rowSchema>;
 export const MAX_OUTBOX_OPERATIONS=1000;
 export const MAX_OUTBOX_BYTES=32*1024*1024;
 /** Only inside the canonical mutation's existing writer transaction; never a separate enqueue. */
-export async function stageOutbox(db:KnowledgeDb,profileId:string,candidate:PreparedSync,value:NormalRecord,policyEpoch:number,signal:AbortSignal):Promise<void>{
+export async function stageOutbox(db:KnowledgeDb,profileId:string,candidate:PreparedSync,value:NormalRecord|VaultRecord,policyEpoch:number,signal:AbortSignal):Promise<void>{
  identity.parse(profileId);
  const tx=Dexie.currentTransaction;
  if(!tx||tx.db!==db||!tx.storeNames.includes('outbox')||!tx.storeNames.includes('settings')||signal.aborted)

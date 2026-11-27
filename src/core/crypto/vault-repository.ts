@@ -3,12 +3,14 @@ import {identity,record,revision,instant} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
 import type {KnowledgeDb} from '../storage/db';
 import {normalRecord,documentFields} from '../storage/schema';
-import {readEpoch} from '../storage/transactions';
-import {withWriter} from '../storage/writer-lock';
+import {readEpoch,bumpEpoch} from '../storage/transactions';
+import {withWriter,notifyPolicyEpoch} from '../storage/writer-lock';
 import {VaultCipher,openEnvelope,MAX_ENVELOPE_BYTES} from './envelope';
 import type {EnvelopeIdentity} from './aad';
 import type {VaultAccess,VaultSession} from './vault-session';
 import {vaultAttachment,prepareVaultBlob,commitVaultBlob,readVaultBlob} from './vault-blob-store';
+import {stageOutbox} from '../sync/outbox';
+import type {PreparedSync} from '../sync/sync-crypto';
 
 const payload=z.object({title:z.string().max(256),tags:z.array(z.string().max(64)).max(32),
   capturedAt:instant,mime:z.string().max(128).nullable(),hash:z.string().regex(/^[a-f0-9]{64}$/).nullable(),
@@ -218,6 +220,34 @@ export class VaultRepository{
       this.check(ctx,access);
     }));
     return m.revision;
+  }
+  /** Explicit opt-in or approved revision. Both ciphertexts are prepared outside IDB. */
+  async saveWithSync(ctx:OperationContext,id:string,expected:number,input:unknown,prepared:PreparedSync,
+      authorize:(ctx:OperationContext,value:VaultRecord,prepared:PreparedSync)=>boolean){
+    if(ctx.purpose!=='mutate')throw new Error('POLICY_DENIED');
+    const access=await this.session.access();this.check(ctx,access);
+    const before=await this.db.vaultEnvelopes.get([ctx.profileId,identity.parse(id)]);
+    if(!before||before.revision!==revision.parse(expected)||before.envelopeVersion!==1)throw new Error('CONFLICT');
+    const old=await openPackage(access,id,expected,before.ciphertext);
+    const value=vaultRecord.parse(structuredClone(input)),m=value.metadata,p=old.value.metadata;
+    if(m.id!==id||m.profileId!==ctx.profileId||m.revision!==expected+1||m.kind!==p.kind||
+      m.createdAt!==p.createdAt||!['note','chat'].includes(m.kind)||m.lineage.length||m.origin!=='captured'||
+      m.policy.egress!=='CIPHERTEXT_ONLY'||m.policy.sync!=='CIPHERTEXT_OPT_IN'||
+      m.policy.version!==p.policy.version+1||old.attachments?.length||value.payload.mime!==null||value.payload.hash!==null||
+      !authorize(ctx,value,prepared))throw new Error('POLICY_DENIED');
+    const ciphertext=await sealPackage(this.cipher,access,{value,history:[...old.history,old.value]});
+    const result=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
+      this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal,this.db.outbox],async()=>{
+      await this.assertMutation(ctx,access,id,expected);
+      if(!authorize(ctx,value,prepared))throw new Error('POLICY_DENIED');
+      const delta=ciphertext.length-before.ciphertext.length;if(delta)await reserveVaultBytes(this.db,ctx.profileId,delta);
+      const policyEpoch=await bumpEpoch(this.db,ctx.policyEpoch);
+      await this.db.vaultEnvelopes.put({...before,revision:m.revision,ciphertext});
+      await stageOutbox(this.db,ctx.profileId,prepared,value,policyEpoch,ctx.signal);
+      this.check(ctx,access);
+      return {revision:m.revision,policyEpoch};
+    }));
+    this.session.invalidate();notifyPolicyEpoch();return result;
   }
   async remove(ctx:OperationContext,id:string,expected:number,confirmed:boolean){
     if(!confirmed||ctx.purpose!=='mutate')throw new Error('POLICY_DENIED');
