@@ -9,10 +9,9 @@ export function OfflineSetup({workspace}:{workspace:LocalWorkspace}){
   const controller=new AbortController();
   const refresh=()=>{void readShellStatus(controller.signal).then(async shell=>{
    if(controller.signal.aborted)return;
-   if(shell.ready){setState('ready');return;}
    try{
     const reg=await navigator.serviceWorker?.getRegistration();
-    if(!controller.signal.aborted)setState(reg?.active||reg?.installing||reg?.waiting?'pending':'missing');
+    if(!controller.signal.aborted)setState(reg?.waiting||reg?.installing?'pending':shell.ready?'ready':reg?.active?'pending':'missing');
    }catch{if(!controller.signal.aborted)setState('missing');}
   });};
   refresh();navigator.serviceWorker?.addEventListener('controllerchange',refresh);
@@ -32,7 +31,7 @@ export function OfflineSetup({workspace}:{workspace:LocalWorkspace}){
    state==='setup'?'Preparing static files…':state==='pending'?'Shell installation pending. Save work, then close and reopen VaultLens.':
    state==='failed'?'Offline setup failed or was cancelled. Existing data is unchanged.':
    state==='checking'?'Checking local shell…':'Static offline shell is not prepared.'}</p>
-  {(state==='missing'||state==='failed')&&<button type="button" disabled={running} onClick={()=>void prepare()}>Prepare offline application</button>}
+  {(state==='missing'||state==='failed'||state==='ready')&&<button type="button" disabled={running} onClick={()=>void prepare()}>{state==='ready'?'Check and prepare offline update':'Prepare offline application'}</button>}
   {running&&<button type="button" onClick={()=>active.current?.abort()}>Cancel setup</button>}
  </section>;
 }

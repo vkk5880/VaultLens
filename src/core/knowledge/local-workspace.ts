@@ -32,6 +32,7 @@ import type {NormalPermission,PolicyChangeReview} from '../policy/policy-change'
 export class LocalWorkspace {
  private readonly lifetime=new AbortController();
  private readonly online:WorkspaceOnlineRuntime;
+ private preparingOffline=false;
  private readonly active=new Set<string>();
  private readonly policyReviews=new Map<string,PolicyChangeReview>();
  private readonly repo:KnowledgeRepository;
@@ -74,11 +75,13 @@ export class LocalWorkspace {
  }
  close(){this.online.close();this.lifetime.abort();this.active.clear();this.policyReviews.clear();this.changes.close();this.db.close();}
  async prepareOffline(explicit:boolean,signal:AbortSignal){
-  if(this.active.size||this.lifetime.signal.aborted)throw new Error('BUSY');
-  return this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));
+  if(this.active.size||this.preparingOffline||this.lifetime.signal.aborted)throw new Error('BUSY');
+  this.preparingOffline=true;
+  try{return await this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));}
+  finally{this.preparingOffline=false;}
  }
  private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>){
-  if(this.lifetime.signal.aborted)throw new Error('STALE_OPERATION');
+  if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
   const ctx=createOperation({operationId:crypto.randomUUID(),profileId:this.profileId,policyEpoch:await readEpoch(this.db),
    configVersion:1,capabilityVersion:1,purpose},90000,this.lifetime.signal);
   this.active.add(ctx.operationId);

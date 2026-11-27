@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 import { cacheName,cacheRequestPath,readManifest,STRICT_CSP } from './cache-manifest';
+import { workerStaticFetch } from './worker-setup';
 import { ClientBarrier } from './client-barrier';
 import { cacheReady } from './cache-stage';
 
@@ -29,6 +30,11 @@ scope.addEventListener('fetch',event=>{
  })());
 });
 scope.addEventListener('message',event=>{
+ if(event.data?.type==='STATIC_FETCH'&&event.ports[0]){
+  const source=event.source;
+  if(!source||!('id' in source)||!('type' in source)||source.type!=='window'){event.ports[0].postMessage({ok:false});event.ports[0].close();return;}
+  event.waitUntil(workerStaticFetch(event.data,source.id,scope.location.origin,event.ports[0]));return;
+ }
  if(!event.ports[0]||!['SHELL_STATUS','SHELL_BARRIER'].includes(event.data?.type))return;
  const port=event.ports[0];
  event.waitUntil((async()=>{

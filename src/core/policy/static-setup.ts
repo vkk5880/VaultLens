@@ -11,3 +11,5 @@ export function staticSetupDestination(value:string,origin:string):boolean{
    staticSetupPath(url.pathname);
  }catch{return false;}
 }
+
+export const STATIC_SETUP_KEY='origin:staticSetupLease';

@@ -14,7 +14,7 @@ import type {ProtectedEffectAuthority} from './effect-authority';
 import type {LiveRequest} from './live-consent';
 import {abortable} from './stream';
 import {configKilled} from './config-kill';
-import {staticSetupDestination} from './static-setup';
+import {staticSetupDestination,STATIC_SETUP_KEY} from './static-setup';
 import {readPayload} from './payload';
 
 export type TeardownReceipt=Readonly<{epoch:number;allContextsClosed:boolean;strictShellReady:boolean}>;
@@ -31,6 +31,7 @@ export type HostSession=Readonly<{fence:RuntimeFence;sessionId:string;chatId:str
 export class StrictMode implements AdmissionCoordinator {
  #state:StrictState='STRICT_PENDING';
  #staticSetup=false;
+ #setupLease:string|null=null;
  #epoch=-1;
  #tabs:TabCoordinator;
  #generation=0;
@@ -40,7 +41,7 @@ export class StrictMode implements AdmissionCoordinator {
  #reconcileAbort:AbortController|undefined;
  #wake=()=>{if(document.visibilityState==='visible')this.#changed();};
  #invalidate=()=>{
-  this.#staticSetup=false;this.#generation++;this.#state='STRICT_PENDING';this.#epoch=-1;this.#requested=null;this.#reason='TEARDOWN_PENDING';
+  this.#staticSetup=false;this.#setupLease=null;this.#generation++;this.#state='STRICT_PENDING';this.#epoch=-1;this.#requested=null;this.#reason='TEARDOWN_PENDING';
   this.#reconcileAbort?.abort();
   try{this.revoke();}finally{try{this.lifecycle.disposeLocal?.();}catch{/* remain closed */}}
  };
@@ -78,6 +79,7 @@ export class StrictMode implements AdmissionCoordinator {
    document.addEventListener('visibilitychange',this.#wake);
   }
  }
+ get staticSetupLease():string|null{return this.#staticSetup?this.#setupLease:null;}
  get staticSetupActive():boolean{return !this.#disposed&&this.#staticSetup&&this.#tabs.supported;}
  get state():StrictState{return this.#state;}
  get requestedDeviceOnly():boolean|null{return this.#requested;}
@@ -135,11 +137,12 @@ export class StrictMode implements AdmissionCoordinator {
   if(!explicit||signal.aborted||this.#disposed||this.#staticSetup||!this.#tabs.supported||this.#state==='ONLINE_ALLOWED')return null;
   this.#invalidate();const generation=this.#generation;
   try{
-   const pref=await this.#tabs.setPreference(false,signal,true);
+   const lease=crypto.randomUUID();
+   const pref=await this.#tabs.setPreference(false,signal,true,lease);
    await this.run(signal,async()=>{
     const latest=await this.#tabs.read();
     if(!this.#disposed&&this.#generation===generation&&!latest.deviceOnly&&latest.epoch===pref.epoch){
-     this.#epoch=pref.epoch;this.#staticSetup=true;this.#requested=false;
+     this.#epoch=pref.epoch;this.#staticSetup=true;this.#setupLease=lease;this.#requested=false;
     }
    });
    return this.#staticSetup?this.#epoch:null;
@@ -203,7 +206,8 @@ export class StrictMode implements AdmissionCoordinator {
     const state=await this.#tabs.read();
     if(state.deviceOnly||state.epoch!==request.binding.fence.policyEpoch||
      (payload.purpose!=='config'&&await configKilled(this.db)))return false;
-    if(this.#staticSetup)return payload.purpose==='asset-setup'&&this.current(request);
+    if(this.#staticSetup)return payload.purpose==='asset-setup'&&this.#setupLease!==null&&
+     (await this.db.settings.get(STATIC_SETUP_KEY))?.value===this.#setupLease&&this.current(request);
     return await exactSnippetsCurrent(this.db,request.context,request.binding.sources,payload.snippets)&&this.current(request);
    });
   }catch{return false;}

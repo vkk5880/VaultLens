@@ -29,8 +29,11 @@ function staticFetch(path:string,signal:AbortSignal):Promise<Response>{
  return fetch(path,{method:'GET',credentials:'omit',redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',signal});
 }
 export async function fetchManifest(signal:AbortSignal):Promise<OfflineManifest>{
- const path='/offline-manifest.json',res=await staticFetch(path,signal);
- if(!res.ok||res.redirected||res.type!=='basic'||res.url!==location.origin+path||
+ return readManifestResponse(await staticFetch('/offline-manifest.json',signal),location.origin,signal);
+}
+export async function readManifestResponse(res:Response,origin:string,signal:AbortSignal):Promise<OfflineManifest>{
+ const path='/offline-manifest.json';
+ if(!res.ok||res.redirected||res.type!=='basic'||res.url!==origin+path||
   !res.headers.get('content-type')?.toLowerCase().startsWith('application/json')||!res.body)throw new Error('INVALID_ASSET');
  const reader=res.body.getReader(),decoder=new TextDecoder('utf-8',{fatal:true});
  let text='',size=0;
@@ -45,10 +48,5 @@ export async function fetchManifest(signal:AbortSignal):Promise<OfflineManifest>
  }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
 }
 export async function fetchAsset(asset:AssetEntry,signal:AbortSignal):Promise<Response>{
- const response=await staticFetch(asset.path,signal);
- // Drain and validate inside the broker ticket. The bounded clone remains readable
- // after the broker closes its AbortSignal; stageCache validates it again.
- const copy=response.clone();
- try{await checkedAsset(response,asset,location.origin,signal);return copy;}
- catch(error){void copy.body?.cancel().catch(()=>{});throw error;}
+ return checkedAsset(await staticFetch(asset.path,signal),asset,location.origin,signal);
 }

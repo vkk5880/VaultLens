@@ -1,6 +1,7 @@
 import {ADMISSION_LOCK,POLICY_CHANNEL} from '../storage/writer-lock';
 import {DEVICE_ONLY} from '../storage/db';
 import type {KnowledgeDb} from '../storage/db';
+import {STATIC_SETUP_KEY} from './static-setup';
 import {readEpoch,bumpEpoch} from '../storage/transactions';
 
 export type DurablePreference=Readonly<{deviceOnly:boolean;epoch:number}>;
@@ -34,12 +35,14 @@ export class TabCoordinator {
   if(typeof value!=='boolean')throw new Error('POLICY_DENIED');
   return {deviceOnly:value,epoch:await readEpoch(this.db)};
  }
- async setPreference(deviceOnly:boolean,signal:AbortSignal,expected?:boolean):Promise<DurablePreference>{
+ async setPreference(deviceOnly:boolean,signal:AbortSignal,expected?:boolean,setupLease?:string):Promise<DurablePreference>{
   const result=await this.run(signal,()=>this.db.transaction('rw',this.db.settings,async()=>{
    const current=await this.read();
    if(expected!==undefined&&current.deviceOnly!==expected)throw new Error('POLICY_DENIED');
    const epoch=await bumpEpoch(this.db,current.epoch);
    await this.db.settings.put({key:DEVICE_ONLY,value:deviceOnly});
+   if(!deviceOnly&&setupLease)await this.db.settings.put({key:STATIC_SETUP_KEY,value:setupLease});
+   else await this.db.settings.delete(STATIC_SETUP_KEY);
    return {deviceOnly,epoch};
   }));
   // Notification only. No cached permission or message can replace a durable read.

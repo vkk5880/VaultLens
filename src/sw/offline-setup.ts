@@ -6,6 +6,9 @@ import { freezePayload } from '../core/policy/payload';
 import type { TransportAdapter } from '../core/policy/egress';
 import { staticAdapter,staticPayload,STATIC_ADAPTER,STATIC_MAX_BYTES,fetchManifest,fetchAsset } from './static-transport';
 import { prepareOfflineShell } from './register';
+import { workerManifest,workerAsset } from './worker-transport';
+import { schemaCompatible } from '../core/storage/migration-gate';
+import { KNOWLEDGE_SCHEMA_VERSION } from '../core/storage/migrations';
 import { cacheReady } from './cache-stage';
 import type { OfflineManifest } from './cache-manifest';
 
@@ -13,6 +16,7 @@ export class WorkspaceOnlineRuntime{
  #adapters=new Map<string,TransportAdapter>();
  #runtime:PrivacyRuntime;
  #running=false;
+ #closed=false;
  constructor(db:KnowledgeDb,profileId:string){
   const lifecycle=new OnlineSession(undefined,strictShellBarrier(db,()=>false));
   this.#runtime=new PrivacyRuntime(db,{profileId,accountGeneration:0,unlockGeneration:0,
@@ -22,16 +26,17 @@ export class WorkspaceOnlineRuntime{
   });
  }
  async prepare(explicit:boolean,signal:AbortSignal):Promise<void>{
-  if(!explicit||this.#running||signal.aborted||!isSecureContext||!navigator.serviceWorker||
-   navigator.serviceWorker.controller)throw new Error('POLICY_DENIED');
+  if(!explicit||this.#closed||this.#running||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
   this.#running=true;
   const timeout=AbortSignal.timeout(120000),combined=AbortSignal.any([signal,timeout]);
   try{
    // This is the existing Group 03 broker with a narrow setup-only admission mode.
    await this.#runtime.boot(combined);
    if(!await this.#runtime.beginStaticSetup(explicit,combined))throw new Error('POLICY_DENIED');
-   const ctx=await this.#runtime.operation('probe',Math.max(1,Math.min(119000,120000)),combined);
-   const binding=this.#runtime.binding(ctx,[]);
+   const ctx=await this.#runtime.operation('probe',119000,combined);
+   const binding=this.#runtime.binding(ctx,[]),lease=this.#runtime.strict.staticSetupLease;
+   if(!lease)throw new Error('POLICY_DENIED');
+   const grant={epoch:ctx.policyEpoch,lease},controlled=!!navigator.serviceWorker.controller;
    const current=()=>this.#runtime.current(ctx,binding)&&this.#runtime.strict.staticSetupActive;
    const run=async <T>(path:string,action:(ticket:AbortSignal)=>Promise<T>):Promise<T>=>{
     if(!current())throw new Error('CANCELLED');
@@ -47,8 +52,9 @@ export class WorkspaceOnlineRuntime{
     }finally{this.#adapters.delete(STATIC_ADAPTER);this.#runtime.grants.revoke(token);}
    };
    try{
-    const manifest=await run<OfflineManifest>('/offline-manifest.json',fetchManifest);
-    await prepareOfflineShell(manifest,ctx.signal,current,(asset)=>run(asset.path,ticket=>fetchAsset(asset,ticket)));
+    const manifest=await run<OfflineManifest>('/offline-manifest.json',ticket=>controlled?workerManifest(grant,ticket):fetchManifest(ticket));
+    if(!schemaCompatible(KNOWLEDGE_SCHEMA_VERSION,manifest.schema))throw new Error('INCOMPATIBLE_SCHEMA');
+    await prepareOfflineShell(manifest,ctx.signal,current,(asset)=>run(asset.path,ticket=>controlled?workerAsset(asset,grant,ticket):fetchAsset(asset,ticket)));
     if(!await cacheReady(manifest,location.origin)||!current())throw new Error('CACHE_INCOMPLETE');
     await run('/service-worker.js',ticket=>{
      if(ticket.aborted||!current())throw new Error('CANCELLED');
@@ -56,10 +62,11 @@ export class WorkspaceOnlineRuntime{
     });
    }finally{this.#runtime.finish(ctx);}
   }finally{
-   this.#adapters.clear();this.#running=false;
+   this.#adapters.clear();
    // Restore durable strict even after a cancelled or failed setup.
-   await this.#runtime.enterStrict(AbortSignal.timeout(12000));
+   try{await this.#runtime.enterStrict(AbortSignal.timeout(12000));}
+   finally{this.#running=false;if(this.#closed)this.#runtime.close();}
   }
  }
- close():void{this.#adapters.clear();this.#runtime.close();}
+ close():void{this.#closed=true;this.#adapters.clear();if(!this.#running)this.#runtime.close();}
 }

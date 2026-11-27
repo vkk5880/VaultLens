@@ -28,16 +28,22 @@ async function boundedBytes(response:Response,size:number,signal:AbortSignal):Pr
   return bytes;
  }finally{signal.removeEventListener('abort',stop);await reader.cancel().catch(()=>{});reader.releaseLock();}
 }
+const verified=new WeakMap<Response,string>();
 export async function checkedAsset(response:Response,asset:AssetEntry,origin:string,signal:AbortSignal):Promise<Response>{
- if(!response.ok||response.redirected||response.type!=='basic'||response.url!==origin+asset.path||
+ if(!response.ok||response.redirected||
+  !(response.type==='basic'&&response.url===origin+asset.path||verified.get(response)===origin+asset.path)||
   !mimeAllowed(asset.path,response.headers.get('content-type')))throw new Error('INVALID_ASSET');
  const bytes=await boundedBytes(response,asset.bytes,signal);
- if(await sha256(bytes)!==asset.sha256||signal.aborted)throw new Error('INVALID_ASSET');
- return new Response(new Uint8Array(bytes),{headers:{
-  'Content-Type':response.headers.get('content-type')!,
+ return checkedAssetBytes(bytes,asset,origin,response.headers.get('content-type')!,signal);
+}
+export async function checkedAssetBytes(bytes:Uint8Array,asset:AssetEntry,origin:string,mime:string,signal:AbortSignal):Promise<Response>{
+ if(bytes.length!==asset.bytes||!mimeAllowed(asset.path,mime)||await sha256(bytes)!==asset.sha256||signal.aborted)throw new Error('INVALID_ASSET');
+ const response=new Response(new Uint8Array(bytes),{headers:{
+  'Content-Type':mime,
   'Content-Security-Policy':STRICT_CSP,'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
   'Permissions-Policy':'camera=(), microphone=(), geolocation=()',
  }});
+ verified.set(response,origin+asset.path);return response;
 }
 /** Loader must hand off each exact asset through the host's authorized setup path.
  * This module does not fetch, grant consent, download browser models or queue requests.
