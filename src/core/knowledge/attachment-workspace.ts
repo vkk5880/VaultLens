@@ -1,0 +1,101 @@
+import type {KnowledgeDb} from '../storage/db';
+import type {KnowledgeRepository} from './repository';
+import type {OperationContext} from '../contracts/runtime';
+import {NormalBlobStore} from '../storage/blob-store';
+import {DatasetStore} from '../storage/dataset-store';
+import {AnalyticsClient} from './analytics-client';
+import type {DatasetOptions} from './analytics-client';
+import type {DatasetManifest} from './dataset';
+import {attachmentSource} from './attachment-source';
+import {inspectImage} from './attachment-policy';
+import {importText} from './text-import';
+import type {TextMime} from './text-import';
+import {commitParsedDocument} from './parser-handoff';
+import {previewPdf,acceptPdf} from './pdf-import';
+import type {PdfPreview} from './pdf-import';
+import {IMPORT_BYTES,packLocal,decodeResult,runLocalProcessing} from './local-processing';
+import {z} from 'zod';
+
+export type AttachmentFeature='original'|'pdf'|'analytics'|'image';
+export interface AttachmentRelease{current(feature:AttachmentFeature):boolean}
+const types:Readonly<Record<string,string>>=Object.freeze({txt:'text/plain',md:'text/markdown',json:'application/json',
+ pdf:'application/pdf',csv:'text/csv',jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png'});
+const textMimes=['text/plain','text/markdown','application/json'];
+const headerSchema=z.object({header:z.array(z.string().max(1024)).min(1).max(256),rows:z.number().int().min(0).max(100000),
+ rejected:z.array(z.number().int().min(2).max(100001)).max(100000)}).strict();
+export type CsvHeader=z.infer<typeof headerSchema>;
+export class AttachmentWorkspace{
+ readonly analytics:AnalyticsClient;
+ private readonly blobs:NormalBlobStore;
+ private readonly textPreviews=new WeakMap<object,{value:Awaited<ReturnType<typeof importText>>;id:string;revision:number;epoch:number}>();
+ constructor(db:KnowledgeDb,private readonly repo:KnowledgeRepository,private readonly active:(ctx:OperationContext)=>boolean,
+  private readonly release:AttachmentRelease|undefined){
+  this.blobs=new NormalBlobStore(db,{current:active,allows:(ctx,meta,op,effective)=>active(ctx)&&
+   meta.state==='active'&&meta.profileId===ctx.profileId&&effective.storage==='NORMAL'&&
+   (op==='read'||ctx.purpose==='mutate')},'idb',64*1024*1024);
+  this.analytics=new AnalyticsClient(repo,this.blobs,ctx=>this.snapshot(ctx),()=>this.available('analytics'),new DatasetStore(db,repo));
+ }
+ available(feature:AttachmentFeature){return this.release?.current(feature)===true;}
+ private snapshot(ctx:OperationContext){if(!this.active(ctx))throw new Error('STALE_OPERATION');return ctx;}
+ private async check(ctx:OperationContext,feature:AttachmentFeature){
+  if(!this.available(feature))throw new Error('MODEL_UNAVAILABLE');await this.repo.assertEpoch(ctx);
+ }
+ async attach(ctx:OperationContext,id:string,revision:number,file:File){
+  await this.check(ctx,'original');
+  const record=await this.repo.read(ctx,id);
+  if(!record||record.metadata.kind!=='document'||record.metadata.revision!==revision||record.payload.hash!==null)throw new Error('CONFLICT');
+  const ext=file.name.split('.').at(-1)?.toLowerCase()??'',mime=types[ext];
+  if(!mime||file.size<1||file.size>IMPORT_BYTES||file.name.length>256||
+   (file.type&&file.type!==mime&&!(mime==='text/csv'&&file.type==='application/vnd.ms-excel')&&!(mime==='text/markdown'&&file.type==='text/plain')))throw new Error('INVALID_INPUT');
+  const bytes=new Uint8Array(await file.arrayBuffer());
+  await this.check(ctx,'original');
+  if(mime==='image/jpeg'||mime==='image/png')inspectImage(bytes,mime,file.name);
+  else if(textMimes.includes(mime))await importText(bytes,mime as TextMime);
+  else if(mime==='application/pdf'&&new TextDecoder().decode(bytes.subarray(0,5))!=='%PDF-')throw new Error('INVALID_INPUT');
+  else if(mime==='text/csv'){
+   // Strict UTF-8 admission; actual delimiter/schema selection is a separate worker preview.
+   const decoder=new TextDecoder('utf-8',{fatal:true});
+   for(let i=0;i<bytes.length;i+=65536)decoder.decode(bytes.subarray(i,i+65536),{stream:true});
+   decoder.decode();
+  }
+  await this.check(ctx,'original');
+  return this.blobs.attachDocument(this.repo,ctx,id,revision,mime,bytes);
+ }
+ async textPreview(ctx:OperationContext,id:string,revision:number,mime:TextMime){
+  await this.check(ctx,'original');
+  const ref=await attachmentSource(this.repo,ctx,id,revision,mime);
+  const value=await importText(await this.blobs.read(ctx,ref.attachment),mime);
+  if(value.hash!==ref.hash)throw new Error('STALE_OPERATION');
+  await this.check(ctx,'original');
+  const view=structuredClone(value);this.textPreviews.set(view,{value,id,revision,epoch:ctx.policyEpoch});return view;
+ }
+ async textConfirm(ctx:OperationContext,id:string,revision:number,preview:object,confirmed:boolean){
+  const entry=this.textPreviews.get(preview);
+  await this.check(ctx,'original');
+  if(!confirmed||!entry||entry.id!==id||entry.revision!==revision||entry.epoch!==ctx.policyEpoch||
+   JSON.stringify(entry.value)!==JSON.stringify(preview))throw new Error('POLICY_DENIED');
+  this.textPreviews.delete(preview);
+  return commitParsedDocument(this.repo,ctx,{recordId:id,revision,parserVersion:1,originalHash:entry.value.hash,
+   originalPages:1,partial:false,pages:[{page:1,text:entry.value.text}]},false);
+ }
+ async pdfPreview(ctx:OperationContext,id:string,revision:number,start:number,end:number){
+  return previewPdf(this.repo,this.blobs,ctx,()=>this.snapshot(ctx),id,revision,{start,end},()=>this.available('pdf'));
+ }
+ async pdfConfirm(ctx:OperationContext,id:string,revision:number,preview:PdfPreview,confirmed:boolean,partial:boolean){
+  await this.check(ctx,'pdf');return acceptPdf(this.repo,ctx,id,revision,preview,confirmed,partial);
+ }
+ async csvHeader(ctx:OperationContext,id:string,revision:number,delimiter:DatasetOptions['delimiter']){
+  await this.check(ctx,'analytics');const ref=await attachmentSource(this.repo,ctx,id,revision,'text/csv');
+  const buffer=await runLocalProcessing(ctx,()=>this.snapshot(ctx),async()=>{
+   if(!this.available('analytics'))return false;
+   return JSON.stringify(ref)===JSON.stringify(await attachmentSource(this.repo,ctx,id,revision,'text/csv'));
+  },()=>new Worker(new URL('../../workers/csv.worker.ts',import.meta.url),{type:'module'}),
+   async()=>packLocal({mode:'inspect',delimiter},await this.blobs.read(ctx,ref.attachment)),30000);
+  return headerSchema.parse(decodeResult(buffer));
+ }
+ csvPreview(ctx:OperationContext,id:string,revision:number,options:DatasetOptions){return this.analytics.preview(ctx,id,revision,options);}
+ csvConfirm(ctx:OperationContext,m:DatasetManifest,confirmed:boolean,partial:boolean){return this.analytics.confirm(ctx,m,confirmed,partial);}
+ csvLoad(ctx:OperationContext,id:string,revision:number){return this.analytics.load(ctx,id,revision);}
+ csvQuery(ctx:OperationContext,m:DatasetManifest,query:unknown){return this.analytics.query(ctx,m,query);}
+ close(){this.analytics.clear();}
+}

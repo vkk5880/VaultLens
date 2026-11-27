@@ -10,6 +10,11 @@ const options=z.object({source,hash:z.string().regex(/^[a-f0-9]{64}$/),timezone:
 const endpoint=globalThis as unknown as Parameters<typeof serveWorker>[0];
 serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
  const {metadata,bytes}=unpackLocal(packet);
+ const inspect=z.object({mode:z.literal('inspect'),delimiter:z.enum([',',';','\t'])}).strict().safeParse(metadata);
+ if(inspect.success){
+  const csv=parseCsv([bytes],inspect.data.delimiter,true);
+  return encodeResult({header:csv.header,rows:csv.rows.length,rejected:csv.rejected});
+ }
  const input=options.parse(metadata);
  const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new Uint8Array(bytes))),b=>b.toString(16).padStart(2,'0')).join('');
  if(hash!==input.hash)throw new Error('INVALID_INPUT');

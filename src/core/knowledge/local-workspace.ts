@@ -1,3 +1,9 @@
+import {AttachmentWorkspace} from './attachment-workspace';
+import type {AttachmentFeature} from './attachment-workspace';
+import type {TextMime} from './text-import';
+import type {PdfPreview} from './pdf-import';
+import type {DatasetManifest} from './dataset';
+import type {DatasetOptions} from './analytics-client';
 import {storageActivity} from '../storage/storage-management';
 import {LocalAudit} from '../telemetry/audit';
 import {withWriter} from '../storage/writer-lock';
@@ -67,6 +73,7 @@ export class LocalWorkspace {
  private readonly syncReviews=new Map<string,{prepared:PreparedSync;current:()=>boolean}>();
  private readonly policyReviews=new Map<string,PolicyChangeReview>();
  private readonly repo:KnowledgeRepository;
+ private readonly attachments:AttachmentWorkspace;
  private readonly drafts:ChatDrafts;
  private readonly index:IndexJobs;
  private readonly ingestion:IngestionJobs;
@@ -91,11 +98,12 @@ export class LocalWorkspace {
     const review=this.policyReviews.get(ctx.operationId);
     return current(ctx)&&!!review&&allowsNormalPolicyChange(before,after,review);
    }});
+  this.attachments=new AttachmentWorkspace(db,this.repo,current,release?.attachments);
   this.drafts=new ChatDrafts(db,this.repo,current);
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);
   this.changes=new BroadcastChannel('vaultlens:knowledge-changed');
-  this.changes.onmessage=()=>onChange();
+  this.changes.onmessage=()=>{this.attachments.close();onChange();};
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
   ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false,recoveryVerified:()=>boolean=()=>false,release?:WorkspaceRelease){
@@ -107,7 +115,7 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
+ close(){this.attachments.close();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async openVault(){
   if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
@@ -305,7 +313,7 @@ export class LocalWorkspace {
    return await work(ctx);
   }finally{this.active.delete(operationId);}
  }
- private changed(){this.changes.postMessage({type:'invalidate'});}
+ private changed(){this.attachments.close();this.changes.postMessage({type:'invalidate'});}
  private persistent(ctx:OperationContext){
   return new PersistentIndex(this.db,this.repo,()=>{
    if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
@@ -330,6 +338,21 @@ export class LocalWorkspace {
   const receipt=await this.run('capture',ctx=>this.repo.save(ctx,captureValue(ctx.profileId,input),null));
   this.changed();
   return {receipt,index:await this.indexSaved(receipt.id,receipt.revision)};
+ }
+ attachmentAvailable(feature:AttachmentFeature){return this.attachments.available(feature)&&(feature!=='image'||this.inference?.imageAvailable===true);}
+ async attachOriginal(id:string,rev:number,file:File,signal:AbortSignal){const receipt=await this.run('mutate',c=>this.attachments.attach(c,id,rev,file),signal);this.changed();await this.indexSaved(id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
+ previewAttachmentText(id:string,rev:number,mime:TextMime,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.textPreview(c,id,rev,mime),signal);}
+ async confirmAttachmentText(id:string,rev:number,p:object,signal:AbortSignal){const receipt=await this.run('mutate',c=>this.attachments.textConfirm(c,id,rev,p,true),signal);this.changed();await this.indexSaved(id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
+ previewAttachmentPdf(id:string,rev:number,start:number,end:number,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.pdfPreview(c,id,rev,start,end),signal);}
+ async confirmAttachmentPdf(id:string,rev:number,p:PdfPreview,partial:boolean,signal:AbortSignal){const receipt=await this.run('mutate',c=>this.attachments.pdfConfirm(c,id,rev,p,true,partial),signal);this.changed();await this.indexSaved(id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
+ inspectAttachmentCsv(id:string,rev:number,delimiter:DatasetOptions['delimiter'],signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvHeader(c,id,rev,delimiter),signal);}
+ previewAttachmentCsv(id:string,rev:number,opts:DatasetOptions,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvPreview(c,id,rev,opts),signal);}
+ confirmAttachmentCsv(m:DatasetManifest,partial:boolean,signal:AbortSignal){return this.run('mutate',c=>this.attachments.csvConfirm(c,m,true,partial),signal);}
+ loadAttachmentDataset(id:string,rev:number,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvLoad(c,id,rev),signal);}
+ queryAttachmentCsv(m:DatasetManifest,q:unknown,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvQuery(c,m,q),signal);}
+ analyzeAttachmentImage(id:string,rev:number,mime:'image/png'|'image/jpeg',prompt:string,signal:AbortSignal){
+  if(!this.attachmentAvailable('image')||!this.inference)throw new Error('MODEL_UNAVAILABLE');
+  return this.inference.image(id,rev,mime,prompt,AbortSignal.any([signal,this.lifetime.signal]));
  }
  async list(){return this.run('retrieve',ctx=>this.repo.scanLocal(ctx));}
  async search(input:unknown){return this.run('retrieve',ctx=>new SearchService(this.repo,

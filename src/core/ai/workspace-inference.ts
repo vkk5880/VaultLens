@@ -1,3 +1,6 @@
+import {NormalBlobStore} from '../storage/blob-store';
+import {prepareLocalImage} from '../knowledge/image-import';
+import type {ImageMime} from '../knowledge/attachment-policy';
 import type {KnowledgeDb} from '../storage/db';
 import type {PrivacyRuntime} from '../policy/host-runtime';
 import type {OperationContext} from '../contracts/runtime';
@@ -54,6 +57,23 @@ export class WorkspaceInference{
      publicReviewed:false,capabilityVerified:this.release.device.current(),ciphertextVerified:false,ciphertextOptIn:false},
    },m,effective,op==='write'?'mutate':write?'local-read':'model-read').allowed,
   });
+ }
+ get imageAvailable(){return this.device.enabled&&this.device.state==='ready'&&this.release.device.image?.()===true;}
+ async image(id:string,revision:number,mime:ImageMime,prompt:string,signal:AbortSignal){
+  if(!this.imageAvailable||this.#starting||this.#active||prompt.length>4000)throw new Error('MODEL_UNAVAILABLE');
+  this.cancelReview();this.#starting=true;let ctx:OperationContext;
+  try{ctx=await this.runtime.operation('infer',90000,signal);this.#active=ctx;}finally{this.#starting=false;}
+  const binding=this.runtime.binding(ctx,[]);
+  const active=(c:OperationContext)=>c===ctx&&this.runtime.current(c,binding)&&this.imageAvailable;
+  const repo=this.repository(ctx),blobs=new NormalBlobStore(this.db,{current:active,allows:(c,m,op,effective)=>
+   active(c)&&op==='read'&&authorizeResolved(c,{fence:binding.fence,scope:{strict:'STRICT_READY',vaultUnlocked:false,
+    chatLocalOnly:true,humanConfirmed:false,publicReviewed:false,capabilityVerified:true,ciphertextVerified:false,ciphertextOptIn:false}},m,effective,'model-read').allowed},'idb',64*1024*1024);
+  try{
+   const image=await prepareLocalImage(repo,blobs,ctx,()=>{if(!active(ctx))throw new Error('STALE_OPERATION');return ctx;},id,revision,mime,'image.'+(mime==='image/jpeg'?'jpg':'png'),prompt,()=>this.imageAvailable);
+   const output=await this.device.run(ctx,image.input,ctx.signal,60000);
+   if(output.observed!=='ON_DEVICE'||output.blocked||output.finish!=='STOP'||!await this.current(ctx))throw new Error('MODEL_UNAVAILABLE');
+   await repo.assertEpoch(ctx);return {text:output.text,source:image.source,observed:'ON_DEVICE' as const};
+  }finally{this.runtime.finish(ctx);this.#active=undefined;}
  }
  async answer(threadId:string,revision:number,question:string,signal:AbortSignal,useTools:boolean,onChunk?:(value:string)=>void):Promise<LocalAnswer>{
   if(this.#starting||this.#active||!this.device.enabled||this.device.state!=='ready'||!question.trim()||question.length>4000)throw new Error('MODEL_UNAVAILABLE');

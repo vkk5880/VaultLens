@@ -1,6 +1,6 @@
 import type {FirebaseConfigResult} from '../../firebase/config';
 import type {OperationContext} from '../contracts/runtime';
-import type {DeviceAdapter,DeviceState} from './adapters/device';
+import type {DeviceAdapter,DeviceState,DevicePrompt} from './adapters/device';
 import type {ModelResult} from './adapters/hybrid';
 
 export interface LocalModelRelease{
@@ -9,6 +9,7 @@ export interface LocalModelRelease{
  preparedOffline():boolean;
  current():boolean;
  structured():boolean;
+ image?():boolean;
  /** Independently authorized synthetic model download, not an inference grant. */
  onlinePreparation?:Readonly<{destination:string;current():boolean}>;
 }
@@ -47,7 +48,7 @@ export class DeviceHost{
   }catch(error){await this.close();throw error;}
   finally{this.#preparing=false;}
  }
- async run(ctx:OperationContext,prompt:string,signal:AbortSignal,timeout:number):Promise<ModelResult>{
+ async run(ctx:OperationContext,prompt:DevicePrompt,signal:AbortSignal,timeout:number):Promise<ModelResult>{
   const device=this.#device;if(!device||!this.enabled)throw new Error('MODEL_UNAVAILABLE');
   return device.run(ctx,prompt,signal,timeout);
  }

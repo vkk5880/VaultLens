@@ -28,6 +28,7 @@ import type { OfflineManifest } from './cache-manifest';
 export interface WorkspaceRelease extends SyncRelease {
  target:VerifiedOnlineTarget;
  inference?:InferenceRelease;
+ attachments?:import('../core/knowledge/attachment-workspace').AttachmentRelease;
  transportCurrent():boolean;
  teardownCurrent():boolean;
 }

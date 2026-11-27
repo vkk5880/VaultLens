@@ -9,6 +9,7 @@ import {VaultPanel} from './VaultPanel';
 import {OfflineSetup} from './OfflineSetup';
 import {KnowledgeCapture} from './KnowledgeCapture';
 import {LocalRecordEditor} from './LocalRecordEditor';
+import {AttachmentPanel} from './AttachmentPanel';
 import {LocalChat} from './LocalChat';
 import {LocalRecordPolicy} from './LocalRecordPolicy';
 import {LocalSearchResults,matchesSearchRevision} from './LocalSearchResults';
@@ -72,6 +73,7 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
    <ul>{records.map(r=><li key={r.metadata.id}><button type="button" onClick={()=>setSelected(r.metadata.id)}>{r.payload.title||'Untitled'} ({r.metadata.kind})</button></li>)}</ul>}
    {item&&<div key={item.metadata.id+':'+item.metadata.revision}>
     {item.metadata.kind==='chat'?<LocalChat workspace={workspace} record={item} onChanged={refresh}/>:<LocalRecordEditor workspace={workspace} record={item} onChanged={refresh}/>}
+    {item.metadata.kind==='document'&&<AttachmentPanel workspace={workspace} record={item} onChanged={refresh}/>}
     <LocalRecordPolicy workspace={workspace} record={item} onChanged={refresh}/>
     <ChatPrivacyAction locked={false} enabled={workspace.vaultMovesEnabled} pending={false} remoteCleanupPending={false}
      onMove={async()=>{try{await workspace.moveToVault(item.metadata.id,item.metadata.revision,true);setSelected(null);await refresh();setStatus('Record fenced. Unlock Vault and resume the move.');}catch{setStatus('Move unavailable or Vault locked.');}}}/>
