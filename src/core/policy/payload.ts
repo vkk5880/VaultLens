@@ -31,13 +31,27 @@ const schema=z.object({
  urls:z.array(url).max(8),headers:z.object({'content-type':z.literal('application/json').optional(),
   accept:z.literal('application/json').optional()}).strict(),
 }).strict().superRefine((value,ctx)=>{
+ for(const item of value.attachments){
+  if(!validMedia(item.mime,item.base64))ctx.addIssue({code:'custom',message:'Invalid attachment bytes'});
+ }
  const names=value.tools.map(t=>t.name);
  if(new Set(names).size!==names.length||value.toolResults.some(t=>!names.includes(t.name)))
   ctx.addIssue({code:'custom',message:'Invalid tool scope'});
 });
+function validMedia(mime:string,base64:string):boolean{
+ try{
+  const decoded=atob(base64);
+  if(btoa(decoded)!==base64)return false;
+  if(mime==='image/jpeg')return decoded.length>=4&&decoded.startsWith('\xff\xd8\xff');
+  if(mime==='image/png')return decoded.startsWith('\x89PNG\r\n\x1a\n');
+  if(mime==='application/pdf')return decoded.startsWith('%PDF-');
+  if(mime==='audio/wav')return decoded.startsWith('RIFF')&&decoded.slice(8,12)==='WAVE';
+  return mime==='video/mp4'&&decoded.slice(4,8)==='ftyp';
+ }catch{return false;}
+}
 export type Payload= z.infer<typeof schema>;
 export type FrozenPayload=Readonly<{serialized:string;bytes:number}>;
-const frozen=new WeakSet<FrozenPayload>();
+const frozen=new WeakMap<FrozenPayload,number>();
 const maxBytes=262144;
 
 function sorted(value:unknown):unknown {
@@ -55,8 +69,9 @@ export function freezePayload(input:unknown,adapterMaxBytes:number):FrozenPayloa
  const serialized=JSON.stringify(sorted(result.data));
  const bytes=new TextEncoder().encode(serialized).length;
  if(bytes>adapterMaxBytes)throw new Error('QUOTA');
- const candidate=Object.freeze({serialized,bytes});frozen.add(candidate);return candidate;
+ const candidate=Object.freeze({serialized,bytes});frozen.set(candidate,adapterMaxBytes);return candidate;
 }
+export function payloadBudgetLimit(candidate:FrozenPayload):number{return frozen.get(candidate)??0;}
 export function readPayload(candidate:FrozenPayload):Payload {
  if(!frozen.has(candidate))throw new Error('POLICY_DENIED');
  return schema.parse(JSON.parse(candidate.serialized));

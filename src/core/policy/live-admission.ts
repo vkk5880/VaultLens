@@ -12,6 +12,7 @@ type Active={request:LiveRequest;ticket:RequestTicket;channel:LiveChannel;budget
 export class LiveAdmission {
  #active:Active|undefined;
  #opening:RequestTicket|undefined;
+ #openingToken:string|undefined;
  #inFlight=false;
  constructor(private readonly admission:AdmissionCoordinator,private readonly revocation:Revocation,
   private readonly audit:ConsentAudit,private readonly runtime:LiveRuntime){}
@@ -27,7 +28,7 @@ export class LiveAdmission {
     await this.audit.record(request.binding.fence,'live');
     if(!await this.runtime.authorize(request)||!this.runtime.current(request)||
      this.runtime.adapters.get(adapterId)!==adapter||!matchesLiveAdapter(adapter,request.spec))throw new Error('POLICY_DENIED');
-    ticket=this.revocation.start(request.context,request.binding.fence);this.#opening=ticket;
+    ticket=this.revocation.start(request.context,request.binding.fence);this.#opening=ticket;this.#openingToken=request.token;
     this.runtime.grants.reserveOpen(request);
     const pending=Promise.resolve(adapter.open(request.spec,ticket.signal));
     // A channel arriving after cancellation is disposed, not installed.
@@ -38,12 +39,13 @@ export class LiveAdmission {
    const accepted=await this.admission.run(handed.ticket.signal,async()=>{
     if(!this.runtime.grants.valid(request)||!await this.runtime.authorize(request)||!this.runtime.current(request)||
      !this.revocation.current(handed.ticket,request.binding.fence)||this.runtime.adapters.get(adapterId)!==adapter)return false;
-    this.#active={request,ticket:handed.ticket,channel:channel!,budget:new StreamBudget(),adapter,adapterId};return true;
+    this.#active={request,ticket:handed.ticket,channel:channel!,budget:new StreamBudget(),adapter,adapterId};
+    handed.ticket.signal.addEventListener('abort',()=>this.close(request.token),{once:true});return true;
    });
    return accepted;
   }catch{return false;}
   finally{
-   this.#inFlight=false;this.#opening=undefined;
+   this.#inFlight=false;this.#opening=undefined;this.#openingToken=undefined;
    if(!this.#active){if(ticket)this.revocation.finish(ticket);try{channel?.close();}catch{/* best effort */}this.runtime.grants.revoke(request.token);}
   }
  }
@@ -77,7 +79,8 @@ export class LiveAdmission {
     return {pending};
    });
    await abortable(handoff.pending,active.ticket.signal);
-   return await this.admission.run(active.ticket.signal,async()=>await this.runtime.authorize(request)&&this.current(request,active));
+   const accepted=await this.admission.run(active.ticket.signal,async()=>await this.runtime.authorize(request)&&this.current(request,active));
+   if(!accepted)this.close(request.token);return accepted;
   }catch{this.close(request.token);return false;}
   finally{bytes.fill(0);this.#inFlight=false;}
  }
@@ -98,7 +101,7 @@ export class LiveAdmission {
  close(token?:string):void{
   const active=this.#active;
   if(active&&token&&active.request.token!==token)return;
-  if(this.#opening&&token&&!active){this.revocation.finish(this.#opening);this.#opening=undefined;}
+  if(this.#opening&&token===this.#openingToken&&!active){this.revocation.finish(this.#opening);this.#opening=undefined;}
   if(active){
    this.#active=undefined;this.revocation.finish(active.ticket);
    try{active.channel.close();}catch{/* no reuse */}

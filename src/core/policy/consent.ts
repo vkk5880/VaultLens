@@ -2,7 +2,7 @@ import {identity, source} from '../contracts/domain';
 import type {Source} from '../contracts/domain';
 import {sameFence, validFence} from './epoch';
 import type {RuntimeFence} from './epoch';
-import {readPayload,obviousSensitiveText,isControlPayload} from './payload';
+import {readPayload,obviousSensitiveText,isControlPayload,payloadBudgetLimit} from './payload';
 import type {FrozenPayload, Payload} from './payload';
 
 export type GrantBinding=Readonly<{fence:RuntimeFence;sessionId:string;chatId:string|null;
@@ -46,7 +46,8 @@ export class ConsentStore {
   if(!publicOnly(payload,approval)||!['inference','grounding','tool-followup'].includes(payload.purpose)||
    !Number.isSafeInteger(budget.durationMs)||budget.durationMs<1||budget.durationMs>maxGrantMs||
    !Number.isSafeInteger(budget.uses)||budget.uses<1||budget.uses>10||
-   !Number.isSafeInteger(budget.bytes)||budget.bytes<candidate.bytes||budget.bytes>candidate.bytes*budget.uses||
+   !Number.isSafeInteger(budget.bytes)||budget.bytes<candidate.bytes||budget.bytes>candidate.bytes*budget.uses||budget.bytes>payloadBudgetLimit(candidate)||
+   scope.sources.some(ref=>candidate.serialized.includes(ref.id)||candidate.serialized.includes(ref.profileId))||
    (scope.sources.length>0&&budget.uses!==1)||this.#grants.size>=64)throw new Error('POLICY_DENIED');
   return this.issue(candidate,scope,budget);
  }
