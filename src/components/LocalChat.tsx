@@ -1,6 +1,7 @@
 import {useEffect,useState,useRef} from 'react';
 import type {NormalRecord} from '../core/storage/schema';
 import {threadSchema} from '../core/storage/schema';
+import {CloudDrafts} from './CloudDrafts';
 import {CloudComposer} from './CloudComposer';
 import {SafeMarkdown} from './SafeMarkdown';
 import {SourceViewer} from './SourceViewer';
@@ -56,7 +57,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
      if(controller.signal.aborted)return;
      if(answer.proposal){setProposal(answer.proposal);setStatus('Review proposed change. Nothing has been written.');}
      else{setStatus('Local response saved.');await onChanged();}
-    }).catch(()=>setStatus('Local inference unavailable or context changed. Your draft was not sent.')).finally(()=>{setPartial('');setBusy(false);});
+    }).catch(()=>{if(!controller.signal.aborted)setStatus('Local inference unavailable or context changed. No cloud fallback.');}).finally(()=>{setPartial('');setBusy(false);});
    }}>Ask on device</button>
    {busy&&<button type="button" onClick={()=>{active.current?.abort();workspace.cancelAI();setPartial('');setStatus('Stopped.');}}>Stop</button>}
    {proposal&&<MutationReview preview={proposal} onConfirm={async(id,digest)=>{await workspace.confirmAI(id,digest);setProposal(null);await onChanged();}}
@@ -64,13 +65,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
   </>}
   {partial&&<section aria-label="Uncommitted partial response"><p>Generating locally — not yet saved</p><SafeMarkdown text={partial}/></section>}
   <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} disabled={busy||setup||!!proposal||!ready} onActive={setCloudActive} onChanged={onChanged}/>
-  <button type="button" disabled={busy||cloudActive||setup||!turns.length} onClick={()=>{
-   if(!window.confirm('Replace the current draft with a deferred review intent referencing the latest saved turns? Nothing will be sent.'))return;
-   void workspace.deferCloudReview(id,revision,'sanitize-cloud',turns.slice(-8).map(t=>t.id)).then(()=>{setDraft('');setStatus('Review intent saved locally. Reconnect does not send it.');}).catch(()=>setStatus('Unable to save review intent.'));
-  }}>Defer public review</button>
-  <button type="button" disabled={busy||cloudActive} onClick={()=>void workspace.loadCloudReview(id,revision).then(intent=>{
-   setStatus(intent?'Deferred review exists. Write a new independent public question or select Sanitize & cloud. No request was sent.':'No deferred review.');
-  }).catch(()=>setStatus('Deferred review unavailable.'))}>Inspect deferred review</button>
+  <CloudDrafts workspace={workspace} thread={id} revision={revision} turns={turns.map(turn=>turn.id)} disabled={busy||cloudActive||setup||!!proposal} onDeferred={()=>setDraft('')}/>
   <p role="status">{status}</p>
  </section>;
 }

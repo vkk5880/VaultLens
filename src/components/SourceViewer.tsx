@@ -5,7 +5,7 @@ export function SourceViewer({workspace,thread,revision,turn,reference,label}:{w
  const controller=useRef<AbortController|null>(null);
  const [value,setValue]=useState<Awaited<ReturnType<LocalWorkspace['resolveChatSource']>>>(null);
  const [state,setState]=useState<'closed'|'loading'|'ready'|'unavailable'>('closed');
- useEffect(()=>()=>controller.current?.abort(),[workspace,thread,revision,turn,reference]);
+ useEffect(()=>()=>controller.current?.abort(),[workspace,thread,revision,turn]);
  function close(){controller.current?.abort();controller.current=null;setValue(null);setState('closed');}
  async function open(){
   close();const lease=new AbortController();controller.current=lease;setState('loading');
