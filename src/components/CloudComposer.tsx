@@ -10,8 +10,8 @@ import type {AggregateSelection as Selection} from '../core/ai/cloud-aggregate-s
 import {CloudReview} from './CloudReview';
 import {RedactionReview} from './RedactionReview';
 
-export function CloudComposer({workspace,thread,revision,question,disabled,onActive,onChanged,mode:controlledMode}:{
- workspace:LocalWorkspace;thread:string;revision:number;question:string;disabled:boolean;mode?:ComposerMode;
+export function CloudComposer({workspace,thread,revision,question,disabled,onActive,onChanged,mode:controlledMode,parentId}:{
+ workspace:LocalWorkspace;thread:string;revision:number;question:string;disabled:boolean;mode?:ComposerMode;parentId?:string|null;
  onActive:(value:boolean)=>void;onChanged:()=>Promise<void>;
 }){
  const [internalMode,setMode]=useState<ComposerMode>('auto'),[preview,setPreview]=useState<CloudPreview|null>(null);
@@ -23,7 +23,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  const controller=useRef<AbortController|null>(null);
  const generation=useRef(0);
  useEffect(()=>()=>{generation.current++;controller.current?.abort();void workspace.cancelCloudAI();},[workspace,thread,revision]);
- useEffect(()=>{setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');},[mode]);
+ useEffect(()=>{setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');},[mode,parentId]);
  function cancel(){
   const ticket=++generation.current;controller.current?.abort();controller.current=null;
   setBusy(true);
@@ -35,7 +35,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   const lease=new AbortController(),ticket=++generation.current;controller.current=lease;
   setBusy(true);onActive(true);setStatus('');setCompletedAggregate('');
   try{
-   const value=await workspace.prepareCloudAI(thread,revision,question,mode,lease.signal,media.length?{files:media,publicConfirmed:mediaConfirmed}:undefined,aggregateMode?aggregate??undefined:undefined);
+   const value=await workspace.prepareCloudAI(thread,revision,question,mode,lease.signal,media.length?{files:media,publicConfirmed:mediaConfirmed}:undefined,aggregateMode?aggregate??undefined:undefined,parentId);
    if(ticket!==generation.current||lease.signal.aborted)return;
    setPreview(value);if(value.kind==='redaction')setPublicText(value.value.question);
   }catch{if(ticket===generation.current){cancel();setStatus('Cloud setup unavailable. Nothing was sent for inference.');}}
@@ -75,7 +75,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   <p>Cloud is optional. Only independently public information may leave this device. History is excluded. Public media requires a separate capability gate and exact review.</p>
   {!preview&&<>{controlledMode===undefined&&<ChatControls mode={mode} disabled={disabled||busy} onChange={value=>{setMode(value);setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');}}/>}
   {preferLocal(mode,workspace.aiState==='ready')&&<p>On-device model ready. Use Ask on device; no cloud review is needed.</p>}
-  {workspace.cloudAggregateAvailable&&mode==='cloud-only'&&<><label><input type="checkbox" checked={aggregateMode} disabled={disabled||busy} onChange={e=>{setAggregateMode(e.target.checked);setAggregate(null);setMedia([]);setMediaConfirmed(false);}}/>Use reviewed public aggregate</label>
+  {workspace.cloudAggregateAvailable&&parentId===undefined&&mode==='cloud-only'&&<><label><input type="checkbox" checked={aggregateMode} disabled={disabled||busy} onChange={e=>{setAggregateMode(e.target.checked);setAggregate(null);setMedia([]);setMediaConfirmed(false);}}/>Use reviewed public aggregate</label>
   {aggregateMode&&<AggregateSelection workspace={workspace} onChange={setAggregate} disabled={disabled||busy}/>}</>}
   {workspace.cloudMediaAvailable&&mode==='cloud-only'&&!aggregateMode&&<><label>Public media (optional)<input type="file" multiple accept="image/jpeg,image/png,application/pdf,audio/wav,video/mp4" disabled={disabled||busy} onChange={e=>{setMedia(Array.from(e.currentTarget.files??[]));setMediaConfirmed(false);}}/></label>
    {media.length>0&&<label><input type="checkbox" checked={mediaConfirmed} disabled={disabled||busy} onChange={e=>setMediaConfirmed(e.target.checked)}/>Selected files are independently public or synthetic, nonpersonal and nonconfidential.</label>}</>}
