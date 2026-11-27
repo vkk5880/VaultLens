@@ -53,6 +53,33 @@ export class KnowledgeRepository {
     if (await readEpoch(this.db) !== ctx.policyEpoch) throw new Error('STALE_OPERATION');
     this.assertCurrent(ctx);
   }
+  async fenceDelete(ctx: OperationContext, id: string, expected: number): Promise<ReceiptRow> {
+    identity.parse(id); revision.parse(expected);
+    const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(['delete',id,expected])));
+    this.assertCurrent(ctx);
+    return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
+      this.db.normalRecords,this.db.settings,this.db.dirty,this.db.receipts,this.db.mutationJournal
+    ],async()=>{
+      const current=await readEpoch(this.db);
+      if(current!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
+      const old=await this.db.normalRecords.get([ctx.profileId,id]);
+      if(!old||!await this.allowed(ctx,old.value.metadata,'write'))throw new Error('POLICY_DENIED');
+      if(old.value.metadata.revision!==expected)throw new Error('CONFLICT');
+      if(await this.db.receipts.get([ctx.profileId,ctx.operationId]))throw new Error('CONFLICT');
+      this.assertCurrent(ctx);
+      const nextRevision=revision.parse(expected+1);
+      const policyEpoch=await bumpEpoch(this.db,current);
+      const sequence=await nextSequence(this.db,ctx.profileId);
+      const value=normalRecord.parse({...old.value,metadata:{...old.value.metadata,revision:nextRevision,state:'deleted',updatedAt:new Date().toISOString()}});
+      await this.db.normalRecords.put({...old,value,policyEpoch});
+      await this.db.dirty.put({profileId:ctx.profileId,id,revision:nextRevision,sequence,policyEpoch});
+      await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id,state:'FENCED',kind:'delete',revision:nextRevision});
+      const receipt={profileId:ctx.profileId,operationId:ctx.operationId,id,revision:nextRevision,policyEpoch,digest};
+      await this.db.receipts.add(receipt);
+      this.assertCurrent(ctx);
+      return receipt;
+    }));
+  }
   async save(ctx: OperationContext, input: unknown, expected: number | null): Promise<ReceiptRow> {
     const value = normalRecord.parse(input);
     const meta = value.metadata;
@@ -70,6 +97,7 @@ export class KnowledgeRepository {
       if (!await this.allowed(ctx,meta,'write') || (old && !await this.allowed(ctx,old.value.metadata,'write'))) throw new Error('POLICY_DENIED');
       const prior = await this.db.receipts.get([ctx.profileId,ctx.operationId]);
       if (prior) { if (prior.digest !== digest) throw new Error('CONFLICT'); return prior; }
+      if (!old && await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,meta.id]).filter(j => j.kind === 'delete' || j.kind === 'transition').first()) throw new Error('POLICY_DENIED');
       if ((old?.value.metadata.revision ?? null) !== expected) throw new Error('CONFLICT');
       // Policy transitions require the dedicated fence/encryption path, never ordinary edit.
       if (old && JSON.stringify(old.value.metadata.policy) !== JSON.stringify(meta.policy)) throw new Error('POLICY_DENIED');
