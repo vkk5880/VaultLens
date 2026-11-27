@@ -18,7 +18,7 @@ export function reviewQueueRow(row:OutboxRow,s:AccountSelection,remote:TierInspe
  if(s.signal.aborted||checked.profileId!==s.profileId||checked.id!==op.operationId||
   op.uid!==s.uid||op.policyEpoch>s.policyEpoch||op.tombstone||
   !['pending','uncertain'].includes(checked.state)||(checked.state==='pending'&&(checked.attempts>=5||Date.now()<(checked.retryAt??0)))||
-  !remote.enabled||remote.generation!==op.generation||!remote.key||
+  !remote.enabled||(checked.state==='uncertain'?remote.generation<op.generation:remote.generation!==op.generation)||!remote.key||
   remote.key.namespace!==op.namespace||remote.key.keyId!==op.sealed.identity.keyId||
   remote.key.writerDeviceId!==op.deviceId)throw new Error('POLICY_DENIED');
  return {...checked,reviewEpoch:s.policyEpoch};

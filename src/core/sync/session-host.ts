@@ -38,6 +38,8 @@ import type {Source} from '../contracts/domain';
 import {reviewConflict} from './conflict-review';
 import type {ReviewConflict} from './conflict-review';
 import type {VaultRecord} from '../crypto/vault-repository';
+import {reconcileWriterGeneration} from './writer-recovery';
+import type {SyncOperation} from './sync-envelope';
 import {confirmRecoverySnapshot} from './recovery-snapshot';
 import {recoverPage} from './recovery-read';
 import type {RecoveryBatch} from './recovery-read';
@@ -260,7 +262,7 @@ export class SyncSessionHost{
   }));
  }
  /** Establish or reopen exactly the local key's remote writer binding. Never replace another device's key. */
- async enrollWriter(tier:Tier,access:SyncEncryptionAccess,confirmed:boolean){
+ async enrollWriter(tier:Tier,access:SyncEncryptionAccess,confirmed:boolean,reviewed?:SyncOperation){
   const s=this.#selection;if(!s||!confirmed||!this.selected(s)||!this.accounts.enabled(s,tier)||
    access.profileId!==s.profileId||access.policyEpoch!==s.policyEpoch||!access.current())throw new Error('POLICY_DENIED');
   const deviceId=await this.deviceId(s,tier),remote=await this.inspect(tier,true,s.signal);
@@ -281,6 +283,9 @@ export class SyncSessionHost{
    if(result.status!=='complete')throw new Error('RECOVERY_REQUIRED');
    generation=revision.parse(result.revision);
   }
+  if(!check())throw new Error('STALE_OPERATION');
+  await reconcileWriterGeneration(this.db,s,{tier,namespace:access.namespace,keyId:access.keyId,deviceId,generation},
+   after=>this.readRemote({tier,namespace:access.namespace,keyId:access.keyId,generation,after,recordId:null,conflictId:null},true,access.signal),check,reviewed);
   if(!check())throw new Error('STALE_OPERATION');
   const result=effectAcknowledgement(await this.control({...base,action:'enroll',generation},true,s.signal));
   if(result.status!=='complete'||result.revision!==generation||!check())throw new Error('STALE_OPERATION');
@@ -336,7 +341,7 @@ export class SyncSessionHost{
   const head=canonical.operations[0]!,other=sibling.operations[0]!;
   const value=await reviewConflict(local,op,head,other,{...access,signal:AbortSignal.any([access.signal,s.signal]),current},review);
   if(!current()||!await this.durableEpochCurrent(s))throw new Error('STALE_OPERATION');
-  const binding=await this.enrollWriter(op.tier,access,true);
+  const binding=await this.enrollWriter(op.tier,access,true,head);
   if(binding.generation!==remote.generation||binding.deviceId!==op.deviceId||!current())throw new Error('CONFLICT');
   const header:SyncHeader={...syncHeader.parse(Object.fromEntries(Object.entries(op).filter(([k])=>k!=='sealed'))),
    operationId:crypto.randomUUID(),generation:binding.generation,policyEpoch:s.policyEpoch+1,
