@@ -26,10 +26,13 @@ export async function appendTurn(repo: KnowledgeRepository,ctx: OperationContext
 
 /** Commit a user message and its completed assistant response atomically at the same revision. */
 export async function appendExchange(repo:KnowledgeRepository,ctx:OperationContext,threadId:string,expected:number,
- question:string,answer:{text:string;evidence:readonly Source[];partial:boolean;inference:boolean},guard?:ResultCommitGuard){
+ question:string,answer:{text:string;evidence:readonly Source[];partial:boolean;inference:boolean},guard?:ResultCommitGuard,parentId?:string|null){
  const current=await repo.read(ctx,threadId);
  if(!current||current.metadata.kind!=='chat'||current.metadata.revision!==expected)throw new Error('CONFLICT');
- const previous=threadSchema.parse(current.payload.fields).turns,parent=previous.at(-1),branchId=parent?.branchId??crypto.randomUUID();
+ const previous=threadSchema.parse(current.payload.fields).turns;
+ const parent=parentId===undefined?previous.at(-1):parentId===null?undefined:previous.find(t=>t.id===parentId);
+ if(parentId!==undefined&&parentId!==null&&!parent)throw new Error('STALE_OPERATION');
+ const branchId=parent&&parentId===undefined?parent.branchId:crypto.randomUUID();
  const user=turnSchema.parse({id:crypto.randomUUID(),parentId:parent?.id??null,branchId,role:'user',text:question,status:'complete',evidence:[]});
  const prefix=(answer.partial?'[Partial evidence] ':'')+(answer.inference?'[Uncited inference] ':'');
  const assistant=turnSchema.parse({id:crypto.randomUUID(),parentId:user.id,branchId,role:'assistant',
