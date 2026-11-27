@@ -2,7 +2,7 @@ import type {Firestore} from 'firebase/firestore';
 import type {EffectAdapter,ScopedEffect} from '../policy/scoped-effect';
 import {canonicalOperation,operationDigest,parseBrokerEnvelope} from './sync-envelope';
 import type {SyncOperation} from './sync-envelope';
-import {decideTransaction,remoteValue} from './remote-transaction';
+import {decideTransaction,remoteValue,remoteReceipt} from './remote-transaction';
 
 /** Prepare only after the verified Group 08 service lifecycle has created its memory-only Firestore.
  * Not registered by default. The host must independently validate exact canonical ciphertext and source closure. */
@@ -39,5 +39,25 @@ export async function prepareSyncAdapter(db:Firestore,destination:string,uid:str
   },{maxAttempts:1});
   check();
   return {status:result.result==='applied'?'complete':'pending',receipt:result.operationId,revision:op.localRevision};
+ }};
+}
+
+/** Receipt reconciliation is deliberately read-only. Absence never triggers a write. */
+export async function prepareReceiptAdapter(db:Firestore,destination:string,uid:string,
+ current:(op:SyncOperation)=>boolean):Promise<EffectAdapter>{
+ const sdk=await import('firebase/firestore');
+ return {purpose:'sync',destination,maxBytes:180000,async begin(effect:ScopedEffect,signal:AbortSignal){
+  if(effect.purpose!=='sync'||effect.destination!==destination)throw new Error('POLICY_DENIED');
+  const op=parseBrokerEnvelope(effect.envelope);
+  const check=()=>{if(signal.aborted||op.uid!==uid||op.namespace!==effect.namespace||
+   op.localRevision!==effect.revision||!current(op))throw new Error('POLICY_DENIED');};
+  check();const digest=await operationDigest(canonicalOperation(op));check();
+  const snap=await sdk.getDocFromServer(sdk.doc(db,'users/'+uid+'/operations/'+op.operationId));check();
+  if(!snap.exists())return {status:'denied',receipt:op.operationId,revision:op.localRevision};
+  const r=remoteReceipt.parse(snap.data());
+  if(r.operationId!==op.operationId||r.recordId!==op.recordId||r.targetRevision!==op.targetRevision||
+   r.generation!==op.generation||r.deviceId!==op.deviceId||r.namespace!==op.namespace||r.tier!==op.tier||r.digest!==digest)
+   throw new Error('CONFLICT');
+  return {status:r.result==='applied'?'complete':'pending',receipt:r.operationId,revision:op.localRevision};
  }};
 }

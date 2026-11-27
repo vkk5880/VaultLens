@@ -1,0 +1,35 @@
+{
+  "indexes": [],
+  "fieldOverrides": [
+    {
+      "collectionGroup": "records",
+      "fieldPath": "ciphertext",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "conflicts",
+      "fieldPath": "ciphertext",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "records",
+      "fieldPath": "iv",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "conflicts",
+      "fieldPath": "iv",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "records",
+      "fieldPath": "digest",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "conflicts",
+      "fieldPath": "digest",
+      "indexes": []
+    }
+  ]
+}
