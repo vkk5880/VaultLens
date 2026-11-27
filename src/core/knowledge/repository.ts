@@ -174,7 +174,7 @@ export class KnowledgeRepository {
         if(parsedOriginalHash!==undefined){
           if(attachment||!before||before.attachmentIds.length!==1||!fields.parser||
             old?.value.payload.hash!==parsedOriginalHash||value.payload.hash!==parsedOriginalHash||
-            JSON.stringify(before.attachmentIds)!==JSON.stringify(fields.attachmentIds)||old.value.payload.mime!==value.payload.mime)throw new Error('POLICY_DENIED');
+            JSON.stringify(before.attachmentIds)!==JSON.stringify(fields.attachmentIds)||old?.value.payload.mime!==value.payload.mime)throw new Error('POLICY_DENIED');
           const original=await this.db.blobManifest.get([ctx.profileId,before.attachmentIds[0]!]);
           if(!original||original.state!=='COMMITTED'||original.partition!=='NORMAL'||original.recordId!==meta.id||original.checksum!==parsedOriginalHash)throw new Error('POLICY_DENIED');
         }else if(before&&(JSON.stringify(before.parser)!==JSON.stringify(fields.parser)||(before.parser&&before.text!==fields.text))){

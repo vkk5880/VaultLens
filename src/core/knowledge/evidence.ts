@@ -11,6 +11,8 @@ export class LocalEvidence {
  constructor(private readonly repo:KnowledgeRepository,private readonly ctx:OperationContext){}
  async mint(id:string,revision:number,start:number,end:number,locator:Pick<Source,'page'|'extractionVersion'|'chunkVersion'|'contentHash'>={}) {
   if(this.items.size>=128)throw new Error('INVALID_INPUT');
+  // Copy only known locator fields before any asynchronous canonical lookup.
+  locator=Object.freeze({page:locator.page,extractionVersion:locator.extractionVersion,chunkVersion:locator.chunkVersion,contentHash:locator.contentHash});
   const record=await this.repo.read(this.ctx,id);
   if(!record||record.metadata.revision!==revision)throw new Error('STALE_OPERATION');
   const text=normalizedSourceText(record,locator);
@@ -19,6 +21,7 @@ export class LocalEvidence {
   const snippet=text.slice(start,end);
   const hash=await digestBytes(new TextEncoder().encode(snippet));
   await this.repo.assertEpoch(this.ctx);
+  if(this.items.size>=128)throw new Error('INVALID_INPUT');
   const handle=crypto.randomUUID();
   this.items.set(handle,{source:source.parse({id,profileId:this.ctx.profileId,revision,policyVersion:record.metadata.policy.version,page:locator.page,extractionVersion:locator.extractionVersion,chunkVersion:locator.chunkVersion,contentHash:locator.contentHash,offsets:{start,end}}),hash});
   return {handle,snippet};

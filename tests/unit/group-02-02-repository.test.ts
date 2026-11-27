@@ -130,9 +130,12 @@ it('keeps minted evidence identity and offsets isolated from caller mutation',as
  await repo.save(context(profile,await readEpoch(db)),value,null);
  const evidence=new LocalEvidence(repo,context(profile,await readEpoch(db)));
  const forgedLocator={id:other,chunkVersion:1};
- const {handle}=await evidence.mint(value.metadata.id,1,0,5,forgedLocator);
+ const pending=evidence.mint(value.metadata.id,1,0,5,forgedLocator);
+ forgedLocator.chunkVersion=99;
+ const {handle}=await pending;
  const resolved=await evidence.resolve(handle);
  expect(resolved?.source.id).toBe(value.metadata.id);
+ expect(resolved?.source.chunkVersion).toBe(1);
  resolved!.source.offsets!.end=10;
  expect((await evidence.resolve(handle))?.snippet).toBe('alpha');
 });
