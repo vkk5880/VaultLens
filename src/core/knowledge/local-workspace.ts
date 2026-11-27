@@ -22,6 +22,7 @@ import type {WorkspaceRelease} from '../../sw/offline-setup';
 export type {WorkspaceRelease} from '../../sw/offline-setup';
 import type {ReviewConflict} from '../sync/conflict-review';
 import {prepareNormalSync} from '../sync/sync-crypto';
+import {cleanupIntent} from '../sync/cleanup-adapter';
 import type {PreparedSync} from '../sync/sync-crypto';
 import {restoreRemoteNormal} from '../sync/recovery-read';
 import type {KeyEnvelope} from '../crypto/key-envelope';
@@ -269,6 +270,23 @@ export class LocalWorkspace {
   this.changed();return result;
  }
  get vaultMovesEnabled(){return this.transitionVerified();}
+ async recordPrivacyStatus(id:string,revision:number){
+  return this.run('retrieve',async ctx=>{
+   const row=await this.repo.read(ctx,id);
+   if(!row||row.metadata.revision!==revision)throw new Error('STALE_OPERATION');
+   const state=await this.db.transaction('r',[this.db.settings,this.db.mutationJournal],async()=>{
+    await this.repo.assertEpoch(ctx);
+    const pending=!!await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first();
+    const cleanup=await this.db.settings.where('key').startsWith('sync:cleanup:'+ctx.profileId+':').limit(1001).toArray();
+    if(cleanup.length>1000)throw new Error('QUOTA');
+    const remoteCleanupPending=cleanup.some(entry=>typeof entry.value==='string'&&cleanupIntent.parse(JSON.parse(entry.value)).recordId===id);
+    await this.repo.assertEpoch(ctx);
+    return {pending,remoteCleanupPending};
+   });
+   const vault=this.vault?.snapshot();
+   return {...state,locked:!vault?.unlocked||vault.pending};
+  });
+ }
  async moveToVault(id:string,rev:number,confirmed:boolean){
   const vault=await this.openVault();
   const result=await vault.moveToVault(id,rev,confirmed,this.transitionVerified);
@@ -277,7 +295,7 @@ export class LocalWorkspace {
  async moveToNormal(id:string,rev:number,confirmed:boolean){
   const vault=await this.openVault();
   const result=await vault.moveToNormal(id,rev,confirmed,this.transitionVerified);
-  await this.finishVaultMove(result);this.changed();return result;
+  const cleanup=await this.finishVaultMove(result);this.changed();return {...result,cleanup};
  }
  async resumeVaultMoves(){
   const vault=await this.openVault(),result=await vault.resumeMoves(this.transitionVerified,h=>this.finishVaultMove(h));
@@ -297,7 +315,7 @@ export class LocalWorkspace {
  }
  /** Advisory update report: no data, identifiers or update/egress authorization. */
  async updateReport():Promise<UpdateReport>{
-  const busy=()=>this.active.size+Number(this.inferenceBusy)+Number(this.online.busy)+Number(this.preparingOffline)+Number(!!this.vaultOpening)+Number(!!this.vault?.snapshot().unlocked);
+  const busy=()=>this.active.size+Number(this.inferenceBusy)+Number(this.online.busy)+Number(this.preparingOffline)+Number(!!this.vaultOpening)+Number(!!this.vault?.snapshot().unlocked||!!this.vault?.busy);
   const before=busy();
   const state=await this.db.transaction('r',[this.db.settings,this.db.mutationJournal,this.db.blobManifest,this.db.outbox],async()=>({
    epoch:await readEpoch(this.db),strict:(await this.db.settings.get(DEVICE_ONLY))?.value===true,
