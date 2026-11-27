@@ -42,6 +42,7 @@ export function parseCsv(chunks: Iterable<Uint8Array>, delimiter: ',' | ';' | '\
   const consume = (text: string) => {
     for (const ch of text) {
       if (pendingCR) { pendingCR = false; if (ch === '\n') continue; }
+      if (ch === '\0') invalid();
       if (state === 'quoted') {
         if (ch === '"') state = 'closed'; else field += ch;
       } else if (state === 'closed' && ch === '"') {
@@ -69,9 +70,12 @@ export function parseCsv(chunks: Iterable<Uint8Array>, delimiter: ',' | ';' | '\
     }
     consume(decoder.decode());
   } catch (e) { if (e instanceof CsvError) throw e; return invalid() as never; }
-  if (state === 'quoted') invalid();
-  if (state !== 'start' || cells.length) finishRow();
-  if (!header) throw new CsvError('INVALID_INPUT', 1);
-  return Object.freeze({ header: Object.freeze(header), rows: Object.freeze(rows),
+  const finalState=()=>state;
+  if (finalState() === 'quoted') invalid();
+  if (finalState() !== 'start' || cells.length) finishRow();
+  const readHeader=()=>header;
+  const parsedHeader=readHeader();
+  if (!parsedHeader) throw new CsvError('INVALID_INPUT', 1);
+  return Object.freeze({ header: Object.freeze(parsedHeader), rows: Object.freeze(rows),
     rejected: Object.freeze(rejected), delimiter, encoding: 'utf-8' });
 }

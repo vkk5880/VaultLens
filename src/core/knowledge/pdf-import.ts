@@ -18,6 +18,7 @@ export const pdfResult=z.object({hash:z.string().regex(/^[a-f0-9]{64}$/),parserV
  (v.status==='no-text'?!v.pages.some(p=>p.text.trim()):v.pages.some(p=>p.text.trim()))&&
  (v.status!=='partial'||v.partial));
 export type PdfPreview=z.infer<typeof pdfResult>;
+const prepared=new WeakMap<PdfPreview,{value:PdfPreview;profile:string;epoch:number;id:string;revision:number}>();
 /** Normal canonical originals only; host runtime evidence must be checked before opening the worker. */
 export async function previewPdf(repo:KnowledgeRepository,blobs:NormalBlobStore,ctx:OperationContext,
  current:()=>OperationSnapshot,recordId:string,expected:number,selection:unknown,runtimeReady:()=>boolean){
@@ -40,12 +41,17 @@ export async function previewPdf(repo:KnowledgeRepository,blobs:NormalBlobStore,
  if(value.hash!==original.payload.hash||value.pages.some(p=>p.page<selected.start||p.page>selected.end)||
   value.missing.some(p=>p<selected.start||p>selected.end)||selected.end>value.originalPages||
   value.pages.length+value.missing.length!==selected.end-selected.start+1)throw new Error('INVALID_INPUT');
+ prepared.set(value,{value:structuredClone(value),profile:ctx.profileId,epoch:ctx.policyEpoch,id:recordId,revision:expected});
  return value;
 }
 export async function acceptPdf(repo:KnowledgeRepository,ctx:OperationContext,recordId:string,expected:number,
  preview:PdfPreview,confirmed:boolean,confirmPartial:boolean){
- const p=pdfResult.parse(preview);
+ const entry=prepared.get(preview);
+ if(!entry||entry.profile!==ctx.profileId||entry.epoch!==ctx.policyEpoch||entry.id!==recordId||entry.revision!==expected||
+  JSON.stringify(preview)!==JSON.stringify(entry.value))throw new Error('POLICY_DENIED');
+ const p=entry.value;
  if(!confirmed||p.status==='no-text'||(p.partial&&!confirmPartial))throw new Error('POLICY_DENIED');
+ prepared.delete(preview);
  return commitParsedDocument(repo,ctx,{recordId,revision:expected,parserVersion:p.parserVersion,originalHash:p.hash,
   originalPages:p.originalPages,partial:p.partial,pages:p.pages},confirmPartial);
 }
