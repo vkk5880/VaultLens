@@ -14,6 +14,10 @@ import { workerManifest,workerAsset } from './worker-transport';
 import { schemaCompatible } from '../core/storage/migration-gate';
 import { KNOWLEDGE_SCHEMA_VERSION } from '../core/storage/migrations';
 import { cacheReady } from './cache-stage';
+import {CloudWorkspace} from '../core/ai/cloud-workspace';
+import {loadConfigSnapshot} from '../core/policy/config-controller';
+import type {DeviceHost} from '../core/ai/device-host';
+import type {ComposerMode} from '../core/ai/route-policy';
 import type {InferenceRelease} from '../core/ai/workspace-inference';
 import type {PrivacyRuntime as InferenceRuntime} from '../core/policy/host-runtime';
 import type { OfflineManifest } from './cache-manifest';
@@ -31,6 +35,10 @@ export class WorkspaceOnlineRuntime{
  #session:OnlineSession;
  readonly sync:SyncSessionHost;
  #controllerReady=false;
+ #controller:FirebaseOnlineController|undefined;
+ #cloud:CloudWorkspace|undefined;
+ #inferenceLease:AbortController|undefined;
+ #inferenceClosing:Promise<void>|undefined;
  #connecting=false;
  #backupSession:AbortController|null=null;
  #backupClosing:Promise<void>|null=null;
@@ -44,30 +52,73 @@ export class WorkspaceOnlineRuntime{
   this.#runtime=new PrivacyRuntime(db,{profileId,accountGeneration:0,unlockGeneration:0,
    configVersion:1,capabilityVersion:1,chatId:null,chatLocalOnly:true},{
    lifecycle,adapters:this.#adapters,transportVerified:verified,
-   verifyPublic:async()=>null,onInvalidate:()=>{this.#adapters.clear();this.sync.invalidate();},
+   verifyPublic:async(payload,binding)=>this.#cloud?.verify(payload,binding)??null,onInvalidate:()=>{this.#cloud?.close();this.#adapters.clear();this.sync.invalidate();},
    effects:{adapters:this.sync.adapters,authority:this.sync.authority,verify:(effect,binding)=>this.sync.verify(effect,binding)},
   });
   this.sync.attach(this.#runtime);
+ }
+ get cloudAvailable(){return this.release?.inference?.cloud?.current()===true&&this.release?.inference?.cloud?.providerTerms()===true;}
+ async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost){
+  const target=this.release?.target,release=this.release?.inference?.cloud;
+  if(!target||!release||!this.cloudAvailable||this.#closed||this.#running||this.#connecting||this.#backupSession||
+   this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.sync.selection||this.onlineAllowed||
+   signal.aborted||!navigator.userActivation?.isActive||release.project!==target.project.projectId)throw new Error('POLICY_DENIED');
+  const lease=new AbortController();this.#inferenceLease=lease;
+  const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(120000)]);
+  try{
+   const config=await loadConfigSnapshot(this.db,release.project);
+   if(!config||combined.aborted)throw new Error('MODEL_UNAVAILABLE');
+   await this.#runtime.selectInferenceChat(thread,false,config.version,combined);
+   if(await this.#runtime.boot(combined)!=='STRICT_READY'||await this.#runtime.allowOnline(true,combined)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+   if(!this.#controllerReady){
+    const prepared=await FirebaseOnlineController.prepare(target);
+    if(combined.aborted)throw new Error('CANCELLED');
+    this.#controller=new FirebaseOnlineController(this.db,this.#runtime,this.#session,this.#adapters,target,prepared);
+    this.sync.attachController(this.#controller);this.#controllerReady=true;
+   }
+   const controller=this.#controller;if(!controller)throw new Error('POLICY_DENIED');
+   await controller.start(true,combined);
+   this.#cloud=new CloudWorkspace(this.db,this.#runtime,release,this.#adapters,controller);
+   if(device)this.#cloud.attachDevice(device);
+   return await this.#cloud.prepare(thread,revision,question,mode,combined);
+  }catch(error){await this.endInference().catch(()=>{});throw error;}
+ }
+ editPublicQuestion(question:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.editPublic(question);}
+ reviewPublicQuestion(){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.reviewPublic();}
+ approveInference(id:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.approve(id);}
+ async sendInference(id:string){
+  if(!this.#cloud)throw new Error('POLICY_DENIED');
+  try{return await this.#cloud.send(id);}finally{await this.endInference().catch(()=>{});}
+ }
+ async endInference(){
+  if(this.#inferenceClosing)return this.#inferenceClosing;
+  const lease=this.#inferenceLease;if(!lease)return;
+  this.#inferenceLease=undefined;lease.abort();this.#cloud?.close();this.#cloud=undefined;
+  const close=this.#runtime.enterStrict(AbortSignal.timeout(12000)).then(state=>{
+   if(state!=='STRICT_READY')throw new Error('POLICY_DENIED');
+  }).finally(()=>{this.#inferenceClosing=undefined;});
+  this.#inferenceClosing=close;return close;
  }
  /** Trusted local host only; never exposed to React. */
  inferenceRuntime():InferenceRuntime{return this.#runtime;}
  get backupActive(){return !!this.#backupSession&&!this.#backupSession.signal.aborted&&this.onlineAllowed;}
  get onlineAllowed(){return this.#runtime.strict.state==='ONLINE_ALLOWED';}
  async connectSync(confirmed:boolean,signal:AbortSignal){
-  if(!confirmed||!this.release?.current()||this.#running||this.#closed||this.#connecting||this.#backupSession||this.#backupClosing)throw new Error('POLICY_DENIED');
+  if(!confirmed||!this.release?.current()||this.#running||this.#closed||this.#connecting||this.#backupSession||this.#backupClosing||this.#inferenceLease||this.#inferenceClosing)throw new Error('POLICY_DENIED');
   this.#connecting=true;
   try{
    if(!this.#controllerReady){
     const target=this.release.target,prepared=await FirebaseOnlineController.prepare(target);
     if(signal.aborted||this.#closed)throw new Error('CANCELLED');
-    this.sync.attachController(new FirebaseOnlineController(this.db,this.#runtime,this.#session,this.#adapters,target,prepared));this.#controllerReady=true;
+    this.#controller=new FirebaseOnlineController(this.db,this.#runtime,this.#session,this.#adapters,target,prepared);
+    this.sync.attachController(this.#controller);this.#controllerReady=true;
    }
    return await this.sync.connect(true,signal);
   }finally{this.#connecting=false;}
  }
  async beginBackupSession(confirmed:boolean,signal:AbortSignal){
   if(!confirmed||!this.release?.backupCurrent?.()||this.#running||this.#closed||this.#connecting||
-   this.sync.selection||this.onlineAllowed||this.#backupSession||this.#backupClosing||signal.aborted)throw new Error('POLICY_DENIED');
+   this.#inferenceLease||this.#inferenceClosing||this.sync.selection||this.onlineAllowed||this.#backupSession||this.#backupClosing||signal.aborted)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#backupSession=lease;
   const combined=AbortSignal.any([signal,lease.signal,AbortSignal.timeout(120000)]);
   try{
@@ -85,9 +136,9 @@ export class WorkspaceOnlineRuntime{
   }).finally(()=>{this.#backupClosing=null;});
   this.#backupClosing=closing;return closing;
  }
- async endOnline(signal:AbortSignal){if(this.#backupSession||this.#backupClosing)return this.endBackupSession();await this.sync.disconnect(signal);}
+ async endOnline(signal:AbortSignal){if(this.#inferenceLease||this.#inferenceClosing)return this.endInference();if(this.#backupSession||this.#backupClosing)return this.endBackupSession();await this.sync.disconnect(signal);}
  async prepare(explicit:boolean,signal:AbortSignal):Promise<void>{
-  if(!explicit||this.#closed||this.#running||this.#connecting||this.#backupSession||this.#backupClosing||this.onlineAllowed||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
+  if(!explicit||this.#closed||this.#running||this.#connecting||this.#backupSession||this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.onlineAllowed||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
   this.#running=true;
   const timeout=AbortSignal.timeout(120000),combined=AbortSignal.any([signal,timeout]);
   try{
@@ -131,5 +182,5 @@ export class WorkspaceOnlineRuntime{
    finally{this.#running=false;if(this.#closed)this.#runtime.close();}
   }
  }
- close():void{this.#closed=true;this.#backupSession?.abort();this.#backupSession=null;this.#adapters.clear();if(!this.#running)this.#runtime.close();}
+ close():void{this.#closed=true;this.#inferenceLease?.abort();this.#cloud?.close();this.#cloud=undefined;this.#backupSession?.abort();this.#backupSession=null;this.#adapters.clear();if(!this.#running)this.#runtime.close();}
 }

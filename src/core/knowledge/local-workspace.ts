@@ -38,6 +38,7 @@ import { PersistentIndex } from './persistent-index';
 import { canUse } from '../contracts/capabilities';
 import type { Capability } from '../contracts/capabilities';
 import {WorkspaceInference} from '../ai/workspace-inference';
+import type {ComposerMode} from '../ai/route-policy';
 import type {LocalAnswer} from '../ai/workspace-inference';
 import { createThread,appendTurn,appendExchange } from './chats';
 import {resumeLocalDeletion} from './cleanup';
@@ -389,6 +390,19 @@ export class LocalWorkspace {
    return {...repair,partial:repair.partial||remaining>0||ingestionPending>0||persistentPending};
   });
  }
+ get cloudAIAvailable(){return this.online.cloudAvailable;}
+ async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal){
+  if(this.vault?.snapshot().unlocked)await this.vault.lock();
+  const row=await this.read(thread);
+  if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected||signal.aborted)throw new Error('STALE_OPERATION');
+  this.inference?.stop();
+  return this.online.prepareInference(thread,expected,text,mode,AbortSignal.any([this.lifetime.signal,signal]),this.inference?.device);
+ }
+ editPublicQuestion(text:string){return this.online.editPublicQuestion(text);}
+ reviewPublicQuestion(){return this.online.reviewPublicQuestion();}
+ approveCloudAI(id:string){return this.online.approveInference(id);}
+ async sendCloudAI(id:string){const receipt=await this.online.sendInference(id);this.changed();await this.indexSaved(receipt.id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
+ cancelCloudAI(){void this.online.endInference().catch(()=>{});}
  get aiAvailable(){return this.inference?.device.enabled===true;}
  get aiState(){return this.inference?.device.state??'unavailable';}
  async prepareAI(signal:AbortSignal,progress:(n:number)=>void){
@@ -413,7 +427,7 @@ export class LocalWorkspace {
   if(!this.inference)throw new Error('POLICY_DENIED');
   const result=await this.inference.confirm(id,digest);this.changed();return result;
  }
- cancelAI(){this.inference?.stop();}
+ cancelAI(){this.inference?.stop();this.cancelCloudAI();}
  async newChat(title:string){
   const receipt=await this.run('capture',ctx=>createThread(this.repo,ctx,title));
   this.changed();return receipt;

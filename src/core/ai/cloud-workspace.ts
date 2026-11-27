@@ -20,7 +20,6 @@ import {appendExchange} from '../knowledge/chats';
 import {QuotaCircuit} from './retry';
 import type {ComposerMode} from './route-policy';
 import type {ReceiptRow} from '../storage/schema';
-import type {ModelResult} from './adapters/hybrid';
 
 export interface CloudModelRelease{
  destination:string;backend:string;project:string;models:readonly string[];
@@ -29,14 +28,14 @@ export interface CloudModelRelease{
  fallbackVerified(mode:Payload['config']['mode']):boolean;
  providerHandling:string;
 }
-type PublicMode=Exclude<ComposerMode,'auto'>|'auto';
+type PublicMode=ComposerMode;
 type Review=Extract<ReviewState,{status:'review'}>;
 type Redaction=NonNullable<ReturnType<RedactionReviewSession['preview']>>;
 export type CloudPreview={kind:'redaction';value:Redaction}|{kind:'review';value:Review;providerHandling:string};
 const normalized=z.object({text:z.string().min(1).max(32768),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.literal('STOP'),blocked:z.literal(false),elapsedMs:z.number().nonnegative()}).strict();
 type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudget;thread:string;revision:number;
- original:string;mode:PublicMode;payload?:Payload;reviewId?:string;adapterId?:string;redaction?:RedactionReviewSession;publicAnswer?:ModelResult};
+ original:string;mode:PublicMode;payload?:Payload;reviewId?:string;adapterId?:string;redaction?:RedactionReviewSession};
 export class CloudWorkspace{
  #pending:Pending|undefined;
  #circuit=new QuotaCircuit();
