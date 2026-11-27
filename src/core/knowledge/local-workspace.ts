@@ -279,7 +279,7 @@ export class LocalWorkspace {
     const pending=!!await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first();
     const cleanup=await this.db.settings.where('key').startsWith('sync:cleanup:'+ctx.profileId+':').limit(1001).toArray();
     if(cleanup.length>1000)throw new Error('QUOTA');
-    const remoteCleanupPending=cleanup.some(entry=>typeof entry.value==='string'&&cleanupIntent.parse(JSON.parse(entry.value)).recordId===id);
+    const remoteCleanupPending=cleanup.map(entry=>{if(typeof entry.value!=='string')throw new Error('INVALID_DATA');return cleanupIntent.parse(JSON.parse(entry.value));}).some(intent=>intent.recordId===id);
     await this.repo.assertEpoch(ctx);
     return {pending,remoteCleanupPending};
    });
@@ -384,15 +384,23 @@ export class LocalWorkspace {
  previewAttachmentCsv(id:string,rev:number,opts:DatasetOptions,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvPreview(c,id,rev,opts),signal);}
  confirmAttachmentCsv(m:DatasetManifest,partial:boolean,signal:AbortSignal){return this.run('mutate',c=>this.attachments.csvConfirm(c,m,true,partial),signal);}
  loadAttachmentDataset(id:string,rev:number,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvLoad(c,id,rev),signal);}
- get attachmentPlannerAvailable(){return this.attachmentAvailable('analytics')&&!this.onlineAllowed&&this.inference?.analyticsPlannerAvailable===true;}
+ get attachmentPlannerAvailable(){return this.attachmentAvailable('analytics')&&!this.onlineAllowed&&!this.online.busy&&!this.inferenceBusy&&!this.preparingOffline&&this.inference?.analyticsPlannerAvailable===true;}
+ private async withAttachmentInference<T>(signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
+  if(signal.aborted||this.lifetime.signal.aborted||this.onlineAllowed||this.online.busy||this.inferenceBusy||this.preparingOffline)throw new Error('BUSY');
+  const lease=new AbortController();this.localAILease=lease;
+  try{return await work(AbortSignal.any([signal,this.lifetime.signal,lease.signal]));}
+  finally{if(this.localAILease===lease)this.localAILease=undefined;}
+ }
  planAttachmentCsv(m:DatasetManifest,question:string,signal:AbortSignal){
   if(!this.attachmentPlannerAvailable||!this.inference)throw new Error('MODEL_UNAVAILABLE');
-  return this.inference.planAnalytics(m,question,AbortSignal.any([signal,this.lifetime.signal]));
+  const inference=this.inference;
+  return this.withAttachmentInference(signal,combined=>inference.planAnalytics(m,question,combined));
  }
  queryAttachmentCsv(m:DatasetManifest,q:unknown,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvQuery(c,m,q),signal);}
  analyzeAttachmentImage(id:string,rev:number,mime:'image/png'|'image/jpeg',prompt:string,signal:AbortSignal){
   if(!this.attachmentAvailable('image')||!this.inference)throw new Error('MODEL_UNAVAILABLE');
-  return this.inference.image(id,rev,mime,prompt,AbortSignal.any([signal,this.lifetime.signal]));
+  const inference=this.inference;
+  return this.withAttachmentInference(signal,combined=>inference.image(id,rev,mime,prompt,combined));
  }
  async list(){return this.run('retrieve',ctx=>this.repo.scanLocal(ctx));}
  async search(input:unknown){return this.run('retrieve',ctx=>new SearchService(this.repo,
