@@ -43,3 +43,14 @@ export async function verifyBackup(file:Blob,password:string,namespace:string,ti
     return {manifest,entries};
   }catch{for(const e of entries)e.bytes.fill(0);throw new Error('POLICY_DENIED');}
 }
+
+/** Untrusted routing metadata only. Full header/manifest authentication is required before restore. */
+export async function inspectBackup(file:Blob){
+ if(file.size<32||file.size>MAX_BACKUP_BYTES)throw new Error('INVALID_INPUT');
+ const prefix=new Uint8Array(await file.slice(0,BACKUP_MAGIC.length+4).arrayBuffer());
+ if(!BACKUP_MAGIC.every((b,i)=>prefix[i]===b))throw new Error('INVALID_INPUT');
+ const length=new DataView(prefix.buffer).getUint32(BACKUP_MAGIC.length);
+ if(length<1||length>8192||prefix.length+length>file.size)throw new Error('INVALID_INPUT');
+ const header=backupHeader.parse(parseCanonicalJson(new Uint8Array(await file.slice(prefix.length,prefix.length+length).arrayBuffer())));
+ return {namespace:header.namespace,tier:header.tier};
+}

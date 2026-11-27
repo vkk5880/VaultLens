@@ -1,3 +1,5 @@
+import {inspectBackup} from '../storage/restore';
+import {restoreNormalBackup} from '../storage/restore-normal';
 import {finishTransition} from './policy-transition';
 import type {CommittedTransition} from './policy-transition';
 import { VaultWorkspace } from './vault-workspace';
@@ -49,7 +51,7 @@ export class LocalWorkspace {
  private readonly changes:BroadcastChannel;
  private readonly isCurrent:(ctx:OperationContext)=>boolean;
  private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void,
-  private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean){
+  private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean,private readonly recoveryVerified:()=>boolean){
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
    ctx.signal===this.lifetime.signal&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
@@ -72,10 +74,10 @@ export class LocalWorkspace {
   this.changes.onmessage=()=>onChange();
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
-  ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false){
+  ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false,recoveryVerified:()=>boolean=()=>false){
   const db=await openKnowledgeDb(onBlocked,beforeUpgrade);
   try{await recoverStaticSetup(db,AbortSignal.timeout(10000));
-   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability,transitionVerified);
+   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability,transitionVerified,recoveryVerified);
    try{await workspace.run('mutate',ctx=>repairCanonicalBudget(db,workspace.repo,ctx));return workspace;}
    catch(error){workspace.close();throw error;}
   }
@@ -91,6 +93,20 @@ export class LocalWorkspace {
    this.vault=vault;return vault;
   }).finally(()=>{this.vaultOpening=undefined;});
   return this.vaultOpening;
+ }
+ get recoveryEnabled(){return this.recoveryVerified();}
+ async restoreBackup(file:File,password:string,sourcePassword:string,approve:(count:number,conflicts:number)=>Promise<boolean>){
+  if(!this.recoveryVerified())throw new Error('POLICY_DENIED');
+  const header=await inspectBackup(file);
+  if(header.tier==='VAULT'){
+   const vault=await this.openVault();
+   return vault.restoreBackup(file,password,header.namespace,sourcePassword,approve,this.recoveryVerified);
+  }
+  const result=await this.run('mutate',ctx=>restoreNormalBackup(this.db,ctx,file,password,header.namespace,{
+   current:context=>this.isCurrent(context)&&this.recoveryVerified(),
+   approve:(_context,count,conflicts)=>approve(count,conflicts)
+  }));
+  this.changed();return result;
  }
  get vaultMovesEnabled(){return this.transitionVerified();}
  async moveToVault(id:string,rev:number,confirmed:boolean){

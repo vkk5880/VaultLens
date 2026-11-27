@@ -1,3 +1,4 @@
+import {restoreVaultBackup} from '../storage/restore-vault';
 import {identity,revision} from '../contracts/domain';
 import {createOperation} from '../contracts/runtime';
 import type {OperationContext} from '../contracts/runtime';
@@ -86,6 +87,14 @@ export class VaultWorkspace{
    if(!invalidates&&(!this.#active.has(ctx)||await readEpoch(this.db)!==ctx.policyEpoch||!this.#session.isCurrent(access)))throw new Error('STALE_OPERATION');
    return result;
   }finally{this.#active.delete(ctx);}
+ }
+ async restoreBackup(file:File,password:string,namespace:string,sourcePassword:string,
+  approve:(count:number,conflicts:number)=>Promise<boolean>,verified:()=>boolean){
+  if(!verified())throw new Error('POLICY_DENIED');
+  const result=await this.run('mutate',ctx=>restoreVaultBackup(this.db,ctx,this.#session,file,password,namespace,sourcePassword,{
+   current:context=>this.current(context)&&verified(),approve:(_context,count,conflicts)=>approve(count,conflicts)
+  }));
+  this.publish();return result;
  }
  async saveSyncRevision(value:VaultRecord,header:SyncHeader,authorize:()=>boolean){
   if(!authorize())throw new Error('POLICY_DENIED');
