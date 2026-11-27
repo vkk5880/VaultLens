@@ -192,7 +192,7 @@ export class LocalWorkspace {
  async backupCandidates(tier:Tier){
   if(tier==='VAULT'){const vault=await this.openVault();return vault.list(true);}
   const result=await this.list();if(result.partial)throw new Error('QUOTA');
-  return result.records.filter(({metadata:m})=>m.policy.egress!=='NEVER'&&m.origin==='captured'&&!m.lineage.length).map(record=>({id:record.metadata.id,revision:record.metadata.revision,kind:record.metadata.kind,title:record.payload.title}));
+  return result.records.filter(({metadata:m})=>m.policy.egress!=='NEVER').map(record=>({id:record.metadata.id,revision:record.metadata.revision,kind:record.metadata.kind,title:record.payload.title}));
  }
  get recoveryEnabled(){return this.recoveryVerified();}
  async restoreBackup(file:File,password:string,sourcePassword:string,approve:(count:number,conflicts:number)=>Promise<boolean>){

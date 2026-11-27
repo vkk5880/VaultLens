@@ -9,6 +9,8 @@ import {readEpoch,bumpEpoch,nextSequence,digestBytes} from './transactions';
 import {withWriter,notifyPolicyEpoch} from './writer-lock';
 import {reserveBlob,CHUNK_BYTES} from './blob-journal';
 import type {BlobManifest} from './schema';
+import {validateArchiveGraph,rebindArchiveRecord} from './archive-graph';
+import type {ArchiveGroup} from './archive-graph';
 import {parseCanonicalJson} from './backup-format';
 
 interface RestoreAuthority{
@@ -16,8 +18,7 @@ interface RestoreAuthority{
  approve(ctx:OperationContext,count:number,conflicts:number):Promise<boolean>;
 }
 function rebind(value:NormalRecord,profileId:string):NormalRecord{
- return normalRecord.parse({...value,metadata:{...value.metadata,profileId,
-  policy:{...value.metadata.policy,egress:'NEVER',sync:'NEVER'}}});
+ return normalRecord.parse(rebindArchiveRecord(value,profileId));
 }
 /** Verify and stage in RAM; one IDB transaction activates all independent Normal records or none.
  * Existing rows/tombstones are never overwritten; no silent merge or automatic sync.
@@ -29,11 +30,12 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
  const backup=await verifyBackup(file,password,namespace,'NORMAL',current);
  try{
   const entries=new Map(backup.entries.map(e=>[e.metadata.id,e])),used=new Set<string>();
-  const staged=[];
+  const staged=[],graph:ArchiveGroup[]=[];
   for(const entry of backup.entries){
    if(entry.metadata.kind!=='record')continue;
    const archive=normalArchive.parse(parseCanonicalJson(entry.bytes)),m=archive.value.metadata;
    if(m.id!==entry.metadata.id||m.revision!==entry.metadata.revision)throw new Error('POLICY_DENIED');
+   graph.push(archive);
    const value=rebind(archive.value,ctx.profileId),history=archive.history.map(h=>rebind(h,ctx.profileId));
    if(!history.some(h=>h.metadata.revision===value.metadata.revision))history.push(value);
    else if(!history.some(h=>h.metadata.revision===value.metadata.revision&&JSON.stringify(h)===JSON.stringify(value)))throw new Error('INVALID_INPUT');
@@ -49,8 +51,9 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
    }
    used.add(entry.metadata.id);staged.push({value,history,blobs});
   }
+  validateArchiveGraph(graph);
   if(!staged.length||used.size!==backup.entries.length)throw new Error('INVALID_INPUT');
-  const tables=[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal,db.revisions,db.dirty,db.blobManifest,db.blobChunks];
+  const tables=[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal,db.revisions,db.dirty,db.blobManifest,db.blobChunks,db.reverseLineage];
   const check=async()=>{
    if(!current()||await readEpoch(db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
    let conflicts=0;
@@ -82,6 +85,7 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
     }
     await db.normalRecords.add({profileId:ctx.profileId,id,value,policyEpoch});
     for(const h of history)await db.revisions.add({profileId:ctx.profileId,id,revision:h.metadata.revision,value:h});
+    for(const source of value.metadata.lineage)await db.reverseLineage.put({profileId:ctx.profileId,sourceId:source.id,sourceRevision:source.revision,targetId:id});
     await db.dirty.put({profileId:ctx.profileId,id,revision:value.metadata.revision,sequence:await nextSequence(db,ctx.profileId),policyEpoch});
    }
    if(!current())throw new Error('STALE_OPERATION');

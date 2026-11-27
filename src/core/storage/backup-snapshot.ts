@@ -12,6 +12,8 @@ import type {BlobManifest,NormalRecord} from './schema';
 import {withWriter} from './writer-lock';
 import {createBackup} from './backup';
 import type {BackupInput} from './backup';
+import {validateArchiveGraph} from './archive-graph';
+import type {ArchiveGroup} from './archive-graph';
 import {MAX_BACKUP_BYTES,MAX_BACKUP_ENTRIES,MAX_BACKUP_ENTRY} from './backup-format';
 
 export function attachmentRefs(value:NormalRecord):string[]{
@@ -22,9 +24,9 @@ export function attachmentRefs(value:NormalRecord):string[]{
 const archiveBlob=z.object({id:identity,revision,checksum:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
 export const normalArchive=z.object({value:normalRecord,history:z.array(normalRecord).max(64),blobs:z.array(archiveBlob).max(10).optional()}).strict().superRefine((v,ctx)=>{
  const m=v.value.metadata;
- if(m.state!=='active'||m.lineage.length||m.origin!=='captured'||
+ if(m.state!=='active'||
   v.history.some(h=>h.metadata.id!==m.id||h.metadata.profileId!==m.profileId||h.metadata.kind!==m.kind||
-   h.metadata.revision>m.revision||h.metadata.lineage.length)||
+   h.metadata.revision>m.revision)||
   new Set(v.history.map(h=>h.metadata.revision)).size!==v.history.length||
   new Set((v.blobs??[]).map(b=>b.id)).size!==(v.blobs??[]).length)
   ctx.addIssue({code:'custom',message:'Unsupported archive record'});
@@ -57,6 +59,7 @@ export async function snapshotNormalBackup(db:KnowledgeDb,ctx:OperationContext,i
   checkBackupContext(ctx,authority);
   if(await readEpoch(db)!==ctx.policyEpoch||(await db.settings.get(DEVICE_ONLY))?.value!==false)throw new Error('POLICY_DENIED');
   const items:BackupInput[]=[],originals:{manifest:BlobManifest;policy:BackupInput['policy']}[]=[];let total=0;
+  const graph:ArchiveGroup[]=[];
   try{
    for(const id of selected){
     const row=await db.normalRecords.get([ctx.profileId,id]);
@@ -67,6 +70,7 @@ export async function snapshotNormalBackup(db:KnowledgeDb,ctx:OperationContext,i
     if(manifests.length!==refs.size||manifests.some(b=>b.partition!=='NORMAL'||b.state!=='COMMITTED'||!refs.has(b.id)))throw new Error('POLICY_DENIED');
     const value=normalArchive.parse({value:row.value,history:history.map(h=>h.value),
      blobs:manifests.map(b=>({id:b.id,revision:b.revision,checksum:b.checksum}))});
+    graph.push(value);
     const policy=value.value.metadata.policy,scope=authority.scope(ctx);
     if(!permits(policy,false,'ciphertext-backup',scope)||
      value.history.some(h=>!permits(h.metadata.policy,false,'ciphertext-backup',scope)))throw new Error('POLICY_DENIED');
@@ -75,6 +79,7 @@ export async function snapshotNormalBackup(db:KnowledgeDb,ctx:OperationContext,i
     items.push({id,revision:value.value.metadata.revision,kind:'record',bytes,policy,secret:false});
     for(const manifest of manifests){total+=manifest.bytes;if(total>MAX_BACKUP_BYTES-1024*1024||items.length+originals.length>=MAX_BACKUP_ENTRIES)throw new Error('QUOTA');originals.push({manifest,policy});}
    }
+   validateArchiveGraph(graph,(policy,secret)=>permits(policy,secret,'ciphertext-backup',authority.scope(ctx)));
    checkBackupContext(ctx,authority);return {items,originals};
   }catch(e){for(const item of items)item.bytes.fill(0);throw e;}
  }));
