@@ -21,6 +21,13 @@ service cloud.firestore {
     function receiptPath(uid, op) { return /databases/$(database)/documents/users/$(uid)/operations/$(op); }
     function recordPath(uid, rid) { return /databases/$(database)/documents/users/$(uid)/records/$(rid); }
     function conflictPath(uid, rid, op) { return /databases/$(database)/documents/users/$(uid)/records/$(rid)/conflicts/$(op); }
+    function cleanupPath(uid,rid) { return /databases/$(database)/documents/users/$(uid)/cleanup/$(rid); }
+    function cleanupAllowed(uid,rid) {
+      let c = get(cleanupPath(uid,rid)).data;
+      let s = get(settingsPath(uid)).data;
+      return owner(uid) && c.state == 'active' && c.recordId == rid && c.generation == s.generation &&
+        !grant(s,c.tier);
+    }
     function grant(s, t) { return t == 'NORMAL' ? s.normal == true : t == 'VAULT' && s.vault == true; }
     function selectedKey(s, t) { return t == 'NORMAL' ? s.normalKeyId : s.vaultKeyId; }
     function readable(uid, t) { return owner(uid) && grant(get(settingsPath(uid)).data, t); }
@@ -101,8 +108,27 @@ service cloud.firestore {
       allow update: if validDevice(request.resource.data) && sameIdentity(resource.data,request.resource.data) &&
         request.resource.data.generation >= resource.data.generation;
     }
+    match /users/{uid}/cleanup/{rid} {
+      function validCleanup(c) {
+        let s = getAfter(settingsPath(uid)).data;
+        let r = get(recordPath(uid,rid)).data;
+        return fields(c,['recordId','namespace','tier','generation','intentId','state']) &&
+          id(rid) && c.recordId == rid && id(c.namespace) && tier(c.tier) && counter(c.generation) &&
+          id(c.intentId) && c.state == 'active' && c.generation == s.generation && !grant(s,c.tier) &&
+          r.namespace == c.namespace && r.tier == c.tier;
+      }
+      allow get: if owner(uid);
+      allow create: if owner(uid) && validCleanup(request.resource.data) &&
+        getAfter(settingsPath(uid)).data.generation == get(settingsPath(uid)).data.generation + 1;
+      allow update: if owner(uid) && resource.data.state == 'active' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['state']) &&
+        request.resource.data.state == 'complete' && cleanupAllowed(uid,rid) &&
+        !existsAfter(recordPath(uid,rid));
+    }
     match /users/{uid}/records/{rid} {
-      allow get: if owner(uid) && (!exists(recordPath(uid,rid)) || readable(uid,resource.data.tier));
+      allow get: if owner(uid) && (!exists(recordPath(uid,rid)) || readable(uid,resource.data.tier) || cleanupAllowed(uid,rid));
+      allow delete: if cleanupAllowed(uid,rid) && resource.data.namespace == get(cleanupPath(uid,rid)).data.namespace &&
+        resource.data.tier == get(cleanupPath(uid,rid)).data.tier;
       allow list: if readable(uid,resource.data.tier) && request.query.limit <= 100;
       allow create: if recordShape(request.resource.data,rid) && writer(uid,request.resource.data) &&
         request.resource.data.baseRevision == null && companion(uid,request.resource.data,'applied');
@@ -110,13 +136,18 @@ service cloud.firestore {
         sameIdentity(resource.data,request.resource.data) && request.resource.data.baseRevision == resource.data.revision &&
         !(resource.data.tombstone && !request.resource.data.tombstone) && companion(uid,request.resource.data,'applied');
       match /conflicts/{op} {
-        allow get: if readable(uid,resource.data.tier);
-        allow list: if readable(uid,resource.data.tier) && request.query.limit <= 100;
+        allow get: if readable(uid,resource.data.tier) || cleanupAllowed(uid,rid);
+        allow list: if request.query.limit <= 100 && (readable(uid,resource.data.tier) || cleanupAllowed(uid,rid));
+        allow delete: if cleanupAllowed(uid,rid);
         allow create: if request.resource.data.operationId == op && recordShape(request.resource.data,rid) &&
           writer(uid,request.resource.data) && canConflict(uid,request.resource.data) &&
           companion(uid,request.resource.data,'conflict');
       }
-      // Chunks remain denied until the separate attachment protocol is verified.
+      match /chunks/{chunkId} {
+        // No chunk creation or ordinary reading. Cleanup only for the exact fenced parent.
+        allow get, delete: if cleanupAllowed(uid,rid);
+        allow list: if cleanupAllowed(uid,rid) && request.query.limit <= 100;
+      }
     }
     match /users/{uid}/operations/{op} {
       function validReceipt(p) {
