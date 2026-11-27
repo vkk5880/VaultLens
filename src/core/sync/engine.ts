@@ -28,7 +28,7 @@ export class SyncEngine{
     const queued=await readQueued(this.db,s.profileId,id);
     if(!queued)throw new Error('POLICY_DENIED');
     const op=parseOperation(queued.wire);await this.check(s,op.tier);
-    if(op.uid!==s.uid||op.policyEpoch!==s.policyEpoch||op.tier!=='NORMAL'||
+    if(op.uid!==s.uid||op.policyEpoch!==s.policyEpoch||
      source.profileId!==s.profileId||source.id!==op.recordId||source.revision!==op.localRevision)
      throw new Error('POLICY_DENIED');
     if(receiptOnly){if(queued.state!=='uncertain')throw new Error('POLICY_DENIED');return queued;}

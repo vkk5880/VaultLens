@@ -9,8 +9,12 @@ import {VaultLockCoordinator} from '../crypto/lock-coordinator';
 import {VaultTransition} from '../crypto/vault-transition';
 import {reverseVaultRecord} from '../crypto/vault-reverse';
 import type {CommittedTransition} from './policy-transition';
-import {VaultRepository} from '../crypto/vault-repository';
+import {VaultRepository,openPackage} from '../crypto/vault-repository';
 import {threadSchema} from '../storage/schema';
+import {prepareVaultSync,openSyncOperation} from '../sync/sync-crypto';
+import type {SyncHeader} from '../sync/sync-envelope';
+import {parseOperation,syncHeader} from '../sync/sync-envelope';
+import type {VaultQueueProof} from '../sync/authority';
 import type {VaultRecord} from '../crypto/vault-repository';
 
 export type VaultView=Readonly<{configured:boolean;unlocked:boolean;generation:number}>;
@@ -82,6 +86,35 @@ export class VaultWorkspace{
    if(!invalidates&&(!this.#active.has(ctx)||await readEpoch(this.db)!==ctx.policyEpoch||!this.#session.isCurrent(access)))throw new Error('STALE_OPERATION');
    return result;
   }finally{this.#active.delete(ctx);}
+ }
+ async saveSyncRevision(value:VaultRecord,header:SyncHeader,authorize:()=>boolean){
+  if(!authorize())throw new Error('POLICY_DENIED');
+  return this.run('mutate',async ctx=>{
+   const access=await this.#session.access();
+   const candidate=value;
+   const prepared=await prepareVaultSync(this.#session.keys,{...access,current:()=>this.#session.isCurrent(access)&&authorize()},header,candidate);
+   return this.#repo.saveWithSync(ctx,value.metadata.id,value.metadata.revision-1,candidate,prepared,()=>authorize());
+  },true);
+ }
+ async proveSync(wire:string,authorize:()=>boolean):Promise<VaultQueueProof>{
+  if(!authorize())throw new Error('POLICY_DENIED');
+  const access=await this.#session.access(),op=parseOperation(wire);
+  if(op.tier!=='VAULT'||op.tombstone||op.namespace!==access.namespace||op.policyEpoch!==access.policyEpoch||
+   op.sealed.identity.keyId!==access.keyId)throw new Error('POLICY_DENIED');
+  const row=await this.db.vaultEnvelopes.get([access.profileId,op.recordId]);
+  if(!row||row.revision!==op.localRevision||row.envelopeVersion!==1)throw new Error('CONFLICT');
+  const {value}=await openPackage(access,op.recordId,row.revision,row.ciphertext);
+  if(value.metadata.kind==='secret'||value.metadata.lineage.length||value.metadata.policy.egress!=='CIPHERTEXT_ONLY'||
+   value.metadata.policy.sync!=='CIPHERTEXT_OPT_IN')throw new Error('POLICY_DENIED');
+  const header=syncHeader.parse(Object.fromEntries(Object.entries(op).filter(([k])=>k!=='sealed')));
+  const bytes=await openSyncOperation(access.key,header,access.keyId,op,access.signal);
+  try{if(new TextDecoder('utf-8',{fatal:true}).decode(bytes)!==JSON.stringify(value))throw new Error('CONFLICT');}
+  finally{bytes.fill(0);}
+  await this.#session.assertCurrent(access);
+  if(!authorize())throw new Error('POLICY_DENIED');
+  return Object.freeze({wire,profileId:access.profileId,recordId:op.recordId,revision:op.localRevision,
+   policyVersion:value.metadata.policy.version,unlockGeneration:access.generation,policyEpoch:access.policyEpoch,
+   ciphertext:new Uint8Array(row.ciphertext),current:()=>authorize()&&this.#session.isCurrent(access)});
  }
  async moveToVault(id:string,rev:number,confirmed:boolean,releaseVerified:()=>boolean){
   if(!releaseVerified())throw new Error('POLICY_DENIED');
