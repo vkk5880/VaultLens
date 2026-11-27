@@ -12,6 +12,7 @@ import type {AnalyticsDelegate} from '../tools/registry';
 import {BoundedAgent} from './agent';
 import {InferenceBudget} from './budget';
 import {DeviceHost} from './device-host';
+import type {CloudModelRelease} from './cloud-workspace';
 import type {LocalModelRelease} from './device-host';
 import type {MutationPreview} from '../tools/mutation-review';
 import type {ModelResult} from './adapters/hybrid';
@@ -23,6 +24,7 @@ import {normalizedSourceText} from '../knowledge/provenance';
 
 export interface InferenceRelease{
  device:LocalModelRelease;
+ cloud?:CloudModelRelease;
  analytics?:AnalyticsDelegate;
  contextChars:number;
  deletionVerified():boolean;

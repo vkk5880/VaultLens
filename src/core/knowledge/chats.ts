@@ -1,5 +1,6 @@
 import type { OperationContext } from '../contracts/runtime';
 import type { KnowledgeRepository } from './repository';
+import type {ResultCommitGuard} from '../policy/result-commit';
 import type {Source} from '../contracts/domain';
 import { captureValue } from './capture';
 import { normalRecord, turnSchema, threadSchema } from '../storage/schema';
@@ -25,7 +26,7 @@ export async function appendTurn(repo: KnowledgeRepository,ctx: OperationContext
 
 /** Commit a user message and its completed assistant response atomically at the same revision. */
 export async function appendExchange(repo:KnowledgeRepository,ctx:OperationContext,threadId:string,expected:number,
- question:string,answer:{text:string;evidence:readonly Source[];partial:boolean;inference:boolean}){
+ question:string,answer:{text:string;evidence:readonly Source[];partial:boolean;inference:boolean},guard?:ResultCommitGuard){
  const current=await repo.read(ctx,threadId);
  if(!current||current.metadata.kind!=='chat'||current.metadata.revision!==expected)throw new Error('CONFLICT');
  const previous=threadSchema.parse(current.payload.fields).turns,parent=previous.at(-1),branchId=parent?.branchId??crypto.randomUUID();
@@ -35,6 +36,7 @@ export async function appendExchange(repo:KnowledgeRepository,ctx:OperationConte
   text:prefix+answer.text,status:'complete',evidence:answer.evidence});
  const turns=[...previous,user,assistant],fields=threadSchema.parse({text:turns.map(t=>t.text).join('\n'),turns});
  const lineage=[...new Map([...current.metadata.lineage,...assistant.evidence].map(ref=>[JSON.stringify(ref),ref])).values()];
- return repo.save(ctx,normalRecord.parse({...current,metadata:{...current.metadata,revision:expected+1,
-  updatedAt:new Date().toISOString(),lineage,origin:lineage.length?'derived':'captured'},payload:{...current.payload,fields}}),expected);
+ const next=normalRecord.parse({...current,metadata:{...current.metadata,revision:expected+1,
+  updatedAt:new Date().toISOString(),lineage,origin:lineage.length?'derived':'captured'},payload:{...current.payload,fields}});
+ return guard?repo.saveResult(ctx,next,expected,guard):repo.save(ctx,next,expected);
 }

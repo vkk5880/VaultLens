@@ -140,6 +140,10 @@ export class PrivacyRuntime {
   return state;
  }
  /** Changes to profile, lock, chat, config or capability close all previous operations. */
+ /** Explicit foreground chat selection preserves account and unlock generations. */
+ async selectInferenceChat(chatId:string|null,localOnly:boolean,configVersion:number,signal:AbortSignal){
+  return this.changeContext({...this.#identity,chatId,chatLocalOnly:localOnly,configVersion},signal);
+ }
  async changeContext(next:RuntimeIdentity,signal:AbortSignal){
   const value=this.validateIdentity(next);
   if(value.accountGeneration<this.#identity.accountGeneration||value.unlockGeneration<this.#identity.unlockGeneration)
