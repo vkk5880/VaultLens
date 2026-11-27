@@ -1,3 +1,6 @@
+import {analyticsPrompt,parseAnalyticsPlan} from './analytics-planner';
+import {DatasetStore} from '../storage/dataset-store';
+import type {DatasetManifest} from '../knowledge/dataset';
 import {NormalBlobStore} from '../storage/blob-store';
 import {prepareLocalImage} from '../knowledge/image-import';
 import type {ImageMime} from '../knowledge/attachment-policy';
@@ -59,6 +62,19 @@ export class WorkspaceInference{
      publicReviewed:false,capabilityVerified:this.release.device.current(),ciphertextVerified:false,ciphertextOptIn:false},
    },m,effective,op==='write'?'mutate':write?'local-read':'model-read').allowed,
   });
+ }
+ get analyticsPlannerAvailable(){return this.device.enabled&&this.device.state==='ready';}
+ async planAnalytics(manifest:DatasetManifest,question:string,signal:AbortSignal){
+  if(!this.analyticsPlannerAvailable||this.#starting||this.#active)throw new Error('MODEL_UNAVAILABLE');
+  this.cancelReview();this.#starting=true;let ctx:OperationContext;
+  try{ctx=await this.runtime.operation('infer',60000,signal);this.#active=ctx;}finally{this.#starting=false;}
+  try{
+   const repo=this.repository(ctx),stored=await new DatasetStore(this.db,repo).read(ctx,manifest.source.id,manifest.source.revision);
+   if(!stored||JSON.stringify(stored.manifest)!==JSON.stringify(manifest))throw new Error('STALE_OPERATION');
+   const response=await this.device.run(ctx,analyticsPrompt(stored.manifest,question),ctx.signal,45000);
+   const plan=parseAnalyticsPlan(response,stored.manifest);
+   if(!await this.current(ctx))throw new Error('STALE_OPERATION');await repo.assertEpoch(ctx);return plan;
+  }finally{this.runtime.finish(ctx);this.#active=undefined;}
  }
  get imageAvailable(){return this.device.enabled&&this.device.state==='ready'&&this.release.device.image?.()===true;}
  async image(id:string,revision:number,mime:ImageMime,prompt:string,signal:AbortSignal){

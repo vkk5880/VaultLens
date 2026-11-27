@@ -2,6 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 import type {DatasetColumn,DatasetManifest} from '../core/knowledge/dataset';
 import type {DatasetOptions} from '../core/knowledge/analytics-client';
+import type {AnalyticsQuery} from '../core/tools/analytics-query';
 import type {AnalyticsResult} from '../core/tools/analytics-result';
 import type {CsvHeader} from '../core/knowledge/attachment-workspace';
 import {CsvAnalysis} from './CsvAnalysis';
@@ -11,6 +12,7 @@ export function CsvAttachmentPanel({workspace,id,revision}:{workspace:LocalWorks
  const [delimiter,setDelimiter]=useState<DatasetOptions['delimiter']>(','),[header,setHeader]=useState<CsvHeader|null>(null);
  const [columns,setColumns]=useState<Choice[]>([]),[preview,setPreview]=useState<DatasetManifest|null>(null);
  const [manifest,setManifest]=useState<DatasetManifest|null>(null),[result,setResult]=useState<AnalyticsResult|undefined>();
+ const [question,setQuestion]=useState(''),[planned,setPlanned]=useState<AnalyticsQuery|null>(null);
  const [busy,setBusy]=useState(false),[status,setStatus]=useState('');
  const active=useRef<AbortController|null>(null);
  useEffect(()=>{const controller=new AbortController();
@@ -50,6 +52,11 @@ export function CsvAttachmentPanel({workspace,id,revision}:{workspace:LocalWorks
      const m=await workspace.confirmAttachmentCsv(preview,true,s);if(!s.aborted){setManifest(m);setPreview(null);}
     })}>Confirm immutable dataset</button></>}
   </>}
+  {manifest&&workspace.attachmentPlannerAvailable&&<fieldset disabled={busy}><legend>Ask the on-device model</legend>
+   <label>Analysis question<input value={question} maxLength={4000} onChange={e=>{setQuestion(e.target.value);setPlanned(null);}}/></label>
+   <button disabled={!question.trim()} onClick={()=>void run(async signal=>{const q=await workspace.planAttachmentCsv(manifest,question,signal);if(!signal.aborted)setPlanned(q);})}>Propose local query</button>
+   {planned&&<><pre>{JSON.stringify(planned,null,2)}</pre><button onClick={()=>void run(async signal=>{setResult(undefined);const answer=await workspace.queryAttachmentCsv(manifest,planned,signal);if(!signal.aborted){setResult(answer);setPlanned(null);}})}>Run reviewed query locally</button><button onClick={()=>setPlanned(null)}>Discard query</button></>}
+  </fieldset>}
   {manifest&&<CsvAnalysis manifest={manifest} {...(result?{result}:{})} busy={busy} onQuery={q=>void run(async s=>{
    setResult(undefined);const answer=await workspace.queryAttachmentCsv(manifest,q,s);if(!s.aborted)setResult(answer);
   })}/>}
