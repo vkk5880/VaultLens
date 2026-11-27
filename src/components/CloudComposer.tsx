@@ -61,7 +61,12 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   <button type="button" disabled={disabled||busy||!question.trim()} onClick={()=>void prepare()}>Open explicit online review</button></>}
   {preview?.kind==='redaction'&&<RedactionReview original={preview.value.original} question={publicText}
    onEdit={setPublicText} onReview={()=>{if(!busy)void reviewPublic();}} onCancel={cancel}/>}
-  {preview?.kind==='review'&&!approved&&<div aria-busy={busy}><CloudReview reviewId={preview.value.id}
+  {preview?.kind==='review'&&preview.prepareRequired&&<button type="button" disabled={busy} onClick={()=>{
+   const ticket=generation.current;setBusy(true);void workspace.preparePreferredAI().then(()=>{
+    if(ticket===generation.current)setPreview(old=>old?.kind==='review'?{...old,prepareRequired:false}:old);
+   }).catch(()=>{if(ticket===generation.current)setStatus('Preferred model preparation unavailable. No inference sent.');}).finally(()=>{if(ticket===generation.current)setBusy(false);});
+  }}>Prepare exact preferred-mode model</button>}
+  {preview?.kind==='review'&&!preview.prepareRequired&&!approved&&<div aria-busy={busy}><CloudReview reviewId={preview.value.id}
    candidate={preview.value.candidate} durationMs={preview.value.expiresInMs} uses={preview.value.budget.uses}
    maxBytes={preview.value.budget.bytes} providerHandling={preview.providerHandling}
    onApprove={()=>{if(!busy)void approve(preview.value.id);}} onEdit={cancel} onCancel={cancel}/></div>}
