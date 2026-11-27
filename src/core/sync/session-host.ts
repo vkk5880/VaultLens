@@ -24,6 +24,8 @@ import {parseOperation} from './sync-envelope';
 import {withWriter} from '../storage/writer-lock';
 import {SyncEngine} from './engine';
 import type {BackupAuthority} from '../storage/backup-snapshot';
+import {prepareReadAdapter} from './read-adapter';
+import type {SyncRead,RemotePage} from './read-adapter';
 import type {VaultSession} from '../crypto/vault-session';
 import {BackupExports} from '../storage/backup-export';
 
@@ -67,7 +69,7 @@ export class SyncSessionHost{
  }
  async verify(effect:ScopedEffect,binding:GrantBinding):Promise<Omit<EffectApproval,'humanConfirmed'>|null>{
   if(!this.exact(effect,binding))return null;
-  return {purposeVerified:true,providerVerified:true,encryptionVerified:effect.purpose==='sync'||effect.purpose==='backup-export',separateOptIn:true};
+  return {purposeVerified:true,providerVerified:true,encryptionVerified:effect.purpose==='sync'||effect.purpose==='sync-read'||effect.purpose==='backup-export',separateOptIn:true};
  }
  readonly authority={
   verifyAccountSelection:async(request:EffectRequest,effect:ScopedEffect)=>effect.purpose==='account-select'&&this.exact(effect,request.binding),
@@ -80,6 +82,8 @@ export class SyncSessionHost{
    const value=cleanupIntent.parse(JSON.parse(row.value));return value.uid===s.uid&&value.namespace===effect.namespace;
   },
   verifyTelemetry:async()=>false,
+  verifySyncRead:async(request:EffectRequest,effect:ScopedEffect)=>effect.purpose==='sync-read'&&this.exact(effect,request.binding)&&!!this.#selection&&
+   this.selected(this.#selection)&&this.accounts.enabled(this.#selection,effect.tier)&&effect.uid===this.#selection.uid,
   verifyBackupExport:async(request:EffectRequest,effect:ScopedEffect)=>this.exact(effect,request.binding)&&await this.backups.verify(request,effect),
   verifyCiphertext:async(request:EffectRequest,effect:ScopedEffect)=>{
    const s=this.#selection;if(!s||!this.selected(s)||effect.purpose!=='sync'||!this.exact(effect,request.binding))return false;
@@ -185,7 +189,41 @@ export class SyncSessionHost{
    return (await prepareCleanupAdapter(db,this.release.firestoreDestination,s.uid,id=>this.engine().resolveCleanup(s,id),()=>this.selected(s))).begin(effect,ticket);
   }});
  }
- engine(){return new SyncEngine(this.db,this.runtime,this.accounts,this.release.firestoreDestination,'sync:write','sync:receipt',this.release.current);}
+ engine(){return new SyncEngine(this.db,this.runtime,this.accounts,this.release.firestoreDestination,'sync:write','sync:receipt',()=>this.release.current(),(effect,binding)=>{
+  const s=this.#selection;
+  if(this.#intent||!s||!this.selected(s)||binding.fence.accountGeneration!==s.generation)throw new Error('POLICY_DENIED');
+  const intent={effect,binding,check:()=>this.selected(s)&&this.runtime.strict.state==='ONLINE_ALLOWED'};
+  this.#intent=intent;return ()=>{if(this.#intent===intent)this.#intent=null;};
+ });}
+ async exportBackup(ids:readonly string[],password:string,options:{tier:'NORMAL';namespace:string;includeHistory?:boolean}|{tier:'VAULT';session:VaultSession;includeSecrets:boolean;includeHistory:boolean},confirmed:boolean,signal:AbortSignal){
+  if(!confirmed||!this.release.backupCurrent?.()||this.runtime.strict.state!=='ONLINE_ALLOWED'||signal.aborted)throw new Error('POLICY_DENIED');
+  const ctx=await this.runtime.operation('export',115000,signal),binding=this.runtime.binding(ctx,[]);
+  try{
+   const access=options.tier==='VAULT'?await options.session.access():null;
+   const check=()=>this.release.backupCurrent?.()===true&&this.runtime.current(ctx,binding)&&
+    this.runtime.strict.state==='ONLINE_ALLOWED'&&(options.tier==='NORMAL'||!!access&&options.session.isCurrent(access));
+   const authority:BackupAuthority={current:check,scope:()=>({strict:this.runtime.strict.state,vaultUnlocked:!!access,
+    chatLocalOnly:true,humanConfirmed:confirmed,publicReviewed:false,capabilityVerified:this.release.backupCurrent?.()===true,
+    ciphertextVerified:true,ciphertextOptIn:true})};
+   const effect=await this.backups.prepare(ctx,ids,password,authority,options);
+   this.adapters.set('backup:export',this.backups.adapter());
+   await this.invoke(effect,'backup:export',binding,ctx,check);
+  }finally{this.backups.clear();this.adapters.delete('backup:export');this.runtime.finish(ctx);}
+ }
+ async readRemote(input:Omit<SyncRead,'purpose'|'destination'|'uid'>,confirmed:boolean,signal:AbortSignal):Promise<RemotePage>{
+  const s=this.#selection;
+  if(!s||!confirmed||!this.selected(s)||!this.accounts.enabled(s,input.tier))throw new Error('POLICY_DENIED');
+  const ctx=await this.runtime.operation('sync',60000,signal),binding=this.runtime.binding(ctx,[]);
+  const effect:SyncRead={purpose:'sync-read',destination:this.release.firestoreDestination,uid:s.uid,...input};
+  const check=()=>this.selected(s)&&this.accounts.enabled(s,input.tier)&&this.runtime.current(ctx,binding);
+  let page:RemotePage|undefined;
+  this.adapters.set('sync:read',{purpose:'sync-read',destination:effect.destination,maxBytes:4096,begin:async(value,ticket)=>{
+   const db=await this.firestore(s,ticket);
+   return (await prepareReadAdapter(db,effect,check,result=>{page=result;})).begin(value,ticket);
+  }});
+  try{await this.invoke(effect,'sync:read',binding,ctx,check);if(!page||!check())throw new Error('STALE_OPERATION');return page;}
+  finally{this.adapters.delete('sync:read');this.runtime.finish(ctx);}
+ }
  async cleanup(id:string,confirmed:boolean){
   const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
   const engine=this.engine(),intent=await engine.resolveCleanup(s,id);
