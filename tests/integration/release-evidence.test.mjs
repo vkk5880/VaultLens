@@ -3,7 +3,7 @@ import { validateReleaseEvidence } from './release-evidence.mjs';
 
 const digest = 'a'.repeat(64);
 const actual = { commit: 'b'.repeat(40), artifactDigest: digest, repositoryConfigDigest: digest,
-  offlineBuildId: digest, rulesDigest: digest, indexesDigest: digest, node: 'v22.16.0', npm: '10.9.2' };
+  offlineBuildId: digest, rulesDigest: digest, indexesDigest: digest, node: 'v24.22.3', npm: '11.19.1' };
 const target = { project: 'demo-synthetic', site: 'synthetic-site', channel: 'synthetic-preview', publicConfigDigest: digest };
 function fixture() {
   const evidence = Object.fromEntries(['ci', 'migrationRecovery', 'coreJourney', 'egress', 'hostedSmoke',
