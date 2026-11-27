@@ -28,6 +28,7 @@ const schema=z.object({
  toolResults:z.array(z.object({name,arguments:data,result:data}).strict()).max(16),
  config:z.object({temperature:z.number().min(0).max(2),maxOutputTokens:z.number().int().min(1).max(8192),
  mode:z.enum(['ONLY_IN_CLOUD','PREFER_ON_DEVICE','PREFER_IN_CLOUD']),
+ outputConstraint:z.enum(['plan','assessment','rewrite','enum']).optional(),
  grounding:z.enum(['none','search','url-context'])}).strict(),
  urls:z.array(url).max(8),headers:z.object({'content-type':z.literal('application/json').optional(),
   accept:z.literal('application/json').optional()}).strict(),
@@ -96,5 +97,5 @@ export function isControlPayload(payload:Payload):boolean{
  return ['sdk-setup','token-refresh','config','asset-setup','model-setup'].includes(payload.purpose)&&
   payload.system===''&&payload.query===''&&payload.history.length===0&&payload.snippets.length===0&&
   payload.attachments.length===0&&payload.tools.length===0&&payload.toolResults.length===0&&payload.urls.length===0&&
-  payload.config.grounding==='none'&&payload.config.mode==='ONLY_IN_CLOUD';
+  payload.config.outputConstraint===undefined&&payload.config.grounding==='none'&&payload.config.mode==='ONLY_IN_CLOUD';
 }

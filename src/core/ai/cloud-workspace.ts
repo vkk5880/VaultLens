@@ -66,12 +66,16 @@ export class CloudWorkspace{
   try{
    if(!await this.current(p)||binding.chatId!==thread)throw new Error('POLICY_DENIED');
    if(mode==='sanitize-cloud'){
-    if(!this.#device?.enabled||this.#device.state!=='ready')throw new Error('MODEL_UNAVAILABLE');
     const redaction=new RedactionReviewSession(ctx,()=>this.current(p),()=>this.runtime.review.close());
-    p.redaction=redaction;p.budget.dispatch();
-    const value=await redaction.rewrite({text:question,secret:false,omissions:[]},
-     (c,text)=>this.#device!.run(c,text,c.signal,p.budget.stepTimeout(false)));
-    if(!value)throw new Error('INVALID_INPUT');return {kind:'redaction',value};
+    p.redaction=redaction;
+    try{
+     if(!this.#device?.enabled||this.#device.state!=='ready')throw new Error('MODEL_UNAVAILABLE');
+     p.budget.dispatch();
+     const value=await redaction.rewrite({text:question,secret:false,omissions:[]},
+      (c,text)=>this.#device!.runStructured(c,'rewrite',text,c.signal,p.budget.stepTimeout(false)));
+     if(value)return {kind:'redaction',value};
+    }catch{if(!await this.current(p))throw new Error('STALE_OPERATION');}
+    return {kind:'redaction',value:{original:question,question:'',warning:'Local rewrite unavailable. Write an independent public question manually or cancel.'}};
    }
    return await this.review(p,question);
   }catch(error){this.close();throw error;}

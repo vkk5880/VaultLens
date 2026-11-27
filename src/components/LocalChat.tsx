@@ -9,7 +9,7 @@ import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;workspace:LocalWorkspace;onChanged:()=>Promise<void>}){
  const {turns}=threadSchema.parse(record.payload.fields);
  const [draft,setDraft]=useState(''),[ready,setReady]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
- const [cloudActive,setCloudActive]=useState(false);
+ const [cloudActive,setCloudActive]=useState(false),[partial,setPartial]=useState('');
  const [deviceState,setDeviceState]=useState(workspace.aiState),[tools,setTools]=useState(false),[proposal,setProposal]=useState<MutationPreview|null>(null);
  const active=useRef<AbortController|null>(null);
  useEffect(()=>()=>{active.current?.abort();workspace.cancelAI();},[workspace]);
@@ -30,18 +30,26 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
    }}>Prepare on-device model</button>
    <label><input type="checkbox" checked={tools} disabled={busy||cloudActive} onChange={e=>setTools(e.target.checked)}/>Use local knowledge tools</label>
    <button type="button" disabled={busy||cloudActive||!ready||!draft.trim()||deviceState!=='ready'||!!proposal} onClick={()=>{
-    const controller=new AbortController();active.current=controller;setBusy(true);
-    void workspace.answerChat(id,revision,draft,controller.signal,tools).then(async answer=>{
+    const controller=new AbortController();active.current=controller;setBusy(true);setPartial('');
+    void workspace.answerChat(id,revision,draft,controller.signal,tools,value=>{if(!controller.signal.aborted)setPartial(old=>(old+value).slice(0,49152));}).then(async answer=>{
      if(controller.signal.aborted)return;
      if(answer.proposal){setProposal(answer.proposal);setStatus('Review proposed change. Nothing has been written.');}
      else{setStatus('Local response saved.');await onChanged();}
-    }).catch(()=>setStatus('Local inference unavailable or context changed. Your draft was not sent.')).finally(()=>setBusy(false));
+    }).catch(()=>setStatus('Local inference unavailable or context changed. Your draft was not sent.')).finally(()=>{setPartial('');setBusy(false);});
    }}>Ask on device</button>
-   {busy&&<button type="button" onClick={()=>{active.current?.abort();workspace.cancelAI();setStatus('Stopped.');}}>Stop</button>}
+   {busy&&<button type="button" onClick={()=>{active.current?.abort();workspace.cancelAI();setPartial('');setStatus('Stopped.');}}>Stop</button>}
    {proposal&&<MutationReview preview={proposal} onConfirm={async(id,digest)=>{await workspace.confirmAI(id,digest);setProposal(null);await onChanged();}}
     onCancel={()=>{workspace.cancelAI();setProposal(null);}}/>}
   </>}
+  {partial&&<section aria-label="Uncommitted partial response"><p>Generating locally — not yet saved</p><pre>{partial}</pre></section>}
   <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} disabled={busy||!!proposal||!ready} onActive={setCloudActive} onChanged={onChanged}/>
+  <button type="button" disabled={busy||cloudActive||!turns.length} onClick={()=>{
+   if(!window.confirm('Replace the current draft with a deferred review intent referencing the latest saved turns? Nothing will be sent.'))return;
+   void workspace.deferCloudReview(id,revision,'sanitize-cloud',turns.slice(-8).map(t=>t.id)).then(()=>{setDraft('');setStatus('Review intent saved locally. Reconnect does not send it.');}).catch(()=>setStatus('Unable to save review intent.'));
+  }}>Defer public review</button>
+  <button type="button" disabled={busy||cloudActive} onClick={()=>void workspace.loadCloudReview(id,revision).then(intent=>{
+   setStatus(intent?'Deferred review exists. Write a new independent public question or select Sanitize & cloud. No request was sent.':'No deferred review.');
+  }).catch(()=>setStatus('Deferred review unavailable.'))}>Inspect deferred review</button>
   <p role="status">{status}</p>
  </section>;
 }

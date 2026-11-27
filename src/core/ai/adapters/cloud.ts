@@ -4,6 +4,7 @@ import type {TransportAdapter} from '../../policy/egress';
 import type {Payload} from '../../policy/payload';
 import type {FirebaseOnlineController} from '../../../firebase/online-controller';
 import type {ServiceRegistry} from '../../../firebase/service-registry';
+import {deviceConstraints} from './device';
 import {generate,normalizeResponse,checkSignal} from './hybrid';
 import type {TransportEvent} from '../../policy/stream';
 
@@ -12,6 +13,7 @@ export interface CloudAdapterOptions{
  mode:Payload['config']['mode'];maxBytes:number;temperature:number;maxOutputTokens:number;
  verified:()=>boolean;fallbackVerified:()=>boolean;
  onFailure?:(status:number)=>void;
+ outputConstraint?:keyof typeof deviceConstraints;
 }
 /** Ordinary reviewed text only. Grounding, media and tool follow-up have separate gates. */
 export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAdapterOptions):TransportAdapter{
@@ -19,7 +21,9 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
  if(!config.verified()||registry.signal.aborted||!config.model||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified()))
   throw new Error('POLICY_DENIED');
  const model=getGenerativeModel(ai,{mode:InferenceMode[config.mode],inCloudParams:{model:config.model,
-  generationConfig:{temperature:config.temperature,maxOutputTokens:config.maxOutputTokens}}});
+  generationConfig:{temperature:config.temperature,maxOutputTokens:config.maxOutputTokens,
+   ...(config.outputConstraint?{responseMimeType:config.outputConstraint==='enum'?'text/x.enum':'application/json',responseSchema:deviceConstraints[config.outputConstraint]}:{})}},
+   ...(config.outputConstraint&&config.mode!=='ONLY_IN_CLOUD'?{onDeviceParams:{promptOptions:{responseConstraint:deviceConstraints[config.outputConstraint]}}}:{})});
  let ready=true;
  const failed=(error:unknown):never=>{
   const raw=error&&typeof error==='object'?error as {status?:unknown;httpStatus?:unknown}:{};
@@ -32,7 +36,7 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
   checkSignal(signal);
   if(!ready||registry.signal.aborted||!config.verified()||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified())||payload.purpose!=='inference'||
    payload.model!==config.model||payload.backend!==config.backend||payload.project!==config.project||payload.destination!==config.destination||
-   payload.config.mode!==config.mode||payload.config.grounding!=='none'||payload.config.temperature!==config.temperature||
+   payload.config.mode!==config.mode||payload.config.outputConstraint!==config.outputConstraint||payload.config.grounding!=='none'||payload.config.temperature!==config.temperature||
    payload.config.maxOutputTokens!==config.maxOutputTokens||payload.system||payload.history.length||payload.snippets.length||
    payload.attachments.length||payload.tools.length||payload.toolResults.length||payload.urls.length||!payload.query.trim())
    throw new Error('POLICY_DENIED');
@@ -47,6 +51,7 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
   },
   beginStream(payload:Payload,signal:AbortSignal):AsyncIterable<TransportEvent>{
    const text=prompt(payload,signal),combined=AbortSignal.any([signal,registry.signal]),started=performance.now();
+   if(config.outputConstraint)throw new Error('POLICY_DENIED'); // structured responses are complete-only
    // Start SDK handoff synchronously while the existing broker holds admission.
    const pending=model.generateContentStream(text,{signal:combined,timeout:45000});
    void pending.catch(()=>{});
