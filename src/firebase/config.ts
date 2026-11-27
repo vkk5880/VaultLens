@@ -9,8 +9,9 @@ const publicConfig = z.object({
 }).strict();
 
 const environment = z.object({
-  mode: z.enum(['dev', 'prod']),
+  mode: z.enum(['dev', 'staging', 'prod']),
   devProject: project,
+  stagingProject: project.optional(),
   prodProject: project,
   config: publicConfig,
 }).strict();
@@ -23,9 +24,10 @@ export type FirebaseConfigResult =
 export function validateFirebaseConfig(input: unknown): FirebaseConfigResult {
   const parsed = environment.safeParse(input);
   if (!parsed.success) return { state: 'disabled', reason: 'INVALID_CONFIG' };
-  const { mode, devProject, prodProject, config } = parsed.data;
-  const expected = mode === 'dev' ? devProject : prodProject;
-  if (devProject === prodProject || config.projectId !== expected ||
+  const { mode, devProject, stagingProject, prodProject, config } = parsed.data;
+  const expected = mode === 'dev' ? devProject : mode === 'staging' ? stagingProject : prodProject;
+  const projects = stagingProject ? [devProject, stagingProject, prodProject] : [devProject, prodProject];
+  if (!expected || new Set(projects).size !== projects.length || config.projectId !== expected ||
       config.authDomain !== expected + '.firebaseapp.com') {
     return { state: 'disabled', reason: 'PROJECT_MISMATCH' };
   }
@@ -37,6 +39,7 @@ export function readFirebaseConfig(env: Readonly<Record<string, unknown>>): Fire
   return validateFirebaseConfig({
     mode: env.VITE_FIREBASE_ENV,
     devProject: env.VITE_FIREBASE_DEV_PROJECT,
+    stagingProject: env.VITE_FIREBASE_STAGING_PROJECT || undefined,
     prodProject: env.VITE_FIREBASE_PROD_PROJECT,
     config: {
       projectId: env.VITE_FIREBASE_PROJECT_ID,
