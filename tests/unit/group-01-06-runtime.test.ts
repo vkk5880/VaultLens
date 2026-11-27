@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { createOperation, isCurrent, remainingMs } from '../../src/core/contracts/runtime';
+import { describe, expect, it, vi } from 'vitest';
+import { createOperation, isCurrent, remainingMs, executionOutcome } from '../../src/core/contracts/runtime';
 import { failure, safeError } from '../../src/core/contracts/errors';
 
 const snapshot = {
@@ -22,4 +22,20 @@ describe('runtime contracts', () => {
     expect(failure('POLICY_DENIED')).toEqual({ code: 'POLICY_DENIED', retryable: false });
     expect(safeError.safeParse({ ...failure('INTERNAL'), message: 'private' }).success).toBe(false);
   });
+});
+
+it('keeps requested mode separate from observed source and rejects raw errors', () => {
+  const outcome = { status: 'success', requestedMode: 'PREFER_ON_DEVICE', observedSource: 'UNKNOWN', configVersion: 1 };
+  expect(executionOutcome.safeParse(outcome).success).toBe(true);
+  expect(executionOutcome.safeParse({ ...outcome, observedSource: 'PREFER_ON_DEVICE' }).success).toBe(false);
+  expect(executionOutcome.safeParse({ ...outcome, status: 'failure', error: { ...failure('INTERNAL'), message: 'private' } }).success).toBe(false);
+});
+it('uses monotonic time despite wall-clock changes', () => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1);
+  try {
+    const context = createOperation(snapshot, 1000, new AbortController().signal);
+    clock.mockReturnValue(Number.MAX_SAFE_INTEGER);
+    expect(isCurrent(context, snapshot)).toBe(true);
+    expect(isCurrent(context, { ...snapshot, configVersion: 2 })).toBe(false);
+  } finally { clock.mockRestore(); }
 });
