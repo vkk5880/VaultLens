@@ -32,10 +32,10 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
  const last=turns[turns.length-1];
  const tips=turns.filter(turn=>!turns.some(child=>child.parentId===turn.id));
  const visible=[] as typeof turns;
- let cursor=turns.find(turn=>turn.id===branchTip)??last;
+ let cursor:(typeof turns)[number]|undefined=turns.find(turn=>turn.id===branchTip)??last;
  while(cursor){visible.unshift(cursor);cursor=turns.find(turn=>turn.id===cursor?.parentId);}
  const blocked=busy||cloudActive||setup||!!proposal;
- const localRoute=mode==='auto'||mode==='prefer-device'||!workspace.cloudAIAvailable;
+ const localRoute=mode==='auto'||mode==='prefer-device'||(mode==='prefer-cloud'&&!workspace.cloudAIAvailable);
  const ask=async(question:string,parentId?:string|null)=>{
   if(active.current||blocked||!ready||!localRoute||!question.trim()||question.length>4000||deviceState!=='ready')return;
   const controller=new AbortController();active.current=controller;setBusy(true);setPartial('');
@@ -63,16 +63,17 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
    {turn.role==='user'&&<button type="button" disabled={blocked||!localRoute} onClick={()=>{setDraft(turn.text);setFork({parentId:turn.parentId});}}>Edit and resend on device</button>}
    {turn.role==='assistant'&&<button type="button" disabled={blocked||!localRoute||!ready||deviceState!=='ready'} onClick={()=>{const question=turns.find(t=>t.id===turn.parentId&&t.role==='user');if(question)void ask(question.text,question.parentId);}}>Regenerate on device</button>}
   </article>)}
-  <VoiceControls workspace={workspace} id={id} revision={revision} lastResponse={turns.filter(t=>t.role==='assistant'&&t.status==='complete').at(-1)?.id} disabled={!ready||busy||cloudActive||setup||!!proposal} onTranscript={text=>setDraft(old=>[old,text].filter(Boolean).join(' ').slice(0,32768))}/>
+  <VoiceControls workspace={workspace} id={id} revision={revision} lastResponse={visible.filter(t=>t.role==='assistant'&&t.status==='complete').at(-1)?.id} disabled={!ready||busy||cloudActive||setup||!!proposal} onTranscript={text=>setDraft(old=>[old,text].filter(Boolean).join(' ').slice(0,32768))}/>
   <label>Draft<textarea value={draft} onChange={e=>setDraft(e.target.value)} maxLength={32768} disabled={!ready||blocked}/></label>
   <button type="button" disabled={!ready||blocked} onClick={()=>{setBusy(true);void workspace.draft(id,revision,draft).then(()=>setStatus('Draft saved.')).catch(()=>setStatus('Draft not saved.')).finally(()=>setBusy(false));}}>Save draft</button>
   <button type="button" disabled={!ready||blocked||!!fork||!!branchTip||!draft.trim()} onClick={()=>{setBusy(true);void workspace.addUserTurn(id,revision,draft,last?.id??null,last?.branchId??crypto.randomUUID()).then(()=>onChanged()).catch(()=>setStatus('Message not saved.')).finally(()=>setBusy(false));}}>Save message</button>
   {fork&&<p>Editing a previous message creates a separate local branch. <button type="button" disabled={blocked} onClick={()=>setFork(null)}>Cancel edit</button></p>}
   {draft.length>4000&&<p>Inference prompts are limited to 4,000 characters. Longer text can still be saved as a draft.</p>}
   {workspace.modelDownloadAvailable&&deviceState!=='ready'&&<section aria-label="Model download">
-   {!setup?<button type="button" disabled={busy||cloudActive} onClick={()=>{
+   {!setup?<button type="button" disabled={blocked} onClick={()=>{
+    if(active.current)return;
     const controller=new AbortController();active.current=controller;setBusy(true);
-    void workspace.openModelSetup(controller.signal).then(()=>{setSetup(true);setStatus('Model download permission opened. No prompt was sent.');}).catch(()=>setStatus('Model setup unavailable.')).finally(()=>setBusy(false));
+    void workspace.openModelSetup(controller.signal).then(()=>{setSetup(true);setStatus('Model download permission opened. No prompt was sent.');}).catch(()=>{if(active.current===controller){active.current=null;setStatus('Model setup unavailable.');}}).finally(()=>setBusy(false));
    }}>Authorize model download setup</button>:<>
     <button type="button" disabled={busy} onClick={()=>{
      const controller=active.current;if(!controller)return;setBusy(true);
