@@ -36,3 +36,23 @@ describe('03.03 durable result fence',()=>{
   }finally{revocation.finish(ticket);db.close();await db.delete();vi.unstubAllGlobals();}
  });
 });
+
+it('allows only one result claim even when authorization checks overlap',async()=>{
+ const db=await openKnowledgeDb(()=>{});
+ const revocation=new Revocation(),original=context('infer'),ticket=revocation.start(original,fence);
+ try{
+  const candidate=freezePayload({purpose:'inference',destination:'https://example.com/generate',backend:'test',project:'test',model:'test',
+   system:'',query:'Public example',history:[],snippets:[],attachments:[],tools:[],toolResults:[],
+   config:{temperature:0,maxOutputTokens:32,mode:'ONLY_IN_CLOUD',grounding:'none'},urls:[],headers:{}},10000);
+  let release:()=>void=()=>{};
+  const wait=new Promise<void>(resolve=>{release=resolve;});
+  const authorize=vi.fn(async()=>{await wait;return true;});
+  const coordinator:AdmissionCoordinator={run:(_signal,work)=>work(),authorize,current:()=>true};
+  const guard=new ResultCommitGuard({context:original,binding,candidate,token:'test-only'},readPayload(candidate),ticket,revocation,coordinator);
+  const first=captureValue(profileId,{kind:'note',title:'First',tags:[],fields:{text:'Public result'}});
+  const second=captureValue(profileId,{kind:'note',title:'Second',tags:[],fields:{text:'Public result'}});
+  const claims=[guard.claim(db,context('mutate'),first.metadata),guard.claim(db,context('mutate'),second.metadata)];
+  try{await vi.waitFor(()=>expect(authorize).toHaveBeenCalledTimes(2));}finally{release();}
+  expect((await Promise.all(claims)).filter(Boolean)).toHaveLength(1);
+ }finally{revocation.finish(ticket);db.close();await db.delete();}
+});
