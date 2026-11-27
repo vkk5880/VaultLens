@@ -51,7 +51,7 @@ See the [execution index](/plans/00_EXECUTION_INDEX.md) for architecture, task o
 
 ## Local setup (after implementation)
 
-- Use Node 22.16.0 and npm 10.9.2 as pinned in the repository.
+- Use Node 24.22.3 LTS and npm 11.19.1 as pinned in the repository. Firebase 13.4.0 packages require Node 24.12 or newer.
 - The lockfile is currently missing. Resolve the exact pinned dependencies with `npm install` in a registry-enabled environment, review peer resolution and commit the generated lockfile. Use `npm ci` for subsequent clean installs. Never force peer resolution.
 - Copy `.env.example` to `.env.local` only after separate development and production Firebase web applications are registered. Use public web identifiers, never server credentials, Gemini secrets or App Check debug tokens.
 - Start the static shell with `npm run dev`. It deliberately does not initialize online services or accept chat requests.
