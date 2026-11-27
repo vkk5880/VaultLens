@@ -43,6 +43,7 @@ import {WorkspaceInference} from '../ai/workspace-inference';
 import type {ComposerMode} from '../ai/route-policy';
 import type {LocalAnswer} from '../ai/workspace-inference';
 import { createThread,appendTurn,appendExchange } from './chats';
+import {resolveChatSource,saveCompletedNote} from './notes';
 import {resumeLocalDeletion} from './cleanup';
 import {reconcileIndex} from './index-recovery';
 import {indexRecord} from './indexing';
@@ -441,6 +442,22 @@ export class LocalWorkspace {
   const result=await this.inference.confirm(id,digest);this.changed();return result;
  }
  cancelAI(){this.inference?.stop();this.cancelCloudAI();}
+ async resolveChatSource(thread:string,revision:number,turn:string,ref:unknown,signal:AbortSignal){
+  return this.run('retrieve',ctx=>resolveChatSource(this.repo,ctx,thread,revision,turn,ref),signal);
+ }
+ async saveCompletedNote(thread:string,revision:number,turn:string,title:string,text:string,confirmed:boolean,signal:AbortSignal){
+  const receipt=await this.run('capture',ctx=>saveCompletedNote(this.repo,ctx,thread,revision,turn,title,text,confirmed),signal);
+  this.changed();return {receipt,index:await this.indexSaved(receipt.id,receipt.revision)};
+ }
+ async renameChat(id:string,expected:number,title:string){
+  if(!title.trim()||title.length>256)throw new Error('INVALID_INPUT');
+  const receipt=await this.run('mutate',async ctx=>{
+   const row=await this.repo.read(ctx,id);
+   if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected)throw new Error('CONFLICT');
+   return this.repo.save(ctx,normalRecord.parse({...row,metadata:{...row.metadata,revision:expected+1,updatedAt:new Date().toISOString()},payload:{...row.payload,title}}),expected);
+  });
+  this.changed();return {receipt,index:await this.indexSaved(id,receipt.revision),cleanup:await this.cleanup(receipt.operationId)};
+ }
  async newChat(title:string){
   const receipt=await this.run('capture',ctx=>createThread(this.repo,ctx,title));
   this.changed();return receipt;
