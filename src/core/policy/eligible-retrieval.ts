@@ -1,3 +1,4 @@
+import {aggregatePayloadShape} from '../tools/cloud-aggregate';
 import {source,matchesSource} from '../contracts/domain';
 import type {Source} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
@@ -87,4 +88,10 @@ export async function exactSnippetsCurrent(db:KnowledgeDb,ctx:OperationContext,s
   }
   return true;
  }catch{return false;}
+}
+
+/** Aggregate payloads bind a current public source without exporting its raw snippet. */
+export async function payloadSourcesCurrent(db:KnowledgeDb,ctx:OperationContext,selected:readonly Source[],payload:import('./payload').Payload){
+ if(payload.purpose==='tool-followup')return selected.length===1&&aggregatePayloadShape(payload)&&await eligibleSourcesCurrent(db,ctx,selected);
+ return exactSnippetsCurrent(db,ctx,selected,payload.snippets);
 }

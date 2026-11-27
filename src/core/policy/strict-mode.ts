@@ -1,5 +1,7 @@
 import type {KnowledgeDb} from '../storage/db';
-import {exactSnippetsCurrent} from './eligible-retrieval';
+import {payloadSourcesCurrent} from './eligible-retrieval';
+import {disclosureReserved} from './disclosure-history';
+import {digestBytes as aggregateDigest} from '../storage/transactions';
 import {activeOperation,sameFence} from './epoch';
 import type {RuntimeFence} from './epoch';
 import type {StrictState} from './classification';
@@ -221,13 +223,16 @@ export class StrictMode implements AdmissionCoordinator {
    if(request.context.purpose==='probe'){
     if(!isControlPayload(payload)||request.binding.sources.length!==0)return false;
    }else if(!['inference','grounding','tool-followup'].includes(payload.purpose))return false;
-   return await this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.mutationJournal],async()=>{
+   const resultDisclosure=payload.purpose==='tool-followup'&&payload.toolResults.length>0;
+   const payloadHash=resultDisclosure?await aggregateDigest(new TextEncoder().encode(request.candidate.serialized)):null;
+   return await this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.mutationJournal,this.db.budgets],async()=>{
     const state=await this.#tabs.read();
     if(state.deviceOnly||state.epoch!==request.binding.fence.policyEpoch||
      (payload.purpose!=='config'&&await configKilled(this.db)))return false;
     if(this.#staticSetup)return payload.purpose==='asset-setup'&&this.#setupLease!==null&&
      (await this.db.settings.get(STATIC_SETUP_KEY))?.value===this.#setupLease&&this.current(request);
-    return await exactSnippetsCurrent(this.db,request.context,request.binding.sources,payload.snippets)&&this.current(request);
+    return (!resultDisclosure||!!payloadHash&&await disclosureReserved(this.db,request.context,payloadHash))&&
+     await payloadSourcesCurrent(this.db,request.context,request.binding.sources,payload)&&this.current(request);
    });
   }catch{return false;}
  }

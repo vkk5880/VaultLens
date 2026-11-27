@@ -16,7 +16,7 @@ import type {OnlineLifecycle,HostSession} from './strict-mode';
 import {sameFence,advanceGeneration} from './epoch';
 import type {RuntimeFence} from './epoch';
 import {LocalAudit} from '../telemetry/audit';
-import {exactSnippetsCurrent,EligibleScope} from './eligible-retrieval';
+import {payloadSourcesCurrent,EligibleScope} from './eligible-retrieval';
 import type {RetrievalApproval} from './eligible-retrieval';
 import {KnowledgeRepository} from '../knowledge/repository';
 import {retrieveApprovedPublic} from '../knowledge/cloud-retrieval';
@@ -68,7 +68,7 @@ export class PrivacyRuntime {
     const verified=await deps.verifyPublic(payload,binding);
     if(!verified||!this.current(ctx,binding))return null;
     const eligible=await this.strict.run(ctx.signal,()=>db.transaction('r',[db.settings,db.normalRecords,db.mutationJournal],async()=>
-     await exactSnippetsCurrent(db,ctx,binding.sources,payload.snippets)&&this.current(ctx,binding)));
+     await payloadSourcesCurrent(db,ctx,binding.sources,payload)&&this.current(ctx,binding)));
     return eligible?verified:null;
    },
   },token=>this.broker.cancelGrant(token));

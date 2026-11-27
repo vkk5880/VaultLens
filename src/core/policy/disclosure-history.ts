@@ -21,6 +21,11 @@ export async function provisionDisclosureHistory(db:KnowledgeDb,profileId:string
  */
 export class DisclosureHistory{
  constructor(private readonly db:KnowledgeDb,private readonly verified:()=>boolean){}
+ async available(ctx:OperationContext){
+  if(!this.verified()||ctx.signal.aborted)return false;
+  return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.settings,this.db.budgets],async()=>
+   await readEpoch(this.db)===ctx.policyEpoch&&history.safeParse(await this.db.budgets.get([ctx.profileId,DISCLOSURE_ID])).success));
+ }
  async reserve(ctx:OperationContext,refs:readonly Source[],query:string,payload:string,confirmed:boolean){
   if(!confirmed||!this.verified()||ctx.purpose!=='infer'||!refs.length||ctx.signal.aborted)throw new Error('POLICY_DENIED');
   digest.parse(query);digest.parse(payload);
@@ -38,4 +43,10 @@ export class DisclosureHistory{
    if(!this.verified()||ctx.signal.aborted||await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
   }));
  }
+}
+
+/** Caller holds the admission lock and includes budgets in the transaction. */
+export async function disclosureReserved(db:KnowledgeDb,ctx:OperationContext,payloadHash:string){
+ const row=history.safeParse(await db.budgets.get([ctx.profileId,DISCLOSURE_ID]));
+ return row.success&&row.data.state==='consumed'&&row.data.payload===payloadHash;
 }
