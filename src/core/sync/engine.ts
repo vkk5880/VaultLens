@@ -61,7 +61,7 @@ export class SyncEngine{
      const ack=effectAcknowledgement(result);
      if(ack.receipt!==id||ack.revision!==op.localRevision)throw new Error('CONFLICT');
      next=ack.status==='complete'?'confirmed':ack.status==='pending'?'conflict':
-      receiptOnly?'pending':'uncertain';
+      'uncertain';
     }else if(!mayHaveSent&&!receiptOnly)next='pending';
    }catch{if(!mayHaveSent&&!receiptOnly)next='pending';}
    finally{release?.();if(ctx)this.runtime.finish(ctx);}

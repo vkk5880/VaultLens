@@ -2,6 +2,8 @@ import {describe,it,expect} from 'vitest';
 import {canonicalOperation,parseOperation,brokerEnvelope,parseBrokerEnvelope} from '../../src/core/sync/sync-envelope';
 import {decideTransaction,remoteValue} from '../../src/core/sync/remote-transaction';
 import {nextAttempt,retryDelay} from '../../src/core/sync/outbox';
+import {reviewQueueRow} from '../../src/core/sync/queue-review';
+import {operationDigest} from '../../src/core/sync/sync-envelope';
 function fixture(){
  const id=()=>crypto.randomUUID(),namespace=id(),recordId=id(),keyId=id();
  return {version:1 as const,operationId:id(),uid:'owner',namespace,tier:'NORMAL' as const,deviceId:id(),
@@ -35,5 +37,31 @@ describe('encrypted sync transaction protocol',()=>{
   expect(attempted.state).toBe('uncertain');
   expect(()=>nextAttempt(attempted,true)).toThrow();
   expect(retryDelay(1)).toBe(1000);
+ });
+});
+
+describe('explicit queued revision review',()=>{
+ it('rebinds only the local epoch and retains uncertainty',async()=>{
+  const op=fixture(),profileId=crypto.randomUUID(),selection={profileId,uid:op.uid,generation:4,policyEpoch:5,signal:new AbortController().signal};
+  const remote={enabled:true,generation:op.generation,key:{namespace:op.namespace,keyId:op.sealed.identity.keyId,writerDeviceId:op.deviceId}};
+  const row={profileId,id:op.operationId,wire:canonicalOperation(op),state:'uncertain' as const,attempts:1};
+  const reviewed=reviewQueueRow(row,selection,remote);
+  expect(parseOperation(reviewed.wire)).toEqual({...op,policyEpoch:5});
+  expect(await operationDigest(reviewed.wire)).toBe(await operationDigest(row.wire));
+  expect(reviewed.state).toBe('uncertain');expect(reviewed.attempts).toBe(1);
+  expect(()=>nextAttempt(reviewed,true)).toThrow();
+ });
+ it('denies changed account, device, generation and terminal rows',()=>{
+  const op=fixture(),profileId=crypto.randomUUID(),selection={profileId,uid:op.uid,generation:4,policyEpoch:5,signal:new AbortController().signal};
+  const remote={enabled:true,generation:op.generation,key:{namespace:op.namespace,keyId:op.sealed.identity.keyId,writerDeviceId:op.deviceId}};
+  const row={profileId,id:op.operationId,wire:canonicalOperation(op),state:'pending' as const,attempts:0};
+  expect(()=>reviewQueueRow(row,{...selection,uid:'other'},remote)).toThrow();
+  expect(()=>reviewQueueRow(row,{...selection,profileId:crypto.randomUUID()},remote)).toThrow();
+  expect(()=>reviewQueueRow(row,selection,{...remote,enabled:false})).toThrow();
+  expect(()=>reviewQueueRow(row,selection,{...remote,generation:2})).toThrow();
+  expect(()=>reviewQueueRow(row,selection,{...remote,key:{...remote.key,writerDeviceId:crypto.randomUUID()}})).toThrow();
+  expect(()=>reviewQueueRow({...row,state:'quarantined'},selection,remote)).toThrow();
+  expect(()=>reviewQueueRow({...row,state:'conflict'},selection,remote)).toThrow();
+  expect(()=>reviewQueueRow({...row,attempts:5},selection,remote)).toThrow();
  });
 });

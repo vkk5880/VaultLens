@@ -7,7 +7,6 @@ import { recoverStaticSetup } from '../policy/static-recovery';
 import type {WorkspaceRelease} from '../../sw/offline-setup';
 export type {WorkspaceRelease} from '../../sw/offline-setup';
 import type {PreparedSync} from '../sync/sync-crypto';
-import {parseOperation} from '../sync/sync-envelope';
 import {restoreRemoteNormal} from '../sync/recovery-read';
 import type {KeyEnvelope} from '../crypto/key-envelope';
 import type {Tier} from '../sync/account-scope';
@@ -138,11 +137,10 @@ export class LocalWorkspace {
  }
  async stageVaultSync(id:string,expected:number,confirmed:boolean){const vault=await this.openVault();return vault.stageSync(this.online.sync,id,expected,confirmed);}
  syncQueue(){return this.online.sync.queueStatus();}
- async dispatchSync(id:string,confirmed:boolean){
-  const row=await this.online.sync.queuedWire(id),op=parseOperation(row.wire);
-  if(op.tier==='NORMAL')return this.online.sync.dispatchQueued(id,confirmed);
-  const vault=await this.openVault(),proof=await vault.proveSync(row.wire,()=>this.syncSelected&&this.syncTiers.vault);
-  return this.online.sync.dispatchQueued(id,confirmed,proof);
+ async dispatchSync(id:string,confirmed:boolean,normalSecret:string){
+  return this.online.sync.dispatchQueued(id,confirmed,normalSecret,async(wire,current)=>{
+   const vault=await this.openVault();return vault.proveSync(wire,current);
+  });
  }
  async recoverRemoteSync(tier:Tier,envelope:unknown,password:string,after:string|null,confirmed:boolean,
   approve:(records:number,tombstones:number,conflicts:number)=>Promise<boolean>){

@@ -24,7 +24,8 @@ export async function verifyQueuedNormalSync(db:KnowledgeDb,accounts:AccountScop
   if(!ref||ref.id!==op.recordId||ref.profileId!==selection.profileId||ref.revision!==op.localRevision||
     ref.offsets||ref.page!==undefined||ref.extractionVersion!==undefined||ref.chunkVersion!==undefined)return false;
   const row=await db.normalRecords.get([selection.profileId,op.recordId]);
-  if(!row||!normalRecord.safeParse(row.value).success)return false;
+  if(!row||!normalRecord.safeParse(row.value).success||
+   await db.mutationJournal.where('[profileId+id]').equals([selection.profileId,op.recordId]).filter(j=>j.state!=='CLEANED').first())return false;
   const m=row.value.metadata,p=await currentLineage(db,m);
   if(m.state!=='active'||m.kind==='secret'||m.revision!==op.localRevision||m.policy.version!==ref.policyVersion||
     !p||p.storage!=='NORMAL'||p.egress==='NEVER'||p.sync!=='CIPHERTEXT_OPT_IN'||

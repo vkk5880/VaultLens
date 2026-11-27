@@ -46,10 +46,19 @@ export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;sel
     <button disabled={busy||!tiers.normal}>Stage selected Normal record</button></form>}
    <button type="button" disabled={busy} onClick={()=>void run(async()=>setQueue(await workspace.syncQueue()))}>Refresh encrypted queue</button>
    <ul>{queue.map(row=><li key={row.id}>{row.tier} revision {row.revision}: {row.state}
-    {(row.state==='pending'||row.state==='uncertain')&&<button type="button" disabled={busy||!(row.tier==='NORMAL'?tiers.normal:tiers.vault)} onClick={()=>void run(async()=>{
-     if(!window.confirm(row.state==='uncertain'?'Check the existing server receipt without replay?':'Send this exact encrypted operation?'))return;
-     await workspace.dispatchSync(row.id,true);setQueue(await workspace.syncQueue());setActions(await workspace.pendingSyncActions());
-    })}>{row.state==='uncertain'?'Check receipt':'Send encrypted revision'}</button>}</li>)}</ul>
+    {row.needsReview&&['pending','uncertain'].includes(row.state)&&<span> — fresh review required</span>}
+    {(row.state==='pending'||row.state==='uncertain')&&<form onSubmit={event=>{
+     event.preventDefault();const form=event.currentTarget,secret=String(new FormData(form).get('secret')??'');form.reset();
+     if(!window.confirm(row.state==='uncertain'?'Check the existing server receipt only? An absent receipt does not authorize replay.':'Review the current canonical revision and send this exact encrypted operation?'))return;
+     void run(async()=>{const result=await workspace.dispatchSync(row.id,true,secret);
+      setStatus(result==='uncertain'?'Delivery remains uncertain. No automatic replay.':result==='confirmed'?'Encrypted operation confirmed.':result==='conflict'?'Conflict retained; no local overwrite.':'Encrypted operation remains pending.');
+      setQueue(await workspace.syncQueue());setActions(await workspace.pendingSyncActions());});
+    }}>
+     {row.tier==='NORMAL'?<label>Normal recovery secret<input type="password" name="secret" autoComplete="off" required disabled={busy||!tiers.normal}/></label>:
+      <p>Unlock Vault before reviewing this operation.</p>}
+     <button disabled={busy||!(row.tier==='NORMAL'?tiers.normal:tiers.vault)||(row.state==='pending'&&row.attempts>=5)}>
+      {row.state==='uncertain'?'Check receipt':'Review and send encrypted revision'}</button>
+    </form>}</li>)}</ul>
    <button type="button" disabled={busy} onClick={()=>void run(async()=>setActions(await workspace.pendingSyncActions()))}>Refresh pending remote actions</button>
    <ul>{actions.map(action=><li key={action.id}>{action.tier} — {action.kind==='revoke'?'Remote revocation pending':'Remote cleanup pending'}
     <button type="button" disabled={busy} onClick={()=>void run(async()=>{

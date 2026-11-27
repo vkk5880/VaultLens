@@ -20,6 +20,7 @@ import type {VaultQueueProof} from './authority';
 import {parseBrokerEnvelope} from './sync-envelope';
 import {readEpoch} from '../storage/transactions';
 import {readQueued,rowSchema} from './outbox';
+import {reviewQueueRow,verifyNormalQueue,commitQueueReview} from './queue-review';
 import {parseOperation} from './sync-envelope';
 import {withWriter} from '../storage/writer-lock';
 import {SyncEngine} from './engine';
@@ -62,6 +63,7 @@ export class SyncSessionHost{
  #selection:AccountSelection|null=null;
  #proof:VaultQueueProof|null=null;
  #intent:Approved|null=null;
+ #queueBusy=false;
  #auth:Auth|null=null;
  #firestore:Firestore|null=null;
  #runtime:PrivacyRuntime|null=null;
@@ -165,14 +167,10 @@ export class SyncSessionHost{
   }catch{await this.disconnect(signal).catch(()=>{});throw new Error('POLICY_DENIED');}
  }
  async disconnect(signal:AbortSignal){
-  const old=this.#selection;
+  // Epoch invalidation pauses work. Preserve the pending/uncertain distinction for
+  // explicit same-account review; revocation still quarantines work durably.
   this.invalidate();this.#controller?.close();
   await this.runtime.enterStrict(signal.aborted?AbortSignal.timeout(12000):signal);
-  if(old)await withWriter(old.profileId,AbortSignal.timeout(10000),()=>this.db.transaction('rw',this.db.outbox,async()=>{
-   const rows=await this.db.outbox.where('profileId').equals(old.profileId).limit(1001).toArray();
-   if(rows.length>1000)throw new Error('QUOTA');
-   for(const raw of rows){const row=rowSchema.parse(raw);if(parseOperation(row.wire).uid===old.uid&&row.state!=='confirmed')await this.db.outbox.put({...row,state:'quarantined'});}
-  }));
  }
  private async firestore(s:AccountSelection,ticket:AbortSignal){
   if(!this.selected(s)||ticket.aborted||!this.#controller||!this.#services)throw new Error('POLICY_DENIED');
@@ -308,33 +306,41 @@ export class SyncSessionHost{
   return rows.flatMap(raw=>{
    const row=rowSchema.parse(raw),op=parseOperation(row.wire);
    if(op.uid!==s.uid)return [];
-   return [{id:row.id,recordId:op.recordId,tier:op.tier,revision:op.localRevision,state:op.policyEpoch===s.policyEpoch?row.state:
-    row.state==='confirmed'?'confirmed' as const:'quarantined' as const,attempts:row.attempts}];
+   return [{id:row.id,recordId:op.recordId,tier:op.tier,revision:op.localRevision,state:row.state,
+    needsReview:op.policyEpoch!==s.policyEpoch,attempts:row.attempts}];
   });
  }
- async queuedWire(id:string){
-  const s=this.#selection;if(!s||!this.selected(s))throw new Error('POLICY_DENIED');
-  const row=await readQueued(this.db,s.profileId,id);if(!row)throw new Error('CONFLICT');
-  const op=parseOperation(row.wire);
-  if(op.uid!==s.uid||op.policyEpoch!==s.policyEpoch||!this.accounts.enabled(s,op.tier))throw new Error('POLICY_DENIED');
-  return row;
- }
- async dispatchQueued(id:string,confirmed:boolean,proof?:VaultQueueProof){
-  const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
-  const row=await this.queuedWire(id),op=parseOperation(row.wire);
-  let source:Source;
-  if(op.tier==='NORMAL'){
-   const record=await this.db.normalRecords.get([s.profileId,op.recordId]);
-   if(!record||record.value.metadata.revision!==op.localRevision)throw new Error('CONFLICT');
-   source={id:op.recordId,profileId:s.profileId,revision:op.localRevision,policyVersion:record.value.metadata.policy.version};
-  }else{
-   if(!proof||!proof.current()||proof.wire!==row.wire)throw new Error('POLICY_DENIED');
-   this.runtime.prepareUnlockGeneration(proof.unlockGeneration);
-   source={id:op.recordId,profileId:s.profileId,revision:op.localRevision,policyVersion:proof.policyVersion};
+ async dispatchQueued(id:string,confirmed:boolean,secret:string,
+  proveVault:(wire:string,current:()=>boolean)=>Promise<VaultQueueProof>){
+  const s=this.#selection;
+  if(this.#queueBusy||!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
+  this.#queueBusy=true;
+  try{
+   const row=await readQueued(this.db,s.profileId,id);
+   if(!row)throw new Error('CONFLICT');
+   const op=parseOperation(row.wire),current=()=>this.selected(s)&&this.accounts.enabled(s,op.tier)&&
+    this.runtime.strict.state==='ONLINE_ALLOWED';
+   if(op.uid!==s.uid||!current()||!await this.durableEpochCurrent(s)||
+    !['pending','uncertain'].includes(row.state))throw new Error('POLICY_DENIED');
+   const remote=await this.inspect(op.tier,true,s.signal),next=reviewQueueRow(row,s,remote);
+   let proof:VaultQueueProof|undefined,source:Source;
+   if(op.tier==='NORMAL'){
+    const access=await this.unlockNormal(secret);
+    await commitQueueReview(this.db,s,row,remote,await verifyNormalQueue(next,access),current);
+    const record=await this.db.normalRecords.get([s.profileId,op.recordId]);
+    if(!record||record.value.metadata.revision!==op.localRevision)throw new Error('CONFLICT');
+    source={id:op.recordId,profileId:s.profileId,revision:op.localRevision,policyVersion:record.value.metadata.policy.version};
+   }else{
+    proof=await proveVault(next.wire,current);
+    await commitQueueReview(this.db,s,row,remote,{tier:'VAULT',proof},current);
+    this.runtime.prepareUnlockGeneration(proof.unlockGeneration);
+    source={id:op.recordId,profileId:s.profileId,revision:op.localRevision,policyVersion:proof.policyVersion};
+   }
+   await this.registerSyncAdapters(s,proof);
+   return await this.engine().dispatch(s,id,source,true,row.state==='uncertain');
+  }finally{
+   this.#proof=null;this.adapters.delete('sync:write');this.adapters.delete('sync:receipt');this.#queueBusy=false;
   }
-  await this.registerSyncAdapters(s,proof);
-  try{return await this.engine().dispatch(s,id,source,true,row.state==='uncertain');}
-  finally{this.#proof=null;this.adapters.delete('sync:write');this.adapters.delete('sync:receipt');}
  }
  async registerSyncAdapters(s:AccountSelection,proof?:VaultQueueProof){
   if(!this.selected(s))throw new Error('POLICY_DENIED');
