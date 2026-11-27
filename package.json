@@ -29,7 +29,9 @@
     "minisearch": "7.1.2",
     "@sqlite.org/sqlite-wasm": "3.50.4-build1",
     "@huggingface/transformers": "3.8.1",
-    "pdfjs-dist": "6.1.200"
+    "pdfjs-dist": "6.1.200",
+    "@duckdb/duckdb-wasm": "1.32.0",
+    "apache-arrow": "17.0.0"
   },
   "devDependencies": {
     "@playwright/test": "1.55.0",

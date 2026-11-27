@@ -40,7 +40,7 @@ export function compileAnalytics(input:unknown,rawManifest:DatasetManifest){
   params.push(typed(v,c));
   if(c.type==='integer'||c.type==='decimal')return 'CAST(? AS DECIMAL(38,'+c.scale+'))';
   if(c.type==='date')return 'CAST(? AS DATE)';
-  if(c.type==='timestamp')return 'CAST(? AS TIMESTAMPTZ)';
+  if(c.type==='timestamp')return 'CAST(? AS TIMESTAMP)';
   return '?';
  };
  const operators={eq:'=',ne:'<>',lt:'<',lte:'<=',gt:'>',gte:'>='} as const;
@@ -64,7 +64,7 @@ export function compileAnalytics(input:unknown,rawManifest:DatasetManifest){
   if((a.op==='sum'||a.op==='avg')&&!['integer','decimal'].includes(col.type))throw new Error('INVALID_INPUT');
   if(a.op==='avg')return ['SUM('+name+') AS '+quoted(alias),'COUNT('+name+') AS '+quoted(alias+'_count')];
   const fn={countNonNull:'COUNT',sum:'SUM',min:'MIN',max:'MAX'}[a.op];
-  return [fn+'('+name+') AS '+quoted(alias)];
+  return a.op==='countNonNull'?[fn+'('+name+') AS '+quoted(alias)]:[fn+'('+name+') AS '+quoted(alias),'COUNT('+name+') AS '+quoted(alias+'_count')];
  });
  const outputs=new Set([...q.groups,...q.aggregates.map((_,i)=>'a'+(i+1))]);
  for(const order of q.order){
@@ -77,8 +77,17 @@ export function compileAnalytics(input:unknown,rawManifest:DatasetManifest){
  const ordering=[...q.order.map(o=>quoted(o.output)+' '+o.direction.toUpperCase()+' NULLS LAST'),
   ...q.groups.filter(g=>!q.order.some(o=>o.output===g)).map(g=>quoted(g)+' ASC NULLS LAST')];
  const from=' FROM "dataset"'+where;
- return {query:q,params,sql:'SELECT '+[...q.groups.map(quoted),...aggregates,'COUNT(*) AS "filtered_count"'].join(', ')+from+group+
-  (ordering.length?' ORDER BY '+ordering.join(', '):'')+' LIMIT '+q.limit,
-  cardinalitySql:q.groups.length?'SELECT COUNT(*) AS "group_count" FROM (SELECT 1'+from+group+' LIMIT 10001) AS "groups"':null,
-  countSql:'SELECT COUNT(*) AS "row_count"'+from};
+ const inner='SELECT '+[...q.groups.map(quoted),...aggregates,'COUNT(*) AS "filtered_count"'].join(', ')+from+group;
+ const display=(name:string,col?:DatasetColumn)=>col?.type==='timestamp'?
+  "strftime("+quoted(name)+", '%Y-%m-%dT%H:%M:%S.%gZ') AS "+quoted(name):
+  'CAST('+quoted(name)+' AS VARCHAR) AS '+quoted(name);
+ const projection=[...q.groups.map(g=>display(g,get(g))),...q.aggregates.flatMap((a,i)=>{
+  const alias='a'+(i+1),numeric=a.op==='countRows'||a.op==='countNonNull'||a.op==='sum'||a.op==='avg';
+  const value=display(alias,numeric||!('column' in a)?undefined:get(a.column));
+  return a.op==='countRows'||a.op==='countNonNull'?[value]:[value,display(alias+'_count')];
+ }),display('filtered_count')];
+ return {query:q,params,sql:'SELECT '+projection.join(', ')+' FROM ('+inner+') AS "exact_groups"'+
+  (ordering.length?' ORDER BY '+ordering.map(s=>'"exact_groups".'+s).join(', '):'')+' LIMIT '+q.limit,
+  cardinalitySql:q.groups.length?'SELECT CAST(COUNT(*) AS VARCHAR) AS "group_count" FROM (SELECT 1'+from+group+' LIMIT 10001) AS "groups"':null,
+  countSql:'SELECT CAST(COUNT(*) AS VARCHAR) AS "row_count"'+from};
 }
