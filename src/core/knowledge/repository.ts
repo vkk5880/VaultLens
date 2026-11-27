@@ -7,6 +7,7 @@ import type { KnowledgeDb } from '../storage/db';
 import { readEpoch, bumpEpoch, nextSequence, digestBytes } from '../storage/transactions';
 import { withWriter } from '../storage/writer-lock';
 import { currentLineage } from './lineage';
+import {logicalBytes,reserveCanonicalBytes} from '../storage/canonical-budget';
 import { normalizedSourceText,validateSourceLocator } from './provenance';
 import {proposalSchema,reviewProposal} from './extraction';
 
@@ -102,7 +103,7 @@ export class KnowledgeRepository {
     const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(['delete',id,expected])));
     this.assertCurrent(ctx);
     return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
-      this.db.normalRecords,this.db.settings,this.db.dirty,this.db.receipts,this.db.mutationJournal
+      this.db.normalRecords,this.db.settings,this.db.dirty,this.db.receipts,this.db.mutationJournal,this.db.revisions
     ],async()=>{
       const current=await readEpoch(this.db);
       if(current!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
@@ -122,6 +123,7 @@ export class KnowledgeRepository {
       const policyEpoch=await bumpEpoch(this.db,current);
       const sequence=await nextSequence(this.db,ctx.profileId);
       const value=normalRecord.parse({...old.value,metadata:{...old.value.metadata,revision:nextRevision,state:'deleted',updatedAt:new Date().toISOString()}});
+      await reserveCanonicalBytes(this.db,ctx.profileId,logicalBytes(value)-logicalBytes(old.value));
       await this.db.normalRecords.put({...old,value,policyEpoch});
       await this.db.dirty.put({profileId:ctx.profileId,id,revision:nextRevision,sequence,policyEpoch});
       await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id,state:'FENCED',kind:'delete',revision:nextRevision});
@@ -187,6 +189,7 @@ export class KnowledgeRepository {
       this.assertCurrent(ctx);
       if (!old && await this.db.normalRecords.where('profileId').equals(ctx.profileId).count() >= 10000) throw new Error('STORAGE_FULL');
       if (old && await this.db.revisions.where('[profileId+id]').equals([ctx.profileId,meta.id]).count() >= 64) throw new Error('STORAGE_FULL');
+      await reserveCanonicalBytes(this.db,ctx.profileId,2*logicalBytes(value)-(old?logicalBytes(old.value):0));
       const policyEpoch = await bumpEpoch(this.db,current);
       const sequence = await nextSequence(this.db,ctx.profileId);
       await this.db.normalRecords.put({profileId:ctx.profileId,id:meta.id,value,policyEpoch});

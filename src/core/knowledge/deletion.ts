@@ -2,6 +2,7 @@ import type { KnowledgeDb } from '../storage/db';
 import type { OperationContext } from '../contracts/runtime';
 import { descendants,currentLineage } from './lineage';
 import { readEpoch,nextSequence } from '../storage/transactions';
+import {logicalBytes,releaseCanonicalBytes} from '../storage/canonical-budget';
 import { withWriter } from '../storage/writer-lock';
 
 /** Internal maintenance contract. Cross-group caches and encrypted lifecycle must acknowledge separately. */
@@ -63,7 +64,11 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
      if(record&&await currentLineage(db,record.value.metadata))return 'pending' as const;
      if(await db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).first())return 'pending' as const;
    }
+   let released=0;
    for(const id of targets){
+     const current=await db.normalRecords.get([ctx.profileId,id]);
+     if(current)released+=logicalBytes(current.value);
+     await db.revisions.where('[profileId+id]').equals([ctx.profileId,id]).each(row=>{released+=logicalBytes(row.value);});
      await db.drafts.where('[profileId+recordId]').equals([ctx.profileId,id]).delete();
      await db.proposals.where('[profileId+recordId]').equals([ctx.profileId,id]).delete();
      await db.localSummaries.where('[profileId+recordId]').equals([ctx.profileId,id]).delete();
@@ -82,6 +87,7 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
      // Descendant tombstones prevent reuse of a purged identity.
      if(id!==journal.id)await db.mutationJournal.add({profileId:ctx.profileId,operationId:crypto.randomUUID(),id,state:'CLEANED',kind:'delete',revision:journal.revision});
    }
+   await releaseCanonicalBytes(db,ctx.profileId,released);
    if(transition?.targetStorage==='NORMAL'){
      const id=journal.id;
      await db.normalChunks.where('[profileId+recordId]').equals([ctx.profileId,id]).delete();

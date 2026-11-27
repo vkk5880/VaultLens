@@ -19,6 +19,7 @@ import {resumeLocalDeletion} from './cleanup';
 import {reconcileIndex} from './index-recovery';
 import {indexRecord} from './indexing';
 import {recoverNormalBlob} from '../storage/recovery';
+import {repairCanonicalBudget} from '../storage/canonical-budget';
 
 /** Local capture only: no cloud, protected content, policy changes, model execution or sync. */
 export class LocalWorkspace {
@@ -46,7 +47,10 @@ export class LocalWorkspace {
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>){
   const db=await openKnowledgeDb(onBlocked,beforeUpgrade);
-  try{return new LocalWorkspace(db,await localProfile(db),onChange);}
+  try{const workspace=new LocalWorkspace(db,await localProfile(db),onChange);
+   try{await workspace.run('mutate',ctx=>repairCanonicalBudget(db,workspace.repo,ctx));return workspace;}
+   catch(error){workspace.close();throw error;}
+  }
   catch(error){db.close();throw error;}
  }
  close(){this.lifetime.abort();this.active.clear();this.changes.close();this.db.close();}
