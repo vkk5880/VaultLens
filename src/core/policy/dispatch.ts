@@ -10,6 +10,9 @@ import type {AuthorizedEvent,TransportEvent} from './stream';
 import {ResultCommitGuard} from './result-commit';
 import {readEffect,effectMatches} from './scoped-effect';
 import type {EffectAdapter,EffectConsent,EffectRequest,ScopedEffect} from './scoped-effect';
+import {LiveAdmission} from './live-admission';
+import type {LiveRuntime} from './live-admission';
+import type {LiveRequest} from './live-consent';
 
 export type DispatchOutcome=Readonly<{status:'applied'|'denied'|'cancelled'|'failed';potentiallySent:boolean}>;
 export type PersistResult=(data:unknown,guard:ResultCommitGuard)=>Promise<void>;
@@ -22,9 +25,12 @@ type Handoff=Readonly<{ticket:RequestTicket;pending:Promise<unknown>|AsyncIterab
 export class EgressBroker {
  #pending=0;
  #active=new Map<string,Set<RequestTicket>>();
+ #live:LiveAdmission|undefined;
  constructor(private readonly admission:AdmissionCoordinator,private readonly grants:ConsentStore,
   private readonly revocation:Revocation,private readonly audit:ConsentAudit,
-  private readonly adapters:ReadonlyMap<string,TransportAdapter>,private readonly effects?:EffectRuntime){}
+  private readonly adapters:ReadonlyMap<string,TransportAdapter>,private readonly effects?:EffectRuntime,live?:LiveRuntime){
+  if(live)this.#live=new LiveAdmission(admission,revocation,audit,live);
+ }
  dispatch(request:AdmissionRequest,adapterId:string,apply:(result:unknown)=>void):Promise<DispatchOutcome>{
   return this.deliver(request,adapterId,{kind:'single',apply});
  }
@@ -155,13 +161,19 @@ export class EgressBroker {
   }catch(error){
    return {status:potentiallySent?(ticket?.signal.aborted||(error instanceof Error&&error.message==='CANCELLED')?'cancelled':'failed'):'denied',potentiallySent};
   }finally{
-   this.#pending--;this.#active.delete(request.token);if(ticket)this.revocation.finish(ticket);
+   this.#pending--;if(ticket){this.#active.delete(request.token);this.revocation.finish(ticket);}
   }
  }
+ openLive(request:LiveRequest,adapterId:string):Promise<boolean>{return this.#live?.open(request,adapterId)??Promise.resolve(false);}
+ liveMicrophone(request:LiveRequest,enabled:boolean,explicit:boolean):Promise<boolean>{return this.#live?.microphone(request,enabled,explicit)??Promise.resolve(false);}
+ liveCapturing(request:LiveRequest):boolean{return this.#live?.isCapturing(request)??false;}
+ sendLiveAudio(request:LiveRequest,sequence:number,frame:Uint8Array):Promise<boolean>{return this.#live?.send(request,sequence,frame)??Promise.resolve(false);}
+ receiveLive(request:LiveRequest,event:TransportEvent,apply:(event:AuthorizedEvent)=>void):Promise<boolean>{return this.#live?.receive(request,event,apply)??Promise.resolve(false);}
+ closeLive(token:string):void{this.#live?.close(token);}
  cancelGrant(token:string):void{
   this.grants.revoke(token);this.effects?.grants.revoke(token);
   for(const ticket of this.#active.get(token)??[])this.revocation.finish(ticket);
   this.#active.delete(token);
  }
- revoke():void{this.grants.revokeAll();this.effects?.grants.revokeAll();this.revocation.revokeAll();this.#active.clear();}
+ revoke():void{this.#live?.close();this.grants.revokeAll();this.effects?.grants.revokeAll();this.revocation.revokeAll();this.#active.clear();}
 }

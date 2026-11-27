@@ -20,6 +20,8 @@ import {exactSnippetsCurrent} from './eligible-retrieval';
 import {EffectConsent,freezeEffect,readEffect} from './scoped-effect';
 import type {EffectAdapter,EffectApproval,ScopedEffect,EffectRequest} from './scoped-effect';
 import type {ProtectedEffectAuthority} from './effect-authority';
+import {LiveConsentStore} from './live-consent';
+import type {LiveAdapter,LiveApproval,LiveRequest} from './live-consent';
 
 type RuntimeIdentity=Readonly<{profileId:string;accountGeneration:number;unlockGeneration:number;
  configVersion:number;capabilityVersion:number;chatId:string|null;chatLocalOnly:boolean}>;
@@ -31,6 +33,7 @@ export interface PrivacyRuntimeDependencies {
  verifyPublic(payload:Payload,binding:GrantBinding):Promise<Omit<ReviewApproval,'humanConfirmed'>|null>;
  effects?:Readonly<{adapters:ReadonlyMap<string,EffectAdapter>;authority:ProtectedEffectAuthority;
   verify(effect:ScopedEffect,binding:GrantBinding):Promise<Omit<EffectApproval,'humanConfirmed'>|null>}>;
+ live?:Readonly<{adapters:ReadonlyMap<string,LiveAdapter>;verify(input:unknown,binding:GrantBinding):Promise<Omit<LiveApproval,'humanConfirmed'>|null>}>;
  onInvalidate():void;
 }
 export class PrivacyRuntime {
@@ -42,6 +45,7 @@ export class PrivacyRuntime {
  #closed=false;
  readonly grants=new ConsentStore();
  readonly effectGrants=new EffectConsent();
+ readonly liveGrants=new LiveConsentStore();
  readonly revocation=new Revocation();
  readonly audit:LocalAudit;
  readonly strict:StrictMode;
@@ -52,7 +56,8 @@ export class PrivacyRuntime {
   this.audit=new LocalAudit(db);
   this.strict=new StrictMode(db,()=>this.host(),deps.lifecycle,()=>this.invalidateLocal(),deps.effects?.authority);
   this.broker=new EgressBroker(this.strict,this.grants,this.revocation,this.audit,deps.adapters,deps.effects?{grants:this.effectGrants,adapters:deps.effects.adapters,
-   authorize:(request,effect)=>this.strict.authorizeEffect(request,effect),current:request=>this.strict.currentEffect(request)}:undefined);
+   authorize:(request,effect)=>this.strict.authorizeEffect(request,effect),current:request=>this.strict.currentEffect(request)}:undefined,deps.live?{grants:this.liveGrants,adapters:deps.live.adapters,
+   authorize:request=>this.strict.authorizeLive(request),current:request=>this.strict.currentLive(request)}:undefined);
   this.review=new ReviewSession(this.grants,{
    current:(ctx,binding)=>this.current(ctx,binding),
    verify:async(ctx,binding,payload)=>{
@@ -152,6 +157,15 @@ export class PrivacyRuntime {
    const evidence=await this.deps.effects.verify(effect,scope);
    if(!evidence||!this.current(ctx,scope)||this.strict.state!=='ONLINE_ALLOWED')return null;
    return this.effectGrants.approve(ctx,scope,candidate,{...evidence,humanConfirmed:true});
+  }catch{return null;}
+ }
+ async approveLive(ctx:OperationContext,binding:GrantBinding,input:unknown,confirmed:boolean):Promise<LiveRequest|null>{
+  if(confirmed!==true||!this.deps.live||!this.current(ctx,binding)||this.strict.state!=='ONLINE_ALLOWED')return null;
+  try{
+   const snapshot=structuredClone(input),scope=snapshotBinding(binding);
+   const evidence=await this.deps.live.verify(snapshot,scope);
+   if(!evidence||!this.current(ctx,scope)||this.strict.state!=='ONLINE_ALLOWED')return null;
+   return this.liveGrants.approve(ctx,scope,snapshot,{...evidence,humanConfirmed:true});
   }catch{return null;}
  }
  finish(ctx:OperationContext):void{this.#active.get(ctx)?.abort();this.#active.delete(ctx);}

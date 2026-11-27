@@ -11,6 +11,7 @@ import type {EffectRequest,ScopedEffect} from './scoped-effect';
 import {effectPurposeMatches} from './scoped-effect';
 import {authorizeEffectData} from './effect-authority';
 import type {ProtectedEffectAuthority} from './effect-authority';
+import type {LiveRequest} from './live-consent';
 
 export type TeardownReceipt=Readonly<{epoch:number;allContextsClosed:boolean;strictShellReady:boolean}>;
 export interface OnlineLifecycle {
@@ -110,6 +111,17 @@ export class StrictMode implements AdmissionCoordinator {
  current(request:AdmissionRequest):boolean{
   try{return this.currentBinding(request)&&(request.context.purpose==='probe'||
    (request.context.purpose==='infer'&&this.host().chatLocalOnly===false));}catch{return false;}
+ }
+ currentLive(request:LiveRequest):boolean{
+  try{return this.currentBinding(request)&&request.context.purpose==='infer'&&request.binding.sources.length===0&&
+   this.host().chatLocalOnly===false;}catch{return false;}
+ }
+ async authorizeLive(request:LiveRequest):Promise<boolean>{
+  try{
+   if(!this.currentLive(request))return false;
+   const pref=await this.db.transaction('r',this.db.settings,()=>this.#tabs.read());
+   return !pref.deviceOnly&&pref.epoch===request.binding.fence.policyEpoch&&this.currentLive(request);
+  }catch{return false;}
  }
  currentEffect(request:EffectRequest):boolean{
   return this.currentBinding(request)&&['probe','sync','export'].includes(request.context.purpose);
