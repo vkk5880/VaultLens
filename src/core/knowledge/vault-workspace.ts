@@ -1,3 +1,5 @@
+import type {ReviewConflict} from '../sync/conflict-review';
+import {vaultRecord} from '../crypto/vault-repository';
 import type {BackupSelection} from '../storage/backup-export';
 import {restoreRemoteVault} from '../sync/recovery-read';
 import type {RecoveryBatch} from '../sync/recovery-read';
@@ -120,6 +122,17 @@ export class VaultWorkspace{
    const syncAccess={...access,current:authorize},header=await host.makeHeader('VAULT',syncAccess,id,candidate.metadata.revision,true);
    const prepared=await prepareVaultSync(this.#session.keys,syncAccess,header,candidate);
    return this.#repo.saveWithSync(ctx,id,expected,candidate,prepared,()=>authorize());
+  },true);
+ }
+ async resolveSyncConflict(host:SyncSessionHost,operationId:string,id:string,expected:number,review:ReviewConflict){
+  return this.run('mutate',async ctx=>{
+   const access=await this.#session.access(),row=await this.db.vaultEnvelopes.get([ctx.profileId,id]);
+   if(!row||row.revision!==expected||row.envelopeVersion!==1)throw new Error('CONFLICT');
+   const {value:before}=await openPackage(access,id,expected,row.ciphertext);
+   const resolution=await host.prepareConflict(operationId,before,{...access,current:()=>this.#session.isCurrent(access)},review);
+   const value=vaultRecord.parse(resolution.value);
+   const prepared=await prepareVaultSync(this.#session.keys,{...access,current:resolution.current},resolution.header,value,operationId);
+   return this.#repo.saveWithSync(ctx,id,expected,value,prepared,()=>resolution.current());
   },true);
  }
  async saveSyncRevision(value:VaultRecord,header:SyncHeader,authorize:()=>boolean){

@@ -7,6 +7,8 @@ import { VaultWorkspace } from './vault-workspace';
 import { recoverStaticSetup } from '../policy/static-recovery';
 import type {WorkspaceRelease} from '../../sw/offline-setup';
 export type {WorkspaceRelease} from '../../sw/offline-setup';
+import type {ReviewConflict} from '../sync/conflict-review';
+import {prepareNormalSync} from '../sync/sync-crypto';
 import type {PreparedSync} from '../sync/sync-crypto';
 import {restoreRemoteNormal} from '../sync/recovery-read';
 import type {KeyEnvelope} from '../crypto/key-envelope';
@@ -142,6 +144,24 @@ export class LocalWorkspace {
   return this.online.sync.dispatchQueued(id,confirmed,normalSecret,async(wire,current)=>{
    const vault=await this.openVault();return vault.proveSync(wire,current);
   });
+ }
+ async resolveSyncConflict(id:string,secret:string,review:ReviewConflict,confirmed:boolean){
+  if(!confirmed)throw new Error('POLICY_DENIED');
+  const host=this.online.sync,target=await host.conflictTarget(id);
+  if(target.tier==='VAULT'){
+   const vault=await this.openVault();return vault.resolveSyncConflict(host,id,target.recordId,target.revision,review);
+  }
+  const result=await this.run('mutate',async ctx=>{
+   const before=await this.repo.read(ctx,target.recordId);
+   if(!before||before.metadata.revision!==target.revision)throw new Error('CONFLICT');
+   const access=await host.unlockNormal(secret),resolution=await host.prepareConflict(id,before,access,review);
+   const value=normalRecord.parse(resolution.value);
+   const prepared=await prepareNormalSync(host.keys.keys,{...access,current:resolution.current},resolution.header,value,id);
+   this.syncReviews.set(ctx.operationId,{prepared,current:resolution.current});
+   try{return await this.repo.saveWithSync(ctx,value,target.revision,prepared);}
+   finally{this.syncReviews.delete(ctx.operationId);}
+  });
+  this.changed();await this.cleanup(result.operationId);return result;
  }
  async recoverRemoteSync(tier:Tier,envelope:unknown,password:string,after:string|null,confirmed:boolean,
   approve:(records:number,tombstones:number,conflicts:number)=>Promise<boolean>){

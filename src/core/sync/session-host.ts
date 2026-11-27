@@ -35,6 +35,9 @@ import {identity,revision} from '../contracts/domain';
 import {canonicalEffect,effectAcknowledgement} from '../policy/scoped-effect';
 import type {SyncHeader} from './sync-envelope';
 import type {Source} from '../contracts/domain';
+import {reviewConflict} from './conflict-review';
+import type {ReviewConflict} from './conflict-review';
+import type {VaultRecord} from '../crypto/vault-repository';
 import {confirmRecoverySnapshot} from './recovery-snapshot';
 import {recoverPage} from './recovery-read';
 import type {RecoveryBatch} from './recovery-read';
@@ -177,7 +180,7 @@ export class SyncSessionHost{
    if(rows.length>1000)throw new Error('QUOTA');
    for(const raw of rows){
     const row=rowSchema.parse(raw);
-    if(parseOperation(row.wire).uid===old.uid&&row.state!=='confirmed')await this.db.outbox.put({...row,state:'quarantined'});
+    if(parseOperation(row.wire).uid===old.uid&&['pending','uncertain'].includes(row.state))await this.db.outbox.put({...row,state:'quarantined'});
    }
   }));
  }
@@ -306,6 +309,39 @@ export class SyncSessionHost{
   const header=await this.makeHeader('NORMAL',access,value.metadata.id,value.metadata.revision,true);
   const prepared=await prepareNormalSync(this.keys.keys,access,header,value);
   return {prepared,current:()=>this.selected(s)&&this.accounts.enabled(s,'NORMAL')&&access.current()};
+ }
+ async conflictTarget(id:string){
+  const s=this.#selection;if(!s||!await this.durableEpochCurrent(s))throw new Error('POLICY_DENIED');
+  const row=await readQueued(this.db,s.profileId,id);
+  if(!row||row.state!=='conflict')throw new Error('CONFLICT');
+  const op=parseOperation(row.wire);
+  if(op.uid!==s.uid||!this.accounts.enabled(s,op.tier))throw new Error('POLICY_DENIED');
+  return {recordId:op.recordId,tier:op.tier,revision:op.localRevision};
+ }
+ async prepareConflict(id:string,local:NormalRecord|VaultRecord,access:SyncEncryptionAccess,review:ReviewConflict){
+  const s=this.#selection;
+  if(!s||!await this.durableEpochCurrent(s)||access.policyEpoch!==s.policyEpoch||access.profileId!==s.profileId)throw new Error('POLICY_DENIED');
+  const row=await readQueued(this.db,s.profileId,id);
+  if(!row||row.state!=='conflict')throw new Error('CONFLICT');
+  const op=parseOperation(row.wire),current=()=>this.selected(s)&&this.accounts.enabled(s,op.tier)&&access.current()&&!access.signal.aborted;
+  if(!current()||op.uid!==s.uid||op.recordId!==local.metadata.id||op.localRevision!==local.metadata.revision||
+   op.namespace!==access.namespace||op.sealed.identity.keyId!==access.keyId)throw new Error('POLICY_DENIED');
+  const remote=await this.inspect(op.tier,true,access.signal);
+  if(!remote.enabled||!remote.key||remote.key.namespace!==op.namespace||remote.key.keyId!==access.keyId||
+   remote.key.writerDeviceId!==op.deviceId)throw new Error('RECOVERY_REQUIRED');
+  const input={tier:op.tier,namespace:op.namespace,keyId:access.keyId,generation:remote.generation,after:null,recordId:op.recordId};
+  const canonical=await this.readRemote({...input,conflictId:null},true,access.signal);
+  const sibling=await this.readRemote({...input,conflictId:op.operationId},true,access.signal);
+  if(!current()||canonical.operations.length!==1||sibling.operations.length!==1)throw new Error('CONFLICT');
+  const head=canonical.operations[0]!,other=sibling.operations[0]!;
+  const value=await reviewConflict(local,op,head,other,{...access,current},review);
+  if(!current()||!await this.durableEpochCurrent(s))throw new Error('STALE_OPERATION');
+  const binding=await this.enrollWriter(op.tier,access,true);
+  if(binding.generation!==remote.generation||binding.deviceId!==op.deviceId||!current())throw new Error('CONFLICT');
+  const header:SyncHeader={...syncHeader.parse(Object.fromEntries(Object.entries(op).filter(([k])=>k!=='sealed'))),
+   operationId:crypto.randomUUID(),generation:binding.generation,policyEpoch:s.policyEpoch+1,
+   localRevision:value.metadata.revision,baseRevision:head.targetRevision,targetRevision:crypto.randomUUID(),tombstone:false};
+  return {value,header,current};
  }
  async queueStatus(){
   const s=this.#selection;
