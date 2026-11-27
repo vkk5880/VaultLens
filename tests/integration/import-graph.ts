@@ -1,5 +1,5 @@
 import ts from 'typescript';
-import { relative, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import { isBuiltin } from 'node:module';
 
 export type Edge = { from: string; to: string; typeOnly: boolean };
@@ -26,6 +26,13 @@ export function readImportGraph() {
         if (from !== 'src/sw/build-plugin.ts') problems.push(from + ': Node module in browser source');
         edges.push({ from, to: name, typeOnly });
         return;
+      }
+      if (name.startsWith('./') || name.startsWith('../')) {
+        const asset = resolve(dirname(source.fileName), name);
+        if (/\.css$/.test(name) && rel(asset).startsWith('src/') && ts.sys.fileExists(asset)) {
+          edges.push({ from, to: rel(asset), typeOnly });
+          return;
+        }
       }
       const resolved = ts.resolveModuleName(name, source.fileName, parsed.options, ts.sys).resolvedModule;
       const to = resolved && !resolved.isExternalLibraryImport ? rel(resolved.resolvedFileName) : name;
