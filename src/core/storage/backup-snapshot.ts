@@ -1,3 +1,4 @@
+import {readPortableTombstone,encodePortableTombstone} from './backup-tombstones';
 import {z} from 'zod';
 import {identity,revision} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
@@ -55,7 +56,7 @@ export async function snapshotNormalBackup(db:KnowledgeDb,ctx:OperationContext,i
  if(!selected.length||selected.length>MAX_BACKUP_ENTRIES||new Set(selected).size!==selected.length)throw new Error('INVALID_INPUT');
  checkBackupContext(ctx,authority);
  const snapshot=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',[
-  db.settings,db.normalRecords,db.revisions,db.mutationJournal,db.blobManifest],async()=>{
+  db.settings,db.normalRecords,db.vaultEnvelopes,db.revisions,db.mutationJournal,db.blobManifest],async()=>{
   checkBackupContext(ctx,authority);
   if(await readEpoch(db)!==ctx.policyEpoch||(await db.settings.get(DEVICE_ONLY))?.value!==false)throw new Error('POLICY_DENIED');
   const items:BackupInput[]=[],originals:{manifest:BlobManifest;policy:BackupInput['policy']}[]=[];let total=0;
@@ -63,7 +64,14 @@ export async function snapshotNormalBackup(db:KnowledgeDb,ctx:OperationContext,i
   try{
    for(const id of selected){
     const row=await db.normalRecords.get([ctx.profileId,id]);
-    if(!row||await db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first())throw new Error('POLICY_DENIED');
+    if(!row){
+     const marker=await readPortableTombstone(db,ctx.profileId,id,'NORMAL');
+     if(!marker)throw new Error('POLICY_DENIED');
+     const entry=encodePortableTombstone(marker,'NORMAL');items.push(entry);total+=entry.bytes.length;
+     if(items.length+originals.length>MAX_BACKUP_ENTRIES||total>MAX_BACKUP_BYTES-1024*1024)throw new Error('QUOTA');
+     continue;
+    }
+    if(await db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first())throw new Error('POLICY_DENIED');
     const history=includeHistory?await db.revisions.where('[profileId+id]').equals([ctx.profileId,id]).limit(65).toArray():[];
     const refs=new Set([row.value,...history.map(h=>h.value)].flatMap(attachmentRefs));
     const manifests=(await db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).toArray()).filter(b=>includeHistory||refs.has(b.id));

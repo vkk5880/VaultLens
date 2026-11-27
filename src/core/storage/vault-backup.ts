@@ -1,3 +1,5 @@
+import {readPortableTombstone,encodePortableTombstone} from './backup-tombstones';
+import type {JournalRow} from './schema';
 import {z} from 'zod';
 import {identity} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
@@ -37,19 +39,23 @@ export async function snapshotVaultBackup(db:KnowledgeDb,ctx:OperationContext,se
    throw new Error('STALE_OPERATION');
  };
  const snapshot=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',[
-  db.settings,db.keyEnvelopes,db.vaultEnvelopes,db.mutationJournal],async()=>{
+  db.settings,db.keyEnvelopes,db.normalRecords,db.vaultEnvelopes,db.mutationJournal],async()=>{
   await check();
   const {envelope}=await session.keys.read(ctx.profileId,access.namespace);
   if(envelope.keyId!==access.keyId)throw new Error('POLICY_DENIED');
-  const rows=[];
+  const rows=[],markers:JournalRow[]=[];
   for(const id of selected){
    const row=await db.vaultEnvelopes.get([ctx.profileId,id]);
-   if(!row||row.envelopeVersion!==1||
+   if(!row){
+    const marker=await readPortableTombstone(db,ctx.profileId,id,'VAULT');
+    if(!marker)throw new Error('POLICY_DENIED');markers.push(marker);continue;
+   }
+   if(row.envelopeVersion!==1||
     await db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first())
     throw new Error('POLICY_DENIED');
    rows.push(row);
   }
-  return {envelope,rows};
+  return {envelope,rows,markers};
  }));
  const entries:BackupInput[]=[],graph:ArchiveGroup[]=[];let total=0;
  const add=(entry:BackupInput)=>{
@@ -60,6 +66,7 @@ export async function snapshotVaultBackup(db:KnowledgeDb,ctx:OperationContext,se
   entries.push(entry);
  };
  try{
+  for(const marker of snapshot.markers)add(encodePortableTombstone(marker,'VAULT'));
   for(const row of snapshot.rows){
    await check();
    const archive=await openPackage(access,row.id,row.revision,row.ciphertext),m=archive.value.metadata,secret=m.kind==='secret';
@@ -93,8 +100,9 @@ export async function snapshotVaultBackup(db:KnowledgeDb,ctx:OperationContext,se
   validateArchiveGraph(graph,(policy,secret)=>permits(policy,secret,'ciphertext-backup',authority.scope(ctx)));
   const result=await createBackup({namespace:access.namespace,tier:'VAULT',password:backupPassword,entries,
    vaultRecovery:snapshot.envelope,scope:authority.scope(ctx),current,allowSecretBackup:includeSecrets});
-  await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',[db.settings,db.vaultEnvelopes,db.mutationJournal],async()=>{
+  await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal],async()=>{
    await check();
+   for(const marker of snapshot.markers)if((await readPortableTombstone(db,ctx.profileId,marker.id,'VAULT'))?.revision!==marker.revision)throw new Error('STALE_OPERATION');
    for(const row of snapshot.rows)if((await db.vaultEnvelopes.get([ctx.profileId,row.id]))?.revision!==row.revision||
     await db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,row.id]).filter(j=>j.state!=='CLEANED').first())
     throw new Error('STALE_OPERATION');

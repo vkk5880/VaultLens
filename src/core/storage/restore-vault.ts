@@ -1,3 +1,4 @@
+import {parsePortableTombstone,tombstoneConflict,restorePortableTombstone} from './backup-tombstones';
 import type {KnowledgeDb} from './db';
 import type {OperationContext} from '../contracts/runtime';
 import {verifyBackup} from './restore';
@@ -37,7 +38,9 @@ export async function restoreVaultBackup(db:KnowledgeDb,ctx:OperationContext,ses
   const key=await unlockKeyEnvelope(sourcePassword,recovery,sourceNamespace,recovery.keyId);
   const entries=new Map(backup.entries.map(e=>[e.metadata.id,e])),used=new Set<string>();
   const cipher=new VaultCipher(session.keys);
+  const tombstones:ReturnType<typeof parsePortableTombstone>[]=[];
   for(const entry of backup.entries){
+   if(entry.metadata.kind==='tombstone'){tombstones.push(parsePortableTombstone(entry.metadata,entry.bytes));used.add(entry.metadata.id);continue;}
    if(entry.metadata.kind!=='record')continue;
    if(!current())throw new Error('STALE_OPERATION');
    const archive=vaultArchive.parse(parseCanonicalJson(entry.bytes));
@@ -75,7 +78,7 @@ export async function restoreVaultBackup(db:KnowledgeDb,ctx:OperationContext,ses
    staged.push({id:entry.metadata.id,revision:entry.metadata.revision,ciphertext,blobs});used.add(entry.metadata.id);
   }
   validateArchiveGraph(graph);
-  if(!staged.length||used.size!==backup.entries.length||!current())throw new Error('INVALID_INPUT');
+  if((!staged.length&&!tombstones.length)||used.size!==backup.entries.length||!current())throw new Error('INVALID_INPUT');
   const tables=[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal,db.revisions,db.blobManifest,db.blobChunks];
   const check=async()=>{
    if(!current()||await readEpoch(db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
@@ -85,21 +88,23 @@ export async function restoreVaultBackup(db:KnowledgeDb,ctx:OperationContext,ses
     if(await db.normalRecords.get(id)||await db.vaultEnvelopes.get(id)||
      await db.mutationJournal.where('[profileId+id]').equals(id).first()||await db.revisions.where('[profileId+id]').equals(id).first())conflicts++;
    }
+   for(const marker of tombstones)if(await tombstoneConflict(db,ctx.profileId,marker.id))conflicts++;
    return conflicts;
   };
   const conflicts=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',tables,check));
-  if(!await authority.approve(ctx,staged.length,conflicts)||conflicts||!current())throw new Error('CONFLICT');
+  if(!await authority.approve(ctx,staged.length+tombstones.length,conflicts)||conflicts||!current())throw new Error('CONFLICT');
   const result=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('rw',tables,async()=>{
    if(await check())throw new Error('CONFLICT');
    if(await db.vaultEnvelopes.where('profileId').equals(ctx.profileId).count()+staged.length>1000)throw new Error('QUOTA');
    await bumpEpoch(db,ctx.policyEpoch);
-   await reserveVaultBytes(db,ctx.profileId,staged.reduce((n,r)=>n+r.ciphertext.length,0));
+   if(staged.length)await reserveVaultBytes(db,ctx.profileId,staged.reduce((n,r)=>n+r.ciphertext.length,0));
    for(const row of staged){
     for(const blob of row.blobs)await commitVaultBlob(db,blob);
     await db.vaultEnvelopes.add({profileId:ctx.profileId,id:row.id,revision:row.revision,envelopeVersion:1,ciphertext:row.ciphertext});
    }
+   for(const marker of tombstones)await restorePortableTombstone(db,ctx.profileId,marker);
    if(!current())throw new Error('STALE_OPERATION');
-   return {count:staged.length};
+   return {count:staged.length,tombstones:tombstones.length};
   }));
   session.invalidate();notifyPolicyEpoch();return result;
  }finally{

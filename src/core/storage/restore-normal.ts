@@ -1,3 +1,4 @@
+import {parsePortableTombstone,tombstoneConflict,restorePortableTombstone} from './backup-tombstones';
 import {normalRecord} from './schema';
 import type {NormalRecord} from './schema';
 import type {KnowledgeDb} from './db';
@@ -24,14 +25,16 @@ function rebind(value:NormalRecord,profileId:string):NormalRecord{
  * Existing rows/tombstones are never overwritten; no silent merge or automatic sync.
  */
 export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,file:Blob,password:string,namespace:string,
- authority:RestoreAuthority):Promise<{count:number;policyEpoch:number}>{
+ authority:RestoreAuthority):Promise<{count:number;tombstones:number;policyEpoch:number}>{
  const current=()=>ctx.purpose==='mutate'&&!ctx.signal.aborted&&performance.now()<ctx.deadline&&authority.current(ctx);
  if(!current())throw new Error('POLICY_DENIED');
  const backup=await verifyBackup(file,password,namespace,'NORMAL',current);
  try{
   const entries=new Map(backup.entries.map(e=>[e.metadata.id,e])),used=new Set<string>();
   const staged=[],graph:ArchiveGroup[]=[];
+  const tombstones:ReturnType<typeof parsePortableTombstone>[]=[];
   for(const entry of backup.entries){
+   if(entry.metadata.kind==='tombstone'){tombstones.push(parsePortableTombstone(entry.metadata,entry.bytes));used.add(entry.metadata.id);continue;}
    if(entry.metadata.kind!=='record')continue;
    const archive=normalArchive.parse(parseCanonicalJson(entry.bytes)),m=archive.value.metadata;
    if(m.id!==entry.metadata.id||m.revision!==entry.metadata.revision)throw new Error('POLICY_DENIED');
@@ -52,7 +55,7 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
    used.add(entry.metadata.id);staged.push({value,history,blobs});
   }
   validateArchiveGraph(graph);
-  if(!staged.length||used.size!==backup.entries.length)throw new Error('INVALID_INPUT');
+  if((!staged.length&&!tombstones.length)||used.size!==backup.entries.length)throw new Error('INVALID_INPUT');
   const tables=[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal,db.revisions,db.dirty,db.blobManifest,db.blobChunks,db.reverseLineage];
   const check=async()=>{
    if(!current()||await readEpoch(db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
@@ -64,10 +67,11 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
       await db.revisions.where('[profileId+id]').equals(key).first())conflicts++;
     for(const {manifest} of blobs)if(await db.blobManifest.get([ctx.profileId,manifest.id]))conflicts++;
    }
+   for(const marker of tombstones)if(await tombstoneConflict(db,ctx.profileId,marker.id))conflicts++;
    return conflicts;
   };
   const conflicts=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',tables,check));
-  if(!await authority.approve(ctx,staged.length,conflicts)||conflicts||!current())throw new Error('CONFLICT');
+  if(!await authority.approve(ctx,staged.length+tombstones.length,conflicts)||conflicts||!current())throw new Error('CONFLICT');
   const result=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('rw',tables,async()=>{
    if(await check())throw new Error('CONFLICT');
    if(await db.normalRecords.where('profileId').equals(ctx.profileId).count()+staged.length>10000)throw new Error('QUOTA');
@@ -88,8 +92,9 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
     for(const source of value.metadata.lineage)await db.reverseLineage.put({profileId:ctx.profileId,sourceId:source.id,sourceRevision:source.revision,targetId:id});
     await db.dirty.put({profileId:ctx.profileId,id,revision:value.metadata.revision,sequence:await nextSequence(db,ctx.profileId),policyEpoch});
    }
+   for(const marker of tombstones)await restorePortableTombstone(db,ctx.profileId,marker);
    if(!current())throw new Error('STALE_OPERATION');
-   return {count:staged.length,policyEpoch};
+   return {count:staged.length,tombstones:tombstones.length,policyEpoch};
   }));
   notifyPolicyEpoch();return result;
  }finally{for(const entry of backup.entries)entry.bytes.fill(0);}

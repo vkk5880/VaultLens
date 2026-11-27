@@ -1,3 +1,4 @@
+import {readPortableTombstone} from './backup-tombstones';
 import type {KnowledgeDb} from './db';
 import {DEVICE_ONLY} from './db';
 import {identity,revision} from '../contracts/domain';
@@ -37,7 +38,7 @@ export class BackupExports{
   const revisions=backupRevisions(selection),ids=[...revisions.keys()];
   for(const [id,expected] of revisions){
    const row=options.tier==='NORMAL'?await this.db.normalRecords.get([ctx.profileId,id]):await this.db.vaultEnvelopes.get([ctx.profileId,id]);
-   if(!row||('value' in row?row.value.metadata.revision:row.revision)!==expected)throw new Error('CONFLICT');
+   if((row?('value' in row?row.value.metadata.revision:row.revision):(await readPortableTombstone(this.db,ctx.profileId,id,options.tier))?.revision)!==expected)throw new Error('CONFLICT');
   }
   const blob=options.tier==='NORMAL'?await snapshotNormalBackup(this.db,ctx,ids,options.namespace,password,authority,options.includeHistory??false):
    await snapshotVaultBackup(this.db,ctx,options.session,ids,password,authority,options.includeSecrets,options.includeHistory);
@@ -57,7 +58,7 @@ export class BackupExports{
    await readEpoch(this.db)!==ctx.policyEpoch||(await this.db.settings.get(DEVICE_ONLY))?.value!==false)return false;
   for(const [id,revision] of proof.revisions){
    const row=proof.tier==='NORMAL'?await this.db.normalRecords.get([ctx.profileId,id]):await this.db.vaultEnvelopes.get([ctx.profileId,id]);
-   if(!row||('value' in row?row.value.metadata.revision:row.revision)!==revision||
+   if((row?('value' in row?row.value.metadata.revision:row.revision):(await readPortableTombstone(this.db,ctx.profileId,id,proof.tier))?.revision)!==revision||
     await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first())return false;
   }
   return authority.current(ctx)&&!ctx.signal.aborted;
