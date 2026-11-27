@@ -69,3 +69,21 @@ test('IndexedDB persists a committed record and rolls back an aborted write acro
   expect(value).toBe('committed');
   await info.attach('redacted-observation', { body: JSON.stringify({ elapsedMs: start, rollback: true }), contentType: 'application/json' });
 });
+
+test('SQLite-Wasm FTS5 and optional OPFS VFS on synthetic data', async ({ page }, info) => {
+  await page.goto('/tests/capability/index.html');
+  const observation = await page.evaluate(() => new Promise<unknown>((resolve, reject) => {
+    const worker = new Worker('/tests/capability/sqlite-worker.ts', { type: 'module' });
+    const finish = () => { clearTimeout(timer); worker.terminate(); };
+    const timer = setTimeout(() => { finish(); reject(new Error('SQLite probe timeout')); }, 30_000);
+    worker.onmessage = event => { finish(); resolve(event.data); };
+    worker.onerror = () => { finish(); reject(new Error('SQLite worker error')); };
+    worker.onmessageerror = () => { finish(); reject(new Error('SQLite message error')); };
+    worker.postMessage('probe-fts');
+  }));
+  await info.attach('redacted-sqlite-observation', { body: JSON.stringify(observation), contentType: 'application/json' });
+  expect(observation).toMatchObject({ status: 'observed', fts: true });
+  if (process.env.VAULTLENS_STORAGE_ISOLATION === '1') {
+    expect(observation).toMatchObject({ isolated: true, persistence: 'observed' });
+  }
+});
