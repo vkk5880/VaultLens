@@ -1,10 +1,11 @@
 import {expect,test} from '@playwright/test';
 
-test('baseline local workspace requires no account and keeps both sync tiers disabled',async({page,context})=>{
- const external:string[]=[];
+test('baseline local workspace requires no account and keeps both sync tiers disabled',async({page,context,baseURL})=>{
+ if(!baseURL)throw new Error('Explicit browser target required');
+ const origin=new URL(baseURL).origin,external:string[]=[];
  context.on('request',request=>{
   const url=new URL(request.url());
-  if(['http:','https:'].includes(url.protocol)&&url.origin!==new URL(page.url()).origin)external.push(url.origin);
+  if(['http:','https:'].includes(url.protocol)&&url.origin!==origin)external.push(url.origin);
  });
  await page.goto('/');
  const account=page.getByRole('region',{name:'Optional sync account'});

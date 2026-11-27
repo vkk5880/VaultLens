@@ -29,6 +29,8 @@ export class WorkspaceOnlineRuntime{
  readonly sync:SyncSessionHost;
  #controllerReady=false;
  #connecting=false;
+ #backupSession:AbortController|null=null;
+ #backupClosing:Promise<void>|null=null;
  #running=false;
  #closed=false;
  constructor(private readonly db:KnowledgeDb,profileId:string,private readonly release?:WorkspaceRelease){
@@ -44,9 +46,10 @@ export class WorkspaceOnlineRuntime{
   });
   this.sync.attach(this.#runtime);
  }
+ get backupActive(){return !!this.#backupSession&&!this.#backupSession.signal.aborted&&this.onlineAllowed;}
  get onlineAllowed(){return this.#runtime.strict.state==='ONLINE_ALLOWED';}
  async connectSync(confirmed:boolean,signal:AbortSignal){
-  if(!confirmed||!this.release?.current()||this.#running||this.#closed||this.#connecting)throw new Error('POLICY_DENIED');
+  if(!confirmed||!this.release?.current()||this.#running||this.#closed||this.#connecting||this.#backupSession||this.#backupClosing)throw new Error('POLICY_DENIED');
   this.#connecting=true;
   try{
    if(!this.#controllerReady){
@@ -58,13 +61,28 @@ export class WorkspaceOnlineRuntime{
   }finally{this.#connecting=false;}
  }
  async beginBackupSession(confirmed:boolean,signal:AbortSignal){
-  if(!confirmed||!this.release?.backupCurrent?.()||this.#running||this.#closed||this.#connecting||this.sync.selection)throw new Error('POLICY_DENIED');
-  await this.#runtime.boot(signal);
-  if(await this.#runtime.allowOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+  if(!confirmed||!this.release?.backupCurrent?.()||this.#running||this.#closed||this.#connecting||
+   this.sync.selection||this.onlineAllowed||this.#backupSession||this.#backupClosing||signal.aborted)throw new Error('POLICY_DENIED');
+  const lease=new AbortController();this.#backupSession=lease;
+  const combined=AbortSignal.any([signal,lease.signal,AbortSignal.timeout(120000)]);
+  try{
+   await this.#runtime.boot(combined);
+   if(combined.aborted||await this.#runtime.allowOnline(true,combined)!=='ONLINE_ALLOWED'||combined.aborted||this.#backupSession!==lease)
+    throw new Error('POLICY_DENIED');
+  }catch(error){await this.endBackupSession();throw error;}
  }
- async endOnline(signal:AbortSignal){await this.sync.disconnect(signal);}
+ async endBackupSession(){
+  if(this.#backupClosing)return this.#backupClosing;
+  const lease=this.#backupSession;if(!lease)return;
+  lease.abort();this.#backupSession=null;
+  const closing=this.#runtime.enterStrict(AbortSignal.timeout(12000)).then(state=>{
+   if(state!=='STRICT_READY')throw new Error('POLICY_DENIED');
+  }).finally(()=>{this.#backupClosing=null;});
+  this.#backupClosing=closing;return closing;
+ }
+ async endOnline(signal:AbortSignal){if(this.#backupSession||this.#backupClosing)return this.endBackupSession();await this.sync.disconnect(signal);}
  async prepare(explicit:boolean,signal:AbortSignal):Promise<void>{
-  if(!explicit||this.#closed||this.#running||this.#connecting||this.onlineAllowed||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
+  if(!explicit||this.#closed||this.#running||this.#connecting||this.#backupSession||this.#backupClosing||this.onlineAllowed||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
   this.#running=true;
   const timeout=AbortSignal.timeout(120000),combined=AbortSignal.any([signal,timeout]);
   try{
@@ -108,5 +126,5 @@ export class WorkspaceOnlineRuntime{
    finally{this.#running=false;if(this.#closed)this.#runtime.close();}
   }
  }
- close():void{this.#closed=true;this.#adapters.clear();if(!this.#running)this.#runtime.close();}
+ close():void{this.#closed=true;this.#backupSession?.abort();this.#backupSession=null;this.#adapters.clear();if(!this.#running)this.#runtime.close();}
 }

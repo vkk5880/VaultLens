@@ -159,9 +159,10 @@ export class LocalWorkspace {
  pendingSyncActions(){return this.online.sync.pendingActions();}
  async applyRemoteRevocation(id:string,confirmed:boolean){return this.online.sync.applyRevocation(id,confirmed);}
  async cleanupRemote(id:string,confirmed:boolean){return this.online.sync.cleanup(id,confirmed);}
- async beginBackupSession(confirmed:boolean){if(this.vault?.snapshot().unlocked)await this.vault.lock();await this.online.beginBackupSession(confirmed,this.lifetime.signal);}
+ async beginBackupSession(confirmed:boolean){if(!confirmed||!this.recoveryVerified()||this.syncSelected)throw new Error('POLICY_DENIED');if(this.vault?.snapshot().unlocked)await this.vault.lock();await this.online.beginBackupSession(confirmed,this.lifetime.signal);}
+ async endBackupSession(){return this.online.endBackupSession();}
  async exportBackup(tier:Tier,ids:readonly BackupSelection[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean){
-  if(!this.recoveryVerified()||!confirmed)throw new Error('POLICY_DENIED');
+  if(!this.recoveryVerified()||!confirmed||!this.online.backupActive)throw new Error('POLICY_DENIED');
   if(tier==='VAULT'){
    const vault=await this.openVault();
    return vault.exportBackup(this.online.sync,ids,password,includeSecrets,includeHistory,confirmed,this.lifetime.signal);

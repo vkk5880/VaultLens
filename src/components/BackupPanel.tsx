@@ -11,7 +11,7 @@ export function BackupPanel({workspace,onClose}:{workspace:LocalWorkspace;onClos
   const clear=()=>{generation.current++;setItems([]);setSelected([]);setSecrets(false);};
   const unsubSync=workspace.syncSubscribe(clear);
   void workspace.openVault().then(vault=>{if(!disposed)unsubscribe=vault.subscribe(clear);}).catch(()=>{});
-  return()=>{disposed=true;generation.current++;unsubscribe?.();unsubSync();};
+  return()=>{disposed=true;generation.current++;unsubscribe?.();unsubSync();void workspace.endBackupSession().catch(()=>{});};
  },[workspace]);
  const run=async(action:()=>Promise<void>)=>{setBusy(true);setStatus('');try{await action();}catch{setStatus('Backup unavailable, locked, or permission denied.');}finally{setBusy(false);}};
  return <section aria-label="Encrypted backup selection">
@@ -38,7 +38,7 @@ export function BackupPanel({workspace,onClose}:{workspace:LocalWorkspace;onClos
    <label>Backup password<input name="password" type="password" autoComplete="new-password" required disabled={busy}/></label>
    <button disabled={busy||!selected.length}>Export selected records</button>
   </form>
-  <button type="button" disabled={busy} onClick={()=>void run(async()=>{await workspace.disconnectSync();onClose();})}>Close and return to Device Only</button>
+  <button type="button" disabled={busy} onClick={()=>void run(async()=>{await workspace.endBackupSession();onClose();})}>Close and return to Device Only</button>
   <p role="status">{status}</p>
  </section>;
 }
