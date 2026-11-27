@@ -67,6 +67,7 @@ export class WorkspaceOnlineRuntime{
   });
   this.sync.attach(this.#runtime);
  }
+ get busy(){return this.#running||this.#connecting||!!this.#inferenceLease||!!this.#inferenceClosing||!!this.#backupSession||!!this.#backupClosing||!!this.sync.selection;}
  get modelSetupAvailable(){return this.release?.inference?.device.onlinePreparation?.current()===true;}
  async openModelSetup(signal:AbortSignal){
   if(!this.modelSetupAvailable||!this.release||this.#closed||this.#running||this.#connecting||this.#backupSession||this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.sync.selection||this.onlineAllowed||signal.aborted||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
