@@ -1,0 +1,63 @@
+import {z} from 'zod';
+import {boundedData} from '../contracts/worker-wire';
+
+const text=z.string().max(32768);
+const name=z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/);
+const data=z.unknown().refine(v=>boundedData(v,65536));
+export const purposes=['inference','grounding','tool-followup','live','sync','remote-cleanup','sdk-setup',
+ 'token-refresh','config','asset-setup','model-setup','telemetry','user-transfer'] as const;
+export type EgressPurpose=typeof purposes[number];
+
+export function safeHttps(value:string):boolean {
+ try{
+  const url=new URL(value);
+  return url.protocol==='https:'&&!url.username&&!url.password&&!url.hash&&!url.search&&
+   url.hostname.length>0&&url.href===value;
+ }catch{return false;}
+}
+const url=z.string().max(2048).refine(safeHttps);
+const media=z.object({filename:z.string().min(1).max(128),mime:z.enum(['image/jpeg','image/png','application/pdf','audio/wav','video/mp4']),
+ base64:z.string().min(4).max(180000).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),
+ metadata:z.object({description:z.string().max(512)}).strict()}).strict();
+const schema=z.object({
+ purpose:z.enum(purposes),destination:url,backend:name,project:name,model:name,
+ system:text,query:text,history:z.array(z.object({role:z.enum(['user','assistant']),text}).strict()).max(32),
+ snippets:z.array(text).max(20),attachments:z.array(media).max(8),
+ tools:z.array(z.object({name,description:text,schema:data}).strict()).max(16),
+ toolResults:z.array(z.object({name,arguments:data,result:data}).strict()).max(16),
+ config:z.object({temperature:z.number().min(0).max(2),maxOutputTokens:z.number().int().min(1).max(8192),
+ mode:z.enum(['ONLY_IN_CLOUD','PREFER_ON_DEVICE','PREFER_IN_CLOUD']),
+ grounding:z.enum(['none','search','url-context'])}).strict(),
+ urls:z.array(url).max(8),headers:z.object({'content-type':z.literal('application/json').optional(),
+  accept:z.literal('application/json').optional()}).strict(),
+}).strict().superRefine((value,ctx)=>{
+ const names=value.tools.map(t=>t.name);
+ if(new Set(names).size!==names.length||value.toolResults.some(t=>!names.includes(t.name)))
+  ctx.addIssue({code:'custom',message:'Invalid tool scope'});
+});
+export type Payload= z.infer<typeof schema>;
+export type FrozenPayload=Readonly<{serialized:string;bytes:number}>;
+const frozen=new WeakSet<FrozenPayload>();
+const maxBytes=262144;
+
+function sorted(value:unknown):unknown {
+ if(Array.isArray(value))return value.map(sorted);
+ if(value!==null&&typeof value==='object')return Object.fromEntries(Object.entries(value).sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>[k,sorted(v)]));
+ return value;
+}
+
+/** Canonical app fields, not a claim about SDK-internal encoding. */
+export function freezePayload(input:unknown,adapterMaxBytes:number):FrozenPayload {
+ if(!Number.isSafeInteger(adapterMaxBytes)||adapterMaxBytes<1||adapterMaxBytes>maxBytes||
+  !boundedData(input,maxBytes))throw new Error('INVALID_INPUT');
+ const result=schema.safeParse(input);
+ if(!result.success)throw new Error('INVALID_INPUT');
+ const serialized=JSON.stringify(sorted(result.data));
+ const bytes=new TextEncoder().encode(serialized).length;
+ if(bytes>adapterMaxBytes)throw new Error('QUOTA');
+ const candidate=Object.freeze({serialized,bytes});frozen.add(candidate);return candidate;
+}
+export function readPayload(candidate:FrozenPayload):Payload {
+ if(!frozen.has(candidate))throw new Error('POLICY_DENIED');
+ return schema.parse(JSON.parse(candidate.serialized));
+}

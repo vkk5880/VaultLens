@@ -1,0 +1,88 @@
+import {identity, source} from '../contracts/domain';
+import type {Source} from '../contracts/domain';
+import {sameFence, validFence} from './epoch';
+import type {RuntimeFence} from './epoch';
+import {readPayload} from './payload';
+import type {FrozenPayload, Payload} from './payload';
+
+export type GrantBinding=Readonly<{fence:RuntimeFence;sessionId:string;chatId:string|null;
+ configVersion:number;capabilityVersion:number;sources:readonly Source[]}>;
+export type ReviewApproval=Readonly<{humanConfirmed:boolean;independentPublic:boolean;nonPersonal:boolean;
+ nonConfidential:boolean;providerTermsVerified:boolean;adapterVerified:boolean;dualEligible:boolean;
+ groundingVerified:boolean;mediaVerified:boolean}>;
+type Grant= {candidate:FrozenPayload;binding:GrantBinding;expires:number;remainingBytes:number;remainingUses:number};
+export type GrantBudget=Readonly<{durationMs:number;uses:number;bytes:number}>;
+export type GrantToken=string;
+export const maxGrantMs=300000;
+
+const publicOnly=(p:Payload,a:ReviewApproval)=>a.humanConfirmed===true&&a.independentPublic===true&&
+ a.nonPersonal===true&&a.nonConfidential===true&&a.providerTermsVerified===true&&a.adapterVerified===true&&
+ (p.config.mode==='ONLY_IN_CLOUD'||a.dualEligible===true)&&
+ (p.config.grounding==='none'||a.groundingVerified===true)&&(!p.attachments.length||a.mediaVerified===true);
+
+function snapshotBinding(binding:GrantBinding):GrantBinding {
+ if(!validFence(binding.fence)||!identity.safeParse(binding.sessionId).success||
+  (binding.chatId!==null&&!identity.safeParse(binding.chatId).success)||
+  ![binding.configVersion,binding.capabilityVersion].every(v=>Number.isSafeInteger(v)&&v>0))throw new Error('POLICY_DENIED');
+ const sources=source.array().max(20).parse(binding.sources);
+ if(sources.some(s=>s.profileId!==binding.fence.profileId))throw new Error('POLICY_DENIED');
+ return Object.freeze({...binding,fence:Object.freeze({...binding.fence}),sources:Object.freeze(sources.map(s=>
+  Object.freeze({...s,...(s.offsets?{offsets:Object.freeze({...s.offsets})}:{})})))});
+}
+function sameBinding(a:GrantBinding,b:GrantBinding):boolean {
+ return sameFence(a.fence,b.fence)&&a.sessionId===b.sessionId&&a.chatId===b.chatId&&
+  a.configVersion===b.configVersion&&a.capabilityVersion===b.capabilityVersion&&
+  JSON.stringify(a.sources)===JSON.stringify(b.sources);
+}
+
+/** Memory-only host grant store. Reservation belongs inside the admission lock. */
+export class ConsentStore {
+ #grants=new Map<GrantToken,Grant>();
+ approve(candidate:FrozenPayload,binding:GrantBinding,approval:ReviewApproval,
+  budget:GrantBudget={durationMs:maxGrantMs,uses:1,bytes:candidate.bytes}):GrantToken {
+  const payload=readPayload(candidate);
+  const scope=snapshotBinding(binding);
+  if(!publicOnly(payload,approval)||!['inference','grounding','tool-followup'].includes(payload.purpose)||
+   !Number.isSafeInteger(budget.durationMs)||budget.durationMs<1||budget.durationMs>maxGrantMs||
+   !Number.isSafeInteger(budget.uses)||budget.uses<1||budget.uses>10||
+   !Number.isSafeInteger(budget.bytes)||budget.bytes<candidate.bytes||budget.bytes>candidate.bytes*budget.uses||
+   (scope.sources.length>0&&budget.uses!==1)||this.#grants.size>=64)throw new Error('POLICY_DENIED');
+  const token=crypto.randomUUID();
+  this.#grants.set(token,{candidate,binding:scope,expires:performance.now()+budget.durationMs,
+   remainingBytes:budget.bytes,remainingUses:budget.uses});
+  return token;
+ }
+ /** Exact repeat only; changing any field requires new review. */
+ valid(token:GrantToken,candidate:FrozenPayload,binding:GrantBinding):boolean {
+  try{
+   const grant=this.#grants.get(token);
+   if(!grant)return false;
+   if(performance.now()>=grant.expires||grant.remainingUses<1||grant.remainingBytes<candidate.bytes){
+    this.#grants.delete(token);return false;
+   }
+   return grant.candidate===candidate&&sameBinding(grant.binding,snapshotBinding(binding));
+  }catch{return false;}
+ }
+ reserve(token:GrantToken,candidate:FrozenPayload,binding:GrantBinding):void {
+  if(!this.valid(token,candidate,binding))throw new Error('POLICY_DENIED');
+  const grant=this.#grants.get(token)!;
+  grant.remainingUses--;grant.remainingBytes-=candidate.bytes;
+  if(!grant.remainingUses||grant.remainingBytes<candidate.bytes)this.#grants.delete(token);
+ }
+ revoke(token:GrantToken):void{this.#grants.delete(token);}
+ revokeCandidate(candidate:FrozenPayload):void{
+  for(const [token,grant] of this.#grants)if(grant.candidate===candidate)this.#grants.delete(token);
+ }
+ revokeAll():void{this.#grants.clear();}
+}
+
+/** Optional Live is a separate session contract; it is not an exact future-audio grant. */
+export type LiveConsent=Readonly<{durationMs:number;maxBytes:number;maxFrames:number;tools:readonly string[];
+ microphone:boolean;camera:false;automaticResume:false}>;
+export function validLiveConsent(value:LiveConsent):boolean{
+ return Number.isSafeInteger(value.durationMs)&&value.durationMs>0&&value.durationMs<=maxGrantMs&&
+  Number.isSafeInteger(value.maxBytes)&&value.maxBytes>0&&value.maxBytes<=16777216&&
+  Number.isSafeInteger(value.maxFrames)&&value.maxFrames>0&&value.maxFrames<=30000&&
+  value.tools.length<=16&&value.tools.every(t=>/^[A-Za-z0-9_.:-]{1,128}$/.test(t))&&
+  typeof value.microphone==='boolean'&&value.camera===false&&value.automaticResume===false;
+}
