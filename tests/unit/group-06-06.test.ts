@@ -11,6 +11,12 @@ describe('optional account scope',()=>{
     scope.optIn(account,'NORMAL',true,true,true);
     expect(scope.enabled(account,'NORMAL')).toBe(true);
     expect(scope.enabled(account,'VAULT')).toBe(false);
+    scope.optIn(account,'VAULT',true,true,true);
+    expect(()=>scope.revokeTier(account,'VAULT',1)).toThrow();
+    const next=scope.revokeTier(account,'VAULT',2);
+    expect(scope.enabled(next,'NORMAL')).toBe(true);
+    expect(scope.enabled(next,'VAULT')).toBe(false);
+    expect(account.signal.aborted).toBe(true);
     scope.select(profile,{uid:'other',provider:'google.com',anonymous:false},2,true);
     expect(account.signal.aborted).toBe(true);expect(scope.current(account)).toBe(false);
   });

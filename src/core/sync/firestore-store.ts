@@ -39,6 +39,6 @@ export async function prepareSyncAdapter(db:Firestore,destination:string,uid:str
    return decision.receipt;
   },{maxAttempts:1});
   check();
-  return {status:'complete',receipt:result.operationId,revision:op.localRevision};
+  return {status:result.result==='applied'?'complete':'pending',receipt:result.operationId,revision:op.localRevision};
  }};
 }

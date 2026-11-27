@@ -34,8 +34,23 @@ export class AccountScope{
   optIn(selection:AccountSelection,tier:Tier,enabled:boolean,confirmed:boolean,releaseVerified:boolean):void{
     if(!this.current(selection)||!['NORMAL','VAULT'].includes(tier)||!confirmed||
       (enabled&&releaseVerified!==true))throw new Error('POLICY_DENIED');
-    if(!enabled){this.clear();return;}
+    if(!enabled)throw new Error('POLICY_DENIED'); // Revocation needs a durable epoch fence first.
     this.#tiers[tier]=true;
+  }
+  /** Host must commit the durable policy epoch before calling this method.
+   * Both old scopes are aborted; the other tier's independent preference is retained.
+   * A new explicit dispatch grant is required even for that tier. */
+  revokeTier(selection:AccountSelection,tier:Tier,newPolicyEpoch:number):AccountSelection{
+    if(!this.current(selection)||!['NORMAL','VAULT'].includes(tier)||
+       epoch.parse(newPolicyEpoch)<=selection.policyEpoch)throw new Error('POLICY_DENIED');
+    this.#tiers[tier]=false;
+    this.#selection=null;this.#controller?.abort();this.#controller=null;
+    this.#generation=epoch.parse(this.#generation+1);
+    this.invalidate(selection);
+    const controller=new AbortController();this.#controller=controller;
+    this.#selection=Object.freeze({profileId:selection.profileId,uid:selection.uid,generation:this.#generation,
+      policyEpoch:newPolicyEpoch,signal:controller.signal});
+    return this.#selection;
   }
   clear():void{
     const previous=this.#selection;
