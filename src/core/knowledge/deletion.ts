@@ -29,7 +29,7 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
  // Missing participants never count as success; the fenced canonical rows remain inaccessible.
  if(!await participants.purgeExternal(ctx,targets))return 'pending' as const;
  return withWriter(ctx.profileId,ctx.signal,()=>db.transaction('rw',[
-   db.settings,db.mutationJournal,db.normalRecords,db.revisions,db.normalChunks,db.jobs,db.reverseLineage,db.dirty,db.blobManifest,
+   db.settings,db.mutationJournal,db.normalRecords,db.revisions,db.normalChunks,db.jobs,db.reverseLineage,db.dirty,db.blobManifest,db.drafts,db.proposals,db.localSummaries,db.indexDocuments,db.chatMessages,db.chatThreads,db.datasetManifest,
  ],async()=>{
    await check();
    const journal=await db.mutationJournal.get([ctx.profileId,operationId]);
@@ -42,6 +42,13 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
      if(await db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).first())return 'pending' as const;
    }
    for(const id of targets){
+     await db.drafts.where('[profileId+recordId]').equals([ctx.profileId,id]).delete();
+     await db.proposals.where('[profileId+recordId]').equals([ctx.profileId,id]).delete();
+     await db.localSummaries.where('[profileId+recordId]').equals([ctx.profileId,id]).delete();
+     await db.indexDocuments.delete([ctx.profileId,id]);
+     await db.chatMessages.delete([ctx.profileId,id]);
+     await db.chatThreads.delete([ctx.profileId,id]);
+     await db.datasetManifest.delete([ctx.profileId,id]);
      await db.normalChunks.where('[profileId+recordId]').equals([ctx.profileId,id]).delete();
      await db.jobs.where('[profileId+recordId]').equals([ctx.profileId,id]).delete();
      await db.revisions.where('[profileId+id]').equals([ctx.profileId,id]).delete();
