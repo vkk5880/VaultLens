@@ -180,6 +180,13 @@ export class SyncSessionHost{
    }
   }));
  }
+ private async firestore(s:AccountSelection,ticket:AbortSignal){
+  if(!this.selected(s)||ticket.aborted||!this.#controller||!this.#services)throw new Error('POLICY_DENIED');
+  return this.#controller.withApp(ticket,(app,registry)=>{
+   this.#firestore??=this.#services!.firestore(app,registry,true);
+   return this.#firestore;
+  });
+ }
  async control(input:Control,confirmed:boolean,signal:AbortSignal){
   const s=this.#selection;if(!s||!confirmed||!this.selected(s)||input.uid!==s.uid||input.destination!==this.release.firestoreDestination)throw new Error('POLICY_DENIED');
   if(input.action!=='revoke'&&!this.accounts.enabled(s,input.tier))throw new Error('POLICY_DENIED');

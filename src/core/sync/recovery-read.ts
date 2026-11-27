@@ -21,7 +21,15 @@ type Item={id:string;revision:number;remoteRevision:string;value:NormalRecord|Va
 export interface RecoveryBatch{
  readonly tier:Tier;readonly profileId:string;readonly items:readonly Item[];readonly next:string|null;readonly complete:boolean;
 }
-const verified=new WeakSet<RecoveryBatch>();
+const verified=new WeakMap<RecoveryBatch,AccountSelection>();
+/** JSON-shaped validated records only; prevent mutation after authentication. */
+function freezeRecord<T>(value:T):T{
+ if(value!==null&&typeof value==='object'){
+  for(const item of Object.values(value))freezeRecord(item);
+  Object.freeze(value);
+ }
+ return value;
+}
 /** Authenticate using a user-supplied local wrapper. Source key remains read-only and is not installed. */
 export async function recoverPage(selection:AccountSelection,expected:{namespace:string;keyId:string},tier:Tier,
  envelope:unknown,password:string,page:RemotePage,current:()=>boolean):Promise<RecoveryBatch>{
@@ -50,12 +58,13 @@ export async function recoverPage(selection:AccountSelection,expected:{namespace
   }finally{bytes.fill(0);}
  }
  check();if(new Set(items.map(i=>i.id)).size!==items.length||items.length>20)throw new Error('INVALID_INPUT');
- const batch=Object.freeze({tier,profileId:selection.profileId,items:Object.freeze(items.map(i=>Object.freeze(i))),next:page.next,complete:page.complete});
- verified.add(batch);return batch;
+ const batch=Object.freeze({tier,profileId:selection.profileId,items:freezeRecord(items),next:page.next,complete:page.complete});
+ verified.set(batch,selection);return batch;
 }
 type Review=(records:number,tombstones:number,conflicts:number)=>Promise<boolean>;
 function checkBatch(batch:RecoveryBatch,ctx:OperationContext,tier:Tier,current:()=>boolean){
- if(!verified.has(batch)||batch.profileId!==ctx.profileId||batch.tier!==tier||ctx.purpose!=='mutate'||ctx.signal.aborted||
+ const selected=verified.get(batch);
+ if(!selected||selected.signal.aborted||selected.policyEpoch!==ctx.policyEpoch||batch.profileId!==ctx.profileId||batch.tier!==tier||ctx.purpose!=='mutate'||ctx.signal.aborted||
   performance.now()>=ctx.deadline||!current())throw new Error('POLICY_DENIED');
 }
 async function conflicts(db:KnowledgeDb,ctx:OperationContext,batch:RecoveryBatch){
@@ -79,6 +88,7 @@ export async function restoreRemoteNormal(db:KnowledgeDb,ctx:OperationContext,ba
  const count=batch.items.filter(i=>i.value!==null).length;
  const collision=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',tables,verify));
  if(!await approve(count,batch.items.length-count,collision)||collision)throw new Error('CONFLICT');
+ if(!batch.items.length){check();verified.delete(batch);return {count:0,tombstones:0,next:batch.next,complete:batch.complete};}
  const result=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('rw',tables,async()=>{
   if(await verify())throw new Error('CONFLICT');
   const records=batch.items.flatMap(item=>item.value?[normalRecord.parse(item.value)]:[]);
@@ -103,11 +113,13 @@ export async function restoreRemoteVault(db:KnowledgeDb,ctx:OperationContext,ses
  const verify=async()=>{check();if(await readEpoch(db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');return conflicts(db,ctx,batch);};
  const count=batch.items.filter(i=>i.value!==null).length,collision=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',tables,verify));
  if(!await approve(count,batch.items.length-count,collision)||collision)throw new Error('CONFLICT');
+ if(!batch.items.length){check();verified.delete(batch);return {count:0,tombstones:0,next:batch.next,complete:batch.complete};}
  const staged:{id:string;revision:number;ciphertext:Uint8Array}[]=[],cipher=new VaultCipher(session.keys);
  try{
   for(const item of batch.items){check();if(item.value)staged.push({id:item.id,revision:item.revision,ciphertext:await sealPackage(cipher,access,{value:vaultRecord.parse(item.value),history:[]})});}
   const result=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('rw',tables,async()=>{
    if(await verify())throw new Error('CONFLICT');
+   if(await db.vaultEnvelopes.where('profileId').equals(ctx.profileId).count()+staged.length>1000)throw new Error('QUOTA');
    const bytes=staged.reduce((n,r)=>n+r.ciphertext.length,0);if(bytes)await reserveVaultBytes(db,ctx.profileId,bytes);
    await bumpEpoch(db,ctx.policyEpoch);
    for(const item of batch.items)if(!item.value)await tombstone(db,ctx,item);

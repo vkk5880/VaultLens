@@ -10,8 +10,8 @@ import {openPackage,sealPackage,vaultPackage,reserveVaultBytes} from '../crypto/
 import type {VaultAccess,VaultSession} from '../crypto/vault-session';
 import {prepareVaultBlob,commitVaultBlob,decryptVaultBlobEncoded,MAX_VAULT_BLOB_ENCODED} from '../crypto/vault-blob-store';
 import type {PreparedVaultBlob} from '../crypto/vault-blob-store';
-import {readEpoch} from './transactions';
-import {withWriter} from './writer-lock';
+import {readEpoch,bumpEpoch} from './transactions';
+import {withWriter,notifyPolicyEpoch} from './writer-lock';
 
 interface VaultRestoreAuthority{
  current(ctx:OperationContext):boolean;
@@ -74,21 +74,23 @@ export async function restoreVaultBackup(db:KnowledgeDb,ctx:OperationContext,ses
    staged.push({id:entry.metadata.id,revision:entry.metadata.revision,ciphertext,blobs});used.add(entry.metadata.id);
   }
   if(!staged.length||used.size!==backup.entries.length||!current())throw new Error('INVALID_INPUT');
-  const tables=[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal,db.blobManifest,db.blobChunks];
+  const tables=[db.settings,db.normalRecords,db.vaultEnvelopes,db.mutationJournal,db.revisions,db.blobManifest,db.blobChunks];
   const check=async()=>{
    if(!current()||await readEpoch(db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
    let conflicts=0;
    for(const row of staged){
     const id:[string,string]=[ctx.profileId,row.id];
     if(await db.normalRecords.get(id)||await db.vaultEnvelopes.get(id)||
-     await db.mutationJournal.where('[profileId+id]').equals(id).first())conflicts++;
+     await db.mutationJournal.where('[profileId+id]').equals(id).first()||await db.revisions.where('[profileId+id]').equals(id).first())conflicts++;
    }
    return conflicts;
   };
   const conflicts=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('r',tables,check));
   if(!await authority.approve(ctx,staged.length,conflicts)||conflicts||!current())throw new Error('CONFLICT');
-  return await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('rw',tables,async()=>{
+  const result=await withWriter(ctx.profileId,ctx.signal,()=>db.transaction('rw',tables,async()=>{
    if(await check())throw new Error('CONFLICT');
+   if(await db.vaultEnvelopes.where('profileId').equals(ctx.profileId).count()+staged.length>1000)throw new Error('QUOTA');
+   await bumpEpoch(db,ctx.policyEpoch);
    await reserveVaultBytes(db,ctx.profileId,staged.reduce((n,r)=>n+r.ciphertext.length,0));
    for(const row of staged){
     for(const blob of row.blobs)await commitVaultBlob(db,blob);
@@ -97,6 +99,7 @@ export async function restoreVaultBackup(db:KnowledgeDb,ctx:OperationContext,ses
    if(!current())throw new Error('STALE_OPERATION');
    return {count:staged.length};
   }));
+  session.invalidate();notifyPolicyEpoch();return result;
  }finally{
   for(const e of backup.entries)e.bytes.fill(0);
   for(const b of allocations)b.encoded.fill(0);

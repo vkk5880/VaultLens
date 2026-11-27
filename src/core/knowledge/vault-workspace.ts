@@ -101,7 +101,7 @@ export class VaultWorkspace{
   if(!verified())throw new Error('POLICY_DENIED');
   const result=await this.run('mutate',ctx=>restoreVaultBackup(this.db,ctx,this.#session,file,password,namespace,sourcePassword,{
    current:context=>this.current(context)&&verified(),approve:(_context,count,conflicts)=>approve(count,conflicts)
-  }));
+  }),true);
   this.publish();return result;
  }
  async recoverRemote(batch:RecoveryBatch,approve:(records:number,tombstones:number,conflicts:number)=>Promise<boolean>,current:()=>boolean){
