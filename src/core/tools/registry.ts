@@ -48,7 +48,7 @@ export class ToolRegistry{
    const work=async():Promise<unknown>=>{
     switch(tool){
      case 'search_memory':return this.#knowledge.search(toolArguments.search_memory.parse(parsed.data));
-     case 'get_record':return this.#knowledge.get(toolArguments.get_record.parse(input));
+     case 'get_record':return this.#knowledge.get(toolArguments.get_record.parse(parsed.data));
      case 'list_related':return this.#knowledge.related(toolArguments.list_related.parse(input));
      case 'query_records':return this.#knowledge.query(toolArguments.query_records.parse(input));
      case 'calculate':return calculate(toolArguments.calculate.parse(input));
@@ -58,6 +58,7 @@ export class ToolRegistry{
        const args=toolArguments[tool].parse(parsed.data);const record=await this.#knowledge.record(args.handle);
        if(record.metadata.revision!==args.expectedRevision)throw new Error('STALE_OPERATION');
       }
+      if(signal.aborted||!await this.current())throw new Error('CANCELLED');
       await this.authority.propose(this.ctx,tool,parsed.data);return {proposal:true,action:tool};
     }
    };
@@ -66,7 +67,9 @@ export class ToolRegistry{
     if(!this.analytics?.verified())return {status:'unavailable'};
     const args=toolArguments.aggregate_dataset.parse(parsed.data);
     const evidence=await this.#knowledge.evidence.resolve(args.handle);
-    if(!evidence||(await this.#knowledge.record(args.handle)).metadata.kind!=='dataset')return {status:'denied'};
+    if(!evidence)return {status:'denied'};
+    const record=await this.#knowledge.record(args.handle);
+    if(record.metadata.kind!=='dataset'&&(record.metadata.kind!=='document'||record.payload.mime!=='text/csv'))return {status:'denied'};
     const value=await abortable(this.analytics.run(this.ctx,args,evidence.source,signal),signal);
     const result=aggregate.safeParse(value);
     if(!this.analytics.validate(value)||!result.success||result.data.handle!==args.handle||
