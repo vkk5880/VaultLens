@@ -115,7 +115,7 @@ export class LocalWorkspace {
    const vault=await this.openVault();
    return vault.exportBackup(this.online.sync,ids,password,includeSecrets,includeHistory,confirmed,this.lifetime.signal);
   }
-  return this.online.sync.exportBackup(ids,password,{tier:'NORMAL',namespace:crypto.randomUUID()},confirmed,this.lifetime.signal);
+  return this.online.sync.exportBackup(ids,password,{tier:'NORMAL',namespace:crypto.randomUUID(),includeHistory},confirmed,this.lifetime.signal);
  }
  get recoveryEnabled(){return this.recoveryVerified();}
  async restoreBackup(file:File,password:string,sourcePassword:string,approve:(count:number,conflicts:number)=>Promise<boolean>){

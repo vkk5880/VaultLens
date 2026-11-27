@@ -21,7 +21,7 @@ export class BackupExports{
  constructor(private readonly db:KnowledgeDb){}
  clear(){this.#proof=null;}
  async prepare(ctx:OperationContext,ids:readonly string[],password:string,authority:BackupAuthority,
-  options:{tier:'NORMAL';namespace:string}|{tier:'VAULT';session:VaultSession;includeSecrets:boolean;includeHistory:boolean}){
+  options:{tier:'NORMAL';namespace:string;includeHistory?:boolean}|{tier:'VAULT';session:VaultSession;includeSecrets:boolean;includeHistory:boolean}){
   if(this.#proof||ctx.purpose!=='export'||!ids.length||ids.length>maxSelected||new Set(ids).size!==ids.length)throw new Error('POLICY_DENIED');
   const revisions=new Map<string,number>();
   for(const raw of ids){
@@ -29,7 +29,7 @@ export class BackupExports{
    if(!row)throw new Error('CONFLICT');
    revisions.set(id,'value' in row?row.value.metadata.revision:row.revision);
   }
-  const blob=options.tier==='NORMAL'?await snapshotNormalBackup(this.db,ctx,ids,options.namespace,password,authority):
+  const blob=options.tier==='NORMAL'?await snapshotNormalBackup(this.db,ctx,ids,options.namespace,password,authority,options.includeHistory??false):
    await snapshotVaultBackup(this.db,ctx,options.session,ids,password,authority,options.includeSecrets,options.includeHistory);
   if(blob.size<1||blob.size>MAX_BACKUP_BYTES||ctx.signal.aborted||!authority.current(ctx))throw new Error('POLICY_DENIED');
   const bytes=new Uint8Array(await blob.arrayBuffer());

@@ -47,7 +47,7 @@ export function checkBackupContext(ctx:OperationContext,authority:BackupAuthorit
  * Returns encrypted bytes only; file delivery still requires exact Group 03 export admission.
  */
 export async function snapshotNormalBackup(db:KnowledgeDb,ctx:OperationContext,ids:readonly string[],
- namespace:string,password:string,authority:BackupAuthority):Promise<Blob>{
+ namespace:string,password:string,authority:BackupAuthority,includeHistory=true):Promise<Blob>{
  identity.parse(namespace);
  const selected=ids.map(id=>identity.parse(id));
  if(!selected.length||selected.length>MAX_BACKUP_ENTRIES||new Set(selected).size!==selected.length)throw new Error('INVALID_INPUT');
@@ -61,9 +61,10 @@ export async function snapshotNormalBackup(db:KnowledgeDb,ctx:OperationContext,i
    for(const id of selected){
     const row=await db.normalRecords.get([ctx.profileId,id]);
     if(!row||await db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first())throw new Error('POLICY_DENIED');
-    const history=await db.revisions.where('[profileId+id]').equals([ctx.profileId,id]).limit(65).toArray();
-    const manifests=await db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).toArray();
-    if(manifests.some(b=>b.partition!=='NORMAL'||b.state!=='COMMITTED'))throw new Error('POLICY_DENIED');
+    const history=includeHistory?await db.revisions.where('[profileId+id]').equals([ctx.profileId,id]).limit(65).toArray():[];
+    const refs=new Set([row.value,...history.map(h=>h.value)].flatMap(attachmentRefs));
+    const manifests=(await db.blobManifest.where('[profileId+recordId]').equals([ctx.profileId,id]).toArray()).filter(b=>includeHistory||refs.has(b.id));
+    if(manifests.length!==refs.size||manifests.some(b=>b.partition!=='NORMAL'||b.state!=='COMMITTED'||!refs.has(b.id)))throw new Error('POLICY_DENIED');
     const value=normalArchive.parse({value:row.value,history:history.map(h=>h.value),
      blobs:manifests.map(b=>({id:b.id,revision:b.revision,checksum:b.checksum}))});
     const policy=value.value.metadata.policy,scope=authority.scope(ctx);

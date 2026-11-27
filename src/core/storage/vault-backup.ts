@@ -12,7 +12,9 @@ import {createBackup} from './backup';
 import type {BackupInput} from './backup';
 import {MAX_BACKUP_BYTES,MAX_BACKUP_ENTRIES,MAX_BACKUP_ENTRY} from './backup-format';
 import {encodeBytes} from '../crypto/kdf';
-import {openPackage} from '../crypto/vault-repository';
+import {openPackage,sealPackage} from '../crypto/vault-repository';
+import {VaultCipher} from '../crypto/envelope';
+import {documentFields} from './schema';
 import type {VaultSession} from '../crypto/vault-session';
 import {readVaultBlobEncoded,decryptVaultBlobEncoded} from '../crypto/vault-blob-store';
 
@@ -61,10 +63,13 @@ export async function snapshotVaultBackup(db:KnowledgeDb,ctx:OperationContext,se
    const archive=await openPackage(access,row.id,row.revision,row.ciphertext),m=archive.value.metadata,secret=m.kind==='secret';
    const scope=authority.scope(ctx);
    if(!scope.vaultUnlocked||!permits(m.policy,secret,'ciphertext-backup',scope)||
-    (secret&&!includeSecrets)||(archive.history.length&&!includeHistory)||m.lineage.length||
-    archive.history.some(v=>v.metadata.lineage.length))throw new Error('POLICY_DENIED');
+    (secret&&!includeSecrets)||m.lineage.length||
+    (includeHistory&&archive.history.some(v=>v.metadata.lineage.length||v.metadata.policy.storage!=='VAULT'||!permits(v.metadata.policy,secret,'ciphertext-backup',scope))))throw new Error('POLICY_DENIED');
+   const fields=archive.value.payload.fields;
+   const refs=m.kind==='document'?documentFields.parse(fields).attachmentIds:m.kind==='dataset'?[identity.parse(fields.attachmentId)]:[];
+   const pointers=(archive.attachments??[]).filter(p=>includeHistory||refs.includes(p.sourceId));
    const blobs:{id:string;parts:string[]}[]=[];
-   for(const pointer of archive.attachments??[]){
+   for(const pointer of pointers){
     const encoded=await readVaultBlobEncoded(db,access,row.id,pointer);
     try{
      const verified=await decryptVaultBlobEncoded(access,pointer,encoded);verified.fill(0);
@@ -76,8 +81,11 @@ export async function snapshotVaultBackup(db:KnowledgeDb,ctx:OperationContext,se
      blobs.push({id:pointer.id,parts});
     }finally{encoded.fill(0);}
    }
-   const value=vaultArchive.parse({profileId:ctx.profileId,ciphertext:encodeBytes(row.ciphertext),blobs});
-   add({id:row.id,revision:row.revision,kind:'record',bytes:new TextEncoder().encode(JSON.stringify(value)),policy:m.policy,secret});
+   const ciphertext=includeHistory?row.ciphertext:await sealPackage(new VaultCipher(session.keys),access,{value:archive.value,history:[],attachments:pointers});
+   try{
+    const value=vaultArchive.parse({profileId:ctx.profileId,ciphertext:encodeBytes(ciphertext),blobs});
+    add({id:row.id,revision:row.revision,kind:'record',bytes:new TextEncoder().encode(JSON.stringify(value)),policy:m.policy,secret});
+   }finally{if(!includeHistory)ciphertext.fill(0);}
   }
   const result=await createBackup({namespace:access.namespace,tier:'VAULT',password:backupPassword,entries,
    vaultRecovery:snapshot.envelope,scope:authority.scope(ctx),current,allowSecretBackup:includeSecrets});
