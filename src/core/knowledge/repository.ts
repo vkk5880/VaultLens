@@ -123,7 +123,7 @@ export class KnowledgeRepository {
       const policyEpoch=await bumpEpoch(this.db,current);
       const sequence=await nextSequence(this.db,ctx.profileId);
       const value=normalRecord.parse({...old.value,metadata:{...old.value.metadata,revision:nextRevision,state:'deleted',updatedAt:new Date().toISOString()}});
-      await reserveCanonicalBytes(this.db,ctx.profileId,logicalBytes(value)-logicalBytes(old.value));
+      await reserveCanonicalBytes(this.db,ctx.profileId,logicalBytes(value)-logicalBytes(old.value),true);
       await this.db.normalRecords.put({...old,value,policyEpoch});
       await this.db.dirty.put({profileId:ctx.profileId,id,revision:nextRevision,sequence,policyEpoch});
       await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id,state:'FENCED',kind:'delete',revision:nextRevision});
