@@ -28,15 +28,18 @@ const capabilitySchema = z.object({
 export type Capability = Readonly<z.infer<typeof capabilitySchema>>;
 const localAI = new Set<Feature>(['localText','localImage','localStructured']);
 const online = new Set<Feature>(['cloudText','search','urlContext','live','sync']);
-const localOnly = new Set<Feature>(['localText','localImage','localStructured','durableStorage','fts','analytics']);
+const localOnly = new Set<Feature>(['localText','localImage','localStructured','durableStorage','fts','analytics','speech','embeddings']);
 function validExecution(feature: Feature, capability: Capability): boolean {
   return (!online.has(feature) || capability.execution === 'online') &&
     (!localOnly.has(feature) || capability.execution === 'local');
 }
 
 export function canUse(feature: Feature, capability: Capability | undefined, strict: boolean): boolean {
-  if (!features.includes(feature) || typeof strict !== 'boolean' || !capabilitySchema.safeParse(capability).success) return false;
-  if (!capability?.compiled || capability.probe !== 'ready' || !capability.evidenceId ||
+  if (!features.includes(feature) || typeof strict !== 'boolean') return false;
+  const parsed = capabilitySchema.safeParse(capability);
+  if (!parsed.success) return false;
+  capability = parsed.data;
+  if (!capability.compiled || capability.probe !== 'ready' || !capability.evidenceId ||
       !capability.policyAllowed || !capability.consentAllowed || !capability.releaseEnabled || !capability.remoteAllowed) return false;
   if (!validExecution(feature, capability)) return false;
   if (capability.execution === 'online' && (strict || !capability.connected)) return false;
@@ -61,8 +64,9 @@ export class CapabilityRegistry {
     this.#entries.set(id, Object.freeze(parsed.data));
   }
   get(feature: Feature, env: Environment): Capability | undefined {
-    if (!features.includes(feature) || !environmentSchema.safeParse(env).success) return undefined;
-    return this.#entries.get(key(feature, env));
+    const parsed = environmentSchema.safeParse(env);
+    if (!features.includes(feature) || !parsed.success) return undefined;
+    return this.#entries.get(key(feature, parsed.data));
   }
   invalidate(): void { this.#entries.clear(); }
 }
