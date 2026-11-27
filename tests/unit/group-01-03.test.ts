@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { validateFirebaseConfig } from '../../src/firebase/config';
+import { validateFirebaseConfig, readFirebaseConfig } from '../../src/firebase/config';
 import { bootstrapFirebase } from '../../src/firebase/bootstrap';
 
 const input = {
@@ -23,4 +23,11 @@ describe('Firebase config', () => {
     await Promise.all([bootstrapFirebase(config, 'explicit-capability-probe'), bootstrapFirebase(config, 'explicit-capability-probe')]);
     expect(init).toHaveBeenCalledTimes(1);
   });
+});
+
+it('rejects same-project aliases and malformed public identifiers', () => {
+  expect(validateFirebaseConfig({ ...input, prodProject: input.devProject }).state).toBe('disabled');
+  expect(validateFirebaseConfig({ ...input, config: { ...input.config, appId: 'invalid' } }).state).toBe('disabled');
+  expect(validateFirebaseConfig({ ...input, config: { ...input.config, authDomain: 'example.test' } }).state).toBe('disabled');
+  expect(readFirebaseConfig({ VITE_FIREBASE_API_KEY: 'private-invalid' })).toEqual({ state: 'disabled', reason: 'INVALID_CONFIG' });
 });
