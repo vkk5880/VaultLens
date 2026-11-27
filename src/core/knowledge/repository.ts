@@ -13,6 +13,7 @@ import type {ResultCommitGuard} from '../policy/result-commit';
 import {logicalBytes,reserveCanonicalBytes} from '../storage/canonical-budget';
 import { normalizedSourceText,validateSourceLocator } from './provenance';
 import {proposalSchema,reviewProposal} from './extraction';
+import {fenceSyncOutbox} from '../sync/cleanup-intent';
 import {stageOutbox} from '../sync/outbox';
 import type {PreparedSync} from '../sync/sync-crypto';
 
@@ -112,7 +113,7 @@ export class KnowledgeRepository {
     const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(['delete',id,expected])));
     this.assertCurrent(ctx);
     const result=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
-      this.db.normalRecords,this.db.settings,this.db.dirty,this.db.receipts,this.db.mutationJournal,this.db.revisions
+      this.db.normalRecords,this.db.settings,this.db.dirty,this.db.receipts,this.db.mutationJournal,this.db.revisions,this.db.outbox
     ],async()=>{
       const current=await readEpoch(this.db);
       if(current!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
@@ -133,6 +134,7 @@ export class KnowledgeRepository {
       const sequence=await nextSequence(this.db,ctx.profileId);
       const value=normalRecord.parse({...old.value,metadata:{...old.value.metadata,revision:nextRevision,state:'deleted',updatedAt:new Date().toISOString()}});
       await reserveCanonicalBytes(this.db,ctx.profileId,logicalBytes(value)-logicalBytes(old.value),true);
+      await fenceSyncOutbox(this.db,ctx.profileId,id,'NORMAL');
       await this.db.normalRecords.put({...old,value,policyEpoch});
       await this.db.dirty.put({profileId:ctx.profileId,id,revision:nextRevision,sequence,policyEpoch});
       await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id,state:'FENCED',kind:'delete',revision:nextRevision});
@@ -278,6 +280,8 @@ export class KnowledgeRepository {
       if(linked)await this.db.blobManifest.put(linked);
       if (old) await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id:meta.id,state:'FENCED',kind:'edit',revision:meta.revision});
       const receipt = {profileId:ctx.profileId,operationId:ctx.operationId,digest,id:meta.id,revision:meta.revision,policyEpoch};
+      if(old&&policyEdit&&old.value.metadata.policy.sync==='CIPHERTEXT_OPT_IN'&&meta.policy.sync==='NEVER')
+        await fenceSyncOutbox(this.db,ctx.profileId,meta.id,'NORMAL');
       if(preparedSync){
         if(!this.authority.allowsSync?.(ctx,value,preparedSync))throw new Error('POLICY_DENIED');
         await stageOutbox(this.db,ctx.profileId,preparedSync,value,policyEpoch,ctx.signal);

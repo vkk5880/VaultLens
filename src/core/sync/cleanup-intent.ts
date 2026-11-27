@@ -11,7 +11,7 @@ export async function fenceSyncOutbox(db:KnowledgeDb,profileId:string,recordId:s
  for(const raw of rows){
   const row=rowSchema.parse(raw),op=parseOperation(row.wire);
   if(op.recordId!==recordId||op.tier!==tier)continue;
-  if(row.attempts>0||row.state!=='pending'){
+  if(row.attempts>0||['confirmed','uncertain','conflict','resolved'].includes(row.state)){
    const key=op.uid+':'+op.namespace,prior=remote.get(key);
    if(!prior||prior.generation<op.generation)remote.set(key,{uid:op.uid,namespace:op.namespace,recordId,tier,generation:op.generation});
   }

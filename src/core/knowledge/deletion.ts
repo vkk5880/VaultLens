@@ -4,6 +4,7 @@ import { descendants,currentLineage } from './lineage';
 import { readEpoch,nextSequence } from '../storage/transactions';
 import {logicalBytes,releaseCanonicalBytes} from '../storage/canonical-budget';
 import { withWriter } from '../storage/writer-lock';
+import {fenceSyncOutbox} from '../sync/cleanup-intent';
 import {readTransitionGroup,groupKey,ownerKey} from './transition-group';
 
 /** Internal maintenance contract. Cross-group caches and encrypted lifecycle must acknowledge separately. */
@@ -59,7 +60,7 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
  // Missing participants never count as success; the fenced canonical rows remain inaccessible.
  if(!await participants.purgeExternal(ctx,targets))return 'pending' as const;
  return withWriter(ctx.profileId,ctx.signal,()=>db.transaction('rw',[
-   db.settings,db.mutationJournal,db.normalRecords,db.revisions,db.normalChunks,db.jobs,db.reverseLineage,db.dirty,db.blobManifest,db.drafts,db.proposals,db.localSummaries,db.indexDocuments,db.chatMessages,db.chatThreads,db.datasetManifest,db.normalVectors,db.vaultEnvelopes,
+   db.settings,db.mutationJournal,db.normalRecords,db.revisions,db.normalChunks,db.jobs,db.reverseLineage,db.dirty,db.blobManifest,db.drafts,db.proposals,db.localSummaries,db.indexDocuments,db.chatMessages,db.chatThreads,db.datasetManifest,db.normalVectors,db.vaultEnvelopes,db.outbox,
  ],async()=>{
    await check();
    const journal=await validateJournal();
@@ -98,6 +99,7 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
      await db.reverseLineage.where('[profileId+targetId]').equals([ctx.profileId,id]).delete();
      await db.reverseLineage.where('[profileId+sourceId]').equals([ctx.profileId,id]).delete();
      await db.dirty.delete([ctx.profileId,id]);
+     await fenceSyncOutbox(db,ctx.profileId,id,'NORMAL');
      await db.normalRecords.delete([ctx.profileId,id]);
      // A completed purge subsumes older local edit/delete journals for the same erased identity.
      const pending=await db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id])
