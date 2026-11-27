@@ -47,12 +47,13 @@ export class OnlineSession implements OnlineLifecycle {
   this.#registry = undefined;
   this.#identity = undefined;
   if (!registry) return;
-  registry.closeAdmission();
-  this.#closing = registry.dispose().then(clean => {
+  // Close the session gate before synchronous abort listeners can reenter begin().
+  this.#closing = Promise.resolve().then(() => registry.dispose()).then(clean => {
    this.#failed ||= !clean;
    this.#closing = undefined;
    return clean;
   });
+  registry.closeAdmission();
  }
  async teardown(epoch: number, signal: AbortSignal): Promise<TeardownReceipt> {
   this.disposeLocal();
