@@ -44,7 +44,7 @@ export class PrivacyRuntime {
  #runtimeGeneration=0;
  #epoch=0;
  #identity:RuntimeIdentity;
- #active=new Map<OperationContext,AbortController>();
+ #active=new Map<OperationContext,{controller:AbortController;dispose:()=>void}>();
  #closed=false;
  readonly grants=new ConsentStore();
  readonly effectGrants=new EffectConsent();
@@ -94,8 +94,7 @@ export class PrivacyRuntime {
  private invalidateLocal():void{
   this.#runtimeGeneration=advanceGeneration(this.#runtimeGeneration);
   this.#sessionId=crypto.randomUUID();
-  for(const controller of this.#active.values())controller.abort();
-  this.#active.clear();
+  for(const ctx of [...this.#active.keys()])this.finish(ctx);
   this.review?.close();this.broker?.revoke();
   try{this.deps.onInvalidate();}catch{/* broker and grants are already closed */}
  }
@@ -124,6 +123,7 @@ export class PrivacyRuntime {
   const expected=this.fence();
   const durable=await readEpoch(this.db);
   if(this.#closed||!sameFence(expected,this.fence())||signal?.aborted)throw new Error('STALE_OPERATION');
+  if(this.#active.size>=32)throw new Error('POLICY_DENIED');
   if(durable!==this.#epoch){
    if(this.strict.state==='ONLINE_ALLOWED'){
     await this.strict.contextChanged(signal??new AbortController().signal);
@@ -135,7 +135,11 @@ export class PrivacyRuntime {
   const combined=signal?AbortSignal.any([controller.signal,signal]):controller.signal;
   const ctx=createOperation({operationId:crypto.randomUUID(),profileId:this.#identity.profileId,policyEpoch:this.#epoch,
    configVersion:this.#identity.configVersion,capabilityVersion:this.#identity.capabilityVersion,purpose},durationMs,combined);
-  this.#active.set(ctx,controller);
+  const finish=()=>this.finish(ctx);
+  const timer=setTimeout(finish,Math.max(0,ctx.deadline-performance.now()));
+  this.#active.set(ctx,{controller,dispose:()=>{clearTimeout(timer);ctx.signal.removeEventListener('abort',finish);}});
+  ctx.signal.addEventListener('abort',finish,{once:true});
+  if(ctx.signal.aborted){this.finish(ctx);throw new Error('CANCELLED');}
   return ctx;
  }
  binding(ctx:OperationContext,sources:readonly Source[]):GrantBinding{
@@ -182,6 +186,10 @@ export class PrivacyRuntime {
    return this.liveGrants.approve(ctx,scope,snapshot,{...evidence,humanConfirmed:true});
   }catch{return null;}
  }
- finish(ctx:OperationContext):void{this.#active.get(ctx)?.abort();this.#active.delete(ctx);}
+ finish(ctx:OperationContext):void{
+  const entry=this.#active.get(ctx);
+  if(!entry)return;
+  this.#active.delete(ctx);entry.dispose();entry.controller.abort();
+ }
  close():void{if(this.#closed)return;this.#closed=true;this.strict.close();}
 }
