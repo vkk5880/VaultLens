@@ -11,7 +11,7 @@ import {CloudReview} from './CloudReview';
 import {RedactionReview} from './RedactionReview';
 
 export function CloudComposer({workspace,thread,revision,question,disabled,onActive,onChanged,mode:controlledMode,parentId}:{
- workspace:LocalWorkspace;thread:string;revision:number;question:string;disabled:boolean;mode?:ComposerMode;parentId?:string|null;
+ workspace:LocalWorkspace;thread:string;revision:number;question:string;disabled:boolean;mode?:ComposerMode;parentId?:string|null|undefined;
  onActive:(value:boolean)=>void;onChanged:()=>Promise<void>;
 }){
  const [internalMode,setMode]=useState<ComposerMode>('auto'),[preview,setPreview]=useState<CloudPreview|null>(null);
