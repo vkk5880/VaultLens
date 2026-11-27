@@ -48,6 +48,7 @@ import { canUse } from '../contracts/capabilities';
 import type { Capability } from '../contracts/capabilities';
 import {WorkspaceInference} from '../ai/workspace-inference';
 import type {ComposerMode} from '../ai/route-policy';
+import type {ExecutionTrace} from '../ai/execution-trace';
 import type {LocalAnswer} from '../ai/workspace-inference';
 import { createThread,appendTurn,appendExchange } from './chats';
 import {resolveChatSource,saveCompletedNote} from './notes';
@@ -63,6 +64,7 @@ import type {NormalPermission,PolicyChangeReview} from '../policy/policy-change'
 /** Local capture only: no cloud, Vault content, model execution or sync. */
 export class LocalWorkspace {
  private readonly lifetime=new AbortController();
+ private trace:{id:string;revision:number;value:ExecutionTrace}|undefined;
  private vault:VaultWorkspace|undefined;
  private vaultOpening:Promise<VaultWorkspace>|undefined;
  private readonly online:WorkspaceOnlineRuntime;
@@ -103,7 +105,7 @@ export class LocalWorkspace {
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);
   this.changes=new BroadcastChannel('vaultlens:knowledge-changed');
-  this.changes.onmessage=()=>{this.attachments.close();onChange();};
+  this.changes.onmessage=()=>{this.trace=undefined;this.attachments.close();onChange();};
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
   ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false,recoveryVerified:()=>boolean=()=>false,release?:WorkspaceRelease){
@@ -115,7 +117,7 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.attachments.close();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
+ close(){this.trace=undefined;this.attachments.close();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async openVault(){
   if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
@@ -129,6 +131,11 @@ export class LocalWorkspace {
  syncSubscribe=(listener:()=>void)=>this.online.sync.subscribe(listener);
  get syncEnabled(){return this.online.sync.enabled;}
  get onlineAllowed(){return this.online.onlineAllowed;}
+ routingStatus(){return this.online.routingStatus();}
+ async executionTrace(id:string,revision:number){return this.run('retrieve',async ctx=>{
+  const row=await this.repo.read(ctx,id);await this.repo.assertEpoch(ctx);
+  return row?.metadata.revision===revision&&this.trace?.id===id&&this.trace.revision===revision?this.trace.value:null;
+ });}
  get strictState(){return this.online.strictState;}
  async enforceDeviceOnly(){this.cancelAI();return this.online.enforceDeviceOnly(this.lifetime.signal);}
  async privacyActivity(){return this.run('retrieve',async ctx=>{
@@ -437,7 +444,7 @@ export class LocalWorkspace {
  reviewPublicQuestion(){return this.online.reviewPublicQuestion();}
  preparePreferredAI(){return this.online.preparePreferredInference();}
  approveCloudAI(id:string){return this.online.approveInference(id);}
- async sendCloudAI(id:string,onChunk?:(value:string)=>void){const receipt=await this.online.sendInference(id,onChunk);this.changed();await this.indexSaved(receipt.id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
+ async sendCloudAI(id:string,onChunk?:(value:string)=>void){let trace:ExecutionTrace|undefined;const receipt=await this.online.sendInference(id,onChunk,value=>{trace=value;});this.trace=trace?{id:receipt.id,revision:receipt.revision,value:trace}:undefined;this.changed();await this.indexSaved(receipt.id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
  cancelCloudAI(){void this.online.endInference().catch(()=>{});}
  get modelDownloadAvailable(){return this.online.modelSetupAvailable;}
  async openModelSetup(signal:AbortSignal){
@@ -465,6 +472,7 @@ export class LocalWorkspace {
    if(ctx.policyEpoch!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
    return appendExchange(this.repo,ctx,thread,expected,text,answer);
   },combined);
+  this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
   this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
   return answer;
  }

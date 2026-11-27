@@ -17,6 +17,9 @@ import { cacheReady } from './cache-stage';
 import {dispatchControl} from '../firebase/control-adapter';
 import {QuotaCircuit} from '../core/ai/retry';
 import {CloudWorkspace} from '../core/ai/cloud-workspace';
+import {effectiveConfig} from '../core/policy/config-snapshot';
+import {configKilled} from '../core/policy/config-kill';
+import type {ExecutionTrace} from '../core/ai/execution-trace';
 import {loadConfigSnapshot} from '../core/policy/config-controller';
 import type {DeviceHost} from '../core/ai/device-host';
 import type {ComposerMode} from '../core/ai/route-policy';
@@ -117,9 +120,9 @@ export class WorkspaceOnlineRuntime{
  reviewPublicQuestion(){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.reviewPublic();}
  preparePreferredInference(){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.preparePreferred();}
  approveInference(id:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.approve(id);}
- async sendInference(id:string,onChunk?:(value:string)=>void){
+ async sendInference(id:string,onChunk?:(value:string)=>void,onTrace?:(value:ExecutionTrace)=>void){
   if(!this.#cloud)throw new Error('POLICY_DENIED');
-  try{return await this.#cloud.send(id,onChunk);}finally{await this.endInference().catch(()=>{});}
+  try{return await this.#cloud.send(id,onChunk,onTrace);}finally{await this.endInference().catch(()=>{});}
  }
  async endInference(){
   if(this.#inferenceClosing)return this.#inferenceClosing;
@@ -133,6 +136,11 @@ export class WorkspaceOnlineRuntime{
  /** Trusted local host only; never exposed to React. */
  inferenceRuntime():InferenceRuntime{return this.#runtime;}
  get backupActive(){return !!this.#backupSession&&!this.#backupSession.signal.aborted&&this.onlineAllowed;}
+ async routingStatus(){
+  const release=this.release?.inference?.cloud,project=release?.project??'',now=Date.now();
+  const snapshot=project?await loadConfigSnapshot(this.db,project,now):null;
+  return effectiveConfig(snapshot,project,now,{models:release?.models??[],cloud:this.cloudAvailable,search:false,urlContext:false,live:false,sync:false},!this.onlineAllowed,await configKilled(this.db));
+ }
  get strictState(){return this.#runtime.strict.state;}
  get onlineAllowed(){return this.strictState==='ONLINE_ALLOWED';}
  async enforceDeviceOnly(signal:AbortSignal){

@@ -1,6 +1,7 @@
 import {useEffect,useState,useRef} from 'react';
 import type {NormalRecord} from '../core/storage/schema';
 import {threadSchema} from '../core/storage/schema';
+import {ExecutionInspector} from './ExecutionInspector';
 import {CloudDrafts} from './CloudDrafts';
 import {CloudComposer} from './CloudComposer';
 import {SafeMarkdown} from './SafeMarkdown';
@@ -21,6 +22,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
  useEffect(()=>{let active=true;void workspace.loadDraft(id,revision).then(t=>{if(active){setDraft(t??'');setReady(true);}}).catch(()=>{if(active)setStatus('Draft unavailable.');});return()=>{active=false;};},[workspace,id,revision]);
  const last=turns[turns.length-1];
  return <section aria-label="Local chat history">
+  <ExecutionInspector workspace={workspace} id={id} revision={revision}/>
   <h3>{record.payload.title}</h3><p>{workspace.aiAvailable?'Local AI: '+deviceState:'AI is not configured. You can save messages and drafts locally.'}</p>
   {turns.map(turn=><article key={turn.id} className="chat-turn" aria-label={turn.role==='assistant'?'Assistant response':'User message'}>
    <strong>{turn.role==='assistant'?'Assistant':'You'}</strong>
