@@ -5,21 +5,22 @@ import { chunkText } from './chunking';
 import { normalizedSourceText } from './provenance';
 import { documentFields } from '../storage/schema';
 import type { NormalRecord,ChunkRow } from '../storage/schema';
+import type { Source } from '../contracts/domain';
 
 /** Use normalized UTF-16 offsets, relative to the cited page when present. */
 async function recordChunks(record:NormalRecord):Promise<ChunkRow[]>{
  const meta=record.metadata;
  const parser=meta.kind==='document'?documentFields.parse(record.payload.fields).parser:undefined;
- const locators=parser?parser.pages.map(p=>({page:p.page,extractionVersion:parser.version})):[{}];
+ const locators:Pick<Source,'page'|'extractionVersion'>[]=parser?parser.pages.map(p=>({page:p.page,extractionVersion:parser.version})):[{}];
  const rows:ChunkRow[]=[];
  for(const locator of locators){
   const text=normalizedSourceText(record,locator);
   // Empty PDF pages are valid, but produce no evidence chunks.
   if(text===null){
-   if(parser?.pages.some(p=>p.page===('page' in locator?locator.page:undefined)&&p.start===p.end))continue;
+   if(parser?.pages.some(p=>p.page===locator.page&&p.start===p.end))continue;
    throw new Error('INVALID_INPUT');
   }
-  const page='page' in locator?locator.page:undefined;
+  const page=locator.page;
   const parserVersion=parser?.version??1;
   const key=JSON.stringify([meta.profileId,meta.id,meta.revision,parserVersion,page??null]);
   for(const chunk of await chunkText(text,key)){

@@ -133,12 +133,15 @@ export class KnowledgeRepository {
       return receipt;
     }));
   }
-  async save(ctx: OperationContext, input: unknown, expected: number | null, reviewed?:Readonly<{id:string;factIndex:number}>,attachment?:Readonly<{id:string;checksum:string}>): Promise<ReceiptRow> {
-    const value = normalRecord.parse(input);
+  async save(ctx: OperationContext, input: unknown, expected: number | null, reviewed?:Readonly<{id:string;factIndex:number}>,attachment?:Readonly<{id:string;checksum:string}>,parsedOriginalHash?:string): Promise<ReceiptRow> {
+    // Zod's unknown payload field retains references; snapshot before the first asynchronous digest.
+    const value = normalRecord.parse(structuredClone(normalRecord.parse(input)));
+    reviewed=reviewed?Object.freeze({...reviewed}):undefined;
+    attachment=attachment?Object.freeze({...attachment}):undefined;
     const meta = value.metadata;
     if (meta.profileId !== ctx.profileId || meta.state !== 'active' || meta.revision !== (expected === null ? 1 : revision.parse(expected + 1))) throw new Error('INVALID_INPUT');
     if (expected !== null) revision.parse(expected);
-    const digest = await digestBytes(new TextEncoder().encode(JSON.stringify([expected,value,reviewed??null,attachment??null])));
+    const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(parsedOriginalHash===undefined?[expected,value,reviewed??null,attachment??null]:[expected,value,reviewed??null,attachment??null,parsedOriginalHash])));
     this.assertCurrent(ctx);
     return withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('rw',[
       this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors,this.db.blobManifest
@@ -168,6 +171,15 @@ export class KnowledgeRepository {
       if(meta.kind==='document'){
         const fields=documentFields.parse(value.payload.fields);
         const before=old?.value.metadata.kind==='document'?documentFields.parse(old.value.payload.fields):null;
+        if(parsedOriginalHash!==undefined){
+          if(attachment||!before||before.attachmentIds.length!==1||!fields.parser||
+            old?.value.payload.hash!==parsedOriginalHash||value.payload.hash!==parsedOriginalHash||
+            JSON.stringify(before.attachmentIds)!==JSON.stringify(fields.attachmentIds)||old.value.payload.mime!==value.payload.mime)throw new Error('POLICY_DENIED');
+          const original=await this.db.blobManifest.get([ctx.profileId,before.attachmentIds[0]!]);
+          if(!original||original.state!=='COMMITTED'||original.partition!=='NORMAL'||original.recordId!==meta.id||original.checksum!==parsedOriginalHash)throw new Error('POLICY_DENIED');
+        }else if(before&&(JSON.stringify(before.parser)!==JSON.stringify(fields.parser)||(before.parser&&before.text!==fields.text))){
+          throw new Error('POLICY_DENIED');
+        }
         if(attachment){
           if(expected===null||!before||before.attachmentIds.length||before.parser||old?.value.payload.hash!==null||
             fields.attachmentIds.length!==1||fields.attachmentIds[0]!==attachment.id||fields.parser||
@@ -182,7 +194,7 @@ export class KnowledgeRepository {
           if(JSON.stringify(before.attachmentIds)!==JSON.stringify(fields.attachmentIds)||old?.value.payload.hash!==value.payload.hash||
             old?.value.payload.mime!==value.payload.mime)throw new Error('POLICY_DENIED');
         }else if(fields.attachmentIds.length||fields.parser||value.payload.hash!==null)throw new Error('POLICY_DENIED');
-      }else if(attachment)throw new Error('INVALID_INPUT');
+      }else if(attachment||parsedOriginalHash!==undefined)throw new Error('INVALID_INPUT');
       // Policy transitions require the dedicated fence/encryption path, never ordinary edit.
       if (old && JSON.stringify(old.value.metadata.policy) !== JSON.stringify(meta.policy)) throw new Error('POLICY_DENIED');
       if (old && (old.value.metadata.kind !== meta.kind || old.value.metadata.createdAt !== meta.createdAt)) throw new Error('INVALID_INPUT');

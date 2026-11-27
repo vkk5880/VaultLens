@@ -182,3 +182,26 @@ it('cleans earlier fenced edits when a later delete erases their record',async()
  expect((await db.mutationJournal.get([profile,edited.operationId]))?.state).toBe('CLEANED');
  expect(await resumeLocalDeletion(db,ctx,edited.operationId,participants)).toBe('cleaned');
 });
+
+it('snapshots the canonical input before asynchronous receipt hashing',async()=>{
+ const repo=new KnowledgeRepository(db,{current:()=>true,allows:()=>true});
+ const record=captureValue(profile,{kind:'note',title:'synthetic',tags:[],fields:{text:'before'}});
+ const pending=repo.save(context(profile,await readEpoch(db)),record,null);
+ (record.payload.fields as {text:string}).text='after';
+ await pending;
+ const saved=await repo.read(context(profile,await readEpoch(db)),record.metadata.id);
+ expect(saved?.payload.fields).toEqual({text:'before'});
+});
+it('rejects forged parser text and metadata on an ordinary document edit',async()=>{
+ const authority={current:()=>true,allows:()=>true},repo=new KnowledgeRepository(db,authority);
+ const record=captureValue(profile,{kind:'document',title:'synthetic',tags:[],fields:{text:'',attachmentIds:[]}});
+ await repo.save(context(profile,await readEpoch(db)),record,null);
+ const blobs=new NormalBlobStore(db,authority,'idb',32*1024*1024);
+ await blobs.attachDocument(repo,context(profile,await readEpoch(db)),record.metadata.id,1,'application/pdf',new TextEncoder().encode('synthetic'));
+ const row=await repo.read(context(profile,await readEpoch(db)),record.metadata.id);
+ const fields=row!.payload.fields as {text:string;attachmentIds:string[]};
+ const forged={...row!,metadata:{...row!.metadata,revision:3},payload:{...row!.payload,fields:{...fields,text:'false',
+  parser:{version:1,pages:[{page:1,start:0,end:5}],partial:false,originalPages:1}}}};
+ await expect(repo.save(context(profile,await readEpoch(db)),forged,2)).rejects.toThrow('POLICY_DENIED');
+ expect((await repo.read(context(profile,await readEpoch(db)),record.metadata.id))?.metadata.revision).toBe(2);
+});

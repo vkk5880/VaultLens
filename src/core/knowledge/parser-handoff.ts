@@ -12,10 +12,12 @@ const handoff=z.object({recordId:identity,revision,parserVersion:revision,origin
 /** Group 05 supplies a locally parsed, validated immutable source. Never reads URLs or arbitrary files. */
 export async function commitParsedDocument(repo:KnowledgeRepository,ctx:OperationContext,input:unknown,confirmPartial:boolean){
  const parsed=handoff.parse(input);
+ if(parsed.pages.reduce((total,page)=>total+page.text.length,0)>262144)throw new Error('QUOTA');
  if(parsed.partial&&!confirmPartial)throw new Error('POLICY_DENIED');
  const original=await repo.read(ctx,parsed.recordId);
  if(!original||original.metadata.kind!=='document'||original.metadata.revision!==parsed.revision||original.payload.hash!==parsed.originalHash)throw new Error('STALE_OPERATION');
  const old=documentFields.parse(original.payload.fields);
+ if(old.attachmentIds.length!==1)throw new Error('POLICY_DENIED');
  let text='';const pages:{page:number;start:number;end:number}[]=[];
  for(const page of parsed.pages){
   const normalized=normalizeWithSpans(page.text).text;
@@ -25,5 +27,5 @@ export async function commitParsedDocument(repo:KnowledgeRepository,ctx:Operatio
   pages.push({page:page.page,start,end:text.length});
  }
  const fields=documentFields.parse({...old,text,parser:{version:parsed.parserVersion,pages,partial:parsed.partial,originalPages:parsed.originalPages}});
- return repo.save(ctx,normalRecord.parse({...original,metadata:{...original.metadata,revision:parsed.revision+1,updatedAt:new Date().toISOString()},payload:{...original.payload,fields}}),parsed.revision);
+ return repo.save(ctx,normalRecord.parse({...original,metadata:{...original.metadata,revision:parsed.revision+1,updatedAt:new Date().toISOString()},payload:{...original.payload,fields}}),parsed.revision,undefined,undefined,parsed.originalHash);
 }
