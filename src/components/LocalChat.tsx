@@ -1,20 +1,44 @@
-import {useEffect,useState} from 'react';
+import {useEffect,useState,useRef} from 'react';
 import type {NormalRecord} from '../core/storage/schema';
 import {threadSchema} from '../core/storage/schema';
+import {MutationReview} from './MutationReview';
+import type {MutationPreview} from '../core/tools/mutation-review';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 
 export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;workspace:LocalWorkspace;onChanged:()=>Promise<void>}){
  const {turns}=threadSchema.parse(record.payload.fields);
  const [draft,setDraft]=useState(''),[ready,setReady]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
+ const [deviceState,setDeviceState]=useState(workspace.aiState),[tools,setTools]=useState(false),[proposal,setProposal]=useState<MutationPreview|null>(null);
+ const active=useRef<AbortController|null>(null);
+ useEffect(()=>()=>{active.current?.abort();workspace.cancelAI();},[workspace]);
  const id=record.metadata.id,revision=record.metadata.revision;
  useEffect(()=>{let active=true;void workspace.loadDraft(id,revision).then(t=>{if(active){setDraft(t??'');setReady(true);}}).catch(()=>{if(active)setStatus('Draft unavailable.');});return()=>{active=false;};},[workspace,id,revision]);
  const last=turns[turns.length-1];
  return <section aria-label="Local chat history">
-  <h3>{record.payload.title}</h3><p>AI is not configured. You can save messages and drafts locally.</p>
+  <h3>{record.payload.title}</h3><p>{workspace.aiAvailable?'Local AI: '+deviceState:'AI is not configured. You can save messages and drafts locally.'}</p>
   {turns.map(turn=><p key={turn.id}><strong>{turn.role}: </strong>{turn.text}</p>)}
   <label>Draft<textarea value={draft} onChange={e=>setDraft(e.target.value)} maxLength={32768} disabled={!ready||busy}/></label>
   <button type="button" disabled={!ready||busy} onClick={()=>{setBusy(true);void workspace.draft(id,revision,draft).then(()=>setStatus('Draft saved.')).catch(()=>setStatus('Draft not saved.')).finally(()=>setBusy(false));}}>Save draft</button>
   <button type="button" disabled={!ready||busy||!draft.trim()} onClick={()=>{setBusy(true);void workspace.addUserTurn(id,revision,draft,last?.id??null,last?.branchId??crypto.randomUUID()).then(()=>onChanged()).catch(()=>setStatus('Message not saved.')).finally(()=>setBusy(false));}}>Save message</button>
+  {workspace.aiAvailable&&<>
+   <button type="button" disabled={busy||deviceState==='ready'} onClick={()=>{
+    const controller=new AbortController();active.current=controller;setBusy(true);
+    void workspace.prepareAI(controller.signal,n=>setStatus('Preparing local model: '+Math.round(n*100)+'%'))
+     .then(()=>setStatus('Local model ready.')).catch(()=>setStatus('Model preparation unavailable.')).finally(()=>{setDeviceState(workspace.aiState);setBusy(false);});
+   }}>Prepare on-device model</button>
+   <label><input type="checkbox" checked={tools} disabled={busy} onChange={e=>setTools(e.target.checked)}/>Use local knowledge tools</label>
+   <button type="button" disabled={busy||!ready||!draft.trim()||deviceState!=='ready'||!!proposal} onClick={()=>{
+    const controller=new AbortController();active.current=controller;setBusy(true);
+    void workspace.answerChat(id,revision,draft,controller.signal,tools).then(async answer=>{
+     if(controller.signal.aborted)return;
+     if(answer.proposal){setProposal(answer.proposal);setStatus('Review proposed change. Nothing has been written.');}
+     else{setStatus('Local response saved.');await onChanged();}
+    }).catch(()=>setStatus('Local inference unavailable or context changed. Your draft was not sent.')).finally(()=>setBusy(false));
+   }}>Ask on device</button>
+   {busy&&<button type="button" onClick={()=>{active.current?.abort();workspace.cancelAI();setStatus('Stopped.');}}>Stop</button>}
+   {proposal&&<MutationReview preview={proposal} onConfirm={async(id,digest)=>{await workspace.confirmAI(id,digest);setProposal(null);await onChanged();}}
+    onCancel={()=>{workspace.cancelAI();setProposal(null);}}/>}
+  </>}
   <p role="status">{status}</p>
  </section>;
 }
