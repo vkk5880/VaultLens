@@ -44,8 +44,8 @@ export class LocalWorkspace {
   this.changes=new BroadcastChannel('vaultlens:knowledge-changed');
   this.changes.onmessage=()=>onChange();
  }
- static async open(onChange:()=>void,onBlocked:()=>void){
-  const db=await openKnowledgeDb(onBlocked);
+ static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>){
+  const db=await openKnowledgeDb(onBlocked,beforeUpgrade);
   try{return new LocalWorkspace(db,await localProfile(db),onChange);}
   catch(error){db.close();throw error;}
  }

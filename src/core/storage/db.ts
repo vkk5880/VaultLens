@@ -38,7 +38,14 @@ export class KnowledgeDb extends Dexie {
 }
 export const POLICY_EPOCH = 'origin:policyEpoch';
 export const DEVICE_ONLY = 'origin:deviceOnly';
-export async function openKnowledgeDb(onBlocked: () => void): Promise<KnowledgeDb> {
+export async function openKnowledgeDb(onBlocked: () => void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>): Promise<KnowledgeDb> {
+  if(await Dexie.exists('vaultlens-knowledge')){
+    const previous=new Dexie('vaultlens-knowledge');
+    let version:number;
+    try{await previous.open();version=previous.verno;}finally{previous.close();}
+    if(version>3)throw new Error('STORAGE_UNAVAILABLE');
+    if(version<3&&(!beforeUpgrade||!await beforeUpgrade(version,3)))throw new Error('MIGRATION_CONFIRMATION_REQUIRED');
+  }
   const db = new KnowledgeDb();
   db.on('blocked', onBlocked);
   try {

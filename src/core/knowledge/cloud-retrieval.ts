@@ -1,14 +1,21 @@
+import MiniSearch from 'minisearch';
 import type {OperationContext} from '../contracts/runtime';
 import type {Source} from '../contracts/domain';
 import type {KnowledgeRepository} from './repository';
-import {searchExactCorpus,recordText} from './fallback-index';
+import {tokenize} from './fallback-index';
 
-/** Group 03 issues the exact public scope and independent public query. This never dispatches to a provider. */
+/** Group 03 authorizes the exact independent public query and record/span scope. No provider dispatch. */
 export async function retrieveApprovedPublic(repo:KnowledgeRepository,ctx:OperationContext,sources:readonly Source[],publicQuery:string){
  const eligible=await repo.readExactApproved(ctx,sources,publicQuery);
- const scores=new Map(searchExactCorpus(eligible,publicQuery).map(r=>[r.id,r.score]));
- const matches=eligible.filter(r=>scores.has(r.metadata.id)).sort((a,b)=>scores.get(b.metadata.id)!-scores.get(a.metadata.id)!||a.metadata.id.localeCompare(b.metadata.id)).slice(0,8);
- // Re-read the exact scope and authorization, rather than relying on epoch alone.
- await repo.readExactApproved(ctx,sources,publicQuery);
- return matches.map(r=>({id:r.metadata.id,revision:r.metadata.revision,title:r.payload.title,text:recordText(r).slice(0,8192)}));
+ const docs=eligible.map((row,id)=>({id,text:row.text}));
+ const index=new MiniSearch<{id:number;text:string}>({fields:['text'],tokenize});
+ try{
+  index.addAll(docs);
+  const tokens=tokenize(publicQuery);
+  const matches=tokens.length?index.search(tokens.join(' '),{combineWith:'AND',prefix:false,fuzzy:false}):docs.map(row=>({id:row.id,score:0}));
+  const selected=[...matches].sort((a,b)=>b.score-a.score||Number(a.id)-Number(b.id)).slice(0,8).map(row=>eligible[Number(row.id)]!);
+  await repo.readExactApproved(ctx,sources,publicQuery);
+  // Titles and neighboring text are not inferred from approved snippets.
+  return selected;
+ }finally{index.removeAll();}
 }

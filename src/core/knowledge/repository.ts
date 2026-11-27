@@ -7,6 +7,7 @@ import type { KnowledgeDb } from '../storage/db';
 import { readEpoch, bumpEpoch, nextSequence, digestBytes } from '../storage/transactions';
 import { withWriter } from '../storage/writer-lock';
 import { currentLineage } from './lineage';
+import { normalizedSourceText,validateSourceLocator } from './provenance';
 import {proposalSchema,reviewProposal} from './extraction';
 
 /** Internal host boundary; only the policy coordinator may construct this adapter. */
@@ -60,15 +61,16 @@ export class KnowledgeRepository {
       return {records,partial:budgetExceeded||rows.length>limit};
     }));
   }
-  async readExactApproved(ctx:OperationContext,sources:readonly Source[],publicQuery:string):Promise<NormalRecord[]> {
+  async readExactApproved(ctx:OperationContext,sources:readonly Source[],publicQuery:string):Promise<{source:Source;text:string}[]> {
     const parsed=source.array().min(1).max(20).safeParse(sources);
     if(!parsed.success)throw new Error('POLICY_DENIED');
-    sources=Object.freeze(parsed.data.map(ref=>Object.freeze(ref)));
+    sources=Object.freeze(parsed.data.map(ref=>Object.freeze({...ref,...(ref.offsets?{offsets:Object.freeze({...ref.offsets})}:{})})));
     if(typeof publicQuery!=='string'||publicQuery.length>512||!sources.length||sources.length>20||!this.authority.allowsCloudScope?.(ctx,sources,publicQuery))throw new Error('POLICY_DENIED');
     this.assertCurrent(ctx);
     return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.normalRecords,this.db.settings],async()=>{
       if(await readEpoch(this.db)!==ctx.policyEpoch||!this.authority.allowsCloudScope?.(ctx,sources,publicQuery))throw new Error('POLICY_DENIED');
-      const records:NormalRecord[]=[];
+      const records:{source:Source;text:string}[]=[];
+      let total=0;
       for(const ref of sources){
         if(ref.profileId!==ctx.profileId)throw new Error('POLICY_DENIED');
         const row=await this.db.normalRecords.get([ctx.profileId,ref.id]);
@@ -76,9 +78,14 @@ export class KnowledgeRepository {
         const meta=row.value.metadata,effective=await currentLineage(this.db,meta);
         if(!effective||effective.storage!=='NORMAL'||effective.egress!=='APPROVED_CLOUD'||meta.policy.egress!=='APPROVED_CLOUD'||
           !this.authority.allows(ctx,meta,'read',effective))throw new Error('POLICY_DENIED');
-        // Scope is the complete approved record, never a wider source inferred from an approved snippet.
-        if(ref.page!==undefined||ref.offsets!==undefined||ref.extractionVersion!==undefined||ref.chunkVersion!==undefined||ref.contentHash!==undefined)throw new Error('POLICY_DENIED');
-        if(!records.some(r=>r.metadata.id===ref.id))records.push(normalRecord.parse(row.value));
+        const record=normalRecord.parse(row.value);
+        if(!validateSourceLocator(record,ref))throw new Error('POLICY_DENIED');
+        const normalized=normalizedSourceText(record,ref);
+        if(normalized===null)throw new Error('POLICY_DENIED');
+        const text=ref.offsets?normalized.slice(ref.offsets.start,ref.offsets.end):normalized;
+        total+=new TextEncoder().encode(text).length;
+        if(total>256*1024)throw new Error('QUOTA');
+        if(!records.some(r=>matchesSource(r.source,ref)))records.push({source:ref,text});
       }
       this.assertCurrent(ctx);
       if(!this.authority.allowsCloudScope?.(ctx,sources,publicQuery))throw new Error('POLICY_DENIED');
