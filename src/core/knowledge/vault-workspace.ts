@@ -130,6 +130,7 @@ export class VaultWorkspace{
    .filter(j=>j.kind==='transition'&&j.state!=='CLEANED').limit(32).toArray();
   let remaining=0;
   for(const j of pending){
+   if((await this.db.mutationJournal.get([this.#session.profileId,j.operationId]))?.state==='CLEANED')continue;
    if(!releaseVerified())throw new Error('POLICY_DENIED');
    try{
     const handoff=await this.run('mutate',async ctx=>{

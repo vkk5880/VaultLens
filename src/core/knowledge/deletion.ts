@@ -4,6 +4,7 @@ import { descendants,currentLineage } from './lineage';
 import { readEpoch,nextSequence } from '../storage/transactions';
 import {logicalBytes,releaseCanonicalBytes} from '../storage/canonical-budget';
 import { withWriter } from '../storage/writer-lock';
+import {readTransitionGroup,groupKey,ownerKey} from './transition-group';
 
 /** Internal maintenance contract. Cross-group caches and encrypted lifecycle must acknowledge separately. */
 export interface CleanupParticipants {
@@ -63,7 +64,15 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
    await check();
    const journal=await validateJournal();
    if(journal.state==='CLEANED')return 'cleaned' as const;
+   const group=transition?.targetStorage==='VAULT'?await readTransitionGroup(db,ctx.profileId,operationId):null;
    const now=await collect(journal.id,journal.kind as 'delete'|'edit'|'transition');
+   if(group){
+    if(group.root!==operationId||group.entries.length!==now.length||group.entries.some(e=>!now.includes(e.id)))return 'pending' as const;
+    for(const entry of group.entries){
+     const j=await db.mutationJournal.get([ctx.profileId,entry.operationId]),sealed=await db.vaultEnvelopes.get([ctx.profileId,entry.id]);
+     if(j?.state!=='COMMITTED'||j.id!==entry.id||j.revision!==entry.revision||sealed?.revision!==entry.revision)return 'pending' as const;
+    }
+   }
    if(now.length!==targets.length||now.some(id=>!targets.includes(id)))return 'pending' as const;
    for(const id of targets){
      const record=await db.normalRecords.get([ctx.profileId,id]);
@@ -95,7 +104,7 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
       .filter(row=>row.state==='FENCED'&&(row.kind==='edit'||row.kind==='delete')).toArray();
      for(const entry of pending)await db.mutationJournal.put({...entry,state:'CLEANED'});
      // Descendant tombstones prevent reuse of a purged identity.
-     if(id!==journal.id)await db.mutationJournal.add({profileId:ctx.profileId,operationId:crypto.randomUUID(),id,state:'CLEANED',kind:'delete',revision:journal.revision});
+     if(id!==journal.id&&!group?.entries.some(e=>e.id===id))await db.mutationJournal.add({profileId:ctx.profileId,operationId:crypto.randomUUID(),id,state:'CLEANED',kind:'delete',revision:journal.revision});
    }
    await releaseCanonicalBytes(db,ctx.profileId,released);
    if(transition?.targetStorage==='NORMAL'){
@@ -108,6 +117,15 @@ export async function purgeDeleted(db:KnowledgeDb,ctx:OperationContext,operation
      await db.indexDocuments.delete([ctx.profileId,id]);
      const sequence=await nextSequence(db,ctx.profileId);
      await db.dirty.put({profileId:ctx.profileId,id,revision:journal.revision,sequence,policyEpoch:ctx.policyEpoch});
+   }
+   if(group){
+    for(const entry of group.entries){
+     const j=await db.mutationJournal.get([ctx.profileId,entry.operationId]);
+     if(!j)throw new Error('CLEANUP_PENDING');
+     await db.mutationJournal.put({...j,state:'CLEANED'});
+     await db.settings.delete(ownerKey(ctx.profileId,entry.operationId));
+    }
+    await db.settings.delete(groupKey(ctx.profileId,group.root));
    }
    await db.mutationJournal.put({...journal,state:'CLEANED'});
    await check();

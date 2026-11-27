@@ -1,7 +1,7 @@
 import {identity,revision} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
 import type {KnowledgeDb} from '../storage/db';
-import {normalRecord,documentFields} from '../storage/schema';
+import {normalRecord,documentFields,threadSchema} from '../storage/schema';
 import type {NormalRecord,BlobManifest} from '../storage/schema';
 import {readEpoch,bumpEpoch,nextSequence,digestBytes} from '../storage/transactions';
 import {withWriter,notifyPolicyEpoch} from '../storage/writer-lock';
@@ -15,8 +15,11 @@ import type {PreparedVaultBlob,VaultAttachment} from './vault-blob-store';
 import {readBlob} from '../storage/blob-backend';
 import {rowSchema} from '../sync/outbox';
 import {parseOperation} from '../sync/sync-envelope';
+import {transitionGroup,groupKey,ownerKey,readTransitionGroup} from '../knowledge/transition-group';
+import type {TransitionEntry} from '../knowledge/transition-group';
+import type {Source} from '../contracts/domain';
 
-/** Independent record and original attachments. Ambiguous shared or derived closure is rejected before fencing. */
+/** All current descendants in a closed lineage graph are fenced together. Ambiguous ownership is rejected. */
 export class VaultTransition{
   private readonly cipher:VaultCipher;
   constructor(private readonly db:KnowledgeDb,private readonly session:VaultSession,
@@ -25,9 +28,20 @@ export class VaultTransition{
     if(ctx.purpose!=='mutate'||!this.current(ctx)||!this.session.isCurrent(access)||ctx.profileId!==access.profileId||
       ctx.policyEpoch!==access.policyEpoch||ctx.signal.aborted||performance.now()>=ctx.deadline)throw new Error('POLICY_DENIED');
   }
-  private prepare(value:NormalRecord,history:NormalRecord[],attachments:VaultAttachment[]=[]){
+  private prepare(value:NormalRecord,history:NormalRecord[],attachments:VaultAttachment[]=[],group:TransitionEntry[]=[]){
     const m=value.metadata;
-    const candidate=vaultPackage.parse({value:{metadata:{...m,state:'active',policy:{storage:'VAULT',egress:'NEVER',sync:'NEVER',version:revision.parse(m.policy.version+1)}},payload:value.payload},history,attachments});
+    const map=(ref:Source):Source=>{
+      const target=group.find(entry=>entry.id===ref.id);
+      if(!target||target.revision!==ref.revision+1||target.policyVersion!==ref.policyVersion+1)throw new Error('STALE_OPERATION');
+      return {...ref,revision:target.revision,policyVersion:target.policyVersion};
+    };
+    const lineage=m.lineage.map(map);
+    const fields=m.kind==='chat'?(()=>{const thread=threadSchema.parse(value.payload.fields);
+      return {...thread,turns:thread.turns.map(turn=>({...turn,evidence:turn.evidence.map(map)}))};
+    })():value.payload.fields;
+    const candidate=vaultPackage.parse({value:{metadata:{...m,lineage,state:'active',
+      policy:{storage:'VAULT',egress:'NEVER',sync:'NEVER',version:revision.parse(m.policy.version+1)}},
+      payload:{...value.payload,fields}},history,attachments});
     if(new TextEncoder().encode(JSON.stringify(candidate)).length>MAX_ENVELOPE_BYTES)throw new Error('QUOTA');
     return candidate;
   }
@@ -82,54 +96,88 @@ export class VaultTransition{
       this.db.settings,this.db.normalRecords,this.db.reverseLineage,this.db.blobManifest,this.db.outbox,
       this.db.mutationJournal,this.db.vaultEnvelopes,this.db.dirty,this.db.revisions,this.db.drafts],async()=>{
       this.check(ctx,access);
-      const row=await this.db.normalRecords.get([ctx.profileId,id]),m=row?.value.metadata;
-      if(await readEpoch(this.db)!==ctx.policyEpoch||!row||!m||m.revision!==expected||m.state!=='active'||
-        m.lineage.length||!await currentLineage(this.db,m)||
-        (await descendants(this.db,ctx.profileId,id)).length!==1||
-        await this.db.drafts.where('[profileId+recordId]').equals([ctx.profileId,id]).first()||
-        await this.db.vaultEnvelopes.get([ctx.profileId,id])||
-        await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,id]).filter(j=>j.state!=='CLEANED').first())
-        throw new Error('POLICY_DENIED');
-      const rev=revision.parse(expected+1);
-      const value=normalRecord.parse({...row.value,metadata:{...m,state:'superseded',revision:rev,updatedAt:new Date().toISOString()}});
-      const history=await this.db.revisions.where('[profileId+id]').equals([ctx.profileId,id]).limit(257).toArray();
-      if(history.length>256)throw new Error('QUOTA');
-      const originals=await this.originals(ctx.profileId,id,value,history.map(h=>h.value));
-      // Preflight envelope size with a bounded pointer estimate; actual pointers are created after fencing.
-      const pointerBytes=originals.length*512;
-      if(new TextEncoder().encode(JSON.stringify({value,history:history.map(h=>h.value)})).length+pointerBytes>MAX_ENVELOPE_BYTES)
-        throw new Error('QUOTA');
-      await this.fenceOutbox(ctx,id);
+      if(await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
+      const ids=await descendants(this.db,ctx.profileId,id);
+      if(ids.length>32)throw new Error('QUOTA');
+      const entries:TransitionEntry[]=[],snapshots=[];
+      for(const target of ids){
+        const row=await this.db.normalRecords.get([ctx.profileId,target]),m=row?.value.metadata;
+        if(!row||!m||m.state!=='active'||(target===id&&m.revision!==expected)||
+          m.lineage.some(ref=>!ids.includes(ref.id))||!await currentLineage(this.db,m)||
+          await this.db.drafts.where('[profileId+recordId]').equals([ctx.profileId,target]).first()||
+          await this.db.vaultEnvelopes.get([ctx.profileId,target])||
+          await this.db.mutationJournal.where('[profileId+id]').equals([ctx.profileId,target]).filter(j=>j.state!=='CLEANED').first())
+          throw new Error('POLICY_DENIED');
+        const rev=revision.parse(m.revision+1),operationId=target===id?ctx.operationId:crypto.randomUUID();
+        const value=normalRecord.parse({...row.value,metadata:{...m,state:'superseded',revision:rev,updatedAt:new Date().toISOString()}});
+        const history=await this.db.revisions.where('[profileId+id]').equals([ctx.profileId,target]).limit(257).toArray();
+        if(history.length>256)throw new Error('QUOTA');
+        const originals=await this.originals(ctx.profileId,target,value,history.map(h=>h.value));
+        if(new TextEncoder().encode(JSON.stringify({value,history:history.map(h=>h.value)})).length+originals.length*512>MAX_ENVELOPE_BYTES)
+          throw new Error('QUOTA');
+        entries.push({id:target,revision:rev,policyVersion:revision.parse(m.policy.version+1),operationId});
+        snapshots.push({row,value,operationId});
+      }
+      const group=transitionGroup.parse({root:ctx.operationId,entries});
       const policyEpoch=await bumpEpoch(this.db,ctx.policyEpoch);
-      await reserveCanonicalBytes(this.db,ctx.profileId,logicalBytes(value)-logicalBytes(row.value),true);
-      await this.db.normalRecords.put({...row,value,policyEpoch});
-      await this.db.dirty.put({profileId:ctx.profileId,id,revision:rev,policyEpoch,sequence:await nextSequence(this.db,ctx.profileId)});
-      await this.db.mutationJournal.add({profileId:ctx.profileId,id,operationId:ctx.operationId,revision:rev,kind:'transition',state:'FENCED'});
+      for(const {row,value,operationId} of snapshots){
+        const {id:target,revision:rev}=value.metadata;
+        await this.fenceOutbox(ctx,target);
+        await reserveCanonicalBytes(this.db,ctx.profileId,logicalBytes(value)-logicalBytes(row.value),true);
+        await this.db.normalRecords.put({...row,value,policyEpoch});
+        await this.db.dirty.put({profileId:ctx.profileId,id:target,revision:rev,policyEpoch,sequence:await nextSequence(this.db,ctx.profileId)});
+        await this.db.mutationJournal.add({profileId:ctx.profileId,id:target,operationId,revision:rev,kind:'transition',state:'FENCED'});
+        await this.db.settings.add({key:ownerKey(ctx.profileId,operationId),value:ctx.operationId});
+      }
+      await this.db.settings.add({key:groupKey(ctx.profileId,ctx.operationId),value:JSON.stringify(group)});
       this.check(ctx,access);
-      return {operationId:ctx.operationId,revision:rev,policyEpoch};
+      return {operationId:ctx.operationId,revision:revision.parse(expected+1),policyEpoch};
     }));
-    // Fence invalidates the old unlock; resume requires a fresh unlock at the durable epoch.
     this.session.invalidate();notifyPolicyEpoch();return result;
   }
   async resume(ctx:OperationContext,operationId:string){
     identity.parse(operationId);
     const access=await this.session.access();this.check(ctx,access);
+    const group=await readTransitionGroup(this.db,ctx.profileId,operationId);
+    const rootId=group?.root??operationId;
+    const root=await this.db.mutationJournal.get([ctx.profileId,rootId]);
+    if(!root||root.kind!=='transition'||root.state==='CLEANED')throw new Error('POLICY_DENIED');
+    if(root.state==='COMMITTED')return this.handoff(ctx,root.id,root.revision,rootId);
+    const operations=group?.entries.map(entry=>entry.operationId)??[rootId];
+    for(const op of operations)await this.stage(ctx,access,op,group?.entries??[]);
+    await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
+      this.db.settings,this.db.normalRecords,this.db.mutationJournal,this.db.vaultEnvelopes],async()=>{
+      this.check(ctx,access);
+      if(await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
+      for(const op of operations){
+        const current=await this.db.mutationJournal.get([ctx.profileId,op]);
+        if(!current||current.kind!=='transition'||current.state!=='STAGED')throw new Error('STALE_OPERATION');
+        const normal=await this.db.normalRecords.get([ctx.profileId,current.id]),sealed=await this.db.vaultEnvelopes.get([ctx.profileId,current.id]);
+        if(normal?.value.metadata.revision!==current.revision||normal.value.metadata.state!=='superseded'||sealed?.revision!==current.revision)
+          throw new Error('STALE_OPERATION');
+        await this.db.mutationJournal.put({...current,state:'COMMITTED'});
+      }
+      this.check(ctx,access);
+    }));
+    return this.handoff(ctx,root.id,root.revision,rootId);
+  }
+  private async stage(ctx:OperationContext,access:VaultAccess,operationId:string,group:TransitionEntry[]){
     const snapshot=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[
       this.db.settings,this.db.normalRecords,this.db.mutationJournal,this.db.revisions,this.db.vaultEnvelopes,this.db.blobManifest],async()=>{
       this.check(ctx,access);
       if(await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
       const j=await this.db.mutationJournal.get([ctx.profileId,operationId]);
-      if(!j||j.kind!=='transition'||!['FENCED','STAGED','COMMITTED'].includes(j.state))throw new Error('POLICY_DENIED');
+      if(!j||j.kind!=='transition'||!['FENCED','STAGED'].includes(j.state))throw new Error('POLICY_DENIED');
+      const entry=group.find(e=>e.operationId===operationId);
+      if(group.length&&(!entry||entry.id!==j.id||entry.revision!==j.revision))throw new Error('STALE_OPERATION');
       const row=await this.db.normalRecords.get([ctx.profileId,j.id]);
       if(!row||row.value.metadata.state!=='superseded'||row.value.metadata.revision!==j.revision)throw new Error('CONFLICT');
-      if(j.state==='COMMITTED')return {j,row,history:[],sealed:undefined,originals:[]};
       const history=await this.db.revisions.where('[profileId+id]').equals([ctx.profileId,j.id]).limit(257).toArray();
       if(history.length>256)throw new Error('QUOTA');
       return {j,row,history:history.map(h=>h.value),sealed:await this.db.vaultEnvelopes.get([ctx.profileId,j.id]),
         originals:await this.originals(ctx.profileId,j.id,row.value,history.map(h=>h.value))};
     }));
     const {j,row}=snapshot;
-    if(j.state==='COMMITTED')return this.handoff(ctx,j.id,j.revision,operationId);
     if(j.state==='FENCED'){
       const prepared:PreparedVaultBlob[]=[];
       try{
@@ -140,7 +188,7 @@ export class VaultTransition{
             prepared.push(await prepareVaultBlob(this.cipher,access,j.id,original.id,j.revision,bytes));
           }finally{bytes.fill(0);}
         }
-        const value=this.prepare(row.value,snapshot.history,prepared.map(b=>b.pointer));
+        const value=this.prepare(row.value,snapshot.history,prepared.map(b=>b.pointer),group);
         const ciphertext=await sealPackage(this.cipher,access,value);
         await openPackage(access,j.id,j.revision,ciphertext);
         await this.writeStage(ctx,access,operationId,j.id,j.revision,ciphertext,prepared,snapshot.originals);
@@ -150,17 +198,6 @@ export class VaultTransition{
       const verified=await openPackage(access,j.id,j.revision,snapshot.sealed.ciphertext);
       for(const pointer of verified.attachments??[]){const bytes=await readVaultBlob(this.db,access,j.id,pointer);bytes.fill(0);}
     }
-    await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
-      this.db.settings,this.db.normalRecords,this.db.mutationJournal,this.db.vaultEnvelopes],async()=>{
-      this.check(ctx,access);
-      const current=await this.db.mutationJournal.get([ctx.profileId,operationId]),
-        normal=await this.db.normalRecords.get([ctx.profileId,j.id]),sealed=await this.db.vaultEnvelopes.get([ctx.profileId,j.id]);
-      if(await readEpoch(this.db)!==ctx.policyEpoch||current?.state!=='STAGED'||current.revision!==j.revision||
-        normal?.value.metadata.revision!==j.revision||normal.value.metadata.state!=='superseded'||sealed?.revision!==j.revision)
-        throw new Error('STALE_OPERATION');
-      await this.db.mutationJournal.put({...current,state:'COMMITTED'});this.check(ctx,access);
-    }));
-    return this.handoff(ctx,j.id,j.revision,operationId);
   }
   private handoff(ctx:OperationContext,id:string,rev:number,operationId:string){
     return {profileId:ctx.profileId,id,revision:rev,operationId,policyEpoch:ctx.policyEpoch,
