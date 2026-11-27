@@ -7,5 +7,6 @@ export default defineConfig({
     setupFiles: ['tests/rules/emulator-guard.ts'],
     fileParallelism: false,
     passWithNoTests: false,
+    ...(process.env.VAULTLENS_RULES_REPORT ? { reporters: ['json' as const], outputFile: process.env.VAULTLENS_RULES_REPORT } : {}),
   },
 });
