@@ -1,4 +1,5 @@
 import { defineConfig, devices } from '@playwright/test';
+import { existsSync } from 'node:fs';
 
 const origin = 'http://127.0.0.1:4173';
 const hosted = process.env.VAULTLENS_HOSTED_URL;
@@ -10,7 +11,11 @@ if (probeHosted && (!capability || new URL(probeHosted).protocol !== 'https:' ||
   throw new Error('Hosted capability origin must be explicitly authorized and exact');
 }
 const physical = process.env.VAULTLENS_PHYSICAL_CHROME === '1';
-if (hosted && new URL(hosted).protocol !== 'https:') throw new Error('Hosted target must use HTTPS');
+if (hosted && (new URL(hosted).protocol !== 'https:' || new URL(hosted).origin !== hosted)) throw new Error('Hosted target must be an exact HTTPS origin');
+const existingBuild = process.env.VAULTLENS_USE_EXISTING_BUILD === '1';
+if (existingBuild && (capability || !existsSync('dist/manifest.json') || !existsSync('dist/offline-manifest.json'))) {
+  throw new Error('Existing-build tests require the built candidate and offline inventory');
+}
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -31,5 +36,5 @@ export default defineConfig({
     command: 'npm run dev -- --port 4174 --strictPort',
     url: probeOrigin + '/tests/capability/index.html', reuseExistingServer: false, timeout: 120_000,
     env: { VITE_CAPABILITY_PROBE: '1' },
-  } : { command: 'npm run build && npm run preview -- --port 4173 --strictPort', url: origin, reuseExistingServer: false, timeout: 120_000 } }),
+  } : { command: (existingBuild ? '' : 'npm run build && ') + 'npm run preview -- --port 4173 --strictPort', url: origin, reuseExistingServer: false, timeout: 120_000 } }),
 });
