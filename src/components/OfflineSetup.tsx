@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import {readShellStatus} from '../sw/readiness';
+import {UpdateNotice} from './UpdateNotice';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 export function OfflineSetup({workspace}:{workspace:LocalWorkspace}){
  const [state,setState]=useState<'checking'|'missing'|'ready'|'pending'|'failed'|'setup'>('checking');
@@ -32,6 +33,7 @@ export function OfflineSetup({workspace}:{workspace:LocalWorkspace}){
    state==='failed'?'Offline setup failed or was cancelled. Existing data is unchanged.':
    state==='checking'?'Checking local shell…':'Static offline shell is not prepared.'}</p>
   {(state==='missing'||state==='failed'||state==='ready')&&<button type="button" disabled={running} onClick={()=>void prepare()}>{state==='ready'?'Check and prepare offline update':'Prepare offline application'}</button>}
+  {state==='pending'&&<UpdateNotice status="close-tabs"/>}
   {running&&<button type="button" onClick={()=>active.current?.abort()}>Cancel setup</button>}
  </section>;
 }

@@ -1,3 +1,4 @@
+import { recoverStaticSetup } from '../policy/static-recovery';
 import { WorkspaceOnlineRuntime } from '../../sw/offline-setup';
 import { createOperation } from '../contracts/runtime';
 import type { OperationContext } from '../contracts/runtime';
@@ -33,6 +34,7 @@ export class LocalWorkspace {
  private readonly lifetime=new AbortController();
  private readonly online:WorkspaceOnlineRuntime;
  private preparingOffline=false;
+ private setupTask:Promise<void>|undefined;
  private readonly active=new Set<string>();
  private readonly policyReviews=new Map<string,PolicyChangeReview>();
  private readonly repo:KnowledgeRepository;
@@ -67,18 +69,21 @@ export class LocalWorkspace {
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
   ftsCapability:()=>Capability|undefined=()=>undefined){
   const db=await openKnowledgeDb(onBlocked,beforeUpgrade);
-  try{const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability);
+  try{await recoverStaticSetup(db,AbortSignal.timeout(10000));
+   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability);
    try{await workspace.run('mutate',ctx=>repairCanonicalBudget(db,workspace.repo,ctx));return workspace;}
    catch(error){workspace.close();throw error;}
   }
   catch(error){db.close();throw error;}
  }
- close(){this.online.close();this.lifetime.abort();this.active.clear();this.policyReviews.clear();this.changes.close();this.db.close();}
+ close(){this.lifetime.abort();this.online.close();this.active.clear();this.policyReviews.clear();this.changes.close();
+  if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async prepareOffline(explicit:boolean,signal:AbortSignal){
   if(this.active.size||this.preparingOffline||this.lifetime.signal.aborted)throw new Error('BUSY');
   this.preparingOffline=true;
-  try{return await this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));}
-  finally{this.preparingOffline=false;}
+  this.setupTask=this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));
+  try{return await this.setupTask;}
+  finally{this.preparingOffline=false;this.setupTask=undefined;}
  }
  private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>){
   if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');

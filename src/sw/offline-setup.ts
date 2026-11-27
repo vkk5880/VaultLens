@@ -56,8 +56,10 @@ export class WorkspaceOnlineRuntime{
     if(!schemaCompatible(KNOWLEDGE_SCHEMA_VERSION,manifest.schema))throw new Error('INCOMPATIBLE_SCHEMA');
     await prepareOfflineShell(manifest,ctx.signal,current,(asset)=>run(asset.path,ticket=>controlled?workerAsset(asset,grant,ticket):fetchAsset(asset,ticket)));
     if(!await cacheReady(manifest,location.origin)||!current())throw new Error('CACHE_INCOMPLETE');
+    const registration=await navigator.serviceWorker.getRegistration();
     await run('/service-worker.js',ticket=>{
      if(ticket.aborted||!current())throw new Error('CANCELLED');
+     if(registration)return registration.update();
      return navigator.serviceWorker.register('/service-worker.js',{scope:'/',type:'module',updateViaCache:'none'});
     });
    }finally{this.#runtime.finish(ctx);}
