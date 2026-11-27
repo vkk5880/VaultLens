@@ -68,3 +68,5 @@ export interface DraftRow extends ScopedRow { recordId:string; revision:number; 
 export interface ProposalRow extends ScopedRow { recordId:string; revision:number; policyEpoch:number; value:unknown }
 export interface SummaryRow extends ScopedRow { recordId:string; revision:number; policyEpoch:number; value:unknown }
 export interface IndexDocument extends ScopedRow { revision:number; policyVersion:number; sequence:number; indexVersion:number; chunks:number }
+
+export interface IndexGeneration extends ScopedRow { generation:string; scopeHash:string; policyEpoch:number; rows:number; state:'STAGED'|'ACTIVE'|'RETIRED'; version:number }

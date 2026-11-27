@@ -1,7 +1,7 @@
 import Dexie from 'dexie';
 import type { Table } from 'dexie';
 import { v1Stores, v2Stores } from './migrations';
-import type { StoredRecord, RevisionRow, DirtyRow, ReceiptRow, LineageRow, JournalRow, SettingRow, ScopedRow, ChunkRow, BlobManifest, BlobChunk, JobRow, VaultEnvelope, DraftRow, ProposalRow, SummaryRow, IndexDocument } from './schema';
+import type { StoredRecord, RevisionRow, DirtyRow, ReceiptRow, LineageRow, JournalRow, SettingRow, ScopedRow, ChunkRow, BlobManifest, BlobChunk, JobRow, VaultEnvelope, DraftRow, ProposalRow, SummaryRow, IndexDocument, IndexGeneration } from './schema';
 
 export class KnowledgeDb extends Dexie {
   normalRecords!: Table<StoredRecord, [string,string]>;
@@ -12,7 +12,7 @@ export class KnowledgeDb extends Dexie {
   jobs!: Table<JobRow, [string,string]>;
   settings!: Table<SettingRow, string>;
   revisions!: Table<RevisionRow, [string,string,number]>;
-  indexState!: Table<ScopedRow, [string,string]>;
+  indexState!: Table<IndexGeneration, [string,string]>;
   outbox!: Table<ScopedRow, [string,string]>;
   audit!: Table<ScopedRow, [string,string]>;
   chatThreads!: Table<ScopedRow, [string,string]>;
