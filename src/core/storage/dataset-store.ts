@@ -12,6 +12,7 @@ import {digestBytes,readEpoch} from './transactions';
 const encoder=new TextEncoder();
 const stored=z.object({id:z.string().uuid(),profileId:z.string().uuid(),manifest:manifestSchema,
  batches:z.array(z.string()).max(100000),digest:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
+export type DatasetRow=z.infer<typeof stored>;
 const hash=(manifest:DatasetManifest,batches:readonly string[])=>digestBytes(encoder.encode(JSON.stringify([manifest,batches])));
 /** Canonical derived data; the existing datasetManifest table is removed by deletion/transition cleanup. */
 export class DatasetStore{
