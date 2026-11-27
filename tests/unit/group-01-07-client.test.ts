@@ -85,3 +85,13 @@ it('bounds simultaneous operations and releases capacity after cancellation', as
     expect(extra).not.toHaveBeenCalled();
   } finally { controllers.forEach(controller => controller.abort()); await Promise.all(runs); }
 });
+
+it('does not clone a request enlarged by validation', async () => {
+  const worker = new TestWorker();
+  const payload = { text: 'bounded' };
+  const result = await runWorker(() => worker as unknown as Worker,
+    createOperation(snapshot, 1000, new AbortController().signal), () => snapshot,
+    payload, () => true, () => { payload.text = '界'.repeat(100_000); return true; });
+  expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+  expect(worker.sent).toEqual([]);
+});
