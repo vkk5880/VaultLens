@@ -19,7 +19,7 @@ export type ToolName=keyof typeof toolArguments;
 export const toolName=z.enum(['search_memory','get_record','list_related','query_records','aggregate_dataset','calculate','propose_save','propose_update','propose_delete']);
 export const planSchema=z.discriminatedUnion('action',[
  z.object({action:z.literal('tool'),tool:toolName,args:z.unknown(),reason:z.string().max(256).optional()}).strict(),
- z.object({action:z.literal('finish'),answer:z.string().max(4096),citations:z.array(handle).max(20)}).strict(),
+ z.object({action:z.literal('finish'),answer:z.string().trim().min(1).max(4096),citations:z.array(handle).max(20)}).strict(),
  z.object({action:z.literal('clarify'),question:z.string().min(1).max(512)}).strict(),
 ]).superRefine((plan,ctx)=>{if(plan.action==='tool'&&!toolArguments[plan.tool].safeParse(plan.args).success)ctx.addIssue({code:'custom',message:'Invalid tool arguments'});});
 export type AgentPlan=z.infer<typeof planSchema>;

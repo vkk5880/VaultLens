@@ -33,6 +33,11 @@ export class RedactionReviewSession{
    this.#question=result.value.question;return this.preview();
   }catch(error){this.clear();throw error;}
  }
+ async manual(question:string,omissions:readonly string[]=[]){
+  await this.check();this.clear();
+  if(!publicQuestion(question,omissions))throw new Error('INVALID_INPUT');
+  this.#omissions=[...omissions];this.#question=question.trim();return this.preview();
+ }
  async edit(question:string){
   await this.check();this.invalidateGrant();this.#generation++;this.#question='';
   if(!publicQuestion(question,this.#omissions))throw new Error('INVALID_INPUT');
