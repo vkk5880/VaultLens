@@ -46,7 +46,7 @@ export type CloudPreview={kind:'aggregate-review';value:Review;providerHandling:
 const normalized=z.object({text:z.string().min(1).max(49152).refine(text=>new TextEncoder().encode(text).length<=49152),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.literal('STOP'),blocked:z.literal(false),elapsedMs:z.number().nonnegative()}).strict();
 type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudget;thread:string;revision:number;
- original:string;mode:PublicMode;parentId?:string|null;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession};
+ original:string;mode:PublicMode;parentId:string|null|undefined;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession};
 export class CloudWorkspace{
  #pending:Pending|undefined;
  #aggregate:CloudAggregateSession|undefined;
