@@ -16,11 +16,11 @@ export function VaultPanel({workspace}:{workspace:LocalWorkspace}){
 }
 function ConnectedVault({vault,workspace}:{vault:VaultWorkspace;workspace:LocalWorkspace}){
  const view=useSyncExternalStore(vault.subscribe,vault.snapshot,vault.snapshot);
- return <VaultDrawer configured={view.configured} unlocked={view.unlocked} pending={false}
+ return <VaultDrawer configured={view.configured} unlocked={view.unlocked} pending={view.pending}
   onUnlock={(password,setup)=>vault.unlock(password,setup)} onLock={()=>vault.lock()}>
   {view.unlocked&&<VaultRecords key={view.generation} vault={vault} moveEnabled={workspace.vaultMovesEnabled} syncEnabled={workspace.syncEnabled}
    onSync={async(id,rev)=>{await workspace.stageVaultSync(id,rev,true);}}
-   onReverse={async(id,rev)=>{await workspace.moveToNormal(id,rev,true);}}
+   onReverse={async(id,rev)=>{const result=await workspace.moveToNormal(id,rev,true);if(result.cleanup!=='cleaned')throw new Error('CLEANUP_PENDING');}}
    onResume={async()=>{const result=await workspace.resumeVaultMoves();if(result.remaining)throw new Error('CLEANUP_PENDING');}}/>}
  </VaultDrawer>;
 }
