@@ -31,7 +31,9 @@
     "@huggingface/transformers": "3.8.1",
     "pdfjs-dist": "6.1.200",
     "@duckdb/duckdb-wasm": "1.32.0",
-    "apache-arrow": "17.0.0"
+    "apache-arrow": "17.0.0",
+    "fflate": "0.8.3",
+    "saxes": "6.0.0"
   },
   "devDependencies": {
     "@playwright/test": "1.55.0",
