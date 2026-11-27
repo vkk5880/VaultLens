@@ -12,7 +12,7 @@ import {vaultAttachment,prepareVaultBlob,commitVaultBlob,readVaultBlob} from './
 import {stageOutbox} from '../sync/outbox';
 import type {PreparedSync} from '../sync/sync-crypto';
 import {vaultLineage,assertNoVaultDependents} from './vault-lineage';
-import {portableDeletionTier} from '../storage/backup-tombstones';
+import {portableDeletionTier,listPortableTombstones} from '../storage/backup-tombstones';
 import {fenceSyncOutbox} from '../sync/cleanup-intent';
 
 const payload=z.object({title:z.string().max(256),tags:z.array(z.string().max(64)).max(32),
@@ -220,6 +220,10 @@ export class VaultRepository{
       result.push({id:row.id,revision:row.revision,kind:value.metadata.kind,
         title:value.metadata.kind==='secret'?'Protected secret':value.payload.title});
     }
+    if(backupOnly)result.push(...await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
+      if(await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
+      this.check(ctx,access);return listPortableTombstones(this.db,ctx.profileId,'VAULT');
+    })));
     await this.session.assertCurrent(access);this.check(ctx,access);return result;
   }
   async replace(ctx:OperationContext,id:string,expected:number,input:unknown,confirmed:boolean){

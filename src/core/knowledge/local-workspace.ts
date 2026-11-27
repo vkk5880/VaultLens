@@ -1,3 +1,5 @@
+import {withWriter} from '../storage/writer-lock';
+import {listPortableTombstones} from '../storage/backup-tombstones';
 import type {BackupSelection} from '../storage/backup-export';
 import {inspectBackup} from '../storage/restore';
 import {restoreNormalBackup} from '../storage/restore-normal';
@@ -191,8 +193,14 @@ export class LocalWorkspace {
  }
  async backupCandidates(tier:Tier){
   if(tier==='VAULT'){const vault=await this.openVault();return vault.list(true);}
-  const result=await this.list();if(result.partial)throw new Error('QUOTA');
-  return result.records.filter(({metadata:m})=>m.policy.egress!=='NEVER').map(record=>({id:record.metadata.id,revision:record.metadata.revision,kind:record.metadata.kind,title:record.payload.title}));
+  return this.run('retrieve',async ctx=>{
+   const result=await this.repo.scanLocal(ctx);if(result.partial)throw new Error('QUOTA');
+   const markers=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
+    if(!this.isCurrent(ctx)||await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
+    return listPortableTombstones(this.db,ctx.profileId,'NORMAL');
+   }));
+   return [...result.records.filter(({metadata:m})=>m.policy.egress!=='NEVER').map(record=>({id:record.metadata.id,revision:record.metadata.revision,kind:record.metadata.kind,title:record.payload.title})),...markers];
+  });
  }
  get recoveryEnabled(){return this.recoveryVerified();}
  async restoreBackup(file:File,password:string,sourcePassword:string,approve:(count:number,conflicts:number)=>Promise<boolean>){

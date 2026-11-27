@@ -24,8 +24,8 @@ export function WorkspaceStorage({workspace,onChanged}:{workspace:LocalWorkspace
    event.preventDefault();if(busy)return;
    const data=new FormData(event.currentTarget),password=String(data.get('backup-password')??''),source=String(data.get('source-password')??'');
    event.currentTarget.reset();setBusy(true);setStatus('Authenticating backup…');
-   void workspace.restoreBackup(file,password,source,async(count,conflicts)=>conflicts===0&&window.confirm('Restore '+count+' records locally? Existing records will not be overwritten.'))
-    .then(async result=>{setFile(null);await onChanged();setStatus('Restored '+result.count+' local records.');})
+   void workspace.restoreBackup(file,password,source,async(count,conflicts)=>conflicts===0&&window.confirm('Restore '+count+' records or deletion markers locally? Existing records will not be overwritten.'))
+    .then(async result=>{setFile(null);await onChanged();setStatus('Restored '+result.count+' local records and '+result.tombstones+' deletion markers.');})
     .catch(()=>setStatus('Restore refused: invalid backup, locked Vault, conflict, or unavailable recovery.'))
     .finally(()=>setBusy(false));
   }}>

@@ -16,7 +16,7 @@ export function BackupPanel({workspace,onClose}:{workspace:LocalWorkspace;onClos
  const run=async(action:()=>Promise<void>)=>{setBusy(true);setStatus('');try{await action();}catch{setStatus('Backup unavailable, locked, or permission denied.');}finally{setBusy(false);}};
  return <section aria-label="Encrypted backup selection">
   <h3>Portable encrypted backup</h3>
-  <p>Only explicitly permitted records are eligible. Select all exact source records for derived content. History and secrets require separate approval. Device Only must be explicitly paused for export.</p>
+  <p>Only explicitly permitted records and eligible deletion markers are available. Select all exact source records for derived content. History and secrets require separate approval. Device Only must be explicitly paused for export.</p>
   <button type="button" disabled={busy} onClick={()=>void run(async()=>{
    if(!window.confirm('Pause Device Only for this explicitly authorized backup session? No account is required.'))return;
    await workspace.beginBackupSession(true);setItems([]);setSelected([]);setStatus('Backup session ready. Unlock Vault again if needed.');
@@ -32,7 +32,7 @@ export function BackupPanel({workspace,onClose}:{workspace:LocalWorkspace;onClos
   <form onSubmit={e=>{
    e.preventDefault();if(busy||!selected.length)return;
    const form=e.currentTarget,data=new FormData(form),password=String(data.get('password')??'');form.reset();
-   if(!window.confirm('Export the selected exact encrypted records? Keep this password and the backup safely.'))return;
+   if(!window.confirm('Export the selected exact records and deletion markers as an encrypted backup? Keep this password and the backup safely.'))return;
    void run(async()=>{const selection=items.filter(item=>selected.includes(item.id)).map(({id,revision})=>({id,revision}));if(selection.length!==selected.length)throw new Error('STALE_OPERATION');await workspace.exportBackup(tier,selection,password,secrets,history,true);setStatus('Encrypted backup export requested.');});
   }}>
    <label>Backup password<input name="password" type="password" autoComplete="new-password" required disabled={busy}/></label>
