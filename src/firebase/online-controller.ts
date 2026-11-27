@@ -2,6 +2,7 @@ import type {FirebaseApp} from 'firebase/app';
 import type {AppCheck} from 'firebase/app-check';
 import type {KnowledgeDb} from '../core/storage/db';
 import type {PrivacyRuntime} from '../core/policy/host-runtime';
+import type {OperationContext} from '../core/contracts/runtime';
 import type {TransportAdapter} from '../core/policy/egress';
 import type {OnlineSession,SessionIdentity} from './online-session';
 import type {ServiceRegistry} from './service-registry';
@@ -34,6 +35,7 @@ type Prepared=Readonly<{
  */
 export class FirebaseOnlineController{
  #lifetime:AbortController|undefined;
+ #ready=false;
  #handles:{app:FirebaseApp;check:AppCheck;registry:ServiceRegistry}|undefined;
  #remote:ReturnType<Prepared['remote']>|undefined;
  constructor(private readonly db:KnowledgeDb,private readonly runtime:PrivacyRuntime,
@@ -51,11 +53,16 @@ export class FirebaseOnlineController{
  }
  async start(explicit:boolean,signal:AbortSignal):Promise<void>{
   if(!explicit||signal.aborted||!this.target.current()||!this.session.canEnable()||this.#lifetime)throw new Error('POLICY_DENIED');
-  const ctx=await this.runtime.operation('probe',30000,signal),binding=this.runtime.binding(ctx,[]);
+  // Reserve synchronously before the first await; no competing session can start.
   const lifetime=new AbortController();this.#lifetime=lifetime;
+  const combined=AbortSignal.any([signal,lifetime.signal]);
+  let ctx:OperationContext|undefined;
   try{
-   await dispatchControl(this.runtime,this.adapters,this.control('sdk-setup'),ctx,binding,explicit,async ticket=>{
-    if(ticket.aborted||!this.target.current())throw new Error('POLICY_DENIED');
+   const operation=await this.runtime.operation('probe',30000,combined);ctx=operation;
+   const binding=this.runtime.binding(operation,[]);
+   if(combined.aborted||this.#lifetime!==lifetime||!this.target.current())throw new Error('CANCELLED');
+   await dispatchControl(this.runtime,this.adapters,this.control('sdk-setup'),operation,binding,explicit,async ticket=>{
+    if(ticket.aborted||combined.aborted||this.#lifetime!==lifetime||!this.target.current())throw new Error('POLICY_DENIED');
     const fence=binding.fence;
     const identity:SessionIdentity={profileId:fence.profileId,projectId:this.target.project.projectId,epoch:fence.policyEpoch,
      generation:fence.runtimeGeneration,purpose:'firebase-online'};
@@ -63,7 +70,9 @@ export class FirebaseOnlineController{
      const app=this.prepared.services.createApp(this.target.config,registry);
      const check=this.prepared.check(app,this.target.project,registry);
      this.#handles={app,check,registry};
-     registry.add('controller',()=>{this.#handles=undefined;this.#remote=undefined;this.#lifetime=undefined;});
+     registry.add('controller',()=>{
+      if(this.#lifetime===lifetime){this.#ready=false;this.#handles=undefined;this.#remote=undefined;this.#lifetime=undefined;}
+     });
     });
     const handles=this.#handles;
     if(!handles||ticket.aborted)throw new Error('CANCELLED');
@@ -71,14 +80,18 @@ export class FirebaseOnlineController{
     if(!result.token||ticket.aborted||handles.registry.signal.aborted||!this.target.current())throw new Error('ATTESTATION_DENIED');
     return true;
    });
-  }catch(error){this.close();throw error;}
-  finally{this.runtime.finish(ctx);}
+   if(combined.aborted||this.#lifetime!==lifetime||!this.#handles||this.#handles.registry.signal.aborted||
+    !this.runtime.current(operation,binding)||!this.target.current())throw new Error('CANCELLED');
+   this.#ready=true;
+  }catch(error){if(this.#lifetime===lifetime)this.close();throw error;}
+  finally{if(ctx)this.runtime.finish(ctx);}
  }
  async refreshConfig(explicit:boolean,signal:AbortSignal):Promise<ConfigSnapshot>{
   const handles=this.#handles;
-  if(!handles||handles.registry.signal.aborted||!explicit||!this.target.current())throw new Error('POLICY_DENIED');
-  const ctx=await this.runtime.operation('probe',20000,signal),binding=this.runtime.binding(ctx,[]);
+  if(!this.#ready||!handles||handles.registry.signal.aborted||signal.aborted||!explicit||!this.target.current())throw new Error('POLICY_DENIED');
+  const ctx=await this.runtime.operation('probe',20000,signal);
   try{
+   const binding=this.runtime.binding(ctx,[]);
    const snapshot=await dispatchControl(this.runtime,this.adapters,this.control('config'),ctx,binding,explicit,ticket=>{
     if(ticket.aborted||handles.registry.signal.aborted||!this.target.current())throw new Error('CANCELLED');
     this.#remote??=this.prepared.remote(handles.app,handles.registry);
@@ -95,8 +108,8 @@ export class FirebaseOnlineController{
  /** Trusted adapters may consume these only within broker-authorized invocation. */
  withApp<T>(signal:AbortSignal,action:(app:FirebaseApp,registry:ServiceRegistry)=>T):T{
   const h=this.#handles;
-  if(!h||h.registry.signal.aborted||signal.aborted||!this.target.current()||this.runtime.strict.state!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+  if(!this.#ready||!h||h.registry.signal.aborted||signal.aborted||!this.target.current()||this.runtime.strict.state!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
   return action(h.app,h.registry);
  }
- close():void{this.#lifetime?.abort();this.#lifetime=undefined;this.#remote=undefined;this.#handles=undefined;this.session.disposeLocal();}
+ close():void{this.#ready=false;this.#lifetime?.abort();this.#lifetime=undefined;this.#remote=undefined;this.#handles=undefined;this.session.disposeLocal();}
 }
