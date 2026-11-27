@@ -37,7 +37,8 @@ export function runWorker(
   } catch { return Promise.resolve(denied('INTERNAL')); }
   const request = parseWire({ ...identity, type: 'REQUEST', remainingMs: remainingMs(context), payload }, limits);
   try {
-    if (!request || !validateRequest(payload)) return Promise.resolve(denied('INVALID_INPUT'));
+    if (!request || !validateRequest(payload) || !parseWire(request, limits))
+      return Promise.resolve(denied('INVALID_INPUT'));
   } catch { return Promise.resolve(denied('INVALID_INPUT')); }
   activeOperations.add(context.operationId);
   return new Promise(resolve => {
@@ -68,8 +69,12 @@ export function runWorker(
     const onAbort = () => finish(denied('CANCELLED'), true);
     const onError = () => finish(denied('INTERNAL'), true);
     const onMessage = (event: MessageEvent<unknown>) => {
+      if (event.ports.length) {
+        for (const port of event.ports) port.close();
+        finish(denied('INVALID_INPUT'), true); return;
+      }
       const msg = parseWire(event.data, limits);
-      if (event.ports.length || !msg || !sameWireIdentity(identity, msg)) {
+      if (!msg || !sameWireIdentity(identity, msg)) {
         finish(denied('INVALID_INPUT'), true); return;
       }
       const reason = invalidation();
@@ -91,6 +96,8 @@ export function runWorker(
     const budget = remainingMs(context);
     if (!budget) { finish(denied('TIMEOUT'), true); return; }
     timer = setTimeout(() => finish(denied('TIMEOUT'), true), budget);
-    try { worker.postMessage({ ...request, remainingMs: budget }, payloadTransfer(payload, limits)); } catch { onError(); }
+    const outgoing = parseWire({ ...request, remainingMs: budget }, limits);
+    if (!outgoing) { finish(denied('INVALID_INPUT')); return; }
+    try { worker.postMessage(outgoing, payloadTransfer(outgoing.type === 'REQUEST' ? outgoing.payload : undefined, limits)); } catch { onError(); }
   });
 }
