@@ -26,6 +26,12 @@ import {SyncEngine} from './engine';
 import type {BackupAuthority} from '../storage/backup-snapshot';
 import {prepareReadAdapter} from './read-adapter';
 import type {SyncRead,RemotePage} from './read-adapter';
+import {prepareInspectAdapter} from './inspect-adapter';
+import type {SyncInspect,TierInspection} from './inspect-adapter';
+import {identity,revision} from '../contracts/domain';
+import {effectAcknowledgement} from '../policy/scoped-effect';
+import type {SyncEncryptionAccess} from './sync-crypto';
+import type {KeyEnvelope} from '../crypto/key-envelope';
 import type {VaultSession} from '../crypto/vault-session';
 import {BackupExports} from '../storage/backup-export';
 
@@ -82,6 +88,8 @@ export class SyncSessionHost{
    const value=cleanupIntent.parse(JSON.parse(row.value));return value.uid===s.uid&&value.namespace===effect.namespace;
   },
   verifyTelemetry:async()=>false,
+  verifySyncInspect:async(request:EffectRequest,effect:ScopedEffect)=>effect.purpose==='sync-inspect'&&this.exact(effect,request.binding)&&!!this.#selection&&
+   this.selected(this.#selection)&&effect.uid===this.#selection.uid,
   verifySyncRead:async(request:EffectRequest,effect:ScopedEffect)=>effect.purpose==='sync-read'&&this.exact(effect,request.binding)&&!!this.#selection&&
    this.selected(this.#selection)&&this.accounts.enabled(this.#selection,effect.tier)&&effect.uid===this.#selection.uid,
   verifyBackupExport:async(request:EffectRequest,effect:ScopedEffect)=>this.exact(effect,request.binding)&&await this.backups.verify(request,effect),
@@ -174,6 +182,64 @@ export class SyncSessionHost{
   finally{this.adapters.delete('sync:control');this.runtime.finish(ctx);}
  }
  optIn(tier:Tier,confirmed:boolean){const s=this.#selection;if(!s||!this.selected(s))throw new Error('POLICY_DENIED');this.accounts.optIn(s,tier,true,confirmed,this.enabled);}
+ async inspect(tier:Tier,confirmed:boolean,signal:AbortSignal):Promise<TierInspection>{
+  const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
+  const ctx=await this.runtime.operation('sync',30000,signal),binding=this.runtime.binding(ctx,[]);
+  const effect:SyncInspect={purpose:'sync-inspect',destination:this.release.firestoreDestination,uid:s.uid,tier};
+  const check=()=>this.selected(s)&&this.runtime.current(ctx,binding);
+  let state:TierInspection|undefined;
+  this.adapters.set('sync:inspect',{purpose:'sync-inspect',destination:effect.destination,maxBytes:4096,begin:async(value,ticket)=>{
+   const db=await this.firestore(s,ticket);
+   return (await prepareInspectAdapter(db,effect,check,result=>{state=result;})).begin(value,ticket);
+  }});
+  try{await this.invoke(effect,'sync:inspect',binding,ctx,check);if(!state||!check())throw new Error('STALE_OPERATION');return state;}
+  finally{this.adapters.delete('sync:inspect');this.runtime.finish(ctx);}
+ }
+ async setupNormal(confirmed:boolean,retain:(material:{secret:string;namespace:string;keyId:string;envelope:KeyEnvelope})=>Promise<boolean>){
+  const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
+  const remote=await this.inspect('NORMAL',true,s.signal);
+  if(remote.key)throw new Error('RECOVERY_REQUIRED');
+  return this.keys.setup(s,true,retain);
+ }
+ async unlockNormal(secret:string){
+  const s=this.#selection;if(!s||!this.selected(s))throw new Error('POLICY_DENIED');
+  return this.keys.unlock(s,secret);
+ }
+ private async deviceId(s:AccountSelection,tier:Tier){
+  return withWriter(s.profileId,s.signal,()=>this.db.transaction('rw',this.db.settings,async()=>{
+   if(!this.selected(s)||await readEpoch(this.db)!==s.policyEpoch||(await this.db.settings.get(DEVICE_ONLY))?.value!==false)throw new Error('STALE_OPERATION');
+   const key='sync:device:'+s.profileId+':'+s.uid+':'+tier,existing=await this.db.settings.get(key);
+   if(existing)return identity.parse(existing.value);
+   const value=crypto.randomUUID();await this.db.settings.add({key,value});return value;
+  }));
+ }
+ /** Establish or reopen exactly the local key's remote writer binding. Never replace another device's key. */
+ async enrollWriter(tier:Tier,access:SyncEncryptionAccess,confirmed:boolean){
+  const s=this.#selection;if(!s||!confirmed||!this.selected(s)||!this.accounts.enabled(s,tier)||
+   access.profileId!==s.profileId||access.policyEpoch!==s.policyEpoch||!access.current())throw new Error('POLICY_DENIED');
+  const deviceId=await this.deviceId(s,tier),remote=await this.inspect(tier,true,s.signal);
+  if(remote.key&&(remote.key.namespace!==access.namespace||remote.key.keyId!==access.keyId||remote.key.writerDeviceId!==deviceId))
+   throw new Error('RECOVERY_REQUIRED');
+  const base={purpose:'sync-control' as const,destination:this.release.firestoreDestination,uid:s.uid,tier,
+   namespace:access.namespace,keyId:access.keyId,deviceId};
+  const check=()=>this.selected(s)&&access.current()&&!access.signal.aborted;
+  let generation=remote.generation;
+  if(!generation){
+   if(!check())throw new Error('STALE_OPERATION');
+   const result=effectAcknowledgement(await this.control({...base,action:'initialize',generation:0},true,s.signal));
+   generation=revision.parse(result.revision);
+  }
+  if(!remote.key||!remote.enabled){
+   if(!check())throw new Error('STALE_OPERATION');
+   const result=effectAcknowledgement(await this.control({...base,action:'provision',generation},true,s.signal));
+   if(result.status!=='complete')throw new Error('RECOVERY_REQUIRED');
+   generation=revision.parse(result.revision);
+  }
+  if(!check())throw new Error('STALE_OPERATION');
+  const result=effectAcknowledgement(await this.control({...base,action:'enroll',generation},true,s.signal));
+  if(result.status!=='complete'||result.revision!==generation||!check())throw new Error('STALE_OPERATION');
+  return {deviceId,generation,namespace:access.namespace,keyId:access.keyId};
+ }
  async registerSyncAdapters(s:AccountSelection,proof?:VaultQueueProof){
   if(!this.selected(s))throw new Error('POLICY_DENIED');
   this.#proof=proof??null;
