@@ -21,7 +21,7 @@ export class DatasetStore{
    await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
   const row=await this.db.normalRecords.get([ctx.profileId,m.source.id]);
   if(!row||row.value.metadata.state!=='active'||row.value.metadata.kind!=='document'||
-   row.value.payload.mime!=='text/csv'||row.value.payload.hash!==m.hash||
+   row.value.payload.mime!==(m.worksheet?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'text/csv')||row.value.payload.hash!==m.hash||
    !matchesSource(m.source,source.parse({id:row.id,profileId:row.profileId,revision:row.value.metadata.revision,
     policyVersion:row.value.metadata.policy.version,contentHash:row.value.payload.hash}))||
    !await this.repo.allowed(ctx,row.value.metadata,op))throw new Error('POLICY_DENIED');

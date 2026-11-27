@@ -359,6 +359,7 @@ export class LocalWorkspace {
  previewAttachmentPdf(id:string,rev:number,start:number,end:number,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.pdfPreview(c,id,rev,start,end),signal);}
  async confirmAttachmentPdf(id:string,rev:number,p:PdfPreview,partial:boolean,signal:AbortSignal){const receipt=await this.run('mutate',c=>this.attachments.pdfConfirm(c,id,rev,p,true,partial),signal);this.changed();await this.indexSaved(id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
  inspectAttachmentCsv(id:string,rev:number,delimiter:DatasetOptions['delimiter'],signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvHeader(c,id,rev,delimiter),signal);}
+ previewWorkbookDataset(id:string,rev:number,opts:import('./analytics-client').WorkbookOptions,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.workbookPreview(c,id,rev,opts),signal);}
  previewAttachmentCsv(id:string,rev:number,opts:DatasetOptions,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvPreview(c,id,rev,opts),signal);}
  confirmAttachmentCsv(m:DatasetManifest,partial:boolean,signal:AbortSignal){return this.run('mutate',c=>this.attachments.csvConfirm(c,m,true,partial),signal);}
  loadAttachmentDataset(id:string,rev:number,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvLoad(c,id,rev),signal);}

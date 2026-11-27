@@ -14,6 +14,7 @@ export const column = z.object({id:z.string().regex(/^c[1-9][0-9]{0,2}$/),label:
 export type DatasetColumn = z.infer<typeof column>;
 export const manifestSchema=z.object({version:z.literal(1),source,hash:z.string().regex(/^[a-f0-9]{64}$/),
  locale:z.literal('canonical'),timezone:zone,encoding:z.literal('utf-8'),delimiter:z.enum([',',';','\t']),
+ worksheet:z.object({name:z.string().min(1).max(256),dateSystem:z.enum(['1900','1904']),cachedFormulas:z.boolean()}).strict().optional(),
  columns:z.array(column).min(1).max(CSV_LIMITS.columns),rowCount:z.number().int().min(0).max(CSV_LIMITS.rows),
  rejected:z.array(z.number().int().min(2).max(CSV_LIMITS.rows+1)).max(CSV_LIMITS.rows),partial:z.boolean(),
  nullCounts:z.array(z.number().int().min(0).max(CSV_LIMITS.rows)).max(CSV_LIMITS.columns)}).strict()

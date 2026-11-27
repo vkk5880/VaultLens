@@ -10,6 +10,8 @@ import {resultSchema} from '../tools/analytics-result';
 import {packLocal,decodeResult,runLocalProcessing} from './local-processing';
 
 export type DatasetOptions={columns:readonly Omit<DatasetColumn,'id'|'label'>[];timezone:string;delimiter:','|';'|'\t';confirmPartial:boolean};
+export type WorkbookOptions=Omit<DatasetOptions,'delimiter'|'timezone'>&{sheet:string;dateSystem:'1900'|'1904';dateSystemConfirmed:true;acceptFormulaCache:boolean};
+const XLSX='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const same=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
 export class AnalyticsClient{
  #previews=new WeakMap<DatasetManifest,{data:DatasetPreview;epoch:number}>();
@@ -18,7 +20,9 @@ export class AnalyticsClient{
   private readonly store:DatasetStore){}
  private async original(ctx:OperationContext,id:string,revision:number){
   if(!this.verified())throw new Error('MODEL_UNAVAILABLE');
-  return attachmentSource(this.repo,ctx,id,revision,'text/csv');
+  const record=await this.repo.read(ctx,id);
+  const mime=record?.payload.mime;if(mime!=='text/csv'&&mime!==XLSX)throw new Error('POLICY_DENIED');
+  return attachmentSource(this.repo,ctx,id,revision,mime);
  }
  async preview(ctx:OperationContext,id:string,revision:number,options:DatasetOptions):Promise<DatasetManifest>{
   const original=await this.original(ctx,id,revision);
@@ -31,6 +35,17 @@ export class AnalyticsClient{
   if(!same(m.source,original.source)||m.hash!==original.hash||m.partial&&!input.confirmPartial)throw new Error('INVALID_INPUT');
   const view=structuredClone(m);
   this.#previews.set(view,{data,epoch:ctx.policyEpoch});return view;
+ }
+ async previewWorkbook(ctx:OperationContext,id:string,revision:number,options:WorkbookOptions){
+  if(!this.verified())throw new Error('MODEL_UNAVAILABLE');
+  const original=await attachmentSource(this.repo,ctx,id,revision,XLSX);
+  const input={...structuredClone(options),format:'xlsx',timezone:'UTC',source:original.source,hash:original.hash};
+  const authorized=async()=>this.verified()&&same(original,await attachmentSource(this.repo,ctx,id,revision,XLSX));
+  const buffer=await runLocalProcessing(ctx,()=>this.current(ctx),authorized,()=>new Worker(new URL('../../workers/office.worker.ts',import.meta.url),{type:'module'}),
+   async()=>packLocal(input,await this.blobs.read(ctx,original.attachment)),30000);
+  const data=validateDataset(decodeResult(buffer)),m=data.manifest;
+  if(!same(m.source,original.source)||m.hash!==original.hash||m.partial&&!input.confirmPartial||m.worksheet?.name!==input.sheet||m.worksheet?.dateSystem!==input.dateSystem||m.worksheet?.cachedFormulas!==input.acceptFormulaCache)throw new Error('INVALID_INPUT');
+  const view=structuredClone(m);this.#previews.set(view,{data,epoch:ctx.policyEpoch});return view;
  }
  async confirm(ctx:OperationContext,preview:DatasetManifest,confirmed:boolean,partialConfirmed:boolean){
   const entry=this.#previews.get(preview);

@@ -118,6 +118,9 @@ export class AttachmentWorkspace{
    async()=>packLocal({mode:'inspect',delimiter},await this.blobs.read(ctx,ref.attachment)),30000);
   return headerSchema.parse(decodeResult(buffer));
  }
+ async workbookPreview(ctx:OperationContext,id:string,revision:number,options:import('./analytics-client').WorkbookOptions){
+  await this.check(ctx,'office');await this.check(ctx,'analytics');return this.analytics.previewWorkbook(ctx,id,revision,options);
+ }
  csvPreview(ctx:OperationContext,id:string,revision:number,options:DatasetOptions){return this.analytics.preview(ctx,id,revision,options);}
  csvConfirm(ctx:OperationContext,m:DatasetManifest,confirmed:boolean,partial:boolean){return this.analytics.confirm(ctx,m,confirmed,partial);}
  csvLoad(ctx:OperationContext,id:string,revision:number){return this.analytics.load(ctx,id,revision);}
