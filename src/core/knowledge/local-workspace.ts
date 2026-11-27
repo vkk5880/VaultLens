@@ -1,3 +1,5 @@
+import {finishTransition} from './policy-transition';
+import type {CommittedTransition} from './policy-transition';
 import { VaultWorkspace } from './vault-workspace';
 import { recoverStaticSetup } from '../policy/static-recovery';
 import { WorkspaceOnlineRuntime } from '../../sw/offline-setup';
@@ -47,7 +49,7 @@ export class LocalWorkspace {
  private readonly changes:BroadcastChannel;
  private readonly isCurrent:(ctx:OperationContext)=>boolean;
  private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void,
-  private readonly ftsCapability:()=>Capability|undefined){
+  private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean){
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
    ctx.signal===this.lifetime.signal&&this.active.has(ctx.operationId)&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
@@ -70,10 +72,10 @@ export class LocalWorkspace {
   this.changes.onmessage=()=>onChange();
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
-  ftsCapability:()=>Capability|undefined=()=>undefined){
+  ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false){
   const db=await openKnowledgeDb(onBlocked,beforeUpgrade);
   try{await recoverStaticSetup(db,AbortSignal.timeout(10000));
-   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability);
+   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability,transitionVerified);
    try{await workspace.run('mutate',ctx=>repairCanonicalBudget(db,workspace.repo,ctx));return workspace;}
    catch(error){workspace.close();throw error;}
   }
@@ -89,6 +91,33 @@ export class LocalWorkspace {
    this.vault=vault;return vault;
   }).finally(()=>{this.vaultOpening=undefined;});
   return this.vaultOpening;
+ }
+ get vaultMovesEnabled(){return this.transitionVerified();}
+ async moveToVault(id:string,rev:number,confirmed:boolean){
+  const vault=await this.openVault();
+  const result=await vault.moveToVault(id,rev,confirmed,this.transitionVerified);
+  this.changed();return result;
+ }
+ async moveToNormal(id:string,rev:number,confirmed:boolean){
+  const vault=await this.openVault();
+  const result=await vault.moveToNormal(id,rev,confirmed,this.transitionVerified);
+  await this.finishVaultMove(result);this.changed();return result;
+ }
+ async resumeVaultMoves(){
+  const vault=await this.openVault(),result=await vault.resumeMoves(this.transitionVerified,h=>this.finishVaultMove(h));
+  this.changed();return result;
+ }
+ private async finishVaultMove(handoff:CommittedTransition){
+  if(!this.transitionVerified())return 'pending' as const;
+  return this.run('mutate',ctx=>finishTransition(this.db,ctx,{...handoff,policyEpoch:ctx.policyEpoch},{
+   current:this.isCurrent,
+   purgeAndVerify:async context=>{
+    if(!this.transitionVerified())return false;
+    if(await this.db.indexState.where('profileId').equals(context.profileId).count()===0)return true;
+    if(!canUse('fts',this.ftsCapability(),true))return false;
+    return this.persistent(context).cleanup(context,true);
+   }
+  })).catch(()=> 'pending' as const);
  }
  async prepareOffline(explicit:boolean,signal:AbortSignal){
   if(this.active.size||this.preparingOffline||this.lifetime.signal.aborted)throw new Error('BUSY');

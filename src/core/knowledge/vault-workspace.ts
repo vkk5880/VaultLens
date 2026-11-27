@@ -6,6 +6,9 @@ import {readEpoch} from '../storage/transactions';
 import {withWriter} from '../storage/writer-lock';
 import {VaultSession} from '../crypto/vault-session';
 import {VaultLockCoordinator} from '../crypto/lock-coordinator';
+import {VaultTransition} from '../crypto/vault-transition';
+import {reverseVaultRecord} from '../crypto/vault-reverse';
+import type {CommittedTransition} from './policy-transition';
 import {VaultRepository} from '../crypto/vault-repository';
 import {threadSchema} from '../storage/schema';
 import type {VaultRecord} from '../crypto/vault-repository';
@@ -16,6 +19,7 @@ export class VaultWorkspace{
  #session:VaultSession;
  #lock:VaultLockCoordinator;
  #repo:VaultRepository;
+ #transition:VaultTransition;
  #active=new Set<OperationContext>();
  #listeners=new Set<()=>void>();
  #view:VaultView;
@@ -24,7 +28,8 @@ export class VaultWorkspace{
   this.#view=Object.freeze({configured,unlocked:false,generation:0});
   this.#session=new VaultSession(db,profileId,namespace,()=>this.publish());
   this.#lock=new VaultLockCoordinator(db,this.#session,{clear:()=>this.#active.clear()});
-  this.#repo=new VaultRepository(db,this.#session,ctx=>!this.#closed&&this.#active.has(ctx));
+  this.#repo=new VaultRepository(db,this.#session,this.current);
+  this.#transition=new VaultTransition(db,this.#session,this.current);
  }
  static async open(db:KnowledgeDb,profileId:string,signal:AbortSignal){
   const namespace=await withWriter(profileId,signal,()=>db.transaction('rw',[db.settings,db.vaultEnvelopes,db.keyEnvelopes],async()=>{
@@ -65,7 +70,8 @@ export class VaultWorkspace{
   try{await this.#session.keys.changePassword(access.profileId,access.namespace,oldPassword,next,access.policyEpoch,access.signal);}
   finally{await this.#lock.lock();}
  }
- private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>){
+ private current=(ctx:OperationContext)=>!this.#closed&&this.#active.has(ctx);
+ private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>,invalidates=false){
   if(this.#closed)throw new Error('CANCELLED');
   const access=await this.#session.access();
   const ctx=createOperation({operationId:crypto.randomUUID(),profileId:access.profileId,policyEpoch:access.policyEpoch,
@@ -73,9 +79,37 @@ export class VaultWorkspace{
   this.#active.add(ctx);
   try{
    const result=await work(ctx);
-   if(!this.#active.has(ctx)||await readEpoch(this.db)!==ctx.policyEpoch||!this.#session.isCurrent(access))throw new Error('STALE_OPERATION');
+   if(!invalidates&&(!this.#active.has(ctx)||await readEpoch(this.db)!==ctx.policyEpoch||!this.#session.isCurrent(access)))throw new Error('STALE_OPERATION');
    return result;
   }finally{this.#active.delete(ctx);}
+ }
+ async moveToVault(id:string,rev:number,confirmed:boolean,releaseVerified:()=>boolean){
+  if(!releaseVerified())throw new Error('POLICY_DENIED');
+  return this.run('mutate',ctx=>this.#transition.fence(ctx,id,rev,confirmed),true);
+ }
+ async moveToNormal(id:string,rev:number,confirmed:boolean,releaseVerified:()=>boolean){
+  if(!releaseVerified())throw new Error('POLICY_DENIED');
+  return this.run('mutate',ctx=>reverseVaultRecord(this.db,ctx,this.#session,id,rev,confirmed,this.current),true);
+ }
+ async resumeMoves(releaseVerified:()=>boolean,finish:(handoff:CommittedTransition)=>Promise<'cleaned'|'pending'>){
+  if(!releaseVerified())throw new Error('POLICY_DENIED');
+  const pending=await this.db.mutationJournal.where('profileId').equals(this.#session.profileId)
+   .filter(j=>j.kind==='transition'&&j.state!=='CLEANED').limit(32).toArray();
+  let remaining=0;
+  for(const j of pending){
+   if(!releaseVerified())throw new Error('POLICY_DENIED');
+   try{
+    const handoff=await this.run('mutate',async ctx=>{
+     const normal=await this.db.normalRecords.get([ctx.profileId,j.id]);
+     if(j.state==='COMMITTED'&&normal?.value.metadata.state==='active'&&normal.value.metadata.revision===j.revision)
+      return {profileId:ctx.profileId,operationId:j.operationId,id:j.id,revision:j.revision,policyEpoch:ctx.policyEpoch,
+       state:'COMMITTED' as const,targetStorage:'NORMAL' as const};
+     return this.#transition.resume(ctx,j.operationId);
+    });
+    if(await finish(handoff)!=='cleaned')remaining++;
+   }catch{remaining++;}
+  }
+  return {remaining};
  }
  list(){return this.run('retrieve',ctx=>this.#repo.list(ctx));}
  reveal(id:string,confirmed:boolean){return this.run('retrieve',ctx=>this.#repo.read(ctx,id,'manual',confirmed));}
@@ -103,6 +137,13 @@ export class VaultWorkspace{
   return this.run('mutate',ctx=>this.#repo.replace(ctx,value.metadata.id,value.metadata.revision,
    {...value,metadata:{...value.metadata,revision:revision.parse(value.metadata.revision+1),updatedAt:new Date().toISOString()},
     payload:{...value.payload,fields:{text:turns.map(t=>t.text).join('\n'),turns}}},true));
+ }
+ async previewAttachment(recordId:string,sourceId:string,confirmed:boolean){
+  return this.run('retrieve',async ctx=>{
+   const bytes=await this.#repo.readAttachment(ctx,recordId,sourceId,confirmed);
+   try{if(bytes.length>64*1024)throw new Error('QUOTA');return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}
+   finally{bytes.fill(0);}
+  });
  }
  async captureDocument(file:File){
   if(file.size<1||file.size>15*1024*1024)throw new Error('QUOTA');
