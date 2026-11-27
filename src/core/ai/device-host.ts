@@ -20,6 +20,7 @@ export class DeviceHost{
  #preparing=false;
  #generation=0;
  constructor(private readonly release:LocalModelRelease,private readonly current:(ctx:OperationContext)=>Promise<boolean>){}
+ get busy(){return this.#preparing;}
  get state():DeviceState{return this.#device?.state??(this.release.preparedOffline()?'downloadable':'unavailable');}
  get downloadAvailable(){return this.release.current()&&this.release.onlinePreparation?.current()===true;}
  get enabled(){return this.release.current()&&this.release.preparedOffline();}
