@@ -72,7 +72,7 @@ export function VaultRecords({vault,moveEnabled,onReverse,onResume,syncEnabled,o
    }}>{selected.metadata.policy.egress==='NEVER'?'Permit encrypted backup':'Revoke encrypted backup'}</button>}
    {selected&&selected.metadata.kind!=='secret'&&<button type="button" disabled={busy||!moveEnabled} onClick={()=>{
     if(!window.confirm('Move to unencrypted local storage? Cloud and sync stay off.'))return;
-    const {id,revision}=selected.metadata;clear();void execute(()=>onReverse(id,revision));
+    const {id,revision}=selected.metadata;clear();void execute(()=>onReverse(id,revision),true);
    }}>Move to Normal storage</button>}
    {selected&&<button disabled={busy} type="button" onClick={()=>{
     if(!window.confirm('Permanently delete this local Vault record and its local history? Existing backups are unaffected.'))return;
