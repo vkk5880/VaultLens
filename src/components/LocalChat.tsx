@@ -56,14 +56,14 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
   <ExecutionInspector workspace={workspace} id={id} revision={revision}/>
   <h3>{record.payload.title}</h3><p>{workspace.aiAvailable?'Local AI: '+deviceState:'AI is not configured. You can save messages and drafts locally.'}</p>
   <p role="status">Device Only: {strict==='STRICT_READY'?'on — verified by host':strict==='ONLINE_ALLOWED'?'off — authorized online session':'on — teardown or setup pending'}</p>
-  <ChatControls mode={mode} disabled={blocked} onChange={value=>{setMode(value);setFork(null);}}/>
+  <ChatControls mode={mode} disabled={blocked} onChange={setMode}/>
   {tips.length>1&&<label>Conversation branch<select value={branchTip??last?.id??''} disabled={blocked} onChange={e=>{setBranchTip(e.target.value===last?.id?null:e.target.value);setFork(null);}}>{tips.map((turn,i)=><option key={turn.id} value={turn.id}>Branch {i+1}</option>)}</select></label>}
   {visible.map(turn=><article key={turn.id} className="chat-turn" aria-label={turn.role==='assistant'?'Assistant response':'User message'}>
    <strong>{turn.role==='assistant'?'Assistant':'You'}</strong>
    {turn.role==='assistant'?<SafeMarkdown text={turn.text}/>:<p style={{whiteSpace:'pre-wrap'}}>{turn.text}</p>}
    {turn.evidence.map((ref,i)=><SourceViewer key={i} workspace={workspace} thread={id} revision={revision} turn={turn.id} reference={ref} label={'Source '+(i+1)}/>)}
    <SaveNote workspace={workspace} thread={id} revision={revision} turn={turn} onSaved={onChanged} disabled={busy||cloudActive||setup||!!proposal}/>
-   {turn.role==='user'&&<button type="button" disabled={blocked||!localRoute} onClick={()=>{setDraft(turn.text);setFork({parentId:turn.parentId});}}>Edit and resend on device</button>}
+   {turn.role==='user'&&<button type="button" disabled={blocked||!ready} onClick={()=>{setDraft(turn.text);setFork({parentId:turn.parentId});}}>Edit and resend</button>}
    {turn.role==='assistant'&&<button type="button" disabled={blocked||!localReady||!turns.some(t=>t.id===turn.parentId&&t.role==='user'&&t.text.length<=CHAT_PROMPT_LIMIT)} onClick={()=>{const question=turns.find(t=>t.id===turn.parentId&&t.role==='user');if(question)void ask(question.text,question.parentId,question.id);}}>Regenerate on device</button>}
   </article>)}
   <VoiceControls workspace={workspace} id={id} revision={revision} lastResponse={visible.filter(t=>t.role==='assistant'&&t.status==='complete').at(-1)?.id} disabled={!ready||busy||cloudActive||setup||!!proposal} onTranscript={text=>setDraft(old=>[old,text].filter(Boolean).join(' ').slice(0,CHAT_DRAFT_LIMIT))}/>
