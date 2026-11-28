@@ -1,5 +1,5 @@
 import {describe,it,expect,vi} from 'vitest';
-import {createOperation} from '../../src/core/contracts/runtime';
+import {createOperation,CHAT_RESPONSE_BYTES} from '../../src/core/contracts/runtime';
 import {ChatRun} from '../../src/core/ai/chat-run';
 import {cloudIntentSchema} from '../../src/core/knowledge/cloud-drafts';
 import {ExecutionHistory} from '../../src/core/telemetry/execution';
@@ -37,4 +37,13 @@ it('serializes cloud review opening and cancels a late operation',async()=>{
  workspace.close();resolve(ctx);
  await expect(first).rejects.toThrow('CANCELLED');
  expect(operation).toHaveBeenCalledTimes(1);expect(finish).toHaveBeenCalledWith(ctx);expect(binding).not.toHaveBeenCalled();
+});
+
+it('persists a full bounded response and rejects UTF-8 overflow',async()=>{
+ for(const [response,allowed] of [['a'.repeat(CHAT_RESPONSE_BYTES),true],['😀'.repeat(CHAT_RESPONSE_BYTES/4+1),false]] as const){
+  const ctx=createOperation({operationId:crypto.randomUUID(),profileId:crypto.randomUUID(),policyEpoch:0,configVersion:1,capabilityVersion:1,purpose:'infer'},120000,new AbortController().signal);
+  const emit=vi.fn(),saveLocal=vi.fn(),run=new ChatRun(ctx,{current:async()=>true,emit,saveLocal});
+  await run.local(async()=>({text:response,observed:'ON_DEVICE',finish:'STOP',blocked:false,elapsedMs:1}),[]);
+  expect(saveLocal).toHaveBeenCalledTimes(allowed?1:0);
+ }
 });
