@@ -23,12 +23,13 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
  const [deviceState,setDeviceState]=useState(workspace.aiState),[tools,setTools]=useState(false),[proposal,setProposal]=useState<MutationPreview|null>(null);
  const active=useRef<AbortController|null>(null),localWrite=useRef(false),cloudLease=useRef(false);
  const onCloudActive=useCallback((value:boolean)=>{cloudLease.current=value;setCloudActive(value);},[]);
- const canStartCloud=()=>!active.current&&!localWrite.current&&!cloudLease.current;
+ const canStartLocalAction=()=>!active.current&&!localWrite.current&&!cloudLease.current;
+ const canStartCloud=()=>canStartLocalAction()&&workspace.chatAIIdle;
  const [mode,setMode]=useState<ComposerMode>('auto');
  const [fork,setFork]=useState<{parentId:string|null;regenerateUserId?:string}|null>(null);
  const [branchTip,setBranchTip]=useState<string|null>(null);
- const [strict,setStrict]=useState(workspace.strictState);
- useEffect(()=>{const timer=window.setInterval(()=>{setStrict(workspace.strictState);setDeviceState(workspace.aiState);},250);return()=>window.clearInterval(timer);},[workspace]);
+ const [strict,setStrict]=useState(workspace.strictState),[hostIdle,setHostIdle]=useState(workspace.chatAIIdle);
+ useEffect(()=>{const timer=window.setInterval(()=>{setStrict(workspace.strictState);setDeviceState(workspace.aiState);setHostIdle(workspace.chatAIIdle);},250);return()=>window.clearInterval(timer);},[workspace]);
  useEffect(()=>()=>{const lease=active.current;active.current=null;if(lease){lease.abort();workspace.cancelAI();}},[workspace]);
  useEffect(()=>()=>{if(proposal)workspace.cancelAI();},[workspace,proposal]);
  const id=record.metadata.id,revision=record.metadata.revision;
@@ -41,10 +42,10 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
  const blocked=busy||cloudActive||setup||!!proposal;
  const localRoute=preferLocal(mode,deviceState==='ready',workspace.cloudAIAvailable);
  const selectedParent=visible.at(-1)?.id??null;
- const localReady=localRoute&&ready&&deviceState==='ready'&&strict!=='ONLINE_ALLOWED';
+ const localReady=localRoute&&ready&&deviceState==='ready'&&strict!=='ONLINE_ALLOWED'&&hostIdle;
  const updateDraft=(value:string)=>{setDraft(value);if(fork?.regenerateUserId!==undefined)setFork({parentId:fork.parentId});};
  const saveLocal=async(work:()=>Promise<void>)=>{
-  if(!canStartCloud()||blocked||!ready)return;
+  if(!canStartLocalAction()||blocked||!ready)return;
   localWrite.current=true;setBusy(true);
   try{await work();}finally{localWrite.current=false;setBusy(false);}
  };
@@ -73,7 +74,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
    {turn.evidence.map((ref,i)=><SourceViewer key={i} workspace={workspace} thread={id} revision={revision} turn={turn.id} reference={ref} label={'Source '+(i+1)}/>)}
    <SaveNote workspace={workspace} thread={id} revision={revision} turn={turn} onSaved={onChanged} disabled={busy||cloudActive||setup||!!proposal}/>
    {turn.role==='user'&&<button type="button" disabled={blocked||!ready} onClick={()=>{setDraft(turn.text);setFork({parentId:turn.parentId});}}>Edit and resend</button>}
-   {turn.role==='assistant'&&<button type="button" disabled={blocked||!ready||(!localReady&&(localRoute||!workspace.cloudAIAvailable))||!turns.some(t=>t.id===turn.parentId&&t.role==='user'&&t.text.length<=CHAT_PROMPT_LIMIT)} onClick={()=>{const question=turns.find(t=>t.id===turn.parentId&&t.role==='user');if(!question||!canStartCloud())return;if(localReady)void ask(question.text,question.parentId,question.id);else{setDraft(question.text);setFork({parentId:question.parentId,regenerateUserId:question.id});}}}>Regenerate</button>}
+   {turn.role==='assistant'&&<button type="button" disabled={blocked||!ready||!hostIdle||(!localReady&&(localRoute||!workspace.cloudAIAvailable))||!turns.some(t=>t.id===turn.parentId&&t.role==='user'&&t.text.length<=CHAT_PROMPT_LIMIT)} onClick={()=>{const question=turns.find(t=>t.id===turn.parentId&&t.role==='user');if(!question||!canStartCloud())return;if(localReady)void ask(question.text,question.parentId,question.id);else{setDraft(question.text);setFork({parentId:question.parentId,regenerateUserId:question.id});}}}>Regenerate</button>}
   </article>)}
   <VoiceControls workspace={workspace} id={id} revision={revision} lastResponse={visible.filter(t=>t.role==='assistant'&&t.status==='complete').at(-1)?.id} disabled={!ready||busy||cloudActive||setup||!!proposal} onTranscript={text=>{setDraft(old=>[old,text].filter(Boolean).join(' ').slice(0,CHAT_DRAFT_LIMIT));setFork(old=>old?.regenerateUserId!==undefined?{parentId:old.parentId}:old);}}/>
   <label>Draft<textarea value={draft} onChange={e=>updateDraft(e.target.value)} maxLength={CHAT_DRAFT_LIMIT} disabled={!ready||blocked}/></label>
@@ -82,7 +83,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
   {fork&&<p>{fork.regenerateUserId?'Regeneration creates a new assistant branch after the existing user message.':'Editing a previous message creates a separate local branch.'} <button type="button" disabled={blocked} onClick={()=>setFork(null)}>Cancel edit</button></p>}
   {draft.length>CHAT_PROMPT_LIMIT&&<p>Inference prompts are limited to {CHAT_PROMPT_LIMIT.toLocaleString()} characters. Longer text can still be saved as a draft.</p>}
   {workspace.modelDownloadAvailable&&deviceState!=='ready'&&<section aria-label="Model download">
-   {!setup?<button type="button" disabled={blocked} onClick={()=>{
+   {!setup?<button type="button" disabled={blocked||!hostIdle} onClick={()=>{
     if(!canStartCloud()||blocked)return;
     const controller=new AbortController();active.current=controller;setBusy(true);
     void workspace.openModelSetup(controller.signal).then(()=>{if(active.current===controller&&!controller.signal.aborted){setSetup(true);setStatus('Model download permission opened. No prompt was sent.');}}).catch(()=>{if(active.current===controller){active.current=null;setStatus('Model setup unavailable.');}}).finally(()=>setBusy(false));
@@ -95,7 +96,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
    </>}
   </section>}
   {workspace.aiAvailable&&<>
-   <button type="button" disabled={blocked||deviceState==='ready'} onClick={()=>{
+   <button type="button" disabled={blocked||!hostIdle||deviceState==='ready'} onClick={()=>{
     if(!canStartCloud()||blocked)return;
     const controller=new AbortController();active.current=controller;setBusy(true);
     void workspace.prepareAI(controller.signal,n=>{if(active.current===controller&&!controller.signal.aborted)setStatus('Preparing local model: '+Math.round(n*100)+'%');})
