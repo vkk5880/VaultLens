@@ -32,7 +32,7 @@ describe('cloud composer reconciliation',()=>{
    await h.render('Public question');
    const input=h.input();
    Object.defineProperty(input,'files',{configurable:true,value:[new File(['public'],'public.png',{type:'image/png'})]});
-   await act(async()=>input.dispatchEvent(new Event('change',{bubbles:true})));
+   await act(async()=>{input.dispatchEvent(new Event('change',{bubbles:true}));});
    expect(h.confirm()).not.toBeNull();
    await act(async()=>h.confirm()!.click());
    expect(h.confirm()?.checked).toBe(true);
@@ -57,7 +57,7 @@ describe('cloud composer reconciliation',()=>{
    await h.render('Edited public question');
    expect(h.cancelCloudAI).toHaveBeenCalledTimes(1);
    await act(async()=>resolve({kind:'redaction',value:{original:'First public question',question:'stale public rewrite',warning:'Review'}}));
-   expect(h.element.textContent).not.toContain('stale public rewrite');
+   expect(h.element.querySelector('[aria-label="Public question review"]')).toBeNull();
    expect(h.onActive).toHaveBeenLastCalledWith(false);
   }finally{await h.close();}
  });
