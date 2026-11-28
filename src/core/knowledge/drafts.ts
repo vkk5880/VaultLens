@@ -1,4 +1,4 @@
-import { CHAT_DRAFT_LIMIT } from '../storage/schema';
+import { CHAT_DRAFT_LIMIT } from '../contracts/runtime';
 import type { DraftRow } from '../storage/schema';
 import { identity,revision } from '../contracts/domain';
 import type { OperationContext } from '../contracts/runtime';
