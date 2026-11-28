@@ -1,0 +1,1250 @@
+package com.vaultlens.android.ui
+
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.vaultlens.android.bootstrap.BootstrapOutcome
+import com.vaultlens.android.chat.ChatViewModel
+import com.vaultlens.android.runtime.VaultLensAppContainer
+import com.vaultlens.core.ai.ChatRunEvent
+import com.vaultlens.core.ai.ChatTurnRequest
+import com.vaultlens.core.ai.ComposerMode
+import com.vaultlens.core.ai.LocalImageInput
+import com.vaultlens.core.ai.NanoReadinessState
+import com.vaultlens.core.contracts.ObservedInferenceSource
+import com.vaultlens.core.contracts.RecordKind
+import com.vaultlens.core.contracts.RecordMetadata
+import com.vaultlens.core.contracts.RecordOrigin
+import com.vaultlens.core.contracts.RecordPolicy
+import com.vaultlens.core.contracts.RecordState
+import com.vaultlens.core.contracts.StorageTier
+import com.vaultlens.core.contracts.SyncPolicy
+import com.vaultlens.core.contracts.EgressPolicy
+import com.vaultlens.core.crypto.KeyEnvelope
+import com.vaultlens.core.crypto.KeyEnvelopeService
+import com.vaultlens.core.crypto.LockReason
+import com.vaultlens.core.crypto.VaultPackage
+import com.vaultlens.core.crypto.VaultPackageCodec
+import com.vaultlens.core.crypto.VaultPackageEntry
+import com.vaultlens.core.policy.EffectKind
+import com.vaultlens.core.policy.EffectRequest
+import com.vaultlens.core.policy.PublicQuestionGuard
+import com.vaultlens.core.policy.StrictState
+import com.vaultlens.core.storage.NormalRecordEntity
+import com.vaultlens.core.storage.RetrievalScope
+import com.vaultlens.core.storage.SettingEntity
+import com.vaultlens.core.storage.VaultEnvelopeEntity
+import com.vaultlens.core.sync.DurableSyncOutbox
+import com.vaultlens.core.tools.AggregateOp
+import com.vaultlens.core.tools.AnalyticsQueryPlan
+import com.vaultlens.core.tools.CsvColumnType
+import com.vaultlens.core.tools.CsvDatasetParser
+import com.vaultlens.core.tools.DeterministicAnalyticsEngine
+import com.vaultlens.core.ui.analytics.ChartSeriesBarUi
+import com.vaultlens.core.ui.analytics.DeterministicChartUiState
+import com.vaultlens.core.ui.chat.ChatThreadSummaryUi
+import com.vaultlens.core.ui.chat.ChatTurnUi
+import com.vaultlens.core.ui.chat.ChatUiState
+import com.vaultlens.core.ui.chat.CitationChipUi
+import com.vaultlens.core.ui.consent.NanoSetupUiState
+import com.vaultlens.core.ui.consent.NanoUiStatus
+import com.vaultlens.core.ui.consent.RedactionTokenUi
+import com.vaultlens.core.ui.consent.SanitizeConsentUiState
+import com.vaultlens.core.ui.editor.NoteEditorUiState
+import com.vaultlens.core.ui.inspector.ExecutionTraceUi
+import com.vaultlens.core.ui.knowledge.KnowledgeBrowserUiState
+import com.vaultlens.core.ui.knowledge.KnowledgeFilterUi
+import com.vaultlens.core.ui.knowledge.KnowledgeSourceUi
+import com.vaultlens.core.ui.settings.SettingsUiState
+import com.vaultlens.core.ui.shell.TopLevelDestination
+import com.vaultlens.core.ui.shell.TrustHeaderSummary
+import com.vaultlens.core.ui.sync.ConflictResolutionChoice
+import com.vaultlens.core.ui.sync.RecoveryTransferUiState
+import com.vaultlens.core.ui.sync.SyncHubUiState
+import com.vaultlens.core.ui.vault.VaultPackageSummaryUi
+import com.vaultlens.core.ui.vault.VaultUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.time.Instant
+import java.util.UUID
+
+@Immutable
+data class WorkspaceUiState(
+    val currentDestination: TopLevelDestination = TopLevelDestination.CHATS,
+    val showSyncHub: Boolean = false,
+    val showInspector: Boolean = false,
+    val showNanoCard: Boolean = false,
+    val chat: ChatUiState = ChatViewModel.buildInitialState(isDeviceOnly = true, policyEpoch = 0L),
+    val pendingConsent: SanitizeConsentUiState = SanitizeConsentUiState(
+        isOpen = false,
+        originalQuestion = "",
+        sanitizedDraft = "",
+        isPublicQuestionValid = false,
+        validationError = null,
+    ),
+    val nanoSetup: NanoSetupUiState = NanoSetupUiState(status = NanoUiStatus.UNSUPPORTED),
+    val knowledge: KnowledgeBrowserUiState = KnowledgeBrowserUiState(),
+    val noteEditor: NoteEditorUiState? = null,
+    val activeChart: DeterministicChartUiState? = null,
+    val vault: VaultUiState = VaultUiState(
+        isUnlocked = false,
+        unlockAttemptsRemaining = 5,
+        lockReason = "Sealed by default",
+        timeoutLabel = "Auto-lock in 5m",
+        isBusy = false,
+        errorMessage = null,
+    ),
+    val syncHub: SyncHubUiState = SyncHubUiState(
+        signedInAccountEmail = null,
+        syncGateReady = false,
+        isSyncEnabled = false,
+        isDeviceOnly = true,
+        pendingCount = 0,
+        uncertainCount = 0,
+        conflictCount = 0,
+        quarantinedCount = 0,
+        recoverySheet = RecoveryTransferUiState(
+            isOpen = false,
+            exportedEnvelopeJson = null,
+            importedEnvelopeInput = "",
+            secretInput = "",
+        ),
+    ),
+    val settings: SettingsUiState = SettingsUiState(
+        isDeviceOnly = true,
+        nanoStatusLabel = "Checking on-device status...",
+        vaultTimeoutMinutes = 5,
+        isSyncAvailable = false,
+        isSyncEnabled = false,
+        speechGateEnabled = false,
+        groundingGateEnabled = false,
+        liveGateEnabled = false,
+        privacyAuditSummary = "STRICT_READY — Zero cloud egress",
+    ),
+    val traces: List<ExecutionTraceUi> = emptyList(),
+    val pendingImageName: String? = null,
+    val requireSecureWindow: Boolean = false,
+) {
+    val trustSummary: TrustHeaderSummary
+        get() = TrustHeaderSummary(
+            isDeviceOnly = chat.isDeviceOnly,
+            isVaultUnlocked = vault.isUnlocked,
+            nanoReady = chat.nanoReady,
+        )
+}
+
+/**
+ * Coordinates the full adaptive VaultLens Android workspace across Chats, Knowledge, Vault,
+ * Sync Hub, and Settings using real local storage, crypto, policy, and Firebase AI adapters.
+ */
+class VaultLensWorkspaceViewModel(
+    private val container: VaultLensAppContainer,
+) : ViewModel() {
+
+    private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
+    private val _state = MutableStateFlow(WorkspaceUiState())
+    val state: StateFlow<WorkspaceUiState> = _state.asStateFlow()
+
+    private var pendingImageInput: LocalImageInput? = null
+    private var lastTurnRequest: ChatTurnRequest? = null
+    private var pendingCloudOriginalPrompt: String = ""
+    private var pendingCloudMode: ComposerMode = ComposerMode.AUTO
+    private var vaultLockFailures: Int = 0
+    private var allKnowledgeSources: List<KnowledgeSourceUi> = emptyList()
+    private val parsedChartsByRecordId = mutableMapOf<String, DeterministicChartUiState>()
+
+    init {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.deviceOnlyStore.load()
+                container.epochStore.load()
+                container.ftsIndex.ensureTables()
+                container.nanoReadinessManager.refreshStatus()
+            }
+            refreshAllStates()
+        }
+
+        viewModelScope.launch {
+            container.vaultLockCoordinator.requireSecureWindow.collect { secure ->
+                _state.value = _state.value.copy(requireSecureWindow = secure)
+            }
+        }
+
+        viewModelScope.launch {
+            container.vaultSession.isUnlocked.collect { unlocked ->
+                val cur = _state.value
+                _state.value = cur.copy(
+                    chat = cur.chat.copy(
+                        isVaultUnlocked = unlocked,
+                        composerModes = ChatViewModel.buildComposerModes(cur.chat.isDeviceOnly, unlocked),
+                    ),
+                    vault = cur.vault.copy(
+                        isUnlocked = unlocked,
+                        lockReason = if (unlocked) null else (cur.vault.lockReason ?: "Vault sealed"),
+                    ),
+                    knowledge = cur.knowledge.copy(isVaultUnlocked = unlocked),
+                    noteEditor = cur.noteEditor?.copy(isLocked = cur.noteEditor.isVaultTier && !unlocked),
+                )
+                refreshKnowledgeAndVault()
+            }
+        }
+
+        viewModelScope.launch {
+            container.nanoReadinessManager.state.collect { nano ->
+                applyNanoState(nano)
+            }
+        }
+
+        viewModelScope.launch {
+            container.orchestrator.events.collect { event ->
+                event?.let { applyChatEvent(it) }
+            }
+        }
+    }
+
+    fun selectDestination(dest: TopLevelDestination) {
+        container.vaultLockCoordinator.onUserActivity()
+        _state.value = _state.value.copy(
+            currentDestination = dest,
+            showSyncHub = false,
+            showInspector = false,
+            noteEditor = null,
+        )
+    }
+
+    fun onChatDraftChanged(text: String) {
+        container.vaultLockCoordinator.onUserActivity()
+        _state.value = _state.value.copy(chat = _state.value.chat.copy(draftText = text))
+    }
+
+    fun onSelectChatThread(chatId: String) {
+        _state.value = _state.value.copy(chat = _state.value.chat.copy(activeChatId = chatId))
+    }
+
+    fun onSelectComposerMode(modeId: String) {
+        val chat = _state.value.chat
+        val option = chat.composerModes.firstOrNull { it.id == modeId } ?: return
+        if (option.isLocked) {
+            _state.value = _state.value.copy(
+                chat = chat.copy(
+                    lockedModeExplanation = option.lockReason ?: "Blocked while Device Only shield is active."
+                )
+            )
+            return
+        }
+        _state.value = _state.value.copy(
+            chat = chat.copy(selectedModeId = modeId, lockedModeExplanation = null)
+        )
+    }
+
+    fun dismissModeExplanation() {
+        _state.value = _state.value.copy(chat = _state.value.chat.copy(lockedModeExplanation = null))
+    }
+
+    fun onToggleDeviceOnly(enabled: Boolean) {
+        viewModelScope.launch {
+            if (enabled) {
+                withContext(Dispatchers.IO) {
+                    container.broker.enterStrict(container.profileId)
+                }
+                refreshPrivacyHeaders(status = "Device Only Shield enabled — cloud egress torn down.")
+            } else {
+                val outcome = withContext(Dispatchers.IO) {
+                    container.ensureOnlineFirebaseReady()
+                }
+                when (outcome) {
+                    BootstrapOutcome.Ready -> {
+                        withContext(Dispatchers.IO) {
+                            container.deviceOnlyStore.setDeviceOnlyEnabled(false, container.epochStore, container.profileId)
+                        }
+                        refreshPrivacyHeaders(status = "Hybrid Online enabled (approval-gated).")
+                    }
+                    is BootstrapOutcome.Rejected -> {
+                        refreshPrivacyHeaders(status = "Firebase config invalid: ${outcome.code}")
+                    }
+                    is BootstrapOutcome.Failed -> {
+                        refreshPrivacyHeaders(status = "Firebase unavailable (${outcome.reasonCode}); staying Device Only.")
+                    }
+                }
+            }
+        }
+    }
+
+    fun onSendChat() {
+        container.vaultLockCoordinator.onUserActivity()
+        val currentChat = _state.value.chat
+        val prompt = currentChat.draftText.trim()
+        if (prompt.isEmpty() || currentChat.isGenerating) return
+
+        val mode = ComposerMode.entries.firstOrNull { it.name == currentChat.selectedModeId } ?: ComposerMode.AUTO
+        val userTurn = ChatTurnUi(
+            turnId = UUID.randomUUID().toString(),
+            isUser = true,
+            markdownBody = prompt,
+            isStreaming = false,
+            observedSource = ObservedInferenceSource.UNKNOWN,
+            durationLabel = null,
+            citations = emptyList(),
+        )
+        val chatId = currentChat.activeChatId.ifBlank { UUID.randomUUID().toString() }
+        val vaultAccessFuture = _state.value.vault.isUnlocked
+        val req = ChatTurnRequest(
+            profileId = container.profileId,
+            chatId = chatId,
+            prompt = prompt,
+            hostConversationHistory = currentChat.turns.takeLast(6).map { "${if (it.isUser) "User" else "Assistant"}: ${it.markdownBody}" },
+            mode = mode,
+            strictDeviceOnly = currentChat.isDeviceOnly,
+            chatLocalOnly = currentChat.isDeviceOnly,
+            vaultActive = vaultAccessFuture && _state.value.currentDestination == TopLevelDestination.VAULT,
+            publicEligible = !currentChat.isDeviceOnly && !vaultAccessFuture,
+            exactApproval = false,
+            fallbackVerified = false,
+            cloudReady = !currentChat.isDeviceOnly,
+            imageInput = pendingImageInput,
+        )
+        pendingImageInput = null
+        lastTurnRequest = req
+        pendingCloudOriginalPrompt = prompt
+        pendingCloudMode = mode
+
+        _state.value = _state.value.copy(
+            pendingImageName = null,
+            chat = currentChat.copy(
+                activeChatId = chatId,
+                draftText = "",
+                turns = currentChat.turns + userTurn,
+                isGenerating = true,
+                statusAnnouncement = "Running local route & retrieval...",
+            ),
+        )
+
+        viewModelScope.launch {
+            val access = container.vaultSession.currentAccess(container.epochStore.epoch.value)
+            val resolvedReq = req.copy(vaultAccess = access)
+            val event = withContext(Dispatchers.IO) {
+                container.orchestrator.runTurn(resolvedReq)
+            }
+            if (event is ChatRunEvent.Blocked && event.reason == "local-unavailable") {
+                respondWithLocalFtsRetrieval(prompt, access)
+            }
+        }
+    }
+
+    private suspend fun respondWithLocalFtsRetrieval(
+        prompt: String,
+        vaultAccess: com.vaultlens.core.crypto.VaultAccessScope?,
+    ) {
+        val hits = withContext(Dispatchers.IO) {
+            container.scopedRetrieval.search(
+                profileId = container.profileId,
+                query = prompt,
+                scope = RetrievalScope.LOCAL_READ,
+                policyEpoch = container.epochStore.epoch.value,
+                vaultAccess = vaultAccess,
+                limit = 5,
+            )
+        }
+        val body = buildString {
+            append("On-device Gemini Nano is unavailable on this device right now.\n\n")
+            if (hits.isEmpty()) {
+                append("No local notes matched \"$prompt\" in FTS5 search. Add notes in Knowledge or turn off Device Only Shield in Settings/Trust Pill to use approval-gated Cloud Hybrid.")
+            } else {
+                append("Local FTS5 search found **${hits.size}** matching record(s):\n")
+                hits.forEach { hit ->
+                    append("- **${hit.title}** (${hit.storageTier.name}): ${hit.snippet.take(160)}\n")
+                }
+            }
+        }
+        val citations = hits.map { hit ->
+            CitationChipUi(
+                handle = hit.recordId,
+                label = hit.title,
+                isStaleOrRestricted = false,
+            )
+        }
+        val cur = _state.value
+        val assistantTurn = ChatTurnUi(
+            turnId = UUID.randomUUID().toString(),
+            isUser = false,
+            markdownBody = body,
+            isStreaming = false,
+            observedSource = ObservedInferenceSource.UNKNOWN,
+            durationLabel = "Local FTS5",
+            citations = citations,
+        )
+        _state.value = cur.copy(
+            chat = cur.chat.copy(
+                turns = cur.chat.turns + assistantTurn,
+                isGenerating = false,
+                statusAnnouncement = "Local FTS5 search returned ${hits.size} source(s); Gemini Nano unavailable.",
+            )
+        )
+    }
+
+    fun onStopGeneration() {
+        viewModelScope.launch {
+            container.orchestrator.stop()
+        }
+    }
+
+    fun onRegenerateTurn() {
+        val prev = lastTurnRequest ?: return
+        viewModelScope.launch {
+            _state.value = _state.value.copy(
+                chat = _state.value.chat.copy(isGenerating = true, statusAnnouncement = "Regenerating response")
+            )
+            withContext(Dispatchers.IO) {
+                container.orchestrator.regenerate(prev)
+            }
+        }
+    }
+
+    fun onEditAndResendTurn(turnId: String) {
+        val turn = _state.value.chat.turns.firstOrNull { it.turnId == turnId } ?: return
+        _state.value = _state.value.copy(
+            chat = _state.value.chat.copy(draftText = turn.markdownBody)
+        )
+    }
+
+    fun onSaveTurnAsNote(turnId: String) {
+        val turn = _state.value.chat.turns.firstOrNull { it.turnId == turnId } ?: return
+        viewModelScope.launch {
+            saveNormalNote(
+                noteId = UUID.randomUUID().toString(),
+                title = "Chat Note ${Instant.now().toString().take(10)}",
+                body = turn.markdownBody,
+            )
+            _state.value = _state.value.copy(
+                chat = _state.value.chat.copy(statusAnnouncement = "Saved assistant response to Knowledge")
+            )
+        }
+    }
+
+    fun onCitationClick(recordOrHandle: String) {
+        val found = allKnowledgeSources.firstOrNull { it.sourceId == recordOrHandle }
+            ?: allKnowledgeSources.firstOrNull { recordOrHandle.contains(it.sourceId) }
+        if (found != null) {
+            _state.value = _state.value.copy(
+                currentDestination = TopLevelDestination.KNOWLEDGE,
+                knowledge = _state.value.knowledge.copy(selectedSource = found),
+            )
+        }
+    }
+
+    fun onUpdateSanitizeDraft(edited: String) {
+        val valid = PublicQuestionGuard.isPublicQuestionValid(edited, emptyList())
+        _state.value = _state.value.copy(
+            pendingConsent = _state.value.pendingConsent.copy(
+                sanitizedDraft = edited,
+                isPublicQuestionValid = valid,
+                validationError = if (valid) null else "Prompt contains private identifiers, URLs, or exceeds 2048 bytes.",
+            )
+        )
+    }
+
+    fun onCancelSanitizeConsent() {
+        _state.value = _state.value.copy(
+            pendingConsent = _state.value.pendingConsent.copy(isOpen = false),
+            chat = _state.value.chat.copy(
+                isGenerating = false,
+                statusAnnouncement = "Cloud dispatch cancelled",
+            ),
+        )
+    }
+
+    fun onApproveAndSendCloud() {
+        val consent = _state.value.pendingConsent
+        if (!consent.isPublicQuestionValid || consent.sanitizedDraft.isBlank()) return
+        val approvedPrompt = consent.sanitizedDraft.trim()
+        _state.value = _state.value.copy(
+            pendingConsent = consent.copy(isOpen = false),
+            chat = _state.value.chat.copy(isGenerating = true, statusAnnouncement = "Dispatching approved cloud request..."),
+        )
+        viewModelScope.launch {
+            val epoch = container.epochStore.epoch.value
+            val grant = EffectRequest.mint(
+                operationId = UUID.randomUUID().toString(),
+                profileId = container.profileId,
+                policyEpoch = epoch,
+                accountGeneration = container.accountScopeManager.currentGeneration(),
+                unlockGeneration = container.vaultSession.currentGeneration(),
+                effectKind = EffectKind.CLOUD_AI,
+                humanConfirmed = true,
+            )
+            val req = ChatTurnRequest(
+                profileId = container.profileId,
+                chatId = _state.value.chat.activeChatId.ifBlank { UUID.randomUUID().toString() },
+                prompt = approvedPrompt,
+                mode = if (pendingCloudMode == ComposerMode.SANITIZE_CLOUD) ComposerMode.CLOUD_ONLY else pendingCloudMode,
+                strictDeviceOnly = false,
+                chatLocalOnly = false,
+                vaultActive = false,
+                publicEligible = true,
+                exactApproval = true,
+                fallbackVerified = true,
+                cloudReady = true,
+                cloudGrant = grant,
+            )
+            lastTurnRequest = req
+            withContext(Dispatchers.IO) {
+                container.orchestrator.runTurn(req)
+            }
+        }
+    }
+
+    fun onAttachImage(filename: String, mime: String, bytes: ByteArray, width: Int, height: Int) {
+        val img = LocalImageInput(
+            mime = mime,
+            bytes = bytes,
+            width = width,
+            height = height,
+            isPrivateOrVault = _state.value.vault.isUnlocked || _state.value.chat.isDeviceOnly,
+        )
+        if (!img.validateBounds()) {
+            _state.value = _state.value.copy(
+                chat = _state.value.chat.copy(statusAnnouncement = "Rejected image: only JPEG/PNG <= 4096px and <= 15 MiB supported.")
+            )
+            return
+        }
+        pendingImageInput = img
+        _state.value = _state.value.copy(
+            pendingImageName = filename,
+            chat = _state.value.chat.copy(statusAnnouncement = "Attached image: $filename"),
+        )
+    }
+
+    fun onImportDocument(filename: String, mime: String, bytes: ByteArray) {
+        viewModelScope.launch {
+            try {
+                val recordId = UUID.randomUUID().toString()
+                val ingested = withContext(Dispatchers.IO) {
+                    container.documentIngestor.ingest(
+                        rawFilename = filename,
+                        claimedMime = mime,
+                        bytes = bytes,
+                        tier = StorageTier.NORMAL,
+                        recordId = recordId,
+                        revision = 1L,
+                    )
+                }
+                val isCsv = ingested.detectedMime == "text/csv"
+                val kind = if (isCsv) "dataset" else "document"
+                val contentText = ingested.normalizedText.ifBlank { "[Binary ${ingested.detectedMime}, ${ingested.blob.bytes} bytes]" }
+                saveNormalNote(
+                    noteId = recordId,
+                    title = ingested.sanitizedFilename,
+                    body = contentText,
+                    kind = kind,
+                )
+                if (isCsv) {
+                    buildChartForCsv(recordId, ingested.sanitizedFilename, bytes)?.let { chart ->
+                        parsedChartsByRecordId[recordId] = chart
+                        _state.value = _state.value.copy(activeChart = chart)
+                    }
+                }
+                _state.value = _state.value.copy(
+                    chat = _state.value.chat.copy(statusAnnouncement = "Imported ${ingested.sanitizedFilename}"),
+                )
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(
+                    chat = _state.value.chat.copy(statusAnnouncement = "Import rejected: ${e.message ?: "INVALID_INPUT"}"),
+                )
+            }
+        }
+    }
+
+    private fun buildChartForCsv(recordId: String, title: String, bytes: ByteArray): DeterministicChartUiState? {
+        return runCatching {
+            val table = CsvDatasetParser.parse(bytes)
+            val metricCol = table.columns.firstOrNull {
+                it.type in setOf(CsvColumnType.MONEY, CsvColumnType.DECIMAL, CsvColumnType.INTEGER)
+            } ?: return null
+            val groupCol = table.columns.firstOrNull { it.name != metricCol.name && it.type == CsvColumnType.TEXT }
+            val dataset = DeterministicAnalyticsEngine.evaluate(
+                table,
+                AnalyticsQueryPlan(
+                    datasetRevision = 1L,
+                    metricColumn = metricCol.name,
+                    operation = AggregateOp.SUM,
+                    groupByColumn = groupCol?.name,
+                ),
+            )
+            val maxVal = dataset.series.maxOfOrNull { it.value.abs() }?.takeIf { it > BigDecimal.ZERO } ?: BigDecimal.ONE
+            val bars = dataset.series.take(10).map { point ->
+                val prop = point.value.abs().divide(maxVal, 4, RoundingMode.HALF_EVEN).toFloat()
+                ChartSeriesBarUi(
+                    label = point.label,
+                    formattedValue = point.value.stripTrailingZeros().toPlainString(),
+                    proportion = prop,
+                )
+            }
+            DeterministicChartUiState(
+                chartId = recordId,
+                title = "$title — ${dataset.title}",
+                summaryStatement = "Rows: ${dataset.rowCount}, Total: ${dataset.totalValue?.toPlainString() ?: "0"}",
+                metricLabel = dataset.currency ?: "",
+                bars = bars,
+                isZeroVarianceOrEmpty = bars.isEmpty(),
+            )
+        }.getOrNull()
+    }
+
+    fun onKnowledgeQueryChange(query: String) {
+        _state.value = _state.value.copy(knowledge = _state.value.knowledge.copy(query = query))
+        applyKnowledgeFilter()
+    }
+
+    fun onKnowledgeFilterChange(filter: KnowledgeFilterUi) {
+        _state.value = _state.value.copy(knowledge = _state.value.knowledge.copy(activeFilter = filter))
+        applyKnowledgeFilter()
+    }
+
+    fun onSelectKnowledgeSource(source: KnowledgeSourceUi) {
+        _state.value = _state.value.copy(
+            knowledge = _state.value.knowledge.copy(selectedSource = source),
+            activeChart = parsedChartsByRecordId[source.sourceId],
+        )
+    }
+
+    fun onDismissSourceViewer() {
+        _state.value = _state.value.copy(knowledge = _state.value.knowledge.copy(selectedSource = null))
+    }
+
+    fun onOpenNewNoteEditor() {
+        _state.value = _state.value.copy(
+            noteEditor = NoteEditorUiState(
+                noteId = UUID.randomUUID().toString(),
+                title = "",
+                bodyMarkdown = "",
+                isVaultTier = false,
+                previewMode = false,
+                dirty = false,
+                wordCount = 0,
+            )
+        )
+    }
+
+    fun onEditorTitleChange(title: String) {
+        val ed = _state.value.noteEditor ?: return
+        _state.value = _state.value.copy(noteEditor = ed.copy(title = title, dirty = true))
+    }
+
+    fun onEditorBodyChange(body: String) {
+        val ed = _state.value.noteEditor ?: return
+        val words = body.trim().split(Regex("""\s+""")).count { it.isNotBlank() }
+        _state.value = _state.value.copy(noteEditor = ed.copy(bodyMarkdown = body, dirty = true, wordCount = words))
+    }
+
+    fun onEditorTogglePreview(preview: Boolean) {
+        val ed = _state.value.noteEditor ?: return
+        _state.value = _state.value.copy(noteEditor = ed.copy(previewMode = preview))
+    }
+
+    fun onEditorInsertSnippet(snippet: String) {
+        val ed = _state.value.noteEditor ?: return
+        onEditorBodyChange(ed.bodyMarkdown + snippet)
+    }
+
+    fun onSaveNoteFromEditor() {
+        val ed = _state.value.noteEditor ?: return
+        viewModelScope.launch {
+            saveNormalNote(
+                noteId = ed.noteId,
+                title = ed.title.ifBlank { "Untitled Note" },
+                body = ed.bodyMarkdown,
+            )
+            _state.value = _state.value.copy(noteEditor = null)
+        }
+    }
+
+    fun onCloseNoteEditor() {
+        _state.value = _state.value.copy(noteEditor = null)
+    }
+
+    fun onMoveToVault(recordId: String) {
+        viewModelScope.launch {
+            val access = container.vaultSession.currentAccess(container.epochStore.epoch.value)
+            if (access == null) {
+                _state.value = _state.value.copy(
+                    currentDestination = TopLevelDestination.VAULT,
+                    vault = _state.value.vault.copy(
+                        errorMessage = "Unlock the Vault first to move records into sealed storage."
+                    ),
+                )
+                return@launch
+            }
+            withContext(Dispatchers.IO) {
+                container.tierTransitionEngine.moveNormalToVault(
+                    profileId = container.profileId,
+                    recordId = recordId,
+                    operationId = UUID.randomUUID().toString(),
+                    access = access,
+                    cipher = container.vaultCipher,
+                    wasPreviouslySynced = false,
+                    onEpochBump = { container.epochStore.bump(container.profileId) },
+                )
+            }
+            refreshKnowledgeAndVault()
+        }
+    }
+
+    fun onDeleteNormalSource(recordId: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                    container.db.normalRecordDao().deleteById(container.profileId, recordId)
+                }
+                container.ftsIndex.deleteRecord(container.profileId, recordId)
+            }
+            _state.value = _state.value.copy(
+                knowledge = _state.value.knowledge.copy(selectedSource = null)
+            )
+            refreshKnowledgeAndVault()
+        }
+    }
+
+    fun onUnlockVaultWithPassphrase(passphrase: String) {
+        viewModelScope.launch {
+            _state.value = _state.value.copy(vault = _state.value.vault.copy(isBusy = true, errorMessage = null))
+            try {
+                val epoch = container.epochStore.epoch.value
+                val envelope = withContext(Dispatchers.IO) {
+                    val existingJson = container.db.settingDao().get(VAULT_ENVELOPE_KEY)?.stringValue
+                    if (existingJson != null) {
+                        json.decodeFromString(KeyEnvelope.serializer(), existingJson)
+                    } else {
+                        val created = KeyEnvelopeService.createKeyEnvelope(passphrase, container.namespace)
+                        container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                            container.db.settingDao().upsert(
+                                SettingEntity(
+                                    key = VAULT_ENVELOPE_KEY,
+                                    valueType = "string",
+                                    stringValue = json.encodeToString(created),
+                                )
+                            )
+                        }
+                        created
+                    }
+                }
+                withContext(Dispatchers.IO) {
+                    container.vaultSession.unlock(
+                        profileId = container.profileId,
+                        password = passphrase,
+                        envelope = envelope,
+                        policyEpoch = epoch,
+                    )
+                }
+                vaultLockFailures = 0
+                _state.value = _state.value.copy(
+                    vault = _state.value.vault.copy(
+                        isBusy = false,
+                        unlockAttemptsRemaining = 5,
+                        errorMessage = null,
+                    )
+                )
+            } catch (_: Exception) {
+                vaultLockFailures++
+                _state.value = _state.value.copy(
+                    vault = _state.value.vault.copy(
+                        isBusy = false,
+                        unlockAttemptsRemaining = (5 - vaultLockFailures).coerceAtLeast(0),
+                        errorMessage = "Incorrect passphrase or backoff active.",
+                    )
+                )
+            }
+        }
+    }
+
+    fun onLockVaultNow() {
+        viewModelScope.launch {
+            container.vaultLockCoordinator.lockAndBump(LockReason.MANUAL)
+        }
+    }
+
+    fun onExportVaultPackage() {
+        viewModelScope.launch {
+            val access = container.vaultSession.currentAccess(container.epochStore.epoch.value) ?: return@launch
+            val pkg = VaultPackage(
+                value = VaultPackageEntry(
+                    metadata = RecordMetadata(
+                        id = UUID.randomUUID().toString(),
+                        profileId = container.profileId,
+                        revision = 1L,
+                        kind = RecordKind.NOTE,
+                        origin = RecordOrigin.CAPTURED,
+                        state = RecordState.ACTIVE,
+                        policy = RecordPolicy(StorageTier.VAULT, EgressPolicy.NEVER, SyncPolicy.NEVER, 1L),
+                        createdAt = Instant.now().toString(),
+                        updatedAt = Instant.now().toString(),
+                    ),
+                    title = "Vault Package Snapshot",
+                    capturedAt = Instant.now().toString(),
+                    text = "Local sealed backup snapshot created at ${Instant.now()}",
+                )
+            )
+            withContext(Dispatchers.IO) {
+                val sealed = VaultPackageCodec.sealPackage(container.vaultCipher, access, pkg)
+                container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                    container.db.vaultEnvelopeDao().upsert(
+                        VaultEnvelopeEntity(
+                            profileId = container.profileId,
+                            id = pkg.value.metadata.id,
+                            revision = 1L,
+                            envelopeVersion = 1,
+                            ciphertext = sealed,
+                        )
+                    )
+                }
+            }
+            refreshKnowledgeAndVault()
+        }
+    }
+
+    fun onDownloadNanoModel() {
+        viewModelScope.launch {
+            if (_state.value.chat.isDeviceOnly) {
+                _state.value = _state.value.copy(
+                    settings = _state.value.settings.copy(
+                        recentActionStatus = "Turn off Device Only Shield briefly to allow AICore model download."
+                    )
+                )
+                return@launch
+            }
+            val grant = EffectRequest.mint(
+                operationId = UUID.randomUUID().toString(),
+                profileId = container.profileId,
+                policyEpoch = container.epochStore.epoch.value,
+                accountGeneration = container.accountScopeManager.currentGeneration(),
+                unlockGeneration = container.vaultSession.currentGeneration(),
+                effectKind = EffectKind.USER_TRANSFER,
+                humanConfirmed = true,
+            )
+            withContext(Dispatchers.IO) {
+                container.nanoReadinessManager.prepareOnDeviceModel(grant)
+            }
+        }
+    }
+
+    fun onRefreshNanoStatus() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.nanoReadinessManager.refreshStatus()
+            }
+        }
+    }
+
+    fun onToggleShowSyncHub(show: Boolean) {
+        _state.value = _state.value.copy(showSyncHub = show)
+    }
+
+    fun onToggleShowInspector(show: Boolean) {
+        _state.value = _state.value.copy(showInspector = show)
+    }
+
+    fun onToggleShowNanoCard(show: Boolean) {
+        _state.value = _state.value.copy(showNanoCard = show)
+    }
+
+    fun onResolveSyncConflict(choice: ConflictResolutionChoice) {
+        viewModelScope.launch {
+            container.syncOutbox.transitionState(container.profileId, choice.conflictId, DurableSyncOutbox.STATE_RESOLVED)
+            refreshSyncState()
+        }
+    }
+
+    fun onRevokeSync() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.syncEngine.revoke(container.profileId)
+            }
+            refreshAllStates()
+        }
+    }
+
+    fun onDeleteAllLocalData() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.vaultLockCoordinator.lockAndBump(LockReason.MANUAL)
+                container.db.clearAllTables()
+                container.ftsIndex.ensureTables()
+                container.deviceOnlyStore.setDeviceOnlyEnabled(true, container.epochStore, container.profileId)
+            }
+            parsedChartsByRecordId.clear()
+            refreshAllStates()
+            _state.value = _state.value.copy(
+                settings = _state.value.settings.copy(recentActionStatus = "All local data wiped and Device Only restored.")
+            )
+        }
+    }
+
+    private suspend fun saveNormalNote(noteId: String, title: String, body: String, kind: String = "note") {
+        val now = Instant.now().toString()
+        val epoch = container.epochStore.epoch.value
+        withContext(Dispatchers.IO) {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                container.db.normalRecordDao().upsert(
+                    NormalRecordEntity(
+                        profileId = container.profileId,
+                        id = noteId,
+                        revision = 1L,
+                        kind = kind,
+                        title = title,
+                        storageTier = "NORMAL",
+                        egressPolicy = "NEVER",
+                        syncPolicy = "NEVER",
+                        policyVersion = 1L,
+                        policyEpoch = epoch,
+                        recordJson = body,
+                        payloadBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                        updatedAt = now,
+                    )
+                )
+            }
+            container.ftsIndex.indexNormalRecord(
+                profileId = container.profileId,
+                recordId = noteId,
+                title = title,
+                body = body,
+                storageTier = "NORMAL",
+                egressPolicy = "NEVER",
+            )
+        }
+        refreshKnowledgeAndVault()
+    }
+
+    private suspend fun refreshAllStates() {
+        refreshPrivacyHeaders()
+        refreshKnowledgeAndVault()
+        refreshSyncState()
+    }
+
+    private fun refreshPrivacyHeaders(status: String? = null) {
+        val strict = container.deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED
+        val epoch = container.epochStore.epoch.value
+        val cur = _state.value
+        _state.value = cur.copy(
+            chat = cur.chat.copy(
+                isDeviceOnly = strict,
+                policyEpoch = epoch,
+                composerModes = ChatViewModel.buildComposerModes(strict, cur.vault.isUnlocked),
+                selectedModeId = if (strict) ComposerMode.AUTO.name else cur.chat.selectedModeId,
+                statusAnnouncement = status ?: cur.chat.statusAnnouncement,
+            ),
+            syncHub = cur.syncHub.copy(isDeviceOnly = strict),
+            settings = cur.settings.copy(
+                isDeviceOnly = strict,
+                privacyAuditSummary = if (strict) {
+                    "STRICT_READY (epoch $epoch) — Zero cloud egress"
+                } else {
+                    "ONLINE_ALLOWED (epoch $epoch) — Approval gated"
+                },
+                recentActionStatus = status ?: cur.settings.recentActionStatus,
+            ),
+        )
+    }
+
+    private suspend fun refreshKnowledgeAndVault() {
+        val epoch = container.epochStore.epoch.value
+        val access = container.vaultSession.currentAccess(epoch)
+        val normalRows = withContext(Dispatchers.IO) {
+            container.db.normalRecordDao().listByProfile(container.profileId)
+        }
+        val vaultRows = withContext(Dispatchers.IO) {
+            container.db.vaultEnvelopeDao().listByProfile(container.profileId)
+        }
+
+        val normalSources = normalRows.map { row ->
+            KnowledgeSourceUi(
+                sourceId = row.id,
+                title = row.title,
+                sourceKind = row.kind.uppercase(),
+                tierLabel = row.storageTier,
+                sensitivity = row.egressPolicy,
+                sizeLabel = "${row.payloadBytes} B",
+                updatedLabel = row.updatedAt.take(10),
+                isVault = false,
+                isLocked = false,
+                canDelete = true,
+                canMoveToVault = true,
+                rawContentPreview = row.recordJson,
+                metadataRows = listOf("Tier" to row.storageTier, "Egress" to row.egressPolicy, "Revision" to row.revision.toString()),
+            )
+        }
+
+        val vaultSummaries = mutableListOf<VaultPackageSummaryUi>()
+        val vaultSources = mutableListOf<KnowledgeSourceUi>()
+        for (env in vaultRows) {
+            if (access != null) {
+                val opened = runCatching {
+                    VaultPackageCodec.openPackage(access, env.id, env.revision, env.ciphertext)
+                }.getOrNull()
+                if (opened != null) {
+                    vaultSummaries += VaultPackageSummaryUi(
+                        packageId = env.id,
+                        label = opened.value.title,
+                        tierLabel = "VAULT",
+                        sourceCount = 1,
+                        turnCount = 0,
+                    )
+                    vaultSources += KnowledgeSourceUi(
+                        sourceId = env.id,
+                        title = opened.value.title,
+                        sourceKind = opened.value.metadata.kind.name,
+                        tierLabel = "VAULT",
+                        sensitivity = "VAULT",
+                        sizeLabel = "${env.ciphertext.size} B",
+                        updatedLabel = opened.value.capturedAt.take(10),
+                        isVault = true,
+                        isLocked = false,
+                        canDelete = false,
+                        canMoveToVault = false,
+                        rawContentPreview = opened.value.text,
+                        metadataRows = listOf("Tier" to "VAULT", "Revision" to env.revision.toString()),
+                    )
+                }
+            } else {
+                vaultSources += KnowledgeSourceUi(
+                    sourceId = env.id,
+                    title = "Sealed Vault Source",
+                    sourceKind = "VAULT",
+                    tierLabel = "VAULT",
+                    sensitivity = "VAULT",
+                    sizeLabel = "Sealed",
+                    updatedLabel = "Locked",
+                    isVault = true,
+                    isLocked = true,
+                    canDelete = false,
+                    canMoveToVault = false,
+                    rawContentPreview = "",
+                    metadataRows = emptyList(),
+                )
+            }
+        }
+
+        allKnowledgeSources = normalSources + vaultSources
+        val cur = _state.value
+        _state.value = cur.copy(
+            vault = cur.vault.copy(packages = if (access != null) vaultSummaries else emptyList())
+        )
+        applyKnowledgeFilter()
+    }
+
+    private fun applyKnowledgeFilter() {
+        val k = _state.value.knowledge
+        val q = k.query.trim().lowercase()
+        val filtered = allKnowledgeSources.filter { src ->
+            val matchesFilter = when (k.activeFilter) {
+                KnowledgeFilterUi.ALL -> true
+                KnowledgeFilterUi.NORMAL -> !src.isVault
+                KnowledgeFilterUi.VAULT -> src.isVault
+                KnowledgeFilterUi.NEVER -> src.sensitivity == "NEVER"
+            }
+            val matchesQuery = q.isBlank() ||
+                (!src.isLocked && (src.title.lowercase().contains(q) || src.rawContentPreview.lowercase().contains(q)))
+            matchesFilter && matchesQuery
+        }
+        _state.value = _state.value.copy(knowledge = k.copy(sources = filtered))
+    }
+
+    private suspend fun refreshSyncState() {
+        val outbox = withContext(Dispatchers.IO) {
+            container.syncOutbox.list(container.profileId)
+        }
+        val acct = container.accountScopeManager.state.value
+        val cur = _state.value
+        _state.value = cur.copy(
+            syncHub = cur.syncHub.copy(
+                signedInAccountEmail = acct.uid,
+                syncGateReady = container.syncEngine.syncReleaseEnabled,
+                isSyncEnabled = acct.normalSyncOptIn && container.syncEngine.syncReleaseEnabled,
+                pendingCount = outbox.count { it.state == DurableSyncOutbox.STATE_PENDING },
+                uncertainCount = outbox.count { it.state == DurableSyncOutbox.STATE_UNCERTAIN },
+                conflictCount = outbox.count { it.state == DurableSyncOutbox.STATE_CONFLICT },
+                quarantinedCount = outbox.count { it.state == DurableSyncOutbox.STATE_QUARANTINED },
+            )
+        )
+    }
+
+    private fun applyNanoState(nano: NanoReadinessState) {
+        val ready = nano is NanoReadinessState.Ready
+        val (uiStatus, label, detail) = when (nano) {
+            NanoReadinessState.Ready -> Triple(NanoUiStatus.READY, "Ready Offline", "Gemini Nano AICore ready.")
+            NanoReadinessState.Downloadable -> Triple(NanoUiStatus.DOWNLOADABLE, "Downloadable", "AICore model can be downloaded.")
+            is NanoReadinessState.Downloading -> Triple(NanoUiStatus.DOWNLOADING, "Downloading...", "Downloading on-device model.")
+            is NanoReadinessState.Error -> Triple(NanoUiStatus.UNSUPPORTED, "Unavailable (${nano.code.name})", "Local FTS5 + approved Cloud Hybrid available.")
+            NanoReadinessState.Unsupported -> Triple(NanoUiStatus.UNSUPPORTED, "Unsupported on device", "Local FTS5 + approved Cloud Hybrid available.")
+        }
+        val cur = _state.value
+        _state.value = cur.copy(
+            chat = cur.chat.copy(nanoReady = ready),
+            nanoSetup = NanoSetupUiState(
+                status = uiStatus,
+                downloadedBytes = (nano as? NanoReadinessState.Downloading)?.bytesDownloaded ?: 0L,
+                totalBytes = (nano as? NanoReadinessState.Downloading)?.totalBytes ?: 0L,
+                detailMessage = detail,
+            ),
+            settings = cur.settings.copy(nanoStatusLabel = label),
+        )
+    }
+
+    private fun applyChatEvent(event: ChatRunEvent) {
+        val cur = _state.value
+        when (event) {
+            is ChatRunEvent.Generating -> {
+                _state.value = cur.copy(
+                    chat = cur.chat.copy(
+                        turns = upsertAssistantTurn(
+                            cur.chat.turns,
+                            event.key.turnId,
+                            event.previewText,
+                            streaming = true,
+                            source = event.observedSource,
+                            durationLabel = null,
+                            citations = emptyList(),
+                        ),
+                        isGenerating = true,
+                    )
+                )
+            }
+            is ChatRunEvent.Completed -> {
+                val citations = event.citations.map {
+                    CitationChipUi(it.recordId, it.evidence.title, isStaleOrRestricted = false)
+                }
+                _state.value = cur.copy(
+                    chat = cur.chat.copy(
+                        turns = upsertAssistantTurn(
+                            cur.chat.turns,
+                            event.key.turnId,
+                            event.finalText,
+                            streaming = false,
+                            source = event.trace.observedSource,
+                            durationLabel = "${event.trace.totalDurationMs} ms",
+                            citations = citations,
+                        ),
+                        isGenerating = false,
+                        statusAnnouncement = "Completed via ${event.trace.observedSource.name}",
+                    ),
+                    traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
+                )
+            }
+            is ChatRunEvent.Cancelled -> {
+                _state.value = cur.copy(
+                    chat = cur.chat.copy(
+                        turns = upsertAssistantTurn(
+                            cur.chat.turns,
+                            event.key.turnId,
+                            event.partialText.ifBlank { "[Generation stopped]" },
+                            streaming = false,
+                            source = event.trace.observedSource,
+                            durationLabel = null,
+                            citations = emptyList(),
+                        ),
+                        isGenerating = false,
+                        statusAnnouncement = "Generation stopped",
+                    ),
+                    traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
+                )
+            }
+            is ChatRunEvent.AwaitingApproval -> {
+                val valid = PublicQuestionGuard.isPublicQuestionValid(pendingCloudOriginalPrompt, emptyList())
+                _state.value = cur.copy(
+                    chat = cur.chat.copy(
+                        isGenerating = false,
+                        statusAnnouncement = "Approval required before cloud egress",
+                    ),
+                    pendingConsent = SanitizeConsentUiState(
+                        isOpen = true,
+                        originalQuestion = pendingCloudOriginalPrompt,
+                        sanitizedDraft = pendingCloudOriginalPrompt,
+                        isPublicQuestionValid = valid,
+                        validationError = if (valid) null else "Edit prompt to remove personal identifiers, URLs, or secrets.",
+                        redactions = listOf(RedactionTokenUi("[PII/Secrets]", "Guard", "Must remain omitted")),
+                        canConfirmApprove = true,
+                    ),
+                )
+            }
+            is ChatRunEvent.Blocked -> {
+                if (event.reason == "local-unavailable") {
+                    _state.value = cur.copy(traces = (listOf(event.trace.toUi()) + cur.traces).take(25))
+                } else {
+                    _state.value = cur.copy(
+                        chat = cur.chat.copy(
+                            isGenerating = false,
+                            lockedModeExplanation = "Blocked: ${event.reason}",
+                            statusAnnouncement = "Blocked: ${event.reason}",
+                        ),
+                        traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
+                    )
+                }
+            }
+            is ChatRunEvent.Failed -> {
+                _state.value = cur.copy(
+                    chat = cur.chat.copy(
+                        isGenerating = false,
+                        statusAnnouncement = "Error: ${event.errorCode}",
+                    ),
+                    traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
+                )
+            }
+            is ChatRunEvent.Planning,
+            is ChatRunEvent.Retrieving -> Unit
+        }
+    }
+
+    private fun upsertAssistantTurn(
+        turns: List<ChatTurnUi>,
+        turnId: String,
+        body: String,
+        streaming: Boolean,
+        source: ObservedInferenceSource,
+        durationLabel: String?,
+        citations: List<CitationChipUi>,
+    ): List<ChatTurnUi> {
+        val next = ChatTurnUi(
+            turnId = turnId,
+            isUser = false,
+            markdownBody = body,
+            isStreaming = streaming,
+            observedSource = source,
+            durationLabel = durationLabel,
+            citations = citations,
+        )
+        val idx = turns.indexOfFirst { it.turnId == turnId }
+        return if (idx >= 0) turns.toMutableList().apply { set(idx, next) } else turns + next
+    }
+
+    private fun com.vaultlens.core.ai.ExecutionTrace.toUi() = ExecutionTraceUi(
+        traceId = traceId,
+        policyEpoch = policyEpoch,
+        requestedMode = requestedComposerMode.name,
+        effectiveSdkMode = effectiveSdkMode?.name ?: "NONE",
+        observedSource = observedSource,
+        routeReason = routeReason,
+        redactionApplied = redactionApplied,
+        toolCallCount = toolCallCount,
+        firstTokenDurationMs = firstTokenDurationMs,
+        totalDurationMs = totalDurationMs,
+        status = status.name,
+    )
+
+    companion object {
+        private const val VAULT_ENVELOPE_KEY = "vault:key_envelope"
+
+        fun factory(container: VaultLensAppContainer): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                    VaultLensWorkspaceViewModel(container) as T
+            }
+    }
+}

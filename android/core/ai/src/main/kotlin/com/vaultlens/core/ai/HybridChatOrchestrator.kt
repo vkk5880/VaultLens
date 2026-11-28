@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.UUID
 
 data class ChatRunKey(
@@ -235,7 +236,7 @@ class HybridChatOrchestrator(
             toolRegistry.execute(
                 ctx = ctx,
                 toolName = "search_memory",
-                args = emptyMap(),
+                args = mapOf("query" to JsonPrimitive(classification.searchTerms.joinToString(" "))),
                 retrievalScope = retrievalScope,
                 evidenceTable = evidenceTable,
                 vaultAccess = request.vaultAccess,

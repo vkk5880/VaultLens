@@ -2,6 +2,7 @@ package com.vaultlens.android
 
 import android.app.Application
 import com.vaultlens.android.bootstrap.FirebaseBootstrap
+import com.vaultlens.android.runtime.VaultLensAppContainer
 
 /**
  * Cold app startup stays strictly inert with respect to network Firebase services.
@@ -10,6 +11,7 @@ import com.vaultlens.android.bootstrap.FirebaseBootstrap
  */
 class VaultLensApplication : Application() {
     val firebaseBootstrap: FirebaseBootstrap by lazy { FirebaseBootstrap() }
+    val container: VaultLensAppContainer by lazy { VaultLensAppContainer(this, firebaseBootstrap) }
 
     override fun onCreate() {
         super.onCreate()

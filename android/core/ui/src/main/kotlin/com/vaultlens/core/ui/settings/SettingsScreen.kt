@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -83,6 +85,7 @@ fun SettingsScreen(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(14.dp)
             .testTag("settings_screen"),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -173,6 +176,15 @@ fun SettingsScreen(
                 .testTag("settings_delete_all_btn"),
         ) {
             Text("Delete All Local Data")
+        }
+
+        state.recentActionStatus?.takeIf { it.isNotBlank() }?.let { status ->
+            Text(
+                text = status,
+                style = MaterialTheme.typography.labelMedium,
+                color = trust.onDeviceTeal,
+                modifier = Modifier.testTag("settings_action_status"),
+            )
         }
     }
 }
