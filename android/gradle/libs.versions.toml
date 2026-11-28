@@ -34,6 +34,8 @@ firebaseAiOndevice = "16.0.0-beta08"
 # Testing
 junit = "4.13.2"
 robolectric = "4.18.1"
+androidxTestExtJunit = "1.3.0"
+androidxTestRunner = "1.7.0"
 
 [libraries]
 # AndroidX
@@ -88,6 +90,8 @@ firebase-config = { group = "com.google.firebase", name = "firebase-config" }
 # Testing
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }
+androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxTestExtJunit" }
+androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
