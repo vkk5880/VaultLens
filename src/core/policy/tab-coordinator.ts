@@ -8,10 +8,13 @@ export type DurablePreference=Readonly<{deviceOnly:boolean;epoch:number}>;
 export class TabCoordinator {
  #channel:BroadcastChannel|undefined;
  #closed=false;
- constructor(private readonly db:KnowledgeDb,onInvalidate:()=>void){
+ constructor(private readonly db:KnowledgeDb,onInvalidate:(source?:string)=>void){
   if(typeof BroadcastChannel==='function'){
    this.#channel=new BroadcastChannel(POLICY_CHANNEL);
-   this.#channel.onmessage=()=>onInvalidate();
+   this.#channel.onmessage=event=>{
+    const source=(event.data as {source?:unknown}|null|undefined)?.source;
+    onInvalidate(typeof source==='string'?source:undefined);
+   };
   }
  }
  get supported():boolean{return !this.#closed&&!!globalThis.navigator?.locks&&!!this.#channel;}

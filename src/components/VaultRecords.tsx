@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useId,useRef,useState} from 'react';
 import type {VaultWorkspace} from '../core/knowledge/vault-workspace';
 import type {VaultRecord} from '../core/crypto/vault-repository';
 
@@ -9,6 +9,7 @@ export function VaultRecords({vault,moveEnabled,onReverse,onResume,syncEnabled,o
  const [oldPassword,setOld]=useState(''),[nextPassword,setNext]=useState('');
  const [preview,setPreview]=useState('');
  const [error,setError]=useState(false),[busy,setBusy]=useState(false);
+ const contentId=useId();
  const generation=useRef(0),active=useRef(false);
  const current=(ticket:number)=>active.current&&generation.current===ticket&&vault.snapshot().unlocked;
  useEffect(()=>{
@@ -52,7 +53,7 @@ export function VaultRecords({vault,moveEnabled,onReverse,onResume,syncEnabled,o
    {selected?.metadata.kind==='chat'&&<><pre>{selected.payload.fields.text}</pre>
     <button type="button" disabled={busy} onClick={()=>{const value=selected;clear();void execute(async()=>{await vault.deferCloudReview(value,[]);});}}>Store encrypted public-review reminder</button>
     <button type="button" disabled={busy} onClick={()=>void execute(async()=>{const intent=await vault.loadCloudReview(selected.metadata.id,selected.metadata.revision);setPreview(intent?'Encrypted review intent saved. No outbound request exists.':'No review intent.');})}>Inspect encrypted review reminder</button></>}
-   <label>{selected?.metadata.kind==='chat'?'New message':'Content'}<textarea value={text} maxLength={selected?.metadata.kind==='chat'||kind==='chat'?32768:131072} disabled={busy} onChange={e=>setText(e.target.value)}/></label>
+   <label htmlFor={contentId}>{selected?.metadata.kind==='chat'?'New message':'Content'}</label><textarea id={contentId} value={text} maxLength={selected?.metadata.kind==='chat'||kind==='chat'?32768:131072} disabled={busy} onChange={e=>setText(e.target.value)}/>
    <button disabled={busy||!!selected&&!['note','chat','secret'].includes(selected.metadata.kind)} type="submit">{selected?'Save revision':'Save encrypted record'}</button>
    {selected?.metadata.kind==='document'&&selected.payload.mime?.startsWith('text/')&&Array.isArray(selected.payload.fields.attachmentIds)&&
     selected.payload.fields.attachmentIds.filter((id):id is string=>typeof id==='string').map(id=><button key={id} type="button" disabled={busy} onClick={()=>{

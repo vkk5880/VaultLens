@@ -37,6 +37,7 @@ export class VaultWorkspace{
  #listeners=new Set<()=>void>();
  #view:VaultView;
  #closed=false;
+ #suppressPublish=false;
  private constructor(private readonly db:KnowledgeDb,profileId:string,namespace:string,configured:boolean){
   this.#view=Object.freeze({configured,unlocked:false,pending:false,generation:0});
   this.#session=new VaultSession(db,profileId,namespace,()=>this.publish());
@@ -63,6 +64,7 @@ export class VaultWorkspace{
  private publish(){
   if(!this.#session.unlocked)this.#active.clear();
   this.#view=Object.freeze({...this.#view,unlocked:!this.#closed&&this.#session.unlocked,pending:this.#session.locking,generation:this.#view.generation+1});
+  if(this.#suppressPublish)return;
   for(const fn of this.#listeners)fn();
  }
  subscribe=(fn:()=>void)=>{this.#listeners.add(fn);return ()=>{this.#listeners.delete(fn);};};
@@ -71,12 +73,17 @@ export class VaultWorkspace{
  async unlock(password:string,setup:boolean){
   if(this.#closed)throw new Error('CANCELLED');
   this.#starting++;
+  this.#suppressPublish=true;
   try{await this.#session.unlock(password,setup);}
   finally{
+   this.#suppressPublish=false;
    try{if(!this.#closed){
     const configured=!!await this.db.keyEnvelopes.get([this.#session.profileId,this.#session.namespace]);
-    if(!this.#closed){this.#view=Object.freeze({...this.#view,configured});this.publish();}
-   }}finally{this.#starting--;}
+    if(!this.#closed)this.#view=Object.freeze({...this.#view,configured});
+   }}finally{
+    this.#starting--;
+    if(!this.#closed)this.publish();
+   }
   }
  }
  lock(){return this.#lock.lock();}

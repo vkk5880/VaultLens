@@ -74,6 +74,6 @@ export async function reverseVaultRecord(db:KnowledgeDb,ctx:OperationContext,ses
   return {profileId:ctx.profileId,operationId:ctx.operationId,id,revision:next.metadata.revision,policyEpoch,
     state:'COMMITTED' as const,targetStorage:'NORMAL' as const};
  }));
- session.invalidate();notifyPolicyEpoch();return result;
+ session.advanceEpoch(access,result.policyEpoch);notifyPolicyEpoch(session.token);return result;
  }finally{for(const original of originals)original.bytes.fill(0);}
 }

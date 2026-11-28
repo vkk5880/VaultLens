@@ -12,7 +12,9 @@ export class VaultLockCoordinator {
   #pending:Promise<void>|null=null;
   #disposed=false;
   constructor(db:KnowledgeDb,private readonly session:VaultSession,private readonly teardown:VaultTeardown){
-    this.#tabs=new TabCoordinator(db,()=>this.remoteLock());
+    this.#tabs=new TabCoordinator(db,source=>{
+      if(!source||!this.session.unlocked||source!==this.session.token)this.remoteLock();
+    });
     if(!this.#tabs.supported){session.dispose();this.#tabs.close();throw new Error('POLICY_DENIED');}
     this.#timer=setInterval(this.check,1000);
     document.addEventListener('visibilitychange',this.check);

@@ -11,10 +11,10 @@ export async function withWriter<T>(profileId: string, signal: AbortSignal, work
 
 export const POLICY_CHANNEL='vaultlens:policy-invalidated';
 /** Publish only after a durable writer commits. Notifications never convey authorization. */
-export function notifyPolicyEpoch():void{
+export function notifyPolicyEpoch(source?:string):void{
  if(typeof BroadcastChannel!=='function')return;
  let channel:BroadcastChannel|undefined;
- try{channel=new BroadcastChannel(POLICY_CHANNEL);channel.postMessage({type:'invalidate'});}
+ try{channel=new BroadcastChannel(POLICY_CHANNEL);channel.postMessage(source?{type:'invalidate',source}:{type:'invalidate'});}
  catch{/* Every admission still re-reads durable authority. */}
  finally{channel?.close();}
 }
