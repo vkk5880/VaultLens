@@ -6,6 +6,7 @@ import {prepareLocalImage} from '../knowledge/image-import';
 import type {ImageMime} from '../knowledge/attachment-policy';
 import type {KnowledgeDb} from '../storage/db';
 import type {PrivacyRuntime} from '../policy/host-runtime';
+import {CHAT_PROMPT_LIMIT} from '../contracts/runtime';
 import type {OperationContext} from '../contracts/runtime';
 import {KnowledgeRepository} from '../knowledge/repository';
 import {readEpoch} from '../storage/transactions';
@@ -79,7 +80,7 @@ export class WorkspaceInference{
  }
  get imageAvailable(){return this.device.enabled&&this.device.state==='ready'&&this.release.device.image?.()===true;}
  async image(id:string,revision:number,mime:ImageMime,prompt:string,signal:AbortSignal){
-  if(!this.imageAvailable||this.#starting||this.#active||prompt.length>4000)throw new Error('MODEL_UNAVAILABLE');
+  if(!this.imageAvailable||this.#starting||this.#active||prompt.length>CHAT_PROMPT_LIMIT)throw new Error('MODEL_UNAVAILABLE');
   this.cancelReview();this.#starting=true;let ctx:OperationContext;
   try{ctx=await this.runtime.operation('infer',90000,signal);this.#active=ctx;}finally{this.#starting=false;}
   const binding=this.runtime.binding(ctx,[]);
@@ -95,7 +96,7 @@ export class WorkspaceInference{
   }finally{this.runtime.finish(ctx);this.#active=undefined;}
  }
  async answer(threadId:string,revision:number,question:string,signal:AbortSignal,useTools:boolean,onChunk?:(value:string)=>void,parentId?:string|null):Promise<LocalAnswer>{
-  if(this.#starting||this.#active||!this.device.enabled||this.device.state!=='ready'||!question.trim()||question.length>4000)throw new Error('MODEL_UNAVAILABLE');
+  if(this.#starting||this.#active||!this.device.enabled||this.device.state!=='ready'||!question.trim()||question.length>CHAT_PROMPT_LIMIT)throw new Error('MODEL_UNAVAILABLE');
   this.cancelReview();
   this.#starting=true;
   let ctx:OperationContext;
