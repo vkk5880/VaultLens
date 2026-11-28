@@ -1,4 +1,5 @@
 import {describe,expect,it} from 'vitest';
+import {appendChatPreview,CHAT_RESPONSE_BYTES} from '../../src/core/contracts/runtime';
 import {safeInline,parseSafeMarkdown} from '../../src/core/policy/safe-content';
 describe('Group 07 content policy',()=>{
  it('supports bounded inert inline formatting',()=>{
@@ -9,4 +10,11 @@ describe('Group 07 content policy',()=>{
    expect(safeInline(text)).toEqual([{kind:'text',text}]);
   expect(parseSafeMarkdown('~~~mermaid\n%%{init: {}}%%\n~~~')).toEqual([{kind:'code',text:'%%{init: {}}%%'}]);
  });
+});
+
+it('bounds streaming previews by UTF-8 bytes without splitting a chunk',()=>{
+ const full='😀'.repeat(CHAT_RESPONSE_BYTES/4);
+ expect(appendChatPreview('',full)).toBe(full);
+ expect(appendChatPreview(full,'a')).toBe(full);
+ expect(appendChatPreview('abc','😀')).toBe('abc😀');
 });
