@@ -36,8 +36,14 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
   try{
    const result=await w.list();if(ticket!==generation.current||current.current!==w)return;
    const selectedId=selectedRef.current;
-   const additional=result.partial&&selectedId&&!result.records.some(r=>r.metadata.id===selectedId)?await w.read(selectedId):null;
+   let additional=result.partial&&selectedId&&!result.records.some(r=>r.metadata.id===selectedId)?await w.read(selectedId):null;
    if(ticket!==generation.current||current.current!==w)return;
+   // The user can select a different record while the bounded list is loading.
+   const latestSelection=selectedRef.current;
+   if(result.partial&&latestSelection&&latestSelection!==selectedId&&!result.records.some(r=>r.metadata.id===latestSelection)){
+    additional=await w.read(latestSelection);
+    if(ticket!==generation.current||current.current!==w)return;
+   }
    const next=additional?[...result.records,additional]:result.records;
    setRecords(next);
    if(selectedRef.current&&!next.some(row=>row.metadata.id===selectedRef.current))selectRecord(null);
@@ -97,14 +103,14 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
   {workspace&&<>
    <nav aria-label="Workspace sections"><a href="#workspace-chats">Chats</a> · <a href="#workspace-knowledge">Knowledge</a> · <a href="#workspace-vault">Vault</a> · <a href="#workspace-notes">Notes</a> · <a href="#workspace-settings">Settings</a></nav>
    <section id="workspace-chats"><h2>Ask anything</h2><button type="button" onClick={()=>void workspace.newChat('New chat').then(async r=>{await refresh();if(current.current===workspace){selectRecord(r.id);setView('chat');}}).catch(()=>setStatus('Unable to create chat.'))}>Start a chat</button><ChatSidebar records={records} selected={selected} onSelect={selectRecord}/></section>
-   <section id="workspace-vault"><VaultPanel workspace={workspace}/></section>
-   <section id="workspace-settings"><Settings workspace={workspace}/><OfflineSetup workspace={workspace}/><WorkspaceStorage workspace={workspace} onChanged={refresh}/><WorkspaceSync workspace={workspace} selected={item??null}/><PrivacyActivity workspace={workspace}/></section>
+   <section id="workspace-vault"><VaultPanel workspace={workspace} onChanged={refresh}/></section>
+   <section id="workspace-settings"><Settings workspace={workspace}/><OfflineSetup workspace={workspace}/><WorkspaceStorage workspace={workspace} onChanged={refresh}/><WorkspaceSync workspace={workspace} selected={item??null} onChanged={refresh}/><PrivacyActivity workspace={workspace}/></section>
    <h2 id="workspace-knowledge">Knowledge</h2>
    <KnowledgeCapture onCapture={async input=>{const result=await workspace.capture(input);await refresh();if(result.index!=='READY')setStatus('Saved locally. Indexing pending.');}}/>
    <KnowledgeBrowser query={query} filters={filters} onQuery={value=>{searchGeneration.current++;setSearchView(null);setQuery(value);}} onFilters={value=>{searchGeneration.current++;setSearchView(null);selectRecord(null);setFilters(value);}} onSearch={()=>void search()} onReset={()=>{setQuery('');setFilters(defaultBrowserFilters);void refresh();}}/>
    <button type="button" onClick={()=>void workspace.recoverCleanup().then(async result=>{await refresh();setStatus(result.pending?'Local cleanup still pending ('+result.pending+').':'Local cleanup recovered.');}).catch(()=>setStatus('Cleanup unavailable.'))}>Resume local cleanup</button>
    <button type="button" onClick={()=>void workspace.repairIndex().then(result=>setStatus(result.partial?'Index recovery incomplete; some results may be missing.':'Local index recovery completed.')).catch(()=>setStatus('Index recovery unavailable.'))}>Repair local index</button>
-   <section id="workspace-notes"><h2>Saved records and notes</h2><label>Record kind<select value={view} onChange={e=>{setView(e.target.value as typeof view);setSearchView(null);selectRecord(null);}}><option value="all">All records</option><option value="chat">Chats</option><option value="note">Notes</option></select></label></section>
+   <section id="workspace-notes"><h2>Saved records and notes</h2><label>Record kind<select value={view} onChange={e=>{searchGeneration.current++;setView(e.target.value as typeof view);setSearchView(null);selectRecord(null);}}><option value="all">All records</option><option value="chat">Chats</option><option value="note">Notes</option></select></label></section>
    {searchView?<LocalSearchResults view={searchView} onOpen={hit=>void openSearchHit(hit)}/>:
    <ul>{records.filter(r=>view==='all'||r.metadata.kind===view).map(r=><li key={r.metadata.id}><button type="button" onClick={()=>selectRecord(r.metadata.id)}>{r.payload.title||'Untitled'} ({r.metadata.kind})</button></li>)}</ul>}
    {item&&<div key={item.metadata.id+':'+item.metadata.revision}><p>Revision {item.metadata.revision} · {item.metadata.policy.egress} · {item.metadata.origin}</p>
