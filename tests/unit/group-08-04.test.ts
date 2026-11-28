@@ -1,3 +1,6 @@
+import 'fake-indexeddb/auto';
+import {KnowledgeDb,DEVICE_ONLY,POLICY_EPOCH} from '../../src/core/storage/db';
+import {pendingWorkspaceWrites} from '../../src/core/storage/storage-management';
 import { describe,expect,it } from 'vitest';
 import { readManifest,cacheRequestPath,mimeAllowed,SHELL_PATH } from '../../src/sw/cache-manifest';
 import { offlineReadiness } from '../../src/sw/readiness';
@@ -25,4 +28,19 @@ describe('static cache boundary',()=>{
   expect(offlineReadiness(shell,true,false,true).fullyReady).toBe(false);
   expect(offlineReadiness(shell,true,true,true).fullyReady).toBe(true);
  });
+});
+
+it('counts unfinished durable work only within the current profile',async()=>{
+ const db=new KnowledgeDb(),profile=crypto.randomUUID(),other=crypto.randomUUID(),id=crypto.randomUUID();
+ try{
+  await db.open();
+  await db.settings.bulkPut([{key:POLICY_EPOCH,value:3},{key:DEVICE_ONLY,value:true},{key:'sync:cleanup:'+profile+':'+id,value:'{}'}]);
+  await db.jobs.bulkPut([
+   {profileId:profile,id,recordId:id,revision:1,policyEpoch:3,stage:'QUEUED',attempts:0,leaseUntil:0,claim:''},
+   {profileId:other,id,recordId:id,revision:1,policyEpoch:3,stage:'QUEUED',attempts:0,leaseUntil:0,claim:''}
+  ]);
+  await db.dirty.put({profileId:profile,id,revision:1,sequence:1,policyEpoch:3});
+  await db.mutationJournal.put({profileId:profile,operationId:id,id,state:'CLEANED',kind:'edit',revision:1});
+  expect(await pendingWorkspaceWrites(db,profile)).toEqual({epoch:3,strict:true,pendingWrites:3});
+ }finally{db.close();await db.delete();}
 });
