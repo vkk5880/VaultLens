@@ -1,6 +1,7 @@
 import {InferenceSource} from 'firebase/ai';
 import type {getGenerativeModel} from 'firebase/ai';
 import type {z} from 'zod';
+import {CHAT_RESPONSE_BYTES} from '../../contracts/runtime';
 import type {observedSource,requestedMode} from '../../contracts/runtime';
 import {abortable} from '../../policy/stream';
 
@@ -23,7 +24,7 @@ export function normalizeResponse(response:Response,mode:Mode,started:number):Mo
  const finish=String(response.candidates?.[0]?.finishReason??'UNKNOWN');
  const blocked=Boolean(response.promptFeedback?.blockReason)||['SAFETY','RECITATION','BLOCKLIST','PROHIBITED_CONTENT','SPII'].includes(finish);
  const text=blocked?'':response.text();
- if(new TextEncoder().encode(text).length>49152)throw new Error('QUOTA');
+ if(new TextEncoder().encode(text).length>CHAT_RESPONSE_BYTES)throw new Error('QUOTA');
  return Object.freeze({text,observed,finish,blocked,elapsedMs:Math.max(0,Math.round(performance.now()-started))});
 }
 export function checkSignal(signal:AbortSignal):void{if(signal.aborted)throw new Error('CANCELLED');}
