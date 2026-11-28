@@ -55,10 +55,12 @@ export async function openKnowledgeDb(onBlocked: () => void,beforeUpgrade?:(from
   db.on('blocked', onBlocked);
   try {
     await db.open();
-    await db.transaction('rw',[db.settings,db.normalRecords,db.vaultEnvelopes,db.receipts],async () => {
+    await db.transaction('rw',db.tables,async () => {
       const epochRow=await db.settings.get(POLICY_EPOCH), strict=await db.settings.get(DEVICE_ONLY);
       if(!epochRow&&!strict){
-        if(await db.normalRecords.count()||await db.vaultEnvelopes.count()||await db.receipts.count())throw new Error('STORAGE_UNAVAILABLE');
+        // Never synthesize a new policy epoch for a nonempty database, including
+        // encrypted keys, drafts, outbox, journals or legacy stores.
+        for(const table of db.tables)if(await table.count())throw new Error('STORAGE_UNAVAILABLE');
         await db.settings.add({key:POLICY_EPOCH,value:0});
         await db.settings.add({key:DEVICE_ONLY,value:true});
       } else if(!epochRow||!strict||typeof epochRow.value!=='number'||!Number.isSafeInteger(epochRow.value)||epochRow.value<0||typeof strict.value!=='boolean') {
