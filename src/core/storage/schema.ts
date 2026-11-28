@@ -16,6 +16,9 @@ export const turnSchema = z.object({
 export type Turn = z.infer<typeof turnSchema>;
 export const threadSchema = z.object({text:z.string().max(131072),turns:z.array(turnSchema).max(256)}).strict()
  .superRefine((v,ctx)=>{
+   if (v.text !== v.turns.map(t=>t.text).join('\n')) {
+     ctx.addIssue({code:'custom',path:['text'],message:'Thread text must match completed turns'});
+   }
    const ids = new Map<string, Turn>();
    const branchTips = new Map<string, string>();
    for (const t of v.turns) {
@@ -66,7 +69,6 @@ export const normalRecord = z.object({ metadata: record, payload }).strict().sup
   if (!fields[v.metadata.kind].safeParse(v.payload.fields).success) { reject(); return; }
   if (v.metadata.kind === 'chat') {
     const thread = threadSchema.parse(v.payload.fields);
-    if (thread.text !== thread.turns.map(t=>t.text).join('\n')) reject();
     for (const turn of thread.turns) for (const evidence of turn.evidence) {
       if (!v.metadata.lineage.some(s=>JSON.stringify(s)===JSON.stringify(evidence))) reject();
     }
