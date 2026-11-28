@@ -7,7 +7,7 @@ import type {TextMime} from './text-import';
 import type {PdfPreview} from './pdf-import';
 import type {DatasetManifest} from './dataset';
 import type {DatasetOptions} from './analytics-client';
-import {storageActivity} from '../storage/storage-management';
+import {pendingWorkspaceWrites,storageActivity} from '../storage/storage-management';
 import {LocalAudit} from '../telemetry/audit';
 import {withWriter} from '../storage/writer-lock';
 import {listPortableTombstones} from '../storage/backup-tombstones';
@@ -32,7 +32,7 @@ import { createOperation } from '../contracts/runtime';
 import type { OperationContext } from '../contracts/runtime';
 import type { NormalRecord } from '../storage/schema';
 import { normalRecord } from '../storage/schema';
-import { openKnowledgeDb,DEVICE_ONLY } from '../storage/db';
+import { openKnowledgeDb } from '../storage/db';
 import type { UpdateReport } from '../../sw/update-coordinator';
 import type { KnowledgeDb } from '../storage/db';
 import { localProfile } from '../storage/local-state';
@@ -330,15 +330,12 @@ export class LocalWorkspace {
  async updateReport():Promise<UpdateReport>{
   const busy=()=>this.starting+this.active.size+Number(this.inferenceBusy)+Number(this.online.busy)+Number(this.preparingOffline)+Number(!!this.vaultOpening)+Number(!!this.vault?.snapshot().unlocked||!!this.vault?.busy);
   const before=busy();
-  const state=await this.db.transaction('r',[this.db.settings,this.db.mutationJournal,this.db.blobManifest,this.db.outbox],async()=>({
-   epoch:await readEpoch(this.db),strict:(await this.db.settings.get(DEVICE_ONLY))?.value===true,
-   pendingWrites:await this.db.mutationJournal.where('profileId').equals(this.profileId).filter(row=>row.state!=='CLEANED').count()+await this.db.blobManifest.where('profileId').equals(this.profileId).filter(row=>row.state==='STAGED').count()+await this.db.outbox.where('profileId').equals(this.profileId).filter(row=>row.state==='pending'||row.state==='uncertain').count()+await this.db.settings.where('key').startsWith('sync:cleanup:'+this.profileId+':').count(),
-  }));
+  const state=await pendingWorkspaceWrites(this.db,this.profileId);
   return Object.freeze({epoch:state.epoch,dbVersion:this.db.verno,acknowledged:state.strict&&this.strictState==='STRICT_READY'&&!this.lifetime.signal.aborted,
    activeJobs:Math.max(before,busy()),pendingWrites:state.pendingWrites});
  }
  async prepareOffline(explicit:boolean,signal:AbortSignal){
-  if(this.localWorkBusy||this.inferenceBusy||this.online.busy||this.preparingOffline||this.vaultOpening||this.lifetime.signal.aborted)throw new Error('BUSY');
+  if(signal.aborted||this.localWorkBusy||this.inferenceBusy||this.online.busy||this.preparingOffline||this.vaultOpening||this.lifetime.signal.aborted)throw new Error('BUSY');
   this.preparingOffline=true;
   if(this.vault?.snapshot().unlocked)try{await this.vault.lock();}catch{this.preparingOffline=false;throw new Error('POLICY_DENIED');}
   this.setupTask=this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));
@@ -346,16 +343,17 @@ export class LocalWorkspace {
   finally{this.preparingOffline=false;this.setupTask=undefined;}
  }
  private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>,signal?:AbortSignal){
-  if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
+  if(signal?.aborted||this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
   const operationId=crypto.randomUUID();
   this.starting++;
   let registered=false;
   try{
    const policyEpoch=await readEpoch(this.db);
-   if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
+   if(signal?.aborted||this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
    const ctx=createOperation({operationId,profileId:this.profileId,policyEpoch,
     configVersion:1,capabilityVersion:1,purpose},90000,signal?AbortSignal.any([this.lifetime.signal,signal]):this.lifetime.signal);
    this.active.set(operationId,ctx);registered=true;this.starting--;
+   if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
    return await work(ctx);
   }finally{if(!registered)this.starting--;this.active.delete(operationId);}
  }
@@ -517,13 +515,13 @@ export class LocalWorkspace {
  get aiAvailable(){return this.inference?.device.enabled===true;}
  get aiState(){return this.inference?.device.state??'unavailable';}
  async prepareAI(signal:AbortSignal,progress:(n:number)=>void){
-  if(!this.inference||this.online.onlineAllowed||this.online.busy||this.inferenceBusy||this.preparingOffline)throw new Error('POLICY_DENIED');
+  if(signal.aborted||this.lifetime.signal.aborted||!this.inference||this.online.onlineAllowed||this.online.busy||this.inferenceBusy||this.preparingOffline)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.localAILease=lease;
   try{return await this.inference.device.prepare(AbortSignal.any([signal,this.lifetime.signal,lease.signal]),progress);}
   finally{if(this.localAILease===lease)this.localAILease=undefined;}
  }
  async answerChat(thread:string,expected:number,text:string,signal:AbortSignal,tools:boolean,onChunk?:(value:string)=>void,parentId?:string|null,regenerateUserId?:string):Promise<LocalAnswer>{
-  if(!this.inference||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline)throw new Error('MODEL_UNAVAILABLE');
+  if(signal.aborted||this.lifetime.signal.aborted||!this.inference||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline)throw new Error('MODEL_UNAVAILABLE');
   const lease=new AbortController();this.localAILease=lease;
   const combined=AbortSignal.any([signal,this.lifetime.signal,lease.signal]);
   try{
