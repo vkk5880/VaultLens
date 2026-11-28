@@ -22,6 +22,7 @@ export function Settings({workspace}:{workspace:LocalWorkspace}){
   <button type="button" disabled={busy||state==='STRICT_READY'} onClick={()=>{
    setBusy(true);void workspace.enforceDeviceOnly().then(setState).catch(()=>setState('STRICT_PENDING')).finally(()=>setBusy(false));
   }}>Return to Device Only</button>
+  {state==='STRICT_READY'&&<p>Device Only is verified active. All cloud, sync, search grounding, Live, and local-speech P1 gates remain off.</p>}
   <p>Online access requires a separate explicit review or setup. Vault locking is independent. Free quota: not verified here.</p>
   <label>Appearance<select value={theme} onChange={event=>setTheme(event.target.value as typeof theme)}><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
   {config&&<ConfigStatus status={config}/>}

@@ -138,8 +138,8 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   {preview?.kind==='aggregate-review'&&!approved&&<AggregateReview candidate={preview.value.candidate} id={preview.value.id} providerHandling={preview.providerHandling} onApprove={()=>{if(!busy)void approve(preview.value.id);}} onCancel={cancel}/>}
   {preview?.kind==='aggregate-review'&&approved&&<button type="button" disabled={disabled||busy} onClick={()=>void sendAggregate(preview.value.id,preview.phase)}>{preview.phase==='proposal'?'Request public proposal':'Send separately approved aggregate'}</button>}
   {(busy||preview)&&<button type="button" onClick={cancel}>Stop and return to device only</button>}
-  {partial&&<section aria-label="Uncommitted cloud response"><p>Generating — not yet saved</p><SafeMarkdown text={partial}/></section>}
-  {completedAggregate&&<section aria-label="Completed aggregate commentary"><SafeMarkdown text={completedAggregate}/></section>}
+  {partial&&<section aria-label="Uncommitted cloud response"><p>Generating — not yet saved</p><SafeMarkdown text={partial} streaming/></section>}
+  {completedAggregate&&<section aria-label="Completed aggregate commentary"><SafeMarkdown text={completedAggregate} enhanced/></section>}
   <p role="status">{status}</p>
  </section>;
 }

@@ -40,9 +40,11 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
  let cursor:(typeof turns)[number]|undefined=turns.find(turn=>turn.id===branchTip)??last;
  while(cursor){visible.unshift(cursor);cursor=turns.find(turn=>turn.id===cursor?.parentId);}
  const blocked=busy||cloudActive||setup||!!proposal;
- const localRoute=preferLocal(mode,deviceState==='ready',workspace.cloudAIAvailable);
+ const effectiveMode:ComposerMode=workspace.cloudAIAvailable&&strict!=='STRICT_PENDING'?mode:'auto';
+ const localRoute=preferLocal(effectiveMode,deviceState==='ready',workspace.cloudAIAvailable);
  const selectedParent=visible.at(-1)?.id??null;
  const localReady=localRoute&&ready&&deviceState==='ready'&&strict!=='ONLINE_ALLOWED'&&hostIdle;
+ const readiness=workspace.deviceReadiness??deviceState;
  const updateDraft=(value:string)=>{setDraft(value);if(fork?.regenerateUserId!==undefined)setFork({parentId:fork.parentId});};
  const saveLocal=async(work:()=>Promise<void>)=>{
   if(!canStartLocalAction()||blocked||!ready)return;
@@ -64,13 +66,13 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
  return <section aria-label="Local chat history">
   <InferenceStatus workspace={workspace}/>
   <ExecutionInspector workspace={workspace} id={id} revision={revision}/>
-  <h3>{record.payload.title}</h3><p>{workspace.aiAvailable?'Local AI: '+deviceState:'AI is not configured. You can save messages and drafts locally.'}</p>
-  <p role="status">Device Only: {strict==='STRICT_READY'?'on — verified by host':strict==='ONLINE_ALLOWED'?'off — authorized online session':'pending — cloud blocked; teardown/setup not verified'}</p>
-  <ChatControls mode={mode} disabled={blocked} onChange={setMode}/>
+  <h3>{record.payload.title}</h3><p>{workspace.aiAvailable?'Local AI: '+readiness:'Local AI ('+readiness+') is not configured in this browser. You can save messages and drafts locally.'}</p>
+  <p role="status">Device Only: {strict==='STRICT_READY'?'on — verified by host':strict==='ONLINE_ALLOWED'?'off — authorized online session':'on — pending host verification; cloud blocked'}</p>
+  <ChatControls mode={effectiveMode} disabled={blocked} strictState={strict} cloudAvailable={workspace.cloudAIAvailable} onChange={setMode}/>
   {tips.length>1&&<label>Conversation branch<select value={branchTip??last?.id??''} disabled={blocked} onChange={e=>{setBranchTip(e.target.value===last?.id?null:e.target.value);setFork(null);}}>{tips.map((turn,i)=><option key={turn.id} value={turn.id}>Branch {i+1}</option>)}</select></label>}
   {visible.map(turn=><article key={turn.id} className="chat-turn" aria-label={turn.role==='assistant'?'Assistant response':'User message'}>
    <strong>{turn.role==='assistant'?'Assistant':'You'}</strong>
-   {turn.role==='assistant'?<SafeMarkdown text={turn.text}/>:<p style={{whiteSpace:'pre-wrap'}}>{turn.text}</p>}
+   {turn.role==='assistant'?<SafeMarkdown text={turn.text} enhanced={turn.status==='complete'}/>:<p style={{whiteSpace:'pre-wrap'}}>{turn.text}</p>}
    {turn.evidence.map((ref,i)=><SourceViewer key={i} workspace={workspace} thread={id} revision={revision} turn={turn.id} reference={ref} label={'Source '+(i+1)}/>)}
    <SaveNote workspace={workspace} thread={id} revision={revision} turn={turn} onSaved={onChanged} disabled={busy||cloudActive||setup||!!proposal}/>
    {turn.role==='user'&&<button type="button" disabled={blocked||!ready} onClick={()=>{setDraft(turn.text);setFork({parentId:turn.parentId});}}>Edit and resend</button>}
@@ -108,8 +110,8 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
    {proposal&&<MutationReview preview={proposal} onConfirm={async(id,digest)=>{await workspace.confirmAI(id,digest);setProposal(null);await onChanged();}}
     onCancel={()=>{workspace.cancelAI();setProposal(null);}}/>}
   </>}
-  {partial&&<section aria-label="Uncommitted partial response"><p>Generating locally — not yet saved</p><SafeMarkdown text={partial}/></section>}
-  <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} mode={mode} parentId={fork?fork.parentId:selectedParent===last?.id||!last?undefined:selectedParent} regenerateUserId={fork?.regenerateUserId} canStart={canStartCloud} disabled={busy||setup||!!proposal||!ready} onActive={onCloudActive} onChanged={onChanged}/>
+  {partial&&<section aria-label="Uncommitted partial response"><p>Generating locally — not yet saved</p><SafeMarkdown text={partial} streaming/></section>}
+  <CloudComposer workspace={workspace} thread={id} revision={revision} question={draft} mode={effectiveMode} parentId={fork?fork.parentId:selectedParent===last?.id||!last?undefined:selectedParent} regenerateUserId={fork?.regenerateUserId} canStart={canStartCloud} disabled={busy||setup||!!proposal||!ready} onActive={onCloudActive} onChanged={onChanged}/>
   <CloudDrafts workspace={workspace} thread={id} revision={revision} turns={turns.map(turn=>turn.id)} disabled={busy||cloudActive||setup||!!proposal}/>
   <p role="status">{status}</p>
  </section>;

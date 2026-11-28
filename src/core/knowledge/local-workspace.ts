@@ -21,6 +21,8 @@ import { recoverStaticSetup } from '../policy/static-recovery';
 import type {WorkspaceRelease} from '../../sw/offline-setup';
 export type {WorkspaceRelease} from '../../sw/offline-setup';
 export {createWorkspaceRelease} from './workspace-release';
+import {hasLocalLanguageModelApi} from './workspace-release';
+import type {DeviceState} from '../ai/adapters/device';
 import {resultSchema} from '../tools/analytics-result';
 import type {AnalyticsDelegate} from '../tools/registry';
 import type {ReviewConflict} from '../sync/conflict-review';
@@ -563,6 +565,8 @@ export class LocalWorkspace {
  }
  get aiAvailable(){return this.inference?.device.enabled===true;}
  get aiState(){return this.inference?.device.state??'unavailable';}
+ get deviceSupported(){return hasLocalLanguageModelApi();}
+ get deviceReadiness():DeviceState|'unsupported'{return hasLocalLanguageModelApi()?this.aiState:'unsupported';}
  async prepareAI(signal:AbortSignal,progress:(n:number)=>void){
   const inference=this.inference;
   if(!inference)throw new Error('MODEL_UNAVAILABLE');

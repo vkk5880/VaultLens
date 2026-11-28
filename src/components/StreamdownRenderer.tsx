@@ -4,8 +4,7 @@ import { Streamdown } from 'streamdown';
 import { code } from '@streamdown/code';
 import { createMathPlugin } from '@streamdown/math';
 import { createMermaidPlugin } from '@streamdown/mermaid';
-import 'streamdown/styles.css';
-import 'katex/dist/katex.min.css';
+import './streamdown.css';
 
 const mathPlugin = createMathPlugin({ singleDollarTextMath: false });
 const mermaidPlugin = createMermaidPlugin({
