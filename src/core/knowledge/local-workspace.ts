@@ -75,7 +75,9 @@ export class LocalWorkspace {
  private readonly inference:WorkspaceInference|undefined;
  private preparingOffline=false;
  private localAILease:AbortController|undefined;
- private get inferenceBusy(){return !!this.localAILease||!!this.onlineOpening||!!this.inference?.busy||!!this.inference?.device.busy;}
+ private strictTask:ReturnType<WorkspaceOnlineRuntime['enforceDeviceOnly']>|undefined;
+ private get inferenceBusy(){return !!this.localAILease||!!this.onlineOpening||!!this.strictTask||!!this.inference?.busy||!!this.inference?.device.busy;}
+ get chatAIIdle(){return !this.lifetime.signal.aborted&&!this.inferenceBusy&&!this.online.busy&&!this.onlineAllowed&&!this.preparingOffline&&!this.vaultOpening&&!this.vault?.busy;}
  private setupTask:Promise<void>|undefined;
  private readonly active=new Map<string,OperationContext>();
  private starting=0;
@@ -160,11 +162,13 @@ export class LocalWorkspace {
  });}
  get strictState(){return this.online.strictState;}
  async enforceDeviceOnly(){
+   if(this.strictTask)return this.strictTask;
    const opening=this.onlineOpening;
    opening?.lease.abort();this.localAILease?.abort();this.inference?.stop();
-   // Do not race a still-opening transport against the strict transition.
-   await opening?.settled;
-   return this.online.enforceDeviceOnly(this.lifetime.signal);
+   // Keep new inference and online setup blocked until teardown settles.
+   const task=(async()=>{await opening?.settled;return this.online.enforceDeviceOnly(this.lifetime.signal);})();
+   this.strictTask=task;
+   try{return await task;}finally{if(this.strictTask===task)this.strictTask=undefined;}
   }
  async privacyActivity(){return this.run('retrieve',async ctx=>{
   const rows=await new LocalAudit(this.db).list(ctx.profileId);await this.repo.assertEpoch(ctx);
@@ -411,8 +415,8 @@ export class LocalWorkspace {
  confirmAttachmentCsv(m:DatasetManifest,partial:boolean,signal:AbortSignal){return this.run('mutate',c=>this.attachments.csvConfirm(c,m,true,partial),signal);}
  loadAttachmentDataset(id:string,rev:number,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvLoad(c,id,rev),signal);}
  get attachmentPlannerAvailable(){return this.attachmentAvailable('analytics')&&!this.onlineAllowed&&!this.online.busy&&!this.inferenceBusy&&!this.preparingOffline&&this.inference?.analyticsPlannerAvailable===true;}
- private async withAttachmentInference<T>(signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
-  if(signal.aborted||this.lifetime.signal.aborted||this.onlineAllowed||this.online.busy||this.inferenceBusy||this.preparingOffline)throw new Error('BUSY');
+ private async withLocalAILease<T>(signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
+  if(signal.aborted||!this.chatAIIdle)throw new Error('BUSY');
   const lease=new AbortController();this.localAILease=lease;
   try{return await work(AbortSignal.any([signal,this.lifetime.signal,lease.signal]));}
   finally{if(this.localAILease===lease)this.localAILease=undefined;}
@@ -420,13 +424,13 @@ export class LocalWorkspace {
  planAttachmentCsv(m:DatasetManifest,question:string,signal:AbortSignal){
   if(!this.attachmentPlannerAvailable||!this.inference)throw new Error('MODEL_UNAVAILABLE');
   const inference=this.inference;
-  return this.withAttachmentInference(signal,combined=>inference.planAnalytics(m,question,combined));
+  return this.withLocalAILease(signal,combined=>inference.planAnalytics(m,question,combined));
  }
  queryAttachmentCsv(m:DatasetManifest,q:unknown,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvQuery(c,m,q),signal);}
  analyzeAttachmentImage(id:string,rev:number,mime:'image/png'|'image/jpeg',prompt:string,signal:AbortSignal){
   if(!this.attachmentAvailable('image')||!this.inference)throw new Error('MODEL_UNAVAILABLE');
   const inference=this.inference;
-  return this.withAttachmentInference(signal,combined=>inference.image(id,rev,mime,prompt,combined));
+  return this.withLocalAILease(signal,combined=>inference.image(id,rev,mime,prompt,combined));
  }
  async list(){return this.run('retrieve',ctx=>this.repo.scanLocal(ctx));}
  async search(input:unknown){return this.run('retrieve',ctx=>new SearchService(this.repo,
@@ -537,22 +541,20 @@ export class LocalWorkspace {
  get aiAvailable(){return this.inference?.device.enabled===true;}
  get aiState(){return this.inference?.device.state??'unavailable';}
  async prepareAI(signal:AbortSignal,progress:(n:number)=>void){
-  if(signal.aborted||this.lifetime.signal.aborted||!this.inference||this.online.onlineAllowed||this.online.busy||this.inferenceBusy||this.preparingOffline)throw new Error('POLICY_DENIED');
-  const lease=new AbortController();this.localAILease=lease;
-  try{return await this.inference.device.prepare(AbortSignal.any([signal,this.lifetime.signal,lease.signal]),progress);}
-  finally{if(this.localAILease===lease)this.localAILease=undefined;}
+  const inference=this.inference;
+  if(!inference)throw new Error('MODEL_UNAVAILABLE');
+  return this.withLocalAILease(signal,combined=>inference.device.prepare(combined,progress));
  }
  async answerChat(thread:string,expected:number,text:string,signal:AbortSignal,tools:boolean,onChunk?:(value:string)=>void,parentId?:string|null,regenerateUserId?:string):Promise<LocalAnswer>{
-  if(signal.aborted||this.lifetime.signal.aborted||!this.inference||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline)throw new Error('MODEL_UNAVAILABLE');
-  const lease=new AbortController();this.localAILease=lease;
-  const combined=AbortSignal.any([signal,this.lifetime.signal,lease.signal]);
-  try{
+  const inference=this.inference;
+  if(!inference)throw new Error('MODEL_UNAVAILABLE');
+  return this.withLocalAILease(signal,async combined=>{
   if(regenerateUserId!==undefined){
     const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
     const user=row?.metadata.kind==='chat'&&row.metadata.revision===expected?threadSchema.parse(row.payload.fields).turns.find(t=>t.id===regenerateUserId):undefined;
     if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId)throw new Error('STALE_OPERATION');
    }
-   const answer=await this.inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
+   const answer=await inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
   if(combined.aborted||await readEpoch(this.db)!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
   // A pending mutation remains inert; saving the conversation would advance its epoch.
   if(answer.proposal)return answer;
@@ -563,7 +565,7 @@ export class LocalWorkspace {
   this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
   this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
   return answer;
-  }finally{if(this.localAILease===lease)this.localAILease=undefined;}
+  });
  }
  async confirmAI(id:string,digest:string){
   if(!this.inference)throw new Error('POLICY_DENIED');
@@ -574,15 +576,15 @@ export class LocalWorkspace {
  get localSpeechAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localSpeech?.current()===true&&!this.vault?.snapshot().unlocked;}
  get localLanguageAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localLanguage?.current()===true&&!this.vault?.snapshot().unlocked;}
  private async localTool<T>(id:string,revision:number,signal:AbortSignal,work:(current:()=>boolean,signal:AbortSignal,row:NormalRecord)=>Promise<T>){
-  return this.run('retrieve',async ctx=>{
+  return this.withLocalAILease(signal,operationSignal=>this.run('retrieve',async ctx=>{
    const row=await this.repo.read(ctx,id);if(!row||row.metadata.revision!==revision||row.metadata.kind!=='chat')throw new Error('STALE_OPERATION');
-   const lease=new AbortController(),combined=AbortSignal.any([ctx.signal,signal,lease.signal]);
+   const lease=new AbortController(),combined=AbortSignal.any([ctx.signal,operationSignal,lease.signal]);
    const current=()=>this.isCurrent(ctx)&&!combined.aborted&&this.strictState==='STRICT_READY'&&!this.vault?.snapshot().unlocked;
    const channel=new BroadcastChannel('vaultlens:policy-invalidated');channel.onmessage=()=>lease.abort();
    const timer=setInterval(()=>{if(!current())lease.abort();else void this.repo.assertEpoch(ctx).catch(()=>lease.abort());},100);
    try{await this.repo.assertEpoch(ctx);if(!current())throw new Error('POLICY_DENIED');const result=await work(current,combined,row);await this.repo.assertEpoch(ctx);if(!current())throw new Error('STALE_OPERATION');return result;}
    finally{clearInterval(timer);channel.close();lease.abort();}
-  },signal);
+  },operationSignal));
  }
  async dictateDraft(id:string,revision:number,locale:string,signal:AbortSignal){
   const authority=this.release?.localSpeech;if(!authority||!this.localSpeechAvailable)throw new Error('MODEL_UNAVAILABLE');
