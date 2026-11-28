@@ -33,6 +33,7 @@ export class VaultWorkspace{
  #repo:VaultRepository;
  #transition:VaultTransition;
  #active=new Set<OperationContext>();
+ #starting=0;
  #listeners=new Set<()=>void>();
  #view:VaultView;
  #closed=false;
@@ -66,15 +67,16 @@ export class VaultWorkspace{
  }
  subscribe=(fn:()=>void)=>{this.#listeners.add(fn);return ()=>{this.#listeners.delete(fn);};};
  snapshot=()=>this.#view;
- get busy(){return this.#active.size>0||this.#session.locking; }
+ get busy(){return this.#starting>0||this.#active.size>0||this.#session.locking; }
  async unlock(password:string,setup:boolean){
   if(this.#closed)throw new Error('CANCELLED');
+  this.#starting++;
   try{await this.#session.unlock(password,setup);}
   finally{
-   if(!this.#closed){
+   try{if(!this.#closed){
     const configured=!!await this.db.keyEnvelopes.get([this.#session.profileId,this.#session.namespace]);
-    this.#view=Object.freeze({...this.#view,configured});this.publish();
-   }
+    if(!this.#closed){this.#view=Object.freeze({...this.#view,configured});this.publish();}
+   }}finally{this.#starting--;}
   }
  }
  lock(){return this.#lock.lock();}
@@ -86,15 +88,18 @@ export class VaultWorkspace{
  private current=(ctx:OperationContext)=>!this.#closed&&this.#active.has(ctx);
  private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>,invalidates=false){
   if(this.#closed)throw new Error('CANCELLED');
-  const access=await this.#session.access();
-  const ctx=createOperation({operationId:crypto.randomUUID(),profileId:access.profileId,policyEpoch:access.policyEpoch,
-   configVersion:1,capabilityVersion:1,purpose},90000,access.signal);
-  this.#active.add(ctx);
+  this.#starting++;
+  let ctx:OperationContext|undefined;
   try{
+   const access=await this.#session.access();
+   if(this.#closed||!this.#session.isCurrent(access))throw new Error('STALE_OPERATION');
+   ctx=createOperation({operationId:crypto.randomUUID(),profileId:access.profileId,policyEpoch:access.policyEpoch,
+    configVersion:1,capabilityVersion:1,purpose},90000,access.signal);
+   this.#active.add(ctx);
    const result=await work(ctx);
    if(!invalidates&&(!this.#active.has(ctx)||await readEpoch(this.db)!==ctx.policyEpoch||!this.#session.isCurrent(access)))throw new Error('STALE_OPERATION');
    return result;
-  }finally{this.#active.delete(ctx);}
+  }finally{if(ctx)this.#active.delete(ctx);this.#starting--;}
  }
  async exportBackup(host:SyncSessionHost,ids:readonly BackupSelection[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean,signal:AbortSignal){
   const access=await this.#session.access();
