@@ -26,6 +26,7 @@ kotlin {
 
 dependencies {
     api(project(":core:contracts"))
+    implementation(project(":core:crypto"))
     implementation(project(":core:policy"))
     implementation(project(":core:storage"))
     implementation(project(":core:tools"))
