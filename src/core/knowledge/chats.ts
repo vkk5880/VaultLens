@@ -1,4 +1,5 @@
 import type { OperationContext } from '../contracts/runtime';
+import { CHAT_PROMPT_LIMIT, CHAT_RESPONSE_BYTES } from '../contracts/runtime';
 import type { KnowledgeRepository } from './repository';
 import type {ResultCommitGuard} from '../policy/result-commit';
 import type {Source} from '../contracts/domain';
@@ -27,6 +28,7 @@ export async function appendTurn(repo: KnowledgeRepository,ctx: OperationContext
 /** Commit a user message and its completed assistant response atomically at the same revision. */
 export async function appendExchange(repo:KnowledgeRepository,ctx:OperationContext,threadId:string,expected:number,
  question:string,answer:{text:string;evidence:readonly Source[];partial:boolean;inference:boolean},guard?:ResultCommitGuard,parentId?:string|null,regenerateUserId?:string){
+ if(!question.trim()||question.length>CHAT_PROMPT_LIMIT||!answer.text.trim()||new TextEncoder().encode(answer.text).byteLength>CHAT_RESPONSE_BYTES)throw new Error('INVALID_INPUT');
  const current=await repo.read(ctx,threadId);
  if(!current||current.metadata.kind!=='chat'||current.metadata.revision!==expected)throw new Error('CONFLICT');
  const previous=threadSchema.parse(current.payload.fields).turns;
