@@ -78,11 +78,15 @@ class NetworkAdmissionBroker(
             throw ce
         }
 
-        // Discard late completions if DeviceOnly/epoch changed mid-flight
-        if (deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED ||
-            grant.policyEpoch != epochStore.epoch.value ||
-            grant.accountGeneration != accountGenerationProvider() ||
-            grant.unlockGeneration != unlockGenerationProvider()
+        // Discard late completions if DeviceOnly turned on or (for non-AccountSelect) epoch/gen changed mid-flight
+        if (deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED) {
+            throw PolicyDeniedException("STALE_OPERATION")
+        }
+        if (effect.kind != EffectKind.ACCOUNT_SELECT && (
+                grant.policyEpoch != epochStore.epoch.value ||
+                    grant.accountGeneration != accountGenerationProvider() ||
+                    grant.unlockGeneration != unlockGenerationProvider()
+                )
         ) {
             throw PolicyDeniedException("STALE_OPERATION")
         }
