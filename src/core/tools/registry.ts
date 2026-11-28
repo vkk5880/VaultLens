@@ -29,16 +29,18 @@ export interface ToolAuthority{
  current(ctx:OperationContext):Promise<boolean>;
  /** Must verify model-read scope; the repository must be constructed with the matching authority. */
  modelReadVerified():boolean;
- propose(ctx:OperationContext,name:'propose_save'|'propose_update'|'propose_delete',args:unknown):Promise<void>;
+ propose(ctx:OperationContext,name:'propose_save'|'propose_update'|'propose_delete',args:unknown,signal:AbortSignal):Promise<void>;
 }
 export class ToolRegistry{
  readonly #knowledge:KnowledgeTools;
+ #closed=false;
  constructor(private readonly ctx:OperationContext,repo:KnowledgeRepository,private readonly authority:ToolAuthority,
   private readonly analytics?:AnalyticsDelegate){
   this.#knowledge=new KnowledgeTools(repo,ctx);
   ctx.signal.addEventListener('abort',()=>this.clear(),{once:true});
  }
- async current(){return !this.ctx.signal.aborted&&remainingMs(this.ctx)>0&&this.authority.modelReadVerified()&&await this.authority.current(this.ctx);}
+ private live(){return !this.#closed&&!this.ctx.signal.aborted&&remainingMs(this.ctx)>0&&this.authority.modelReadVerified();}
+ async current(){try{return this.live()&&await this.authority.current(this.ctx)&&this.live();}catch{return false;}}
  async execute(name:string,input:unknown):Promise<ToolResult>{
   if(!await this.current())return {status:'denied'};
   const tool=normalizeTool(name);if(!tool)return {status:'invalid'};
@@ -58,8 +60,8 @@ export class ToolRegistry{
        const args=toolArguments[tool].parse(parsed.data);const record=await this.#knowledge.record(args.handle);
        if(record.metadata.revision!==args.expectedRevision)throw new Error('STALE_OPERATION');
       }
-      if(signal.aborted||!await this.current())throw new Error('CANCELLED');
-      await this.authority.propose(this.ctx,tool,parsed.data);return {proposal:true,action:tool};
+      if(signal.aborted||!await this.current()||signal.aborted)throw new Error('CANCELLED');
+      await this.authority.propose(this.ctx,tool,parsed.data,signal);return {proposal:true,action:tool};
     }
    };
    // Group 05 owns analytics result types; no unverified delegate or unchecked output.
@@ -70,16 +72,17 @@ export class ToolRegistry{
     if(!evidence)return {status:'denied'};
     const record=await this.#knowledge.record(args.handle);
     if(record.metadata.kind!=='dataset'&&(record.metadata.kind!=='document'||record.payload.mime!=='text/csv'))return {status:'denied'};
+    if(signal.aborted||!await this.current()||signal.aborted||!this.analytics.verified())return {status:'cancelled'};
     const value=await abortable(this.analytics.run(this.ctx,args,evidence.source,signal),signal);
     const result=aggregate.safeParse(value);
     if(!this.analytics.validate(value)||!result.success||result.data.handle!==args.handle||
      result.data.revision!==evidence.source.revision)return {status:'invalid'};
-    if(signal.aborted||!await this.current()||!await this.#knowledge.evidence.resolve(args.handle))return {status:'cancelled'};
+    if(signal.aborted||!await this.current()||!await this.#knowledge.evidence.resolve(args.handle)||!await this.current()||signal.aborted)return {status:'cancelled'};
     if(new TextEncoder().encode(JSON.stringify(result.data)).length>32768)return {status:'invalid'};
     return {status:'ok',value:result.data};
    }
    const value=output.parse(await abortable(work(),signal));
-   if(signal.aborted||!await this.current())return {status:'cancelled'};
+   if(signal.aborted||!await this.current()||signal.aborted)return {status:'cancelled'};
    if(new TextEncoder().encode(JSON.stringify(value)).length>32768)return {status:'invalid'};
    return {status:'ok',value};
   }catch{return {status:signal.aborted?'cancelled':'denied'};}
@@ -92,5 +95,5 @@ export class ToolRegistry{
   }
   if(!await this.current())throw new Error('STALE_OPERATION');return result;
  }
- clear(){this.#knowledge.clear();}
+ clear(){this.#closed=true;this.#knowledge.clear();}
 }

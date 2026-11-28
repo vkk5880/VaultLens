@@ -45,14 +45,28 @@ export class WorkspaceInference{
  readonly device:DeviceHost;
  #active:OperationContext|undefined;
  #starting=false;
+ #opening:AbortController|undefined;
  #review:{context:OperationContext;session:MutationReviewSession}|undefined;
  constructor(private readonly db:KnowledgeDb,private readonly runtime:PrivacyRuntime,private readonly release:InferenceRelease,
   private readonly cleanup:MutationAuthority['cleanup']){
   this.device=new DeviceHost(release.device,ctx=>this.current(ctx));
  }
  private async current(ctx:OperationContext){
-  try{return this.release.device.current()&&this.runtime.current(ctx,this.runtime.binding(ctx,[]))&&await readEpoch(this.db)===ctx.policyEpoch;}
-  catch{return false;}
+  try{
+   const binding=this.runtime.binding(ctx,[]);
+   const live=()=>this.release.device.current()&&this.runtime.current(ctx,binding)&&!ctx.signal.aborted;
+   return live()&&await readEpoch(this.db)===ctx.policyEpoch&&live();
+  }catch{return false;}
+ }
+ private async begin(duration:number,signal:AbortSignal){
+  if(this.#starting||this.#active||signal.aborted)throw new Error('CANCELLED');
+  this.cancelReview();this.#starting=true;
+  const opening=new AbortController();this.#opening=opening;
+  try{
+   const ctx=await this.runtime.operation('infer',duration,AbortSignal.any([signal,opening.signal]));
+   if(this.#opening!==opening||opening.signal.aborted||ctx.signal.aborted){this.runtime.finish(ctx);throw new Error('CANCELLED');}
+   this.#active=ctx;return ctx;
+  }finally{this.#opening=undefined;this.#starting=false;}
  }
  private repository(ctx:OperationContext,write=false){
   const binding=this.runtime.binding(ctx,[]);
@@ -68,8 +82,7 @@ export class WorkspaceInference{
  get analyticsPlannerAvailable(){return this.device.enabled&&this.device.state==='ready';}
  async planAnalytics(manifest:DatasetManifest,question:string,signal:AbortSignal){
   if(!this.analyticsPlannerAvailable||this.#starting||this.#active)throw new Error('MODEL_UNAVAILABLE');
-  this.cancelReview();this.#starting=true;let ctx:OperationContext;
-  try{ctx=await this.runtime.operation('infer',60000,signal);this.#active=ctx;}finally{this.#starting=false;}
+  const ctx=await this.begin(60000,signal);
   try{
    const repo=this.repository(ctx),stored=await new DatasetStore(this.db,repo).read(ctx,manifest.source.id,manifest.source.revision);
    if(!stored||JSON.stringify(stored.manifest)!==JSON.stringify(manifest))throw new Error('STALE_OPERATION');
@@ -81,8 +94,7 @@ export class WorkspaceInference{
  get imageAvailable(){return this.device.enabled&&this.device.state==='ready'&&this.release.device.image?.()===true;}
  async image(id:string,revision:number,mime:ImageMime,prompt:string,signal:AbortSignal){
   if(!this.imageAvailable||this.#starting||this.#active||prompt.length>CHAT_PROMPT_LIMIT)throw new Error('MODEL_UNAVAILABLE');
-  this.cancelReview();this.#starting=true;let ctx:OperationContext;
-  try{ctx=await this.runtime.operation('infer',90000,signal);this.#active=ctx;}finally{this.#starting=false;}
+  const ctx=await this.begin(90000,signal);
   const binding=this.runtime.binding(ctx,[]);
   const active=(c:OperationContext)=>c===ctx&&this.runtime.current(c,binding)&&this.imageAvailable;
   const repo=this.repository(ctx),blobs=new NormalBlobStore(this.db,{current:active,allows:(c,m,op,effective)=>
@@ -97,10 +109,7 @@ export class WorkspaceInference{
  }
  async answer(threadId:string,revision:number,question:string,signal:AbortSignal,useTools:boolean,onChunk?:(value:string)=>void,parentId?:string|null):Promise<LocalAnswer>{
   if(this.#starting||this.#active||!this.device.enabled||this.device.state!=='ready'||!question.trim()||question.length>CHAT_PROMPT_LIMIT)throw new Error('MODEL_UNAVAILABLE');
-  this.cancelReview();
-  this.#starting=true;
-  let ctx:OperationContext;
-  try{ctx=await this.runtime.operation('infer',120000,signal);this.#active=ctx;}finally{this.#starting=false;}
+  const ctx=await this.begin(120000,signal);
   const budget=new InferenceBudget(ctx);
   const staged:{proposal?:Proposal}={};
   try{
@@ -123,13 +132,14 @@ export class WorkspaceInference{
    if(useTools){
     if(!this.release.device.structured())throw new Error('MODEL_UNAVAILABLE');
     const tools=new ToolRegistry(ctx,repo,{current:c=>this.current(c),modelReadVerified:()=>this.release.device.structured(),
-     propose:async(_c,name,args)=>{
+     propose:async(_c,name,args,signal)=>{
+      if(signal.aborted)throw new Error('CANCELLED');
       if(staged.proposal)throw new Error('CONFLICT');
       if(name==='propose_save'){staged.proposal={action:'create',draft:toolArguments.propose_save.parse(args),lineage:[]};return;}
       // Resolve only operation-scoped handles from the registry; no model-supplied canonical ID.
       const parsed=name==='propose_update'?toolArguments.propose_update.parse(args):toolArguments.propose_delete.parse(args);
       const refs=await tools.citations([parsed.handle]),target=refs[0];
-      if(!target||target.revision!==parsed.expectedRevision)throw new Error('STALE_OPERATION');
+      if(signal.aborted||!target||target.revision!==parsed.expectedRevision)throw new Error('STALE_OPERATION');
       staged.proposal=name==='propose_update'?{action:'update',target,draft:toolArguments.propose_update.parse(args).draft}:{action:'delete',target};
      }},this.release.analytics);
     budget.dispatch();
@@ -158,10 +168,12 @@ export class WorkspaceInference{
     const row=await repo.read(ctx,ref.id);if(!row||row.metadata.revision!==ref.revision||row.metadata.policy.version!==ref.policyVersion||normalizedSourceText(row,ref)===null)throw new Error('STALE_OPERATION');
    }
    await repo.assertEpoch(ctx);
+   if(!await this.current(ctx))throw new Error('STALE_OPERATION');
    let preview:MutationPreview|null=null;
    if(staged.proposal){
     const proposal=staged.proposal.action==='create'?{...staged.proposal,lineage:sources}:staged.proposal;
     const mutation=await this.runtime.operation('mutate',60000,signal);
+    if(!await this.current(ctx)){this.runtime.finish(mutation);throw new Error('STALE_OPERATION');}
     const binding=this.runtime.binding(mutation,[]);
     const session=new MutationReviewSession(mutation,this.repository(mutation,true),{
      current:c=>this.current(c),deletionVerified:()=>this.release.deletionVerified(),
@@ -169,17 +181,20 @@ export class WorkspaceInference{
       if(!this.runtime.current(c,binding))return null;
       const row=await this.db.receipts.get([c.profileId,c.operationId]);return row?.digest===digest?row:null;
      },cleanup:this.cleanup});
-    try{preview=await session.prepare(proposal);this.#review={context:mutation,session};}
-    catch(error){this.runtime.finish(mutation);throw error;}
+    this.#review={context:mutation,session};
+    try{
+     preview=await session.prepare(proposal);
+     if(this.#review?.session!==session||!await this.current(ctx))throw new Error('STALE_OPERATION');
+    }catch(error){if(this.#review?.session===session)this.cancelReview();else this.runtime.finish(mutation);throw error;}
    }
    return {text,evidence:sources,epoch:ctx.policyEpoch,partial,inference,proposal:preview,trace};
   }finally{budget.clear();this.runtime.finish(ctx);this.#active=undefined;}
  }
  async confirm(id:string,digest:string){
   const review=this.#review;if(!review)throw new Error('POLICY_DENIED');
-  try{return await review.session.confirm(id,digest,true);}finally{this.cancelReview();}
+  try{return await review.session.confirm(id,digest,true);}finally{if(this.#review===review)this.cancelReview();}
  }
  cancelReview(){const review=this.#review;this.#review=undefined;if(review){review.session.clear();this.runtime.finish(review.context);}}
- stop(){if(this.#active)this.runtime.finish(this.#active);this.cancelReview();}
+ stop(){this.#opening?.abort();if(this.#active)this.runtime.finish(this.#active);this.cancelReview();}
  close(){this.stop();void this.device.close().catch(()=>{});}
 }

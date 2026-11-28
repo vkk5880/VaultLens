@@ -18,3 +18,18 @@ describe('04.04 tool contracts',()=>{
   expect(toolArguments.get_record.safeParse({handle:crypto.randomUUID(),fields:['secret']}).success).toBe(false);
  });
 });
+
+import {ToolRegistry} from '../../src/core/tools/registry';
+import {createOperation} from '../../src/core/contracts/runtime';
+import type {KnowledgeRepository} from '../../src/core/knowledge/repository';
+import {vi} from 'vitest';
+it('does not execute a tool when its registry is closed during scope lookup',async()=>{
+ const ctx=createOperation({operationId:crypto.randomUUID(),profileId:crypto.randomUUID(),policyEpoch:0,configVersion:1,capabilityVersion:1,purpose:'infer'},120000,new AbortController().signal);
+ let resolve!:(allowed:boolean)=>void;
+ const current=()=>new Promise<boolean>(r=>{resolve=r;});
+ const propose=vi.fn(),registry=new ToolRegistry(ctx,{} as KnowledgeRepository,{current,modelReadVerified:()=>true,propose});
+ const result=registry.execute('propose_save',{title:'Note',text:'Example'});
+ registry.clear();resolve(true);
+ await expect(result).resolves.toEqual({status:'denied'});
+ expect(propose).not.toHaveBeenCalled();
+});
