@@ -1,5 +1,6 @@
+import {useState} from 'react';
 import type {AnalyticsResult} from '../core/tools/analytics-result';
-import {resultHeaders} from '../core/tools/analytics-export';
+import {prepareAnalyticsCsv,resultHeaders} from '../core/tools/analytics-export';
 
 export type ChartKind='bar'|'line'|'scatter'|'table';
 type Props={result:AnalyticsResult;kind?:ChartKind;aggregate?:number};
@@ -14,6 +15,7 @@ function boundLabel(value:string,max=256){
 }
 /** The table always preserves exact result strings; visuals never supply authoritative values. */
 export function AnalyticsChart({result,kind='bar',aggregate=0}:Props){
+ const [exportStatus,setExportStatus]=useState('');
  const headers=resultHeaders(result);
  const rows=result.rows;
  const selected=result.query.aggregates[aggregate];
@@ -26,6 +28,26 @@ export function AnalyticsChart({result,kind='bar',aggregate=0}:Props){
  const span=max-min||1,step=600/Math.max(1,rows.length);
  const y=(n:number)=>170-(n-min)/span*150;
  const x=(i:number)=>20+step*(i+.5);
+ function exportCsv(){
+  if(!window.confirm('Export these exact analytics results to a local formula-neutral CSV file? Nothing leaves this device.'))return;
+  try{
+   const csv=prepareAnalyticsCsv(result,true);
+   const blob=new Blob([csv],{type:'text/csv;charset=utf-8'});
+   const url=URL.createObjectURL(blob);
+   try{
+    const link=document.createElement('a');
+    link.href=url;
+    link.download='analytics-rev-'+result.manifest.source.revision+'.csv';
+    link.rel='noopener';
+    document.body.appendChild(link);link.click();link.remove();
+    setExportStatus('Formula-neutral CSV exported locally.');
+   }finally{
+    window.setTimeout(()=>{if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url);},0);
+   }
+  }catch{
+   setExportStatus('CSV export unavailable or exceeds local export limits.');
+  }
+ }
  return <section aria-label="Analytics results">
   <p>{result.filteredRows} matching rows · {result.groupCount} groups · rev {result.manifest.source.revision} · {result.query.filters.length} {result.query.filters.length===1?'filter':'filters'}{unitMeta?' · '+unitMeta:''}{result.truncated?' · truncated result':''}{result.manifest.partial?' · partial import':''}</p>
   {valid&&<svg viewBox="0 0 640 200" role="img" aria-label={kind+' chart of '+seriesLabel+'; exact values in table'}>
@@ -38,5 +60,7 @@ export function AnalyticsChart({result,kind='bar',aggregate=0}:Props){
   {!valid&&kind!=='table'&&<p>Chart unavailable for these values. Use the exact result table.</p>}
   <table><caption>Exact aggregate results</caption><thead><tr>{headers.map((h,i)=><th scope="col" key={i}>{boundLabel(h)}</th>)}</tr></thead>
    <tbody>{rows.map((r,i)=><tr key={i}>{[...r.groups,...r.aggregates.map(a=>a.value)].map((v,j)=><td key={j}>{v??'—'}</td>)}</tr>)}</tbody></table>
+  <button type="button" onClick={exportCsv}>Export formula-neutral CSV</button>
+  {exportStatus&&<p role="status">{exportStatus}</p>}
  </section>;
 }

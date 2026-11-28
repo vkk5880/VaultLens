@@ -13,7 +13,10 @@ export function AttachmentPanel({workspace,record,onChanged}:{workspace:LocalWor
  const [pdf,setPdf]=useState<PdfPreview|null>(null),[start,setStart]=useState(1),[end,setEnd]=useState(1);
  const [prompt,setPrompt]=useState(''),[answer,setAnswer]=useState('');
  const active=useRef<AbortController|null>(null);
- useEffect(()=>()=>{active.current?.abort();},[]);
+ useEffect(()=>{
+  setFile(null);setStatus('');setText(null);setPdf(null);setPrompt('');setAnswer('');
+  return()=>{active.current?.abort();active.current=null;};
+ },[workspace,id,revision]);
  async function work(task:(signal:AbortSignal)=>Promise<void>){
   if(active.current)return;
   const ctrl=new AbortController();active.current=ctrl;setBusy(true);setStatus('');
@@ -50,6 +53,7 @@ export function AttachmentPanel({workspace,record,onChanged}:{workspace:LocalWor
   </>}
   {mime==='text/csv'&&<CsvAttachmentPanel workspace={workspace} id={id} revision={revision}/>}
   {(mime==='image/png'||mime==='image/jpeg')&&<>
+   <p>Local image verified ({mime}). {workspace.attachmentAvailable('image')?'On-device image analysis available.':'On-device image model analysis requires verified multimodal Nano readiness.'}</p>
    <label>Local image question<input value={prompt} maxLength={4000} onChange={e=>{setPrompt(e.target.value);setAnswer('');}}/></label>
    <button disabled={busy||!workspace.attachmentAvailable('image')} onClick={()=>void work(async s=>{
     setAnswer('');const result=await workspace.analyzeAttachmentImage(id,revision,mime,prompt,s);
