@@ -41,16 +41,16 @@ export async function openNetworkRecorder(endpoint: string, origin: string, cont
     catch { clearTimeout(timer); pending.delete(commandId); fail(); }
   });
   const attach = async (sessionId: string, type: string) => {
-    try {
-      if (targetKinds.has(type)) {
-        const kind = type as TargetKind;
-        sessions.set(sessionId, { kind, requests: new Map() });
-        await send('Network.enable', { maxPostDataSize: 1_000_000 }, sessionId);
-        coverage.add(kind);
-      } else if (type !== 'tab') { gaps++; }
-      await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId);
-    } catch { gaps++; }
-    finally { try { await send('Runtime.runIfWaitingForDebugger', {}, sessionId); } catch { gaps++; } }
+    const tasks: Promise<unknown>[] = [];
+    if (targetKinds.has(type)) {
+      const kind = type as TargetKind;
+      sessions.set(sessionId, { kind, requests: new Map() });
+      tasks.push(send('Network.enable', { maxPostDataSize: 1_000_000 }, sessionId).then(() => { coverage.add(kind); }));
+    } else if (type !== 'tab') { gaps++; }
+    tasks.push(send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId));
+    tasks.push(send('Runtime.runIfWaitingForDebugger', {}, sessionId));
+    const results = await Promise.allSettled(tasks);
+    for (const result of results) if (result.status === 'rejected') gaps++;
   };
   const observe = (session: Session, method: string, params: Record<string, unknown>) => {
     if (['Network.requestWillBeSent', 'Network.requestWillBeSentExtraInfo', 'Network.webSocketCreated',

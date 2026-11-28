@@ -1,6 +1,8 @@
 import {collectRecoverySnapshot,confirmRecoverySnapshot} from '../../src/core/sync/recovery-snapshot';
 import {matchesWriterSnapshot} from '../../src/core/sync/writer-recovery';
-import {describe,it,expect} from 'vitest';
+import {describe,it,expect,beforeEach,afterEach,vi} from 'vitest';
+beforeEach(()=>vi.stubGlobal('isSecureContext',true));
+afterEach(()=>vi.unstubAllGlobals());
 import {canonicalOperation,parseOperation,brokerEnvelope,parseBrokerEnvelope} from '../../src/core/sync/sync-envelope';
 import {decideTransaction,remoteValue} from '../../src/core/sync/remote-transaction';
 import {nextAttempt,retryDelay,retryNotBefore,reviewedWire} from '../../src/core/sync/outbox';

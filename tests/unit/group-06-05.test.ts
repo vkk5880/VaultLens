@@ -1,3 +1,4 @@
+// @vitest-environment node
 import {validateArchiveGraph,rebindArchiveRecord} from '../../src/core/storage/archive-graph';
 import {normalRecord} from '../../src/core/storage/schema';
 import {encodePortableTombstone,parsePortableTombstone,portableDeletionTier} from '../../src/core/storage/backup-tombstones';
