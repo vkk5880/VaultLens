@@ -1,5 +1,7 @@
 import type {Payload} from '../policy/payload';
 export type WebFeature='search'|'url-context';
+export type GroundingSelection=Readonly<{feature:WebFeature;urls:readonly string[]}>;
+export interface GroundingRelease{evidence(model:string):WebEvidence|undefined;}
 export interface WebEvidence{
  entitled(feature:WebFeature):boolean;
  termsAccepted(feature:WebFeature):boolean;
@@ -24,13 +26,17 @@ export function exactPublicUrls(query:string,urls:readonly string[]):boolean{
  const mentioned=query.match(/https?:\/\/[^\s<>"']+/gi)??[];
  return mentioned.length>0&&mentioned.every(url=>urls.includes(url))&&urls.every(url=>mentioned.includes(url));
 }
+export function webFeatureVerified(evidence:WebEvidence|undefined,feature:WebFeature):boolean{
+ try{return !!evidence&&evidence.entitled(feature)&&evidence.termsAccepted(feature)&&evidence.displayVerified(feature)&&evidence.budgetVerified(feature);}
+ catch{return false;}
+}
 export function webToolAllowed(payload:Payload,evidence:WebEvidence):boolean{
  const feature=payload.config.grounding;
  if(feature==='none'||payload.purpose!=='grounding'||payload.config.mode!=='ONLY_IN_CLOUD'||
   payload.history.length||payload.snippets.length||payload.attachments.length||payload.toolResults.length||
   payload.tools.length||payload.system||payload.config.outputConstraint||!payload.query.trim())return false;
  try{
-  if(!evidence.entitled(feature)||!evidence.termsAccepted(feature)||!evidence.displayVerified(feature)||!evidence.budgetVerified(feature))return false;
+  if(!webFeatureVerified(evidence,feature))return false;
   return feature==='search'?payload.urls.length===0:payload.urls.length>0&&payload.urls.length<=8&&
    new Set(payload.urls).size===payload.urls.length&&exactPublicUrls(payload.query,payload.urls)&&
    payload.urls.every(url=>publicUrl(url)&&evidence.publicUrlVerified(url));

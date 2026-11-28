@@ -37,3 +37,29 @@ it('requires complete one-to-one URL retrieval and source associations',()=>{
  expect(groundedDisplay({...data,retrieved:[urls[0],urls[0]]},urls,true)).toBeNull();
  expect(Object.isFrozen(groundedDisplay(data,urls,true)?.sources)).toBe(true);
 });
+
+import {webToolAllowed,webFeatureVerified} from '../../src/core/ai/public-web-tools';
+import type {WebEvidence} from '../../src/core/ai/public-web-tools';
+import type {Payload} from '../../src/core/policy/payload';
+import {CloudWorkspace} from '../../src/core/ai/cloud-workspace';
+import {QuotaCircuit} from '../../src/core/ai/retry';
+import {vi} from 'vitest';
+const webEvidence:WebEvidence={entitled:()=>true,termsAccepted:()=>true,displayVerified:()=>true,budgetVerified:()=>true,publicUrlVerified:()=>true};
+const webPayload:Payload={purpose:'grounding',destination:'https://example.org/',backend:'backend',project:'project',model:'model',system:'',
+ query:'Public facts',history:[],snippets:[],attachments:[],tools:[],toolResults:[],urls:[],headers:{},config:{mode:'ONLY_IN_CLOUD',grounding:'search',temperature:0.2,maxOutputTokens:1024}};
+it('requires independent provider, budget and renderer evidence',()=>{
+ expect(webFeatureVerified(undefined,'search')).toBe(false);
+ expect(webToolAllowed(webPayload,webEvidence)).toBe(true);
+ for(const key of ['entitled','termsAccepted','displayVerified','budgetVerified'] as const)
+  expect(webToolAllowed(webPayload,{...webEvidence,[key]:()=>false})).toBe(false);
+ expect(webToolAllowed({...webPayload,system:'hidden instruction'},webEvidence)).toBe(false);
+ expect(webToolAllowed({...webPayload,config:{...webPayload.config,outputConstraint:'enum'}},webEvidence)).toBe(false);
+ expect(webToolAllowed({...webPayload,config:{...webPayload.config,grounding:'url-context'},urls:['https://sqlite.org/']},webEvidence)).toBe(false);
+});
+it('rejects grounded workspace opening before operation creation when release evidence is absent',async()=>{
+ const operation=vi.fn();
+ const args=[{}, {operation}, {current:()=>true,providerTerms:()=>true}, new Map(), {}, new QuotaCircuit()] as unknown as ConstructorParameters<typeof CloudWorkspace>;
+ const workspace=new CloudWorkspace(...args);
+ await expect(workspace.prepare('thread',1,'Public question','cloud-only',new AbortController().signal,undefined,undefined,undefined,undefined,{feature:'search',urls:[]})).rejects.toThrow('POLICY_DENIED');
+ expect(operation).not.toHaveBeenCalled();
+});

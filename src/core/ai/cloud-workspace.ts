@@ -29,6 +29,10 @@ import {appendExchange} from '../knowledge/chats';
 import type {QuotaCircuit} from './retry';
 import type {ComposerMode} from './route-policy';
 import type {ReceiptRow} from '../storage/schema';
+import type {GroundingSelection,GroundingRelease,WebEvidence} from './public-web-tools';
+import {webFeatureVerified,webToolAllowed} from './public-web-tools';
+import {groundedDisplay} from './grounding';
+import type {GroundedDisplay} from './grounding';
 
 export interface CloudModelRelease{
  destination:string;backend:string;project:string;models:readonly string[];
@@ -39,6 +43,8 @@ export interface CloudModelRelease{
  hybridSetupDestination?:string;
  media?:CloudMediaCapability;
  aggregate?:AggregateRelease;
+ /** Independent release evidence for each model and web feature. Absent by default. */
+ web?:GroundingRelease;
 }
 type PublicMode=ComposerMode;
 type Review=Extract<ReviewState,{status:'review'}>;
@@ -47,34 +53,47 @@ export type CloudPreview={kind:'aggregate-review';value:Review;providerHandling:
 const normalized=z.object({text:z.string().min(1).max(CHAT_RESPONSE_BYTES).refine(text=>new TextEncoder().encode(text).length<=CHAT_RESPONSE_BYTES),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.literal('STOP'),blocked:z.literal(false),elapsedMs:z.number().nonnegative()}).strict();
 type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudget;thread:string;revision:number;
- original:string;mode:PublicMode;parentId:string|null|undefined;regenerateUserId?:string;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession};
+ original:string;mode:PublicMode;parentId:string|null|undefined;regenerateUserId?:string;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession;webEvidence?:WebEvidence};
 export class CloudWorkspace{
  #pending:Pending|undefined;
  #aggregate:CloudAggregateSession|undefined;
  #opening:AbortController|undefined;
  #sending:Pending|undefined;
  #device:DeviceHost|undefined;
+ #grounded:GroundedDisplay|undefined;
  constructor(private readonly db:KnowledgeDb,private readonly runtime:PrivacyRuntime,
   private readonly release:CloudModelRelease,private readonly adapters:Map<string,TransportAdapter>,
   private readonly controller:FirebaseOnlineController,private readonly circuit:QuotaCircuit){}
  attachDevice(device:DeviceHost){this.#device=device;}
- private async current(p:Pending){
+ private live(p:Pending){
   return this.#pending===p&&!p.context.signal.aborted&&this.release.current()&&this.release.providerTerms()&&
    (!p.payload?.attachments.length||p.payload.attachments.every(a=>this.release.media?.current(p.payload!.model,a.mime)===true))&&
-   this.runtime.current(p.context,p.binding)&&await readEpoch(this.db)===p.context.policyEpoch&&!await configKilled(this.db);
+   (p.payload?.purpose!=='grounding'||!!p.webEvidence&&webToolAllowed(p.payload,p.webEvidence))&&this.runtime.current(p.context,p.binding);
+ }
+ private async current(p:Pending){
+  try{return this.live(p)&&await readEpoch(this.db)===p.context.policyEpoch&&!await configKilled(this.db)&&this.live(p);}
+  catch{return false;}
  }
  async verify(payload:Payload,binding:GrantBinding):Promise<Omit<ReviewApproval,'humanConfirmed'>|null>{
   if(payload.purpose==='tool-followup')return this.#aggregate?.verify(payload,binding)??null;
   const p=this.#pending;
   if(!p?.payload||!await this.current(p)||binding.sessionId!==p.binding.sessionId||binding.sources.length||
    JSON.stringify(payload)!==JSON.stringify(p.payload)&&!samePayload(payload,p.payload))return null;
-  if(!publicQuestion(payload.query,[])||payload.config.grounding!=='none')return null;
+  if(!publicQuestion(payload.query,[]))return null;
+  if(payload.purpose==='grounding'){
+   if(!p.webEvidence||!webToolAllowed(payload,p.webEvidence)||!p.adapterId||!this.adapters.has(p.adapterId))return null;
+   return {independentPublic:true,nonPersonal:true,nonConfidential:true,providerTermsVerified:true,
+    adapterVerified:true,dualEligible:false,groundingVerified:true,mediaVerified:false};
+  }
+  if(payload.config.grounding!=='none')return null;
   const dual=payload.config.mode!=='ONLY_IN_CLOUD';
   if(dual&&!this.release.fallbackVerified(payload.config.mode))return null;
   return {independentPublic:true,nonPersonal:true,nonConfidential:true,providerTermsVerified:true,
    adapterVerified:true,dualEligible:dual,groundingVerified:false,mediaVerified:payload.attachments.length>0&&payload.config.mode==='ONLY_IN_CLOUD'&&payload.attachments.every(a=>this.release.media?.current(payload.model,a.mime)===true)};
  }
- async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal,media?:CloudMediaSelection,aggregate?:AggregateSelection,parentId?:string|null,regenerateUserId?:string):Promise<CloudPreview>{
+ async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal,media?:CloudMediaSelection,aggregate?:AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection):Promise<CloudPreview>{
+  if(grounding&&(mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined||!this.release.web))throw new Error('POLICY_DENIED');
+  const webSelection=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
   if(aggregate){if(media||mode!=='cloud-only'||parentId!==undefined||regenerateUserId!==undefined)throw new Error('POLICY_DENIED');return this.prepareAggregate(question,aggregate,signal);}
   if(this.#aggregate||this.#pending||this.#opening||signal.aborted||!this.release.current()||!this.release.providerTerms()||!question.trim()||question.length>CHAT_PROMPT_LIMIT)throw new Error('POLICY_DENIED');
   if(media&&(!this.release.media||mode!=='cloud-only'||!media.publicConfirmed||media.files.length<1||media.files.length>8))throw new Error('POLICY_DENIED');
@@ -88,6 +107,7 @@ export class CloudWorkspace{
    this.#pending=p;
    const active=p;
    if(!await this.current(p)||binding.chatId!==thread)throw new Error('POLICY_DENIED');
+   if(webSelection)return await this.reviewGrounding(p,question,webSelection);
    if(mode==='sanitize-cloud'){
     const redaction=new RedactionReviewSession(ctx,()=>this.current(active),()=>this.runtime.review.close());
     p.redaction=redaction;
@@ -190,6 +210,65 @@ export class CloudWorkspace{
   if(review.status!=='review')throw new Error('POLICY_DENIED');p.reviewId=review.id;
   return {kind:'review',value:review,providerHandling:this.release.providerHandling,prepareRequired:!adapter.prepared()};
  }
+ private async reviewGrounding(p:Pending,question:string,selection:GroundingSelection):Promise<CloudPreview>{
+  if(!publicQuestion(question,[])||!await this.current(p))throw new Error('POLICY_DENIED');
+  const snapshot=await loadConfigSnapshot(this.db,this.release.project);
+  if(!snapshot||snapshot.version!==p.context.configVersion)throw new Error('MODEL_UNAVAILABLE');
+  const model=snapshot.config.cloud_model,evidence=this.release.web?.evidence(model);
+  const config=effectiveConfig(snapshot,this.release.project,Date.now(),{
+   models:this.release.models,cloud:true,search:webFeatureVerified(evidence,'search'),
+   urlContext:webFeatureVerified(evidence,'url-context'),live:false,sync:false,
+  },false,await configKilled(this.db));
+  if(!evidence||!config.cloud||!(selection.feature==='search'?config.search:selection.feature==='url-context'&&config.urlContext)||
+   this.circuit.blocked(this.release.project,this.release.backend,model)||!await this.current(p))throw new Error('MODEL_UNAVAILABLE');
+  const payload:Payload={purpose:'grounding',destination:this.release.destination,backend:this.release.backend,
+   project:this.release.project,model,query:question,system:'',history:[],snippets:[],attachments:[],tools:[],toolResults:[],
+   urls:[...selection.urls],headers:{},config:{mode:'ONLY_IN_CLOUD',grounding:selection.feature,temperature:0.2,maxOutputTokens:1024}};
+  if(!webToolAllowed(payload,evidence))throw new Error('POLICY_DENIED');
+  const {onlineGroundingAdapter}=await import('./adapters/grounded');
+  if(!await this.current(p))throw new Error('STALE_OPERATION');
+  p.payload=payload;p.webEvidence=evidence;p.adapterId='group04:grounding:'+selection.feature+':'+model;
+  const adapter=onlineGroundingAdapter(this.controller,{destination:payload.destination,project:payload.project,
+   backend:payload.backend,model,feature:selection.feature,temperature:payload.config.temperature,maxOutputTokens:payload.config.maxOutputTokens,
+   evidence,current:()=>this.live(p),stepTimeoutMs:()=>p.budget.stepTimeout(true)});
+  this.adapters.set(p.adapterId,adapter);
+  const review=this.runtime.review.prepare(p.context,p.binding,payload,adapter.maxBytes);
+  if(review.status!=='review')throw new Error('POLICY_DENIED');
+  p.reviewId=review.id;
+  return {kind:'review',value:review,providerHandling:this.release.providerHandling,prepareRequired:false};
+ }
+ /** Grounded content never enters the ordinary chat persistence or synthesis path. */
+ async sendGrounding(id:string):Promise<boolean>{
+  const p=this.#pending;
+  if(!p||this.#sending||p.reviewId!==id||!p.adapterId||p.payload?.purpose!=='grounding'||!p.webEvidence||this.#grounded)throw new Error('POLICY_DENIED');
+  this.#sending=p;
+  let applied=false;
+  try{
+   if(!await this.current(p))throw new Error('POLICY_DENIED');
+   const request=this.runtime.review.request(id);if(!request)throw new Error('POLICY_DENIED');
+   const payload=p.payload;
+   p.budget.dispatch();
+   const outcome=await this.runtime.broker.dispatch(request,p.adapterId,data=>{
+    if(!data||typeof data!=='object'||!('channel' in data)||data.channel!=='ephemeral-display-only'||!this.live(p))throw new Error('POLICY_DENIED');
+    const {channel:_,...raw}=data;
+    const value=groundedDisplay(raw,payload.urls,p.webEvidence!.displayVerified(payload.config.grounding as 'search'|'url-context'));
+    if(!value||value.feature!==payload.config.grounding)throw new Error('INVALID_INPUT');
+    this.#grounded=value;
+   });
+   if(outcome.status!=='applied'||!this.#grounded||!await this.current(p))throw new Error('MODEL_UNAVAILABLE');
+   applied=true;
+   p.context.signal.addEventListener('abort',()=>{if(this.#pending===p)this.#grounded=undefined;},{once:true});
+   return true;
+  }finally{
+   if(this.#sending===p)this.#sending=undefined;
+   if(!applied&&this.#pending===p)this.close();
+  }
+ }
+ async readGrounding():Promise<GroundedDisplay|null>{
+  const p=this.#pending;
+  if(!p||!this.#grounded||!await this.current(p)){this.#grounded=undefined;return null;}
+  return this.#grounded??null;
+ }
  async preparePreferred(){
   const p=this.#pending,destination=this.release.hybridSetupDestination;
   if(!p?.adapter||this.#sending===p||!destination||p.adapter.prepared()||!await this.current(p)||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
@@ -200,10 +279,10 @@ export class CloudWorkspace{
    if(!await this.current(p)||!p.adapter.prepared())throw new Error('MODEL_UNAVAILABLE');return true;
   }finally{this.runtime.finish(ctx);}
  }
- async approve(id:string){if(this.#aggregate)return this.#aggregate.approve(id);const p=this.#pending;return !!p&&this.#sending!==p&&p.adapter?.prepared()===true&&p.reviewId===id&&await this.current(p)&&await this.runtime.review.approve(id,true);}
+ async approve(id:string){if(this.#aggregate)return this.#aggregate.approve(id);const p=this.#pending;return !!p&&this.#sending!==p&&(p.payload?.purpose==='grounding'||p.adapter?.prepared()===true)&&p.reviewId===id&&await this.current(p)&&await this.runtime.review.approve(id,true);}
  async send(id:string,onChunk?:(value:string)=>void,onTrace?:(value:ExecutionTrace)=>void):Promise<ReceiptRow>{
   const p=this.#pending;
-  if(!p||this.#sending||p.reviewId!==id||!p.adapterId||!p.payload)throw new Error('POLICY_DENIED');
+  if(!p||this.#sending||p.reviewId!==id||!p.adapterId||!p.payload||p.payload.purpose!=='inference')throw new Error('POLICY_DENIED');
   this.#sending=p;
   let receipt:ReceiptRow|undefined,trace:ExecutionTrace|undefined;
   try{
@@ -250,7 +329,7 @@ export class CloudWorkspace{
   }
  }
  close(){
-  this.#opening?.abort();this.#opening=undefined;
+  this.#opening?.abort();this.#opening=undefined;this.#grounded=undefined;
   this.#aggregate?.close();this.#aggregate=undefined;
   const p=this.#pending;this.#pending=undefined;if(!p)return;
   this.runtime.review.close();p.redaction?.clear();p.budget.clear();
