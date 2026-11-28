@@ -75,9 +75,22 @@ export class LocalWorkspace {
  private readonly inference:WorkspaceInference|undefined;
  private preparingOffline=false;
  private localAILease:AbortController|undefined;
- private get inferenceBusy(){return !!this.localAILease||!!this.inference?.busy||!!this.inference?.device.busy;}
+ private get inferenceBusy(){return !!this.localAILease||!!this.onlineOpening||!!this.inference?.busy||!!this.inference?.device.busy;}
  private setupTask:Promise<void>|undefined;
  private readonly active=new Map<string,OperationContext>();
+ private starting=0;
+ private onlineOpening:{kind:'inference'|'sync'|'backup';lease:AbortController}|undefined;
+ private get localWorkBusy(){return this.starting>0||this.active.size>0;}
+ private async openOnline<T>(kind:'inference'|'sync'|'backup',signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
+  if(signal.aborted||this.lifetime.signal.aborted||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline||this.vaultOpening)throw new Error('BUSY');
+  const lease=new AbortController();this.onlineOpening={kind,lease};
+  const combined=AbortSignal.any([signal,this.lifetime.signal,lease.signal]);
+  try{
+   if(this.vault?.snapshot().unlocked)await this.vault.lock();
+   if(combined.aborted)throw new Error('CANCELLED');
+   return await work(combined);
+  }finally{if(this.onlineOpening?.lease===lease)this.onlineOpening=undefined;}
+ }
  private readonly syncReviews=new Map<string,{prepared:PreparedSync;current:()=>boolean}>();
  private readonly policyReviews=new Map<string,PolicyChangeReview>();
  private readonly repo:KnowledgeRepository;
@@ -90,7 +103,7 @@ export class LocalWorkspace {
  private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void,
   private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean,private readonly recoveryVerified:()=>boolean,private readonly release?:WorkspaceRelease){
   const current=(ctx:OperationContext)=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&
-   !ctx.signal.aborted&&this.active.get(ctx.operationId)===ctx&&['capture','retrieve','mutate'].includes(ctx.purpose);
+   !ctx.signal.aborted&&performance.now()<ctx.deadline&&this.active.get(ctx.operationId)===ctx&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
   this.online=new WorkspaceOnlineRuntime(db,profileId,release);
   this.inference=release?.inference?new WorkspaceInference(db,this.online.inferenceRuntime(),release.inference,async receipt=>this.cleanup(receipt.operationId)):undefined;
@@ -123,7 +136,7 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.trace=undefined;this.attachments.close();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
+ close(){this.trace=undefined;this.attachments.close();this.onlineOpening?.lease.abort();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async openVault(){
   if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
@@ -143,14 +156,14 @@ export class LocalWorkspace {
   return row?.metadata.revision===revision&&this.trace?.id===id&&this.trace.revision===revision?this.trace.value:null;
  });}
  get strictState(){return this.online.strictState;}
- async enforceDeviceOnly(){this.cancelAI();return this.online.enforceDeviceOnly(this.lifetime.signal);}
+ async enforceDeviceOnly(){this.onlineOpening?.lease.abort();this.cancelAI();return this.online.enforceDeviceOnly(this.lifetime.signal);}
  async privacyActivity(){return this.run('retrieve',async ctx=>{
   const rows=await new LocalAudit(this.db).list(ctx.profileId);await this.repo.assertEpoch(ctx);
   return rows.map(({category,outcome,timestamp,reason,policyEpoch})=>({category,outcome,timestamp,reason,policyEpoch}));
  });}
  get syncSelected(){return this.online.sync.selection!==null;}
  get syncTiers(){const s=this.online.sync.selection;return {normal:!!s&&this.online.sync.accounts.enabled(s,'NORMAL'),vault:!!s&&this.online.sync.accounts.enabled(s,'VAULT')};}
- async connectSync(confirmed:boolean){if(this.vault?.snapshot().unlocked)await this.vault.lock();return this.online.connectSync(confirmed,this.lifetime.signal);}
+ async connectSync(confirmed:boolean){return this.openOnline('sync',this.lifetime.signal,signal=>this.online.connectSync(confirmed,signal));}
  async disconnectSync(){await this.online.endOnline(this.lifetime.signal);this.changed();}
  async optInSync(tier:Tier,enabled:boolean,confirmed:boolean){
   const host=this.online.sync,s=host.selection;if(!s||!confirmed)throw new Error('POLICY_DENIED');
@@ -218,7 +231,7 @@ export class LocalWorkspace {
  pendingSyncActions(){return this.online.sync.pendingActions();}
  async applyRemoteRevocation(id:string,confirmed:boolean){return this.online.sync.applyRevocation(id,confirmed);}
  async cleanupRemote(id:string,confirmed:boolean){return this.online.sync.cleanup(id,confirmed);}
- async beginBackupSession(confirmed:boolean){if(!confirmed||!this.recoveryVerified()||this.syncSelected)throw new Error('POLICY_DENIED');if(this.vault?.snapshot().unlocked)await this.vault.lock();await this.online.beginBackupSession(confirmed,this.lifetime.signal);}
+ async beginBackupSession(confirmed:boolean){if(!confirmed||!this.recoveryVerified()||this.syncSelected)throw new Error('POLICY_DENIED');return this.openOnline('backup',this.lifetime.signal,signal=>this.online.beginBackupSession(confirmed,signal));}
  async endBackupSession(){return this.online.endBackupSession();}
  async exportBackup(tier:Tier,ids:readonly BackupSelection[],password:string,includeSecrets:boolean,includeHistory:boolean,confirmed:boolean){
   if(!this.recoveryVerified()||!confirmed||!this.online.backupActive)throw new Error('POLICY_DENIED');
@@ -315,7 +328,7 @@ export class LocalWorkspace {
  }
  /** Advisory update report: no data, identifiers or update/egress authorization. */
  async updateReport():Promise<UpdateReport>{
-  const busy=()=>this.active.size+Number(this.inferenceBusy)+Number(this.online.busy)+Number(this.preparingOffline)+Number(!!this.vaultOpening)+Number(!!this.vault?.snapshot().unlocked||!!this.vault?.busy);
+  const busy=()=>this.starting+this.active.size+Number(this.inferenceBusy)+Number(this.online.busy)+Number(this.preparingOffline)+Number(!!this.vaultOpening)+Number(!!this.vault?.snapshot().unlocked||!!this.vault?.busy);
   const before=busy();
   const state=await this.db.transaction('r',[this.db.settings,this.db.mutationJournal,this.db.blobManifest,this.db.outbox],async()=>({
    epoch:await readEpoch(this.db),strict:(await this.db.settings.get(DEVICE_ONLY))?.value===true,
@@ -325,7 +338,7 @@ export class LocalWorkspace {
    activeJobs:Math.max(before,busy()),pendingWrites:state.pendingWrites});
  }
  async prepareOffline(explicit:boolean,signal:AbortSignal){
-  if(this.active.size||this.inferenceBusy||this.online.busy||this.preparingOffline||this.vaultOpening||this.lifetime.signal.aborted)throw new Error('BUSY');
+  if(this.localWorkBusy||this.inferenceBusy||this.online.busy||this.preparingOffline||this.vaultOpening||this.lifetime.signal.aborted)throw new Error('BUSY');
   this.preparingOffline=true;
   if(this.vault?.snapshot().unlocked)try{await this.vault.lock();}catch{this.preparingOffline=false;throw new Error('POLICY_DENIED');}
   this.setupTask=this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));
@@ -335,14 +348,16 @@ export class LocalWorkspace {
  private async run<T>(purpose:'capture'|'retrieve'|'mutate',work:(ctx:OperationContext)=>Promise<T>,signal?:AbortSignal){
   if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
   const operationId=crypto.randomUUID();
+  this.starting++;
+  let registered=false;
   try{
    const policyEpoch=await readEpoch(this.db);
    if(this.lifetime.signal.aborted||this.preparingOffline)throw new Error('STALE_OPERATION');
    const ctx=createOperation({operationId,profileId:this.profileId,policyEpoch,
     configVersion:1,capabilityVersion:1,purpose},90000,signal?AbortSignal.any([this.lifetime.signal,signal]):this.lifetime.signal);
-   this.active.set(operationId,ctx);
+   this.active.set(operationId,ctx);registered=true;this.starting--;
    return await work(ctx);
-  }finally{this.active.delete(operationId);}
+  }finally{if(!registered)this.starting--;this.active.delete(operationId);}
  }
  private changed(){this.attachments.close();this.changes.postMessage({type:'invalidate'});}
  private persistent(ctx:OperationContext){
@@ -476,12 +491,12 @@ export class LocalWorkspace {
  get cloudMediaAvailable(){return this.online.cloudMediaAvailable;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
  async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null){
-  if(this.vault?.snapshot().unlocked)await this.vault.lock();
-  const row=await this.read(thread);
-  if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected||signal.aborted)throw new Error('STALE_OPERATION');
-  if(parentId!==undefined&&parentId!==null&&!threadSchema.parse(row.payload.fields).turns.some(turn=>turn.id===parentId))throw new Error('STALE_OPERATION');
-  if(this.inferenceBusy||this.preparingOffline)throw new Error('BUSY');
-  return this.online.prepareInference(thread,expected,text,mode,AbortSignal.any([this.lifetime.signal,signal]),this.inference?.device,media,aggregate,parentId);
+  return this.openOnline('inference',signal,async combined=>{
+   const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
+   if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected||combined.aborted)throw new Error('STALE_OPERATION');
+   if(parentId!==undefined&&parentId!==null&&!threadSchema.parse(row.payload.fields).turns.some(turn=>turn.id===parentId))throw new Error('STALE_OPERATION');
+   return this.online.prepareInference(thread,expected,text,mode,combined,this.inference?.device,media,aggregate,parentId);
+  });
  }
  aggregateProposal(id:string){return this.online.aggregateProposal(id);}
  aggregateSend(id:string){return this.online.aggregateSend(id);}
@@ -490,12 +505,10 @@ export class LocalWorkspace {
  preparePreferredAI(){return this.online.preparePreferredInference();}
  approveCloudAI(id:string){return this.online.approveInference(id);}
  async sendCloudAI(id:string,onChunk?:(value:string)=>void){let trace:ExecutionTrace|undefined;const receipt=await this.online.sendInference(id,onChunk,value=>{trace=value;});this.trace=trace?{id:receipt.id,revision:receipt.revision,value:trace}:undefined;this.changed();await this.indexSaved(receipt.id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
- cancelCloudAI(){return this.online.endInference().catch(()=>{});}
+ cancelCloudAI(){if(this.onlineOpening?.kind==='inference')this.onlineOpening.lease.abort();return this.online.endInference();}
  get modelDownloadAvailable(){return this.online.modelSetupAvailable;}
  async openModelSetup(signal:AbortSignal){
-  if(this.inferenceBusy||this.preparingOffline)throw new Error('BUSY');
-  if(this.vault?.snapshot().unlocked)await this.vault.lock();
-  return this.online.openModelSetup(AbortSignal.any([signal,this.lifetime.signal]));
+  return this.openOnline('inference',signal,combined=>this.online.openModelSetup(combined));
  }
  async downloadDevice(signal:AbortSignal,progress:(n:number)=>void){
   if(!this.inference)throw new Error('MODEL_UNAVAILABLE');
@@ -515,7 +528,7 @@ export class LocalWorkspace {
   const combined=AbortSignal.any([signal,this.lifetime.signal,lease.signal]);
   try{
   const answer=await this.inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
-  if(combined.aborted||await readEpoch(this.db)!==answer.epoch)throw new Error('STALE_OPERATION');
+  if(combined.aborted||await readEpoch(this.db)!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
   // A pending mutation remains inert; saving the conversation would advance its epoch.
   if(answer.proposal)return answer;
   const receipt=await this.run('mutate',async ctx=>{
@@ -531,7 +544,7 @@ export class LocalWorkspace {
   if(!this.inference)throw new Error('POLICY_DENIED');
   const result=await this.inference.confirm(id,digest);this.changed();return result;
  }
- cancelAI(){this.localAILease?.abort();this.inference?.stop();this.cancelCloudAI();}
+ cancelAI(){this.localAILease?.abort();this.inference?.stop();void this.cancelCloudAI().catch(()=>{});}
  get markdownEditorNonce(){const editor=this.release?.markdownEditor;return editor?.current()===true?editor.styleNonce()||null:null;}
  get localSpeechAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localSpeech?.current()===true&&!this.vault?.snapshot().unlocked;}
  get localLanguageAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localLanguage?.current()===true&&!this.vault?.snapshot().unlocked;}
