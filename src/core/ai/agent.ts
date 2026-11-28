@@ -1,3 +1,4 @@
+import {CHAT_PROMPT_LIMIT} from '../contracts/runtime';
 import type {OperationContext} from '../contracts/runtime';
 import type {Source} from '../contracts/domain';
 import {failure,errorCode} from '../contracts/errors';
@@ -58,7 +59,7 @@ export class BoundedAgent{
   let partial=false;let candidate:Extract<AgentPlan,{action:'finish'}>|undefined;
   try{
    this.lifecycle.move('CLASSIFY');await this.check();
-   if(!question.trim()||question.length>4000)throw new Error('INVALID_INPUT');
+   if(!question.trim()||question.length>CHAT_PROMPT_LIMIT)throw new Error('INVALID_INPUT');
    this.lifecycle.move('PLAN');
    for(let round=0;round<4;round++){
     if(budget.snapshot().rounds>=4)break;
