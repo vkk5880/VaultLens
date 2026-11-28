@@ -79,17 +79,20 @@ export class LocalWorkspace {
  private setupTask:Promise<void>|undefined;
  private readonly active=new Map<string,OperationContext>();
  private starting=0;
- private onlineOpening:{kind:'inference'|'sync'|'backup';lease:AbortController}|undefined;
+ private onlineOpening:{kind:'inference'|'sync'|'backup';lease:AbortController;settled:Promise<void>}|undefined;
  private get localWorkBusy(){return this.starting>0||this.active.size>0;}
  private async openOnline<T>(kind:'inference'|'sync'|'backup',signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
   if(signal.aborted||this.lifetime.signal.aborted||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline||this.vaultOpening||this.vault?.busy)throw new Error('BUSY');
-  const lease=new AbortController();this.onlineOpening={kind,lease};
+  const lease=new AbortController();
+   let settle!:()=>void;
+   const settled=new Promise<void>(resolve=>{settle=resolve;});
+   this.onlineOpening={kind,lease,settled};
   const combined=AbortSignal.any([signal,this.lifetime.signal,lease.signal]);
   try{
    if(this.vault?.snapshot().unlocked)await this.vault.lock();
    if(combined.aborted)throw new Error('CANCELLED');
    return await work(combined);
-  }finally{if(this.onlineOpening?.lease===lease)this.onlineOpening=undefined;}
+  }finally{if(this.onlineOpening?.lease===lease)this.onlineOpening=undefined;settle();}
  }
  private readonly syncReviews=new Map<string,{prepared:PreparedSync;current:()=>boolean}>();
  private readonly policyReviews=new Map<string,PolicyChangeReview>();
@@ -156,7 +159,13 @@ export class LocalWorkspace {
   return row?.metadata.revision===revision&&this.trace?.id===id&&this.trace.revision===revision?this.trace.value:null;
  });}
  get strictState(){return this.online.strictState;}
- async enforceDeviceOnly(){this.onlineOpening?.lease.abort();this.cancelAI();return this.online.enforceDeviceOnly(this.lifetime.signal);}
+ async enforceDeviceOnly(){
+   const opening=this.onlineOpening;
+   opening?.lease.abort();this.localAILease?.abort();this.inference?.stop();
+   // Do not race a still-opening transport against the strict transition.
+   await opening?.settled;
+   return this.online.enforceDeviceOnly(this.lifetime.signal);
+  }
  async privacyActivity(){return this.run('retrieve',async ctx=>{
   const rows=await new LocalAudit(this.db).list(ctx.profileId);await this.repo.assertEpoch(ctx);
   return rows.map(({category,outcome,timestamp,reason,policyEpoch})=>({category,outcome,timestamp,reason,policyEpoch}));
@@ -354,7 +363,11 @@ export class LocalWorkspace {
     configVersion:1,capabilityVersion:1,purpose},90000,signal?AbortSignal.any([this.lifetime.signal,signal]):this.lifetime.signal);
    this.active.set(operationId,ctx);registered=true;this.starting--;
    if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
-   return await work(ctx);
+   const result=await work(ctx);
+    // A committed mutation may legitimately advance the epoch; never report a
+    // successful read after its operation was cancelled or its epoch changed.
+    if(purpose==='retrieve'&&(!this.isCurrent(ctx)||await readEpoch(this.db)!==ctx.policyEpoch||!this.isCurrent(ctx)))throw new Error('STALE_OPERATION');
+    return result;
   }finally{if(!registered)this.starting--;this.active.delete(operationId);}
  }
  private changed(){this.attachments.close();this.changes.postMessage({type:'invalidate'});}
@@ -508,7 +521,11 @@ export class LocalWorkspace {
  preparePreferredAI(){return this.online.preparePreferredInference();}
  approveCloudAI(id:string){return this.online.approveInference(id);}
  async sendCloudAI(id:string,onChunk?:(value:string)=>void){let trace:ExecutionTrace|undefined;const receipt=await this.online.sendInference(id,onChunk,value=>{trace=value;});this.trace=trace?{id:receipt.id,revision:receipt.revision,value:trace}:undefined;this.changed();await this.indexSaved(receipt.id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
- cancelCloudAI(){if(this.onlineOpening?.kind==='inference')this.onlineOpening.lease.abort();return this.online.endInference();}
+ async cancelCloudAI(){
+   const opening=this.onlineOpening;
+   if(opening?.kind==='inference'){opening.lease.abort();await opening.settled;}
+   return this.online.endInference();
+  }
  get modelDownloadAvailable(){return this.online.modelSetupAvailable;}
  async openModelSetup(signal:AbortSignal){
   return this.openOnline('inference',signal,combined=>this.online.openModelSetup(combined));
