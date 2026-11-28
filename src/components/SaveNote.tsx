@@ -27,9 +27,9 @@ export function SaveNote({workspace,thread,revision,turn,onSaved,disabled,lockEp
    link.href=url;link.download=safeMarkdownFilename(title);link.rel='noopener';
    document.body.appendChild(link);link.click();link.remove();
    setStatus('Reviewed Markdown exported locally.');
-  }finally{
-   window.setTimeout(()=>URL.revokeObjectURL(url),0);
-  }
+   }finally{
+    window.setTimeout(()=>{if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url);},0);
+   }
  }
  if(turn.role!=='assistant'||turn.status!=='complete')return null;
  return <div>
