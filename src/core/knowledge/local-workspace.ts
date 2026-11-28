@@ -488,12 +488,17 @@ export class LocalWorkspace {
  get cloudAggregateAvailable(){return this.online.cloudAggregateAvailable;}
  get cloudMediaAvailable(){return this.online.cloudMediaAvailable;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
- async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null){
+ async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string){
   return this.openOnline('inference',signal,async combined=>{
    const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
    if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected||combined.aborted)throw new Error('STALE_OPERATION');
-   if(parentId!==undefined&&parentId!==null&&!threadSchema.parse(row.payload.fields).turns.some(turn=>turn.id===parentId))throw new Error('STALE_OPERATION');
-   return this.online.prepareInference(thread,expected,text,mode,combined,this.inference?.device,media,aggregate,parentId);
+   const turns=threadSchema.parse(row.payload.fields).turns;
+   if(parentId!==undefined&&parentId!==null&&!turns.some(turn=>turn.id===parentId))throw new Error('STALE_OPERATION');
+   if(regenerateUserId!==undefined){
+    const user=turns.find(turn=>turn.id===regenerateUserId);
+    if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId||aggregate||media)throw new Error('STALE_OPERATION');
+   }
+   return this.online.prepareInference(thread,expected,text,mode,combined,this.inference?.device,media,aggregate,parentId,regenerateUserId);
   });
  }
  aggregateProposal(id:string){return this.online.aggregateProposal(id);}
