@@ -70,3 +70,23 @@ export async function openKnowledgeDb(onBlocked: () => void,beforeUpgrade?:(from
     return db;
   } catch { db.close(); throw new Error('STORAGE_UNAVAILABLE'); }
 }
+
+/** Verify the caller is inside an active transaction on `db` covering all required stores. */
+export function hasActiveTransaction(db: KnowledgeDb, stores: readonly string[]): boolean {
+  const tx = Dexie.currentTransaction;
+  return !!tx && tx.db === db && stores.every(store => tx.storeNames.includes(store));
+}
+
+/** Read existing settings without declaring schema versions, running migrations, or creating write authority. */
+export async function readExistingSettings(keys: readonly string[]): Promise<(SettingRow | undefined)[] | null> {
+  const db = new Dexie('vaultlens-knowledge');
+  try {
+    await db.open();
+    const settings = db.table<SettingRow, string>('settings');
+    return await db.transaction('r', settings, () => Promise.all(keys.map(key => settings.get(key))));
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}

@@ -55,7 +55,7 @@ export class StrictMode implements AdmissionCoordinator {
   const generation=this.#generation,controller=new AbortController();this.#reconcileAbort=controller;
   const timer=setTimeout(()=>controller.abort(),10000);
   try{
-   const pref=await this.run(controller.signal,()=>this.db.transaction('r',this.db.settings,()=>this.#tabs.read()));
+   const pref=await this.run(controller.signal,()=>this.db.transaction('r',this.db.settings,async()=>this.#tabs.read()));
    if(this.#disposed||this.#generation!==generation)return;
    this.#requested=pref.deviceOnly;
    const receipt=await abortable(this.lifecycle.teardown(pref.epoch,controller.signal),controller.signal);
@@ -199,7 +199,7 @@ export class StrictMode implements AdmissionCoordinator {
  async authorizeLive(request:LiveRequest):Promise<boolean>{
   try{
    if(!this.currentLive(request))return false;
-   const pref=await this.db.transaction('r',this.db.settings,()=>this.#tabs.read());
+   const pref=await this.db.transaction('r',this.db.settings,async()=>this.#tabs.read());
    return !pref.deviceOnly&&pref.epoch===request.binding.fence.policyEpoch&&!await configKilled(this.db)&&this.currentLive(request);
   }catch{return false;}
  }

@@ -12,7 +12,7 @@ it('adds derived stores without touching existing ciphertext',async()=>{
   await old.table('vaultEnvelopes').add({profileId,id,revision:1,envelopeVersion:1,ciphertext:new Uint8Array([1,9,4])});
   old.close();
   const db=new KnowledgeDb();
-  try{await db.open();expect((await db.vaultEnvelopes.get([profileId,id]))?.ciphertext).toEqual(new Uint8Array([1,9,4]));expect(await db.drafts.count()).toBe(0);}
+  try{await db.open();const ciphertext=(await db.vaultEnvelopes.get([profileId,id]))?.ciphertext;expect(ciphertext?.constructor?.name).toBe('Uint8Array');expect(Array.from(ciphertext??[])).toEqual([1,9,4]);expect(await db.drafts.count()).toBe(0);}
   finally{db.close();}
  }finally{old.close();await old.delete();}
 });

@@ -4,8 +4,8 @@ import {decodeBytes,encodeBytes,webCrypto} from '../crypto/kdf';
 import type {VaultKeys} from '../crypto/keys';
 import {normalRecord} from '../storage/schema';
 import type {NormalRecord} from '../storage/schema';
-import {vaultRecord} from '../crypto/vault-repository';
-import type {VaultRecord} from '../crypto/vault-repository';
+import {vaultRecord} from '../crypto/vault-package';
+import type {VaultRecord} from '../crypto/vault-package';
 import {canonicalOperation,parseOperation,syncHeader} from './sync-envelope';
 import type {SyncHeader,SyncOperation} from './sync-envelope';
 

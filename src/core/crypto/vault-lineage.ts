@@ -3,8 +3,8 @@ import type {RecordMetadata} from '../contracts/domain';
 import {normalRecord} from '../storage/schema';
 import {resolveLineage} from '../contracts/lineage';
 import {validateSourceLocator} from '../knowledge/provenance';
-import {openPackage} from './vault-repository';
-import type {VaultRecord} from './vault-repository';
+import {openPackage} from './vault-package';
+import type {VaultRecord} from './vault-package';
 import type {VaultAccess} from './vault-session';
 
 /** Plaintext dependency metadata exists only in this unlocked call. */

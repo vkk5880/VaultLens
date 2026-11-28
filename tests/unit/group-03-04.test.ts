@@ -22,21 +22,25 @@ describe('03.04 transfers',()=>{
 
 it('persists the strict fence before teardown and remains pending on failed proof',async()=>{
  const original=navigator;
- vi.stubGlobal('navigator',Object.create(original,{locks:{value:{
-  request:(_name:string,_options:unknown,work:()=>Promise<unknown>)=>work(),
- }}}));
- const db=await openKnowledgeDb(()=>{});
- const host=()=>({fence:{profileId:'ad13bf3a-4ba4-4d34-8f41-59e171551df4',policyEpoch:0,
-  accountGeneration:0,unlockGeneration:0,runtimeGeneration:0},sessionId:'1c5788b4-12d3-48b6-b210-4aba0f509346',
-  chatId:null,configVersion:1,capabilityVersion:1,chatLocalOnly:false,transportVerified:false});
- const teardown=vi.fn(async(epoch:number)=>{
-  expect((await db.settings.get(DEVICE_ONLY))?.value).toBe(true);
-  return {epoch,allContextsClosed:false,strictShellReady:true};
- });
- const mode=new StrictMode(db,host,{teardown,canEnable:()=>false},()=>{});
+ const locks={request:(_name:string,_options:unknown,work:()=>Promise<unknown>)=>work()};
+ vi.stubGlobal('navigator',new Proxy(original,{
+  get(target,prop){if(prop==='locks')return locks;const v=Reflect.get(target,prop,target);return typeof v==='function'?v.bind(target):v;},
+  has(target,prop){return prop==='locks'||Reflect.has(target,prop);},
+ }));
+ let db:Awaited<ReturnType<typeof openKnowledgeDb>>|undefined;
+ let mode:StrictMode|undefined;
  try{
+  db=await openKnowledgeDb(()=>{});
+  const host=()=>({fence:{profileId:'ad13bf3a-4ba4-4d34-8f41-59e171551df4',policyEpoch:0,
+   accountGeneration:0,unlockGeneration:0,runtimeGeneration:0},sessionId:'1c5788b4-12d3-48b6-b210-4aba0f509346',
+   chatId:null,configVersion:1,capabilityVersion:1,chatLocalOnly:false,transportVerified:false});
+  const teardown=vi.fn(async(epoch:number)=>{
+   expect((await db!.settings.get(DEVICE_ONLY))?.value).toBe(true);
+   return {epoch,allContextsClosed:false,strictShellReady:true};
+  });
+  mode=new StrictMode(db,host,{teardown,canEnable:()=>false},()=>{});
   expect(await mode.boot(new AbortController().signal)).toBe('STRICT_PENDING');
   expect(teardown).toHaveBeenCalledOnce();
   expect(await mode.exit(true,new AbortController().signal)).toBe('STRICT_PENDING');
- }finally{mode.close();db.close();await db.delete();vi.unstubAllGlobals();}
+ }finally{mode?.close();if(db){db.close();await db.delete();}vi.unstubAllGlobals();}
 });

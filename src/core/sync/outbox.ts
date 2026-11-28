@@ -1,10 +1,9 @@
-import Dexie from 'dexie';
 import {z} from 'zod';
 import {identity} from '../contracts/domain';
 import type {KnowledgeDb} from '../storage/db';
-import {DEVICE_ONLY} from '../storage/db';
+import {DEVICE_ONLY,hasActiveTransaction} from '../storage/db';
 import type {NormalRecord} from '../storage/schema';
-import type {VaultRecord} from '../crypto/vault-repository';
+import type {VaultRecord} from '../crypto/vault-package';
 import {exactPreparedSync} from './sync-crypto';
 import type {PreparedSync} from './sync-crypto';
 import {readEpoch} from '../storage/transactions';
@@ -18,8 +17,7 @@ export const MAX_OUTBOX_BYTES=32*1024*1024;
 /** Only inside the canonical mutation's existing writer transaction; never a separate enqueue. */
 export async function stageOutbox(db:KnowledgeDb,profileId:string,candidate:PreparedSync,value:NormalRecord|VaultRecord,policyEpoch:number,signal:AbortSignal):Promise<void>{
  identity.parse(profileId);
- const tx=Dexie.currentTransaction;
- if(!tx||tx.db!==db||!tx.storeNames.includes('outbox')||!tx.storeNames.includes('settings')||signal.aborted)
+ if(!hasActiveTransaction(db,['outbox','settings'])||signal.aborted)
   throw new Error('POLICY_DENIED');
  const op=exactPreparedSync(candidate,profileId,value,policyEpoch),wire=candidate.wire;
  if(await readEpoch(db)!==op.policyEpoch||(await db.settings.get(DEVICE_ONLY))?.value!==false||signal.aborted)throw new Error('STALE_OPERATION');

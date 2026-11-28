@@ -30,12 +30,10 @@ export class DeviceHost{
   if(this.#device?.state==='ready')return;
   this.#preparing=true;const generation=this.#generation;
   try{
-   const [{initializeApp,deleteApp},{getAI,GoogleAIBackend},{DeviceAdapter,deviceConstraints}]=await Promise.all([
-    import('firebase/app'),import('firebase/ai'),import('./adapters/device')]);
+   const {openDeviceAI,DeviceAdapter,deviceConstraints}=await import('./adapters/device');
    if(signal.aborted||generation!==this.#generation||!allowed()||this.release.config.state!=='configured')throw new Error('POLICY_DENIED');
-   const app=initializeApp(this.release.config.config,'vaultlens-device-'+crypto.randomUUID());
-   this.#dispose=()=>deleteApp(app);
-   const ai=getAI(app,{backend:new GoogleAIBackend()});
+   const {ai,dispose}=openDeviceAI(this.release.config.config);
+   this.#dispose=dispose;
    const authority={current:this.current,verified:()=>this.enabled,prepareAllowed:allowed};
    const device=new DeviceAdapter(ai,authority);
    this.#device=device;

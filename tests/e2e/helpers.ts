@@ -1,6 +1,6 @@
 import type { BrowserContext, Page, Request, Response, WebSocket } from '@playwright/test';
 
-type RequestClass = 'shell' | 'asset' | 'same-origin-other' | 'external';
+type RequestClass = 'shell' | 'asset' | 'same-origin-other' | 'data-uri' | 'external';
 export interface RequestObservation {
   method: string;
   category: RequestClass;
@@ -12,6 +12,7 @@ export interface RequestObservation {
 export function classifyRequest(raw: string, origin: string): RequestClass {
   try {
     const url = new URL(raw);
+    if (url.protocol === 'data:') return 'data-uri';
     if (url.origin !== origin) return 'external';
     if (url.pathname === '/') return 'shell';
     if (/^\/assets\/[A-Za-z0-9_.-]+$/.test(url.pathname)) return 'asset';

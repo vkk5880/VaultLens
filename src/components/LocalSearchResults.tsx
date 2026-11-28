@@ -1,8 +1,9 @@
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 import type {NormalRecord} from '../core/storage/schema';
 
-export type LocalSearchView=Awaited<ReturnType<LocalWorkspace['search']>>;
-export type LocalSearchHit=LocalSearchView['results'][number];
+type RawSearchView=Awaited<ReturnType<LocalWorkspace['search']>>;
+export type LocalSearchHit=Omit<RawSearchView['results'][number],'kind'>&{kind?:NormalRecord['metadata']['kind']};
+export type LocalSearchView=Omit<RawSearchView,'results'>&{results:LocalSearchHit[]};
 
 export function matchesSearchRevision(hit:LocalSearchHit,record:NormalRecord|null):boolean{
  return !!record&&record.metadata.id===hit.id&&record.metadata.revision===hit.revision&&
@@ -17,7 +18,7 @@ export function LocalSearchResults({view,onOpen}:{view:LocalSearchView;onOpen:(h
   {view.snippetsTruncated&&<p>Some excerpts are shortened.</p>}
   {!view.results.length&&<p>{view.status==='partial'?'No matches in the available subset.':'No matching records.'}</p>}
   <ul>{view.results.map(hit=><li key={hit.id}>
-   <button type="button" onClick={()=>onOpen(hit)}>{hit.title||'Untitled'}</button>
+   <button type="button" onClick={()=>onOpen(hit)}>{hit.title||'Untitled'}{hit.kind?' ('+hit.kind+')':''}</button>
    <p style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{hit.text}</p>
    <small>Revision {hit.revision}</small>
   </li>)}</ul>

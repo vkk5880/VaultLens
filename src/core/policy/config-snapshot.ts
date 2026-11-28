@@ -4,7 +4,7 @@ export const CONFIG_SNAPSHOT_KEY='origin:routingConfig';
 const bounded = (max: number) => z.number().int().min(0).max(max);
 const configSchema = z.object({
  cloud_enabled: z.boolean(), default_mode: z.enum(['auto','prefer-device','sanitize-cloud','prefer-cloud','cloud-only']),
- cloud_model: z.string().regex(/^[a-z0-9-]{1,100}$/),
+ cloud_model: z.string().min(1).max(100).regex(/^[a-z0-9]+(?:[.-][a-z0-9]+)*$/),
  confidence_threshold: bounded(100), long_prompt_chars: bounded(4000), max_file_bytes: bounded(15728640),
  max_agent_steps: bounded(4), search_enabled: z.boolean(), url_context_enabled: z.boolean(),
  live_enabled: z.boolean(), sync_enabled: z.boolean(), emergency_local_only: z.boolean(), max_cloud_retries: bounded(2),

@@ -1,11 +1,17 @@
 import {z} from 'zod';
 import type {DatasetManifest,DatasetPreview} from '../knowledge/dataset';
+import {analyticsQuerySchema} from './analytics-query';
 import type {AnalyticsQuery} from './analytics-query';
 import type {AnalyticsResult} from './analytics-result';
 import {validateDataset} from '../knowledge/dataset-batches';
 import {minorUnits} from './decimal';
 import type {Payload} from '../policy/payload';
 const alias=z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,31}$/);
+function sameCanonical(a:unknown,b:unknown):boolean{
+ const sort=(v:unknown):unknown=>Array.isArray(v)?v.map(sort):v&&typeof v==='object'?
+  Object.fromEntries(Object.entries(v).sort(([x],[y])=>x.localeCompare(y)).map(([k,val])=>[k,sort(val)])):v;
+ return JSON.stringify(sort(a))===JSON.stringify(sort(b));
+}
 export const PUBLIC_AGGREGATE='public_aggregate';
 export const publicColumn=z.object({alias,column:z.string().regex(/^c[1-9][0-9]{0,2}$/),
  type:z.enum(['integer','decimal']),publicConfirmed:z.literal(true)}).strict();
@@ -21,8 +27,8 @@ export function publicAggregateTool(columns:readonly z.infer<typeof publicColumn
 export function translatePublicProposal(manifest:DatasetManifest,columns:readonly z.infer<typeof publicColumn>[],input:unknown):AnalyticsQuery{
  const proposal=proposalSchema.parse(input),approved=publicColumn.array().parse(columns).find(c=>c.alias===proposal.column);
  if(!approved||!manifest.columns.some(c=>c.id===approved.column&&c.type===approved.type))throw new Error('POLICY_DENIED');
- return {version:1,datasetId:manifest.source.id,revision:manifest.source.revision,filters:[],groups:[],order:[],limit:1,
-  aggregates:[{op:proposal.operation==='count'?'countNonNull':proposal.operation,column:approved.column}]};
+ return analyticsQuerySchema.parse({version:1,datasetId:manifest.source.id,revision:manifest.source.revision,filters:[],groups:[],
+  aggregates:[{op:proposal.operation==='count'?'countNonNull':proposal.operation,column:approved.column}],order:[],limit:1});
 }
 /** Host-only contributor check. Deny null/repeated/unknown contributors and incomplete data.
  * Conservative initial release allows ungrouped totals only, no min/max or overlapping slices.
@@ -32,7 +38,7 @@ export function safePublicAggregate(data:DatasetPreview,query:AnalyticsQuery,res
  if(!independentPublic||!Number.isSafeInteger(minimum)||minimum<5||minimum>100000||query.groups.length||query.filters.length||
   query.aggregates.length!==1||query.order.length||query.limit!==1)throw new Error('POLICY_DENIED');
  const validated=validateDataset(data),m=validated.manifest,aggregate=query.aggregates[0]!;
- if(m.partial||result.truncated||JSON.stringify(result.manifest)!==JSON.stringify(m)||JSON.stringify(result.query)!==JSON.stringify(query)||
+ if(m.partial||result.truncated||!sameCanonical(result.manifest,m)||!sameCanonical(result.query,query)||
   result.rows.length!==1||!['countNonNull','sum','avg'].includes(aggregate.op)||!('column' in aggregate))throw new Error('POLICY_DENIED');
  const ci=m.columns.findIndex(c=>c.id===contributor&&c.type==='string'),vi=m.columns.findIndex(c=>c.id===aggregate.column);
  if(ci<0||vi<0||ci===vi||!['integer','decimal'].includes(m.columns[vi]!.type))throw new Error('POLICY_DENIED');

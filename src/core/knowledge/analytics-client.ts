@@ -12,7 +12,9 @@ import {packLocal,decodeResult,runLocalProcessing} from './local-processing';
 export type DatasetOptions={columns:readonly Omit<DatasetColumn,'id'|'label'>[];timezone:string;delimiter:','|';'|'\t';confirmPartial:boolean};
 export type WorkbookOptions=Omit<DatasetOptions,'delimiter'|'timezone'>&{sheet:string;dateSystem:'1900'|'1904';dateSystemConfirmed:true;acceptFormulaCache:boolean};
 const XLSX='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-const same=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
+const canonical=(v:unknown):unknown=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?
+ Object.fromEntries(Object.entries(v).sort(([a],[b])=>a.localeCompare(b)).map(([k,val])=>[k,canonical(val)])):v;
+const same=(a:unknown,b:unknown)=>JSON.stringify(canonical(a))===JSON.stringify(canonical(b));
 export class AnalyticsClient{
  #previews=new WeakMap<DatasetManifest,{data:DatasetPreview;epoch:number}>();
  constructor(private readonly repo:KnowledgeRepository,private readonly blobs:NormalBlobStore,

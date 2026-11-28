@@ -46,7 +46,7 @@ export async function retrieveLocal(repo:KnowledgeRepository,ctx:OperationContex
  const last=page[page.length-1];
  await repo.assertEpoch(ctx);
  return {status:snapshot.partial?'partial':candidates.length?'ready':'no-match',
-  results:page.map(r=>({id:r.metadata.id,revision:r.metadata.revision,policyVersion:r.metadata.policy.version,
+  results:page.map(r=>({id:r.metadata.id,kind:r.metadata.kind,revision:r.metadata.revision,policyVersion:r.metadata.policy.version,
    title:r.payload.title,text:recordText(r).slice(0,8192),score:scores.get(r.metadata.id)!})),
   policyEpoch:ctx.policyEpoch,snippetsTruncated:page.some(r=>recordText(r).length>8192),
   nextCursor:last&&start+page.length<candidates.length?{epoch:ctx.policyEpoch,scope,id:last.metadata.id}:null,

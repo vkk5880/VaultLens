@@ -26,7 +26,9 @@ export function encodeResult(value:unknown):ArrayBuffer{
  if(text.length>RESULT_BYTES)throw new Error('QUOTA');
  const bytes=encoder.encode(text);
  if(bytes.length>RESULT_BYTES)throw new Error('QUOTA');
- return bytes.buffer as ArrayBuffer;
+ const out=new ArrayBuffer(bytes.length);
+ new Uint8Array(out).set(bytes);
+ return out;
 }
 export function decodeResult(value:ArrayBuffer):unknown{
  if(value.byteLength<1||value.byteLength>RESULT_BYTES)throw new Error('QUOTA');

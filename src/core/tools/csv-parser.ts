@@ -63,7 +63,7 @@ export function parseCsv(chunks: Iterable<Uint8Array>, delimiter: ',' | ';' | '\
   };
   try {
     for (const chunk of chunks) {
-      if (!(chunk instanceof Uint8Array)) invalid();
+      if (!(chunk instanceof Uint8Array || (ArrayBuffer.isView(chunk) && Object.prototype.toString.call(chunk) === '[object Uint8Array]'))) invalid();
       bytes += chunk.byteLength;
       if (bytes > CSV_LIMITS.bytes) quota();
       consume(decoder.decode(chunk, { stream: true }));

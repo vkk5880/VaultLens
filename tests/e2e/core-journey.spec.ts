@@ -21,6 +21,7 @@ test('local core journey persists, retrieves, revises and removes exact notes', 
   await expect(knowledge.getByLabel('Content')).toHaveValue(notes[0].body);
   await knowledge.getByLabel('Content').fill('procurement apples seven units');
   await knowledge.getByRole('button', { name: 'Save revision' }).click();
+  await expect(knowledge.getByText(/^Revision 2\b/)).toBeVisible();
   await expect(knowledge.getByLabel('Content')).toHaveValue('procurement apples seven units');
   await page.reload();
   await knowledge.getByRole('button', { name: notes[0].title + ' (note)' }).click();

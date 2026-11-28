@@ -1,10 +1,17 @@
-import {getGenerativeModel,InferenceMode,Schema} from 'firebase/ai';
+import {initializeApp,deleteApp} from 'firebase/app';
+import {getAI,GoogleAIBackend,getGenerativeModel,InferenceMode,Schema} from 'firebase/ai';
 import type {AI,OnDeviceParams} from 'firebase/ai';
+import type {PublicFirebaseConfig} from '../../../firebase/config';
 import type {OperationContext} from '../../contracts/runtime';
 import {remainingMs,CHAT_RESPONSE_BYTES} from '../../contracts/runtime';
 import {abortable} from '../../policy/stream';
 import {generate,checkSignal,normalizeResponse,responseSource} from './hybrid';
 import type {Model} from './hybrid';
+
+export function openDeviceAI(config:PublicFirebaseConfig):{ai:AI;dispose:()=>Promise<void>}{
+ const app=initializeApp(config,'vaultlens-device-'+crypto.randomUUID());
+ return {ai:getAI(app,{backend:new GoogleAIBackend()}),dispose:()=>deleteApp(app)};
+}
 
 export type DevicePrompt=string|{text:string;image:{mimeType:'image/png'|'image/jpeg';data:string}};
 export type DeviceState='unavailable'|'downloadable'|'downloading'|'ready'|'error';

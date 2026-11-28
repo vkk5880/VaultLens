@@ -15,12 +15,16 @@ const context=(purpose:'infer'|'mutate')=>createOperation({operationId:crypto.ra
  configVersion:1,capabilityVersion:1,purpose},10000,new AbortController().signal);
 describe('03.03 durable result fence',()=>{
  it('only confirms a committed canonical write and rejects reuse',async()=>{
-  vi.stubGlobal('navigator',Object.create(globalThis.navigator??{}, {locks:{value:{
-   request:(_name:string,_options:unknown,work:()=>Promise<unknown>)=>work(),
-  }}}));
-  const db=await openKnowledgeDb(()=>{});
+  const locks={request:(_name:string,_options:unknown,work:()=>Promise<unknown>)=>work()};
+  const base=globalThis.navigator;
+  vi.stubGlobal('navigator',base?new Proxy(base,{
+   get(target,prop){if(prop==='locks')return locks;const v=Reflect.get(target,prop,target);return typeof v==='function'?v.bind(target):v;},
+   has(target,prop){return prop==='locks'||Reflect.has(target,prop);},
+  }):{locks});
+  let db:Awaited<ReturnType<typeof openKnowledgeDb>>|undefined;
   const revocation=new Revocation(),original=context('infer'),ticket=revocation.start(original,fence);
   try{
+   db=await openKnowledgeDb(()=>{});
    const candidate=freezePayload({purpose:'inference',destination:'https://example.com/generate',backend:'test',project:'test',model:'test',
     system:'',query:'Public example',history:[],snippets:[],attachments:[],tools:[],toolResults:[],
     config:{temperature:0,maxOutputTokens:32,mode:'ONLY_IN_CLOUD',grounding:'none'},urls:[],headers:{}},10000);
@@ -33,7 +37,7 @@ describe('03.03 durable result fence',()=>{
    expect(receipt.policyEpoch).toBe(1);expect(guard.committed).toBe(true);
    expect(await db.normalRecords.count()).toBe(1);
    expect(()=>guard.markCommitted(receipt)).toThrow();
-  }finally{revocation.finish(ticket);db.close();await db.delete();vi.unstubAllGlobals();}
+  }finally{revocation.finish(ticket);if(db){db.close();await db.delete();}vi.unstubAllGlobals();}
  });
 });
 

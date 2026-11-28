@@ -71,7 +71,8 @@ export class ToolRegistry{
     const evidence=await this.#knowledge.evidence.resolve(args.handle);
     if(!evidence)return {status:'denied'};
     const record=await this.#knowledge.record(args.handle);
-    if(record.metadata.kind!=='dataset'&&(record.metadata.kind!=='document'||record.payload.mime!=='text/csv'))return {status:'denied'};
+    if(record.metadata.kind!=='dataset'&&(record.metadata.kind!=='document'||
+     (record.payload.mime!=='text/csv'&&record.payload.mime!=='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')))return {status:'denied'};
     if(signal.aborted||!await this.current()||signal.aborted||!this.analytics.verified())return {status:'cancelled'};
     const value=await abortable(this.analytics.run(this.ctx,args,evidence.source,signal),signal);
     const result=aggregate.safeParse(value);

@@ -85,7 +85,7 @@ export class WorkspaceInference{
   const ctx=await this.begin(60000,signal);
   try{
    const repo=this.repository(ctx),stored=await new DatasetStore(this.db,repo).read(ctx,manifest.source.id,manifest.source.revision);
-   if(!stored||JSON.stringify(stored.manifest)!==JSON.stringify(manifest))throw new Error('STALE_OPERATION');
+   if(!stored||!sameJson(stored.manifest,manifest))throw new Error('STALE_OPERATION');
    const response=await this.device.run(ctx,analyticsPrompt(stored.manifest,question),ctx.signal,45000);
    const plan=parseAnalyticsPlan(response,stored.manifest);
    if(!await this.current(ctx))throw new Error('STALE_OPERATION');await repo.assertEpoch(ctx);return plan;
@@ -147,10 +147,12 @@ export class WorkspaceInference{
     const assessment=validateStructured(classified,localAssessmentSchema);
     if(assessment.status!=='valid')partial=true;
     const planner=(c:OperationContext,p:string,s:AbortSignal,t:number)=>this.device.runStructured(c,'plan',p,s,t);
+    const toolStart=performance.now();
     const result=await new BoundedAgent({context:ctx,budget,tools,current:()=>this.current(ctx),local:planner}).run(question);
     if(result.status==='clarify'){text=result.question;partial=true;}
     else if(result.status==='complete'||result.status==='partial'){text=result.text;sources=result.citations;partial||=result.status==='partial';inference=result.inference;}
     else throw new Error('MODEL_UNAVAILABLE');
+    trace=executionTrace({requested:'device-only',effective:'ONLY_ON_DEVICE',observed:'ON_DEVICE',elapsedMs:Math.max(0,Math.round(performance.now()-toolStart)),synthesis:false});
    }else{
     budget.dispatch(true);
     const timeout=budget.stepTimeout(false,true);
@@ -198,3 +200,8 @@ export class WorkspaceInference{
  stop(){this.#opening?.abort();if(this.#active)this.runtime.finish(this.#active);this.cancelReview();}
  close(){this.stop();void this.device.close().catch(()=>{});}
 }
+function canonicalJson(value:unknown):unknown{
+ return Array.isArray(value)?value.map(canonicalJson):value&&typeof value==='object'?
+  Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>[k,canonicalJson(v)])):value;
+}
+function sameJson(a:unknown,b:unknown){return JSON.stringify(canonicalJson(a))===JSON.stringify(canonicalJson(b));}

@@ -22,7 +22,7 @@ export function validWireLimits(limits: WireLimits): boolean {
 export function boundedData(input: unknown, maxBytes = defaultWireLimits.jsonBytes): boolean {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > defaultWireLimits.jsonBytes) return false;
   let budget = maxBytes;
-  const seen = new WeakSet<object>();
+  const seen = new Set<object>();
   // Conservative UTF-8 JSON bound, without allocating an encoded copy.
   const chargeString = (value: string): boolean => {
     if (value.length > budget) return false;
@@ -50,23 +50,27 @@ export function boundedData(input: unknown, maxBytes = defaultWireLimits.jsonByt
     if (typeof value === 'string') return chargeString(value);
     if (typeof value !== 'object' || seen.has(value)) return false;
     seen.add(value);
-    if (Array.isArray(value)) {
-      if (value.length > 4096 || Reflect.ownKeys(value).length !== value.length + 1) return false;
-      for (let i = 0; i < value.length; i++) {
-        const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
-        if (!descriptor?.enumerable || !('value' in descriptor) || !visit(descriptor.value, depth + 1)) return false;
+    try {
+      if (Array.isArray(value)) {
+        if (value.length > 4096 || Reflect.ownKeys(value).length !== value.length + 1) return false;
+        for (let i = 0; i < value.length; i++) {
+          const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+          if (!descriptor?.enumerable || !('value' in descriptor) || !visit(descriptor.value, depth + 1)) return false;
+        }
+        return true;
       }
-      return true;
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) return false;
+      const keys = Reflect.ownKeys(value);
+      if (keys.length > 256) return false;
+      return keys.every(key => {
+        if (typeof key !== 'string' || ['__proto__','constructor','prototype'].includes(key) || !chargeString(key)) return false;
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
+        return !!descriptor?.enumerable && 'value' in descriptor && visit(descriptor.value, depth + 1);
+      });
+    } finally {
+      seen.delete(value);
     }
-    const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) return false;
-    const keys = Reflect.ownKeys(value);
-    if (keys.length > 256) return false;
-    return keys.every(key => {
-      if (typeof key !== 'string' || ['__proto__','constructor','prototype'].includes(key) || !chargeString(key)) return false;
-      const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      return !!descriptor?.enumerable && 'value' in descriptor && visit(descriptor.value, depth + 1);
-    });
   };
   try { return visit(input, 0); } catch { return false; }
 }

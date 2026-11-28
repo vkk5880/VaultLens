@@ -35,12 +35,20 @@ beforeEach(async()=>{
  // Test-only serial lock double; not evidence of real multi-tab locking.
  const original=navigator;
  const tails=new Map<string,Promise<unknown>>();
- vi.stubGlobal('navigator',Object.create(original,{locks:{value:{
+ const locks={
   request:(name:string,_options:unknown,work:()=>Promise<unknown>)=>{
    const next=(tails.get(name)??Promise.resolve()).catch(()=>{}).then(work);
    tails.set(name,next);return next;
   },
- }}}));
+ };
+ vi.stubGlobal('navigator',new Proxy(original,{
+  get(target,prop){
+   if(prop==='locks')return locks;
+   const value=Reflect.get(target,prop,target);
+   return typeof value==='function'?value.bind(target):value;
+  },
+  has(target,prop){return prop==='locks'||Reflect.has(target,prop);},
+ }));
  db=await openKnowledgeDb(()=>{throw new Error('blocked');});
 });
 afterEach(async()=>{try{if(db){db.close();await db.delete();}}finally{vi.unstubAllGlobals();}});
@@ -85,7 +93,9 @@ it('attaches original bytes atomically and preserves immutable checksum',async()
  const manifests=await db.blobManifest.where('[profileId+recordId]').equals([profile,value.metadata.id]).toArray();
  expect(manifests).toHaveLength(1);
  expect(manifests[0]?.revision).toBe(receipt.revision);
- expect(await blobs.read(context(profile,await readEpoch(db)),manifests[0]!.id)).toEqual(bytes);
+ const readBytes=await blobs.read(context(profile,await readEpoch(db)),manifests[0]!.id);
+ expect(readBytes).toBeInstanceOf(Uint8Array);
+ expect(Array.from(readBytes)).toEqual(Array.from(bytes));
 });
 it('reopens a draft and removes it atomically on completed turn',async()=>{
  const authority={current:()=>true,allows:()=>true},repo=new KnowledgeRepository(db,authority);

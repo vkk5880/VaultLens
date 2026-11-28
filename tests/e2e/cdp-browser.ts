@@ -1,16 +1,24 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from '@playwright/test';
 
 /** Independent temporary profile. No existing user browser, external debug port or security bypass. */
 export async function launchCaptureBrowser(options: { executable?: string; headed?: boolean } = {}) {
   if (options.executable && !isAbsolute(options.executable)) throw new Error('Explicit Chrome executable must be absolute');
+  const fallback = '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell';
+  const executable = options.executable ?? process.env.VAULTLENS_CHROMIUM_PATH
+    ?? (existsSync(chromium.executablePath()) ? chromium.executablePath() : existsSync(fallback) ? fallback : chromium.executablePath());
+  const isHeadlessShell = basename(executable).includes('headless');
+  const needsRootSandbox = !options.headed && typeof process.getuid === 'function' && process.getuid() === 0;
   const directory = await mkdtemp(join(tmpdir(), 'vaultlens-cdp-'));
-  const child = spawn(options.executable ?? chromium.executablePath(), [
-    ...(options.headed ? [] : ['--headless=new']), '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+  const child = spawn(executable, [
+    ...(options.headed || isHeadlessShell ? [] : ['--headless=new']),
+    ...(needsRootSandbox ? ['--no-sandbox'] : []),
+    '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
     '--user-data-dir=' + directory, '--no-first-run', '--no-default-browser-check', 'about:blank',
   ], { stdio: 'ignore' });
   let failed = false;

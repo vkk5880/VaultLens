@@ -1,6 +1,6 @@
 import ts from 'typescript';
 import { dirname, relative, resolve } from 'node:path';
-import { isBuiltin } from 'node:module';
+import { createRequire, isBuiltin } from 'node:module';
 
 export type Edge = { from: string; to: string; typeOnly: boolean };
 const root = process.cwd();
@@ -11,11 +11,13 @@ export function readImportGraph() {
   const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, root);
   if (parsed.errors.length) throw new Error('Invalid TypeScript configuration');
   const program = ts.createProgram(parsed.fileNames, parsed.options);
+  const checker = program.getTypeChecker();
   const edges: Edge[] = [];
   const problems: string[] = [];
   for (const source of program.getSourceFiles()) {
     const from = rel(source.fileName);
     if (!from.startsWith('src/') || source.isDeclarationFile) continue;
+    const req = createRequire(source.fileName);
     function add(node: ts.Node | undefined, typeOnly = false) {
       if (!node || !ts.isStringLiteralLike(node)) {
         problems.push(from + ': unanalyzable module reference');
@@ -25,6 +27,27 @@ export function readImportGraph() {
       if (isBuiltin(name)) {
         if (from !== 'src/sw/build-plugin.ts') problems.push(from + ': Node module in browser source');
         edges.push({ from, to: name, typeOnly });
+        return;
+      }
+      if (name.endsWith('?url')) {
+        const clean = name.slice(0, -4);
+        if (clean.startsWith('./') || clean.startsWith('../')) {
+          const asset = resolve(dirname(source.fileName), clean);
+          if (ts.sys.fileExists(asset)) {
+            edges.push({ from, to: rel(asset), typeOnly });
+            return;
+          }
+        } else if (clean && !clean.startsWith('/') && !clean.split('/').includes('..')) {
+          try {
+            const target = req.resolve(clean);
+            if (ts.sys.fileExists(target)) {
+              edges.push({ from, to: clean, typeOnly });
+              return;
+            }
+          } catch { /* fall through to unresolved */ }
+        }
+        problems.push(from + ': unresolved ' + name);
+        edges.push({ from, to: clean || name, typeOnly });
         return;
       }
       if (name.startsWith('./') || name.startsWith('../')) {
@@ -58,6 +81,13 @@ export function readImportGraph() {
       else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Worker') {
         const arg = node.arguments?.[0];
         if (arg && ts.isNewExpression(arg) && ts.isIdentifier(arg.expression) && arg.expression.text === 'URL') add(arg.arguments?.[0]);
+        else if (arg && ts.isIdentifier(arg)) {
+          const decl = checker.getSymbolAtLocation(arg)?.declarations?.[0];
+          if (decl && ts.isImportClause(decl) && ts.isImportDeclaration(decl.parent) &&
+            ts.isStringLiteralLike(decl.parent.moduleSpecifier) && decl.parent.moduleSpecifier.text.endsWith('?url')) {
+            add(decl.parent.moduleSpecifier);
+          } else add(arg);
+        }
         else add(arg);
       }
       ts.forEachChild(node, visit);

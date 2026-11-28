@@ -1,6 +1,5 @@
-import Dexie from 'dexie';
 import { ADMISSION_LOCK } from '../core/storage/writer-lock';
-import { DEVICE_ONLY,POLICY_EPOCH } from '../core/storage/db';
+import { DEVICE_ONLY,POLICY_EPOCH,readExistingSettings } from '../core/storage/db';
 import { CONFIG_KILL_KEY } from '../core/policy/config-kill';
 import { STATIC_SETUP_KEY,staticSetupDestination,staticSetupLeaseRemaining } from '../core/policy/static-setup';
 import type { OfflineManifest } from './cache-manifest';
@@ -10,16 +9,11 @@ import { readManifestResponse } from './static-transport';
 type SetupRequest={path:string;epoch:number;lease:string};
 const sessions=new Map<string,{lease:string;epoch:number;manifest:OfflineManifest}>();
 async function current(request:SetupRequest):Promise<boolean>{
- const db=new Dexie('vaultlens-knowledge');
- try{
-  await db.open();
-  const settings=db.table('settings');
-  return await db.transaction('r',settings,async()=>{
-   const [strict,epoch,lease,kill]=await Promise.all([DEVICE_ONLY,POLICY_EPOCH,STATIC_SETUP_KEY,CONFIG_KILL_KEY].map(key=>settings.get(key)));
-   return strict?.value===false&&epoch?.value===request.epoch&&lease?.value===request.lease&&
-    staticSetupLeaseRemaining(lease.value)>0&&(!kill||kill.value===false);
-  });
- }catch{return false;}finally{db.close();}
+ const rows=await readExistingSettings([DEVICE_ONLY,POLICY_EPOCH,STATIC_SETUP_KEY,CONFIG_KILL_KEY]);
+ if(!rows)return false;
+ const [strict,epoch,lease,kill]=rows;
+ return strict?.value===false&&epoch?.value===request.epoch&&typeof lease?.value==='string'&&lease.value===request.lease&&
+  staticSetupLeaseRemaining(lease.value)>0&&(!kill||kill.value===false);
 }
 export async function workerStaticFetch(raw:unknown,clientId:string,origin:string,port:MessagePort):Promise<void>{
  const denied=()=>{try{port.postMessage({ok:false});}catch{/* caller gone */}};

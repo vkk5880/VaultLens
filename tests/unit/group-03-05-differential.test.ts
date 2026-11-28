@@ -13,11 +13,15 @@ const profileId='123e4567-e89b-42d3-a456-426614174001';
 const fence={profileId,policyEpoch:0,accountGeneration:0,unlockGeneration:0,runtimeGeneration:0};
 describe('03.05 exact scope differential',()=>{
  it('private-only corpus changes cannot alter selected public results or serialized snippets',async()=>{
-  vi.stubGlobal('navigator',Object.create(globalThis.navigator??{}, {locks:{value:{
-   request:(_name:string,_options:unknown,work:()=>Promise<unknown>)=>work(),
-  }}}));
-  const db=await openKnowledgeDb(()=>{});
+  const locks={request:(_name:string,_options:unknown,work:()=>Promise<unknown>)=>work()};
+  const base=globalThis.navigator;
+  vi.stubGlobal('navigator',base?new Proxy(base,{
+   get(target,prop){if(prop==='locks')return locks;const v=Reflect.get(target,prop,target);return typeof v==='function'?v.bind(target):v;},
+   has(target,prop){return prop==='locks'||Reflect.has(target,prop);},
+  }):{locks});
+  let db:Awaited<ReturnType<typeof openKnowledgeDb>>|undefined;
   try{
+   db=await openKnowledgeDb(()=>{});
    const publicNote=captureValue(profileId,{kind:'note',title:'Public',tags:[],fields:{text:'public policy example'}});
    const approved=normalRecord.parse({...publicNote,metadata:{...publicNote.metadata,
     policy:{...publicNote.metadata.policy,egress:'APPROVED_CLOUD'}}});
@@ -31,12 +35,12 @@ describe('03.05 exact scope differential',()=>{
    await db.normalRecords.add({profileId,id:privateNote.metadata.id,value:privateNote,policyEpoch:0});
    const second=await retrieveApprovedPublic(repo,ctx,[ref],'policy');
    expect(JSON.stringify(second)).toBe(JSON.stringify(first));expect(second).toHaveLength(1);
-   const check=(snippets:string[])=>db.transaction('r',[db.settings,db.normalRecords,db.mutationJournal],()=>exactSnippetsCurrent(db,ctx,[ref],snippets));
+   const check=(snippets:string[])=>db!.transaction('r',[db!.settings,db!.normalRecords,db!.mutationJournal],async()=>exactSnippetsCurrent(db!,ctx,[ref],snippets));
    expect(await check(['public policy example'])).toBe(true);
    expect(await check(['private canary policy example'])).toBe(false);
    scope.revoke();
    await expect(retrieveApprovedPublic(repo,ctx,[ref],'policy')).rejects.toThrow();
-  }finally{db.close();await db.delete();vi.unstubAllGlobals();}
+  }finally{if(db){db.close();await db.delete();}vi.unstubAllGlobals();}
  });
  it('suppresses tiny cells and strips internal population metadata',()=>{
   expect(discloseAggregate([{label:'A',value:10,population:1}],5,true,true)).toBeNull();

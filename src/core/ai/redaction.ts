@@ -5,7 +5,7 @@ import {validateStructured} from './structured-output';
 import type {ModelResult} from './adapters/hybrid';
 
 export const rewriteSchema=z.object({question:z.string().trim().min(1).max(2048),independent:z.literal(true),uncertain:z.literal(false)}).strict();
-const sensitive=/(?:[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:\+?\d[ .()-]?){8,}|(?:bearer\s+|api[_ -]?key\s*[:=]|password\s*[:=]|token\s*[:=])\S+|https?:\/\/\S+[?#]|-----BEGIN [A-Z ]*PRIVATE KEY-----)/i;
+const sensitive=/(?:[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:\+?\d[ .()-]{0,2}){8,}|(?:bearer\s+|(?:api[_ -]?key|password|token)\s*[:=]\s*)\S+|https?:\/\/\S+[?#]|-----BEGIN [A-Z ]*PRIVATE KEY-----)/i;
 export function publicQuestion(value:string,omissions:readonly string[]):boolean{
  if(typeof value!=='string'||!value.trim()||new TextEncoder().encode(value).length>2048||sensitive.test(value))return false;
  const normalized=value.normalize('NFKC');

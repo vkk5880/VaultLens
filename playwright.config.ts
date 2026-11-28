@@ -1,4 +1,4 @@
-import { defineConfig, devices } from '@playwright/test';
+import { chromium, defineConfig, devices } from '@playwright/test';
 import { existsSync } from 'node:fs';
 
 const origin = 'http://127.0.0.1:4173';
@@ -16,6 +16,10 @@ const existingBuild = process.env.VAULTLENS_USE_EXISTING_BUILD === '1';
 if (existingBuild && (capability || !existsSync('dist/manifest.json') || !existsSync('dist/offline-manifest.json'))) {
   throw new Error('Existing-build tests require the built candidate and offline inventory');
 }
+const chromiumExecutable = process.env.VAULTLENS_CHROMIUM_PATH
+  ?? (existsSync(chromium.executablePath()) ? undefined
+    : existsSync('/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell')
+      ? '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell' : undefined);
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -28,7 +32,7 @@ export default defineConfig({
     ...(probeHosted ? { testMatch: /(?:^|\/)(probe|feature-probe|performance-probe)\.spec\.ts$/ } : {}),
     use: { ...devices['Desktop Chrome'], channel: 'chrome', headless: false, baseURL: probeHosted ?? probeOrigin },
   }] : [
-    { name: 'chromium', use: { ...devices['Desktop Chrome'], baseURL: origin, ...(process.env.VAULTLENS_CHROMIUM_PATH ? { launchOptions: { executablePath: process.env.VAULTLENS_CHROMIUM_PATH } } : {}) } },
+    { name: 'chromium', use: { ...devices['Desktop Chrome'], baseURL: origin, ...(chromiumExecutable ? { launchOptions: { executablePath: chromiumExecutable } } : {}) } },
     ...(hosted ? [{ name: 'hosted', use: { ...devices['Desktop Chrome'], baseURL: hosted } }] : []),
     ...(physical ? [{ name: 'physical-chrome', use: { ...devices['Desktop Chrome'], channel: 'chrome', headless: false, baseURL: origin } }] : []),
   ],
