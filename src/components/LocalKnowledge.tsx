@@ -28,18 +28,27 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
  const [filters,setFilters]=useState<BrowserFilters>(defaultBrowserFilters);
  const [query,setQuery]=useState(''),[searchView,setSearchView]=useState<LocalSearchView|null>(null);
  const current=useRef<LocalWorkspace|null>(null),generation=useRef(0),searchGeneration=useRef(0);
+ const selectedRef=useRef<string|null>(null);
+ useEffect(()=>{selectedRef.current=selected;},[selected]);
  const refresh=useCallback(async()=>{
   const w=current.current;if(!w)return;
   const ticket=++generation.current;searchGeneration.current++;setSearchView(null);
-  try{const result=await w.list();if(ticket!==generation.current)return;setRecords(result.records);setStatus(result.partial?'Showing a bounded subset of saved records.':'Local storage ready.');}
+  try{
+   const result=await w.list();if(ticket!==generation.current||current.current!==w)return;
+   const selectedId=selectedRef.current;
+   const additional=result.partial&&selectedId&&!result.records.some(r=>r.metadata.id===selectedId)?await w.read(selectedId):null;
+   if(ticket!==generation.current||current.current!==w)return;
+   setRecords(additional?[...result.records,additional]:result.records);
+   setStatus(result.partial?'Showing a bounded subset of saved records.':'Local storage ready.');
+  }
   catch{if(ticket===generation.current){setRecords([]);setSelected(null);setStatus('Storage unavailable or changed. Reload to retry.');}}
  },[]);
  useEffect(()=>{
   let disposed=false;let opened:LocalWorkspace|null=null;
   setWorkspace(null);setRecords([]);setSelected(null);setSearchView(null);
-  void LocalWorkspace.open(()=>{if(!disposed){setRecords([]);setSelected(null);void refresh();}},()=>{if(!disposed)setStatus('Close other VaultLens tabs to finish the database upgrade.');},async(from,to)=>!disposed&&window.confirm('Upgrade local database from version '+from+' to '+to+'? Device Only is on; a recovery export is not authorized in this mode. Cancel to keep the existing database.'),undefined,transitionVerified,recoveryVerified,release)
+  void LocalWorkspace.open(()=>{if(!disposed){searchGeneration.current++;setSearchView(null);setRecords([]);setSelected(null);selectedRef.current=null;void refresh();}},()=>{if(!disposed)setStatus('Close other VaultLens tabs to finish the database upgrade.');},async(from,to)=>!disposed&&window.confirm('Upgrade local database from version '+from+' to '+to+'? Device Only is on; a recovery export is not authorized in this mode. Cancel to keep the existing database.'),undefined,transitionVerified,recoveryVerified,release)
    .then(w=>{if(disposed){w.close();return;}opened=w;current.current=w;setWorkspace(w);void refresh();
-    void w.recoverStartup().then(result=>{if(!disposed&&(result.cleanupPending||result.blobPending||result.indexPartial))setStatus('Local recovery has pending work.');}).catch(()=>{if(!disposed)setStatus('Some local recovery work is pending.');});})
+    void w.recoverStartup().then(async result=>{if(!disposed){await refresh();if(!disposed&&(result.cleanupPending||result.blobPending||result.indexPartial))setStatus('Local recovery has pending work.');}}).catch(()=>{if(!disposed)setStatus('Some local recovery work is pending.');});})
    .catch(()=>{if(!disposed)setStatus('Local storage unavailable. No records were changed.');});
   return()=>{disposed=true;generation.current++;searchGeneration.current++;opened?.close();if(current.current===opened)current.current=null;};
  },[refresh,release,transitionVerified,recoveryVerified]);
@@ -91,8 +100,8 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
    <h2 id="workspace-knowledge">Knowledge</h2>
    <KnowledgeCapture onCapture={async input=>{const result=await workspace.capture(input);await refresh();if(result.index!=='READY')setStatus('Saved locally. Indexing pending.');}}/>
    <KnowledgeBrowser query={query} filters={filters} onQuery={value=>{searchGeneration.current++;setSearchView(null);setQuery(value);}} onFilters={value=>{searchGeneration.current++;setSearchView(null);setSelected(null);setFilters(value);}} onSearch={()=>void search()} onReset={()=>{setQuery('');setFilters(defaultBrowserFilters);void refresh();}}/>
-   <button type="button" onClick={()=>void workspace.recoverCleanup().then(result=>setStatus(result.pending?'Cleanup still pending.':'Local cleanup recovered.')).catch(()=>setStatus('Cleanup unavailable.'))}>Resume local cleanup</button>
-   <button type="button" onClick={()=>void workspace.repairIndex().then(()=>setStatus('Index recovery requested.')).catch(()=>setStatus('Index recovery unavailable.'))}>Repair local index</button>
+   <button type="button" onClick={()=>void workspace.recoverCleanup().then(async result=>{await refresh();setStatus(result.pending?'Local cleanup still pending ('+result.pending+').':'Local cleanup recovered.');}).catch(()=>setStatus('Cleanup unavailable.'))}>Resume local cleanup</button>
+   <button type="button" onClick={()=>void workspace.repairIndex().then(result=>setStatus(result.partial?'Index recovery incomplete; some results may be missing.':'Local index recovery completed.')).catch(()=>setStatus('Index recovery unavailable.'))}>Repair local index</button>
    <section id="workspace-notes"><h2>Saved records and notes</h2><label>Record kind<select value={view} onChange={e=>{setView(e.target.value as typeof view);setSearchView(null);setSelected(null);}}><option value="all">All records</option><option value="chat">Chats</option><option value="note">Notes</option></select></label></section>
    {searchView?<LocalSearchResults view={searchView} onOpen={hit=>void openSearchHit(hit)}/>:
    <ul>{records.filter(r=>view==='all'||r.metadata.kind===view).map(r=><li key={r.metadata.id}><button type="button" onClick={()=>setSelected(r.metadata.id)}>{r.payload.title||'Untitled'} ({r.metadata.kind})</button></li>)}</ul>}
@@ -102,7 +111,7 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
     {item.metadata.kind==='chat'&&<button type="button" onClick={()=>{const title=window.prompt('Rename chat',item.payload.title);if(title?.trim())void workspace.renameChat(item.metadata.id,item.metadata.revision,title).then(()=>refresh()).catch(()=>setStatus('Unable to rename chat.'));}}>Rename chat</button>}
     <LocalRecordPolicy workspace={workspace} record={item} onChanged={refresh}/>
     <ChatPrivacyAction locked={selectedPrivacy?.locked??true} enabled={workspace.vaultMovesEnabled&&!!selectedPrivacy} pending={moving||selectedPrivacy?.pending===true} remoteCleanupPending={selectedPrivacy?.remoteCleanupPending===true}
-     onMove={async()=>{if(moveLease.current||!selectedPrivacy||selectedPrivacy.locked||selectedPrivacy.pending)return;moveLease.current=true;setMoving(true);try{await workspace.moveToVault(item.metadata.id,item.metadata.revision,true);setRecords(old=>old.filter(row=>row.metadata.id!==item.metadata.id));setSelected(null);await refresh();setStatus('Record fenced locally. Unlock Vault again if needed and resume encrypted move and cleanup.');}catch{setStatus('Move unavailable or Vault locked.');}finally{moveLease.current=false;setMoving(false);}}}/>
+     onMove={async()=>{if(moveLease.current||!selectedPrivacy||selectedPrivacy.locked||selectedPrivacy.pending)return;moveLease.current=true;setMoving(true);try{const result=await workspace.moveToVault(item.metadata.id,item.metadata.revision,true);setRecords(old=>old.filter(row=>row.metadata.id!==item.metadata.id));setSelected(null);await refresh();setStatus('Revision '+result.revision+' fenced locally. Encrypted move and cleanup are pending; unlock Vault to resume.');}catch{setStatus('Move unavailable or Vault locked.');}finally{moveLease.current=false;setMoving(false);}}}/>
     {!selectedPrivacy&&<p role="status">Privacy state unavailable or refreshing; move disabled.</p>}
     <button type="button" onClick={()=>{if(!window.confirm('Delete this revision? Cleanup may remain pending.'))return;void workspace.delete(item.metadata.id,item.metadata.revision).then(async result=>{setRecords(old=>old.filter(row=>row.metadata.id!==item.metadata.id));setSelected(null);await refresh();setStatus(result.cleanup==='cleaned'?'Deleted locally.':'Record inaccessible. Cleanup pending.');}).catch(()=>setStatus('Delete failed or record changed.'));}}>Delete selected record</button>
    </div>}
