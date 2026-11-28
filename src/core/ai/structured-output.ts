@@ -43,7 +43,11 @@ export function parseBoundedJson(raw:string):unknown{
   if(c==='"'){string();return;}
   const token=/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(raw.slice(i))?.[0];
   if(!token)return fail();
-  if(!['true','false','null'].includes(token)&&!Number.isFinite(Number(token)))fail();
+  if(!['true','false','null'].includes(token)){
+   const n=Number(token);
+   if(!Number.isFinite(n)||(Number.isInteger(n)&&!Number.isSafeInteger(n))||
+    (n===0&&/[1-9]/.test(token.split(/[eE]/)[0]!)))fail();
+  }
   i+=token.length;
  }
  try{value(0);ws();if(i!==raw.length)fail();return JSON.parse(raw) as unknown;}catch{return fail();}

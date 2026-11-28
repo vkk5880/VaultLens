@@ -28,10 +28,12 @@ export class MutationReviewSession{
  constructor(private readonly ctx:OperationContext,private readonly repo:KnowledgeRepository,private readonly authority:MutationAuthority){
   ctx.signal.addEventListener('abort',()=>this.clear(),{once:true});
  }
- private async check(){if(this.ctx.purpose!=='mutate'||this.ctx.signal.aborted||performance.now()>=this.ctx.deadline||
-  !await this.authority.current(this.ctx))throw new Error('POLICY_DENIED');}
+ private live(){return this.ctx.purpose==='mutate'&&!this.ctx.signal.aborted&&performance.now()<this.ctx.deadline;}
+ private async check(){if(!this.live()||!await this.authority.current(this.ctx)||!this.live())throw new Error('POLICY_DENIED');}
  async prepare(proposal:Proposal):Promise<MutationPreview>{
-  await this.check();if(this.#inflight)throw new Error('CONFLICT');this.clear();const generation=this.#generation;
+  if(this.#inflight)throw new Error('CONFLICT');
+  this.clear();const generation=this.#generation;
+  await this.check();if(generation!==this.#generation)throw new Error('STALE_OPERATION');
   let record:NormalRecord,expected:number|null=null,before:Draft|null=null,after:Draft|null=null;
   if(proposal.action==='create'){
    after=draft.parse(proposal.draft);const lineage=source.array().max(32).parse(proposal.lineage);
@@ -69,6 +71,7 @@ export class MutationReviewSession{
    if(generation!==this.#generation)throw new Error('STALE_OPERATION');
    const prior=await this.authority.receipt(this.ctx,digest);
    await this.check();if(generation!==this.#generation)throw new Error('STALE_OPERATION');
+   if(performance.now()>=pending.expires)throw new Error('POLICY_DENIED');
    if(prior)return {receipt:prior,cleanup:await this.authority.cleanup(prior)};
    if(pending.preview.action==='delete'&&!this.authority.deletionVerified())throw new Error('POLICY_DENIED');
    let receipt:ReceiptRow;
