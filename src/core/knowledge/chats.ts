@@ -34,7 +34,7 @@ export async function appendExchange(repo:KnowledgeRepository,ctx:OperationConte
  if(parentId!==undefined&&parentId!==null&&!parent)throw new Error('STALE_OPERATION');
  const existingUser=regenerateUserId===undefined?undefined:previous.find(t=>t.id===regenerateUserId);
  if(regenerateUserId!==undefined&&(!existingUser||existingUser.role!=='user'||existingUser.text!==question||existingUser.parentId!==(parent?.id??null)))throw new Error('STALE_OPERATION');
- const branchId=!existingUser&&parent&&!previous.some(t=>t.parentId===parent.id)?parent.branchId:crypto.randomUUID();
+ const branchId=!existingUser&&parent&&!previous.some(t=>t.parentId===parent.id&&t.branchId===parent.branchId)?parent.branchId:crypto.randomUUID();
  const user=existingUser??turnSchema.parse({id:crypto.randomUUID(),parentId:parent?.id??null,branchId,role:'user',text:question,status:'complete',evidence:[]});
  const prefix=(answer.partial?'[Partial evidence] ':'')+(answer.inference?'[Uncited inference] ':'');
  const assistant=turnSchema.parse({id:crypto.randomUUID(),parentId:user.id,branchId,role:'assistant',
