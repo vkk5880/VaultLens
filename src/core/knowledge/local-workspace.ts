@@ -522,18 +522,23 @@ export class LocalWorkspace {
   try{return await this.inference.device.prepare(AbortSignal.any([signal,this.lifetime.signal,lease.signal]),progress);}
   finally{if(this.localAILease===lease)this.localAILease=undefined;}
  }
- async answerChat(thread:string,expected:number,text:string,signal:AbortSignal,tools:boolean,onChunk?:(value:string)=>void,parentId?:string|null):Promise<LocalAnswer>{
+ async answerChat(thread:string,expected:number,text:string,signal:AbortSignal,tools:boolean,onChunk?:(value:string)=>void,parentId?:string|null,regenerateUserId?:string):Promise<LocalAnswer>{
   if(!this.inference||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline)throw new Error('MODEL_UNAVAILABLE');
   const lease=new AbortController();this.localAILease=lease;
   const combined=AbortSignal.any([signal,this.lifetime.signal,lease.signal]);
   try{
-  const answer=await this.inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
+  if(regenerateUserId!==undefined){
+    const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
+    const user=row?.metadata.kind==='chat'&&row.metadata.revision===expected?threadSchema.parse(row.payload.fields).turns.find(t=>t.id===regenerateUserId):undefined;
+    if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId)throw new Error('STALE_OPERATION');
+   }
+   const answer=await this.inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
   if(combined.aborted||await readEpoch(this.db)!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
   // A pending mutation remains inert; saving the conversation would advance its epoch.
   if(answer.proposal)return answer;
   const receipt=await this.run('mutate',async ctx=>{
    if(ctx.policyEpoch!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
-   return appendExchange(this.repo,ctx,thread,expected,text,answer,undefined,parentId);
+   return appendExchange(this.repo,ctx,thread,expected,text,answer,undefined,parentId,regenerateUserId);
   },combined);
   this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
   this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
