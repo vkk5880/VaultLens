@@ -16,6 +16,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 kotlin {
@@ -29,6 +33,8 @@ dependencies {
     implementation(project(":core:storage"))
     implementation(project(":core:crypto"))
     implementation(libs.kotlinx.coroutines.core)
+    implementation(libs.pdfbox.android)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.robolectric)
 }
