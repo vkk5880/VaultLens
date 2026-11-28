@@ -6,7 +6,7 @@ import {SyncConflictReview} from './SyncConflictReview';
 import type {ConflictChoice,ConflictPreview,ReviewConflict} from '../core/sync/conflict-review';
 import {SyncSettings} from './SyncSettings';
 type Queue=Awaited<ReturnType<LocalWorkspace['syncQueue']>>;
-export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;selected:NormalRecord|null}){
+export function WorkspaceSync({workspace,selected,onChanged}:{workspace:LocalWorkspace;selected:NormalRecord|null;onChanged?:()=>Promise<void>}){
  const [busy,setBusy]=useState(false),[outcome,setOutcome]=useState<'selected'|'cancelled'|'collision'|'unavailable'|null>(null),[status,setStatus]=useState('');
  const [actions,setActions]=useState<Awaited<ReturnType<LocalWorkspace['pendingSyncActions']>>>([]);
  const [queue,setQueue]=useState<Queue>([]),[retention,setRetention]=useState<{secret:string;envelope:string}|null>(null);
@@ -53,7 +53,7 @@ export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;sel
    {selected&&['note','chat'].includes(selected.metadata.kind)&&<form onSubmit={e=>{
     e.preventDefault();const data=new FormData(e.currentTarget),secret=String(data.get('secret')??'');e.currentTarget.reset();
     if(!window.confirm('Stage this exact revision for encrypted sync? A new account review is required before upload.'))return;
-    void run(async()=>{await workspace.stageNormalSync(selected.metadata.id,selected.metadata.revision,secret,true);setStatus('Encrypted revision staged. Reconnect and opt in before dispatch.');setQueue(await workspace.syncQueue());setActions(await workspace.pendingSyncActions());});
+    void run(async()=>{await workspace.stageNormalSync(selected.metadata.id,selected.metadata.revision,secret,true);await onChanged?.();setStatus('Encrypted revision staged. Reconnect and opt in before dispatch.');setQueue(await workspace.syncQueue());setActions(await workspace.pendingSyncActions());});
    }}><label>Normal recovery secret<input type="password" name="secret" autoComplete="off" required disabled={busy||!tiers.normal}/></label>
     <button disabled={busy||!tiers.normal}>Stage selected Normal record</button></form>}
    <button type="button" disabled={busy} onClick={()=>void run(async()=>setQueue(await workspace.syncQueue()))}>Refresh encrypted queue</button>
@@ -63,7 +63,7 @@ export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;sel
     {row.state==='conflict'&&<form onSubmit={event=>{
      event.preventDefault();const form=event.currentTarget,secret=String(new FormData(form).get('secret')??'');form.reset();
      if(!window.confirm('Read the current and conflicting encrypted revisions for explicit review?'))return;
-     void run(async()=>{await workspace.resolveSyncConflict(row.id,secret,reviewConflict,true);
+     void run(async()=>{await workspace.resolveSyncConflict(row.id,secret,reviewConflict,true);await onChanged?.();
       setStatus('Conflict resolution staged. Reconnect and review before dispatch.');setQueue(await workspace.syncQueue());});
     }}>
      {row.tier==='NORMAL'?<label>Normal recovery secret<input type="password" name="secret" autoComplete="off" required disabled={busy}/></label>:<p>Unlock Vault to review the conflict.</p>}
@@ -100,7 +100,7 @@ export function WorkspaceSync({workspace,selected}:{workspace:LocalWorkspace;sel
      if(!window.confirm('Read and verify the entire bounded remote snapshot? Nothing is uploaded.'))return;
      const result=await workspace.recoverRemoteSync(tier,JSON.parse(wrapper),password,after,true,async(records,tombstones,conflicts)=>
       conflicts===0&&window.confirm('Recover '+records+' records and '+tombstones+' tombstones locally? Existing records are preserved.'));
-     setStatus('Recovered '+result.count+' records and '+result.tombstones+' deletion markers. Local recovery complete.');
+     await onChanged?.();setStatus('Recovered '+result.count+' records and '+result.tombstones+' deletion markers. Local recovery complete.');
     });
    }}><h3>Read-only remote recovery</h3><p>Use your local wrapped key and its secret/password. Vault recovery requires an unlocked destination Vault. Imported writer keys are never installed.</p>
     <label>Tier<select name="tier"><option value="NORMAL">Normal</option><option value="VAULT">Vault</option></select></label>
