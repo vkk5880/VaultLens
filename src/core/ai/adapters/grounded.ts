@@ -7,6 +7,7 @@ import {webToolAllowed} from '../public-web-tools';
 import type {WebEvidence,WebFeature} from '../public-web-tools';
 import {groundedDisplay,byteSegment} from '../grounding';
 import {normalizeResponse,checkSignal} from './hybrid';
+import {abortable} from '../../policy/stream';
 import type {Model} from './hybrid';
 
 type Response=Awaited<ReturnType<Model['generateContent']>>['response'];
@@ -14,6 +15,7 @@ export interface GroundingOptions{
  destination:string;project:string;backend:string;model:string;feature:WebFeature;
  temperature:number;maxOutputTokens:number;evidence:WebEvidence;
  current():boolean;
+ stepTimeoutMs?:()=>number;
 }
 export function normalizeGrounding(response:Response,feature:WebFeature,urls:readonly string[],displayVerified:boolean,started:number){
  const result=normalizeResponse(response,'ONLY_IN_CLOUD',started);
@@ -52,23 +54,27 @@ export function onlineGroundingAdapter(controller:FirebaseOnlineController,optio
   purposes:['grounding'] as const,maxBytes:16384,mode:'ONLY_IN_CLOUD' as const,grounding:config.feature,tools:[],media:false,
   begin(payload:Payload,signal:AbortSignal){
    checkSignal(signal);
-   if(!config.current()||payload.config.grounding!==config.feature||payload.config.temperature!==config.temperature||
+   if(!config.current()||payload.destination!==config.destination||payload.backend!==config.backend||payload.project!==config.project||
+    payload.model!==config.model||payload.config.grounding!==config.feature||payload.config.temperature!==config.temperature||
     payload.config.maxOutputTokens!==config.maxOutputTokens||payload.system||
     !webToolAllowed(payload,config.evidence))throw new Error('POLICY_DENIED');
    return controller.withApp(signal,(app,registry)=>{
     if(app.options.projectId!==config.project)throw new Error('POLICY_DENIED');
-    const combined=AbortSignal.any([signal,registry.signal]),started=performance.now();
+    const remaining=config.stepTimeoutMs?.()??45000;
+    if(!Number.isFinite(remaining)||remaining<1)throw new Error('TIMEOUT');
+    const timeout=Math.floor(Math.min(45000,remaining)),timer=AbortSignal.timeout(timeout);
+    const combined=AbortSignal.any([signal,registry.signal,timer]),started=performance.now();
     const tools:Tool[]=config.feature==='search'?[{googleSearch:{}}]:[{urlContext:{}}];
     const model=getGenerativeModel(getAI(app,{backend:new GoogleAIBackend()}),{mode:InferenceMode.ONLY_IN_CLOUD,
      inCloudParams:{model:config.model,tools,generationConfig:{temperature:config.temperature,maxOutputTokens:config.maxOutputTokens}}});
-    // The reviewed query must contain each exact approved URL; no SDK prompt mutation after review.
-    if(config.feature==='url-context'&&payload.urls.some(url=>!payload.query.includes(url)))throw new Error('POLICY_DENIED');
-    return model.generateContent(payload.query,{signal:combined,timeout:45000}).then(({response})=>{
+    // Start the reviewed request synchronously inside broker admission; bound SDKs that ignore abort.
+    checkSignal(combined);
+    return abortable(model.generateContent(payload.query,{signal:combined,timeout}),combined).then(({response})=>{
      checkSignal(combined);
-     if(!config.current()||!config.evidence.displayVerified(config.feature))throw new Error('POLICY_DENIED');
+     if(!config.current()||!webToolAllowed(payload,config.evidence))throw new Error('POLICY_DENIED');
      const display=normalizeGrounding(response,config.feature,payload.urls,true,started);
      if(!display)throw new Error('INVALID_INPUT');return display;
-    }).catch(()=>{throw new Error(combined.aborted?'CANCELLED':'MODEL_UNAVAILABLE');});
+    }).catch(()=>{throw new Error(signal.aborted||registry.signal.aborted?'CANCELLED':timer.aborted?'TIMEOUT':'MODEL_UNAVAILABLE');});
    });
   },
  });

@@ -18,9 +18,17 @@ export function groundedDisplay(input:unknown,approvedUrls:readonly string[],com
  const parsed=schema.safeParse(input);if(!parsed.success)return null;
  const value=parsed.data;
  if(value.segments.some(s=>!validOffsets(value.text,s.start,s.end)||s.chunks.some(index=>index>=value.sources.length)))return null;
- if(value.feature==='search'&&(!value.searchWidget||!value.segments.length))return null;
- if(value.feature==='url-context'&&(value.searchWidget||value.segments.length||!value.retrieved?.length||value.retrieved.some(url=>!approvedUrls.includes(url))||
-  value.sources.some(s=>!value.retrieved?.includes(s.url))))return null;
+ if(value.feature==='search'&&(!value.searchWidget||!value.segments.length||value.retrieved!==undefined||approvedUrls.length))return null;
+ if(value.feature==='url-context'){
+  const retrieved=value.retrieved;
+  if(value.searchWidget||value.segments.length||!retrieved?.length||retrieved.length!==approvedUrls.length||
+   new Set(retrieved).size!==retrieved.length||retrieved.some(url=>!approvedUrls.includes(url))||
+   value.sources.length!==retrieved.length||new Set(value.sources.map(s=>s.url)).size!==retrieved.length||
+   value.sources.some(s=>!retrieved.includes(s.url)))return null;
+ }
+ for(const source of value.sources)Object.freeze(source);
+ for(const segment of value.segments){Object.freeze(segment.chunks);Object.freeze(segment);}
+ Object.freeze(value.sources);Object.freeze(value.segments);if(value.retrieved)Object.freeze(value.retrieved);
  return Object.freeze({...value,channel:'ephemeral-display-only' as const});
 }
 

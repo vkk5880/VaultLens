@@ -19,3 +19,21 @@ describe('provider grounding byte offsets',()=>{
   expect(byteSegment('é猫',2,5,'wrong')).toBeNull();
  });
 });
+
+import {exactPublicUrls} from '../../src/core/ai/public-web-tools';
+it('requires exact reviewed URLs, not substrings or additional URLs',()=>{
+ const url='https://sqlite.org/about.html';
+ expect(exactPublicUrls('Summarize '+url,[url])).toBe(true);
+ expect(exactPublicUrls('Summarize '+url+'-other',[url])).toBe(false);
+ expect(exactPublicUrls(url+' https://unreviewed.org/',[url])).toBe(false);
+ expect(exactPublicUrls(url,[url,'https://other.org/'])).toBe(false);
+});
+it('requires complete one-to-one URL retrieval and source associations',()=>{
+ const urls=['https://sqlite.org/about.html','https://sqlite.org/lang.html'];
+ const data={feature:'url-context',text:'Public result',segments:[],retrieved:urls,sources:urls.map(url=>({url,title:url}))};
+ expect(groundedDisplay(data,urls,true)).not.toBeNull();
+ expect(groundedDisplay({...data,retrieved:[urls[0]]},urls,true)).toBeNull();
+ expect(groundedDisplay({...data,sources:[data.sources[0],data.sources[0]]},urls,true)).toBeNull();
+ expect(groundedDisplay({...data,retrieved:[urls[0],urls[0]]},urls,true)).toBeNull();
+ expect(Object.isFrozen(groundedDisplay(data,urls,true)?.sources)).toBe(true);
+});

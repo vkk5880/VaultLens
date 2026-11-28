@@ -18,14 +18,21 @@ export function publicUrl(value:string):boolean{
   return url.hostname.length<=253&&value.length<=2048;
  }catch{return false;}
 }
+/** Every explicit URL in a URL Context prompt must be in the reviewed URL set.
+ * Ambiguous punctuation and non-HTTPS URLs require a fresh, unambiguous review. */
+export function exactPublicUrls(query:string,urls:readonly string[]):boolean{
+ const mentioned=query.match(/https?:\/\/[^\s<>"']+/gi)??[];
+ return mentioned.length>0&&mentioned.every(url=>urls.includes(url))&&urls.every(url=>mentioned.includes(url));
+}
 export function webToolAllowed(payload:Payload,evidence:WebEvidence):boolean{
  const feature=payload.config.grounding;
  if(feature==='none'||payload.purpose!=='grounding'||payload.config.mode!=='ONLY_IN_CLOUD'||
   payload.history.length||payload.snippets.length||payload.attachments.length||payload.toolResults.length||
-  payload.tools.length||!payload.query.trim())return false;
+  payload.tools.length||payload.system||payload.config.outputConstraint||!payload.query.trim())return false;
  try{
   if(!evidence.entitled(feature)||!evidence.termsAccepted(feature)||!evidence.displayVerified(feature)||!evidence.budgetVerified(feature))return false;
   return feature==='search'?payload.urls.length===0:payload.urls.length>0&&payload.urls.length<=8&&
-   new Set(payload.urls).size===payload.urls.length&&payload.urls.every(url=>publicUrl(url)&&evidence.publicUrlVerified(url));
+   new Set(payload.urls).size===payload.urls.length&&exactPublicUrls(payload.query,payload.urls)&&
+   payload.urls.every(url=>publicUrl(url)&&evidence.publicUrlVerified(url));
  }catch{return false;}
 }
