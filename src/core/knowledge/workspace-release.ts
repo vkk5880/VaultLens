@@ -3,6 +3,7 @@ import type { PublicFirebaseConfig } from '../../firebase/config';
 import { projectPolicy } from '../../firebase/project-policy';
 import type { ProjectPolicy } from '../../firebase/project-policy';
 import type { WorkspaceRelease } from '../../sw/offline-setup';
+import type { Payload } from '../policy/payload';
 import type { AttachmentFeature } from './attachment-workspace';
 
 const P0_ATTACHMENT_FEATURES: ReadonlySet<AttachmentFeature> = new Set(['original', 'pdf', 'analytics']);
@@ -94,14 +95,20 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
   const firebaseConfig = readFirebaseConfig(env);
   const policy = firebaseConfig.state === 'configured' ? parseProjectPolicy(env, firebaseConfig.config) : null;
   const models = parseVerifiedModels(env.VITE_VAULTLENS_VERIFIED_MODELS);
+  const deviceVerified = firebaseConfig.state === 'configured' && env.VITE_VAULTLENS_DEVICE_VERIFIED === '1';
+  const structuredVerified = deviceVerified && env.VITE_VAULTLENS_DEVICE_STRUCTURED_VERIFIED === '1';
+  const imageVerified = deviceVerified && env.VITE_VAULTLENS_DEVICE_IMAGE_VERIFIED === '1';
   const onlineVerified =
     firebaseConfig.state === 'configured' &&
     policy !== null &&
     models.length > 0 &&
     env.VITE_VAULTLENS_ONLINE_VERIFIED === '1';
+  const hybridFallbackVerified =
+    onlineVerified && deviceVerified && env.VITE_VAULTLENS_HYBRID_FALLBACK_VERIFIED === '1';
 
   const activeConfig = firebaseConfig.state === 'configured' ? firebaseConfig.config : FAIL_CLOSED_CONFIG;
   const activePolicy = policy ?? FAIL_CLOSED_POLICY;
+  const setupDestination = `https://firebaseappcheck.googleapis.com/v1/projects/${activePolicy.projectId}`;
 
   return Object.freeze({
     // P1 optional sync (06.06-06.11) and portable backup (06.05) strictly disabled.
@@ -113,14 +120,15 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
     target: Object.freeze({
       project: activePolicy,
       config: activeConfig,
-      setupDestination: `https://firebaseappcheck.googleapis.com/v1/projects/${activePolicy.projectId}`,
+      setupDestination,
       configDestination: `https://firebaseremoteconfig.googleapis.com/v1/projects/${activePolicy.projectId}`,
       verifiedModels: models,
       current: () => onlineVerified,
     }),
 
     attachments: Object.freeze({
-      current: (feature: AttachmentFeature) => P0_ATTACHMENT_FEATURES.has(feature),
+      current: (feature: AttachmentFeature) =>
+        feature === 'image' ? imageVerified && hasLocalLanguageModelApi() : P0_ATTACHMENT_FEATURES.has(feature),
     }),
 
     markdownEditor: Object.freeze({
@@ -131,10 +139,10 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
     inference: Object.freeze({
       device: Object.freeze({
         config: firebaseConfig,
-        preparedOffline: () => false,
+        preparedOffline: () => deviceVerified && hasLocalLanguageModelApi(),
         current: () => firebaseConfig.state === 'configured' && hasLocalLanguageModelApi(),
-        structured: () => false,
-        image: () => false,
+        structured: () => structuredVerified && hasLocalLanguageModelApi(),
+        image: () => imageVerified && hasLocalLanguageModelApi(),
       }),
       ...(onlineVerified
         ? {
@@ -145,7 +153,9 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
               models,
               current: () => onlineVerified,
               providerTerms: () => env.VITE_VAULTLENS_PROVIDER_TERMS_VERIFIED === '1',
-              fallbackVerified: () => false,
+              fallbackVerified: (mode: Payload['config']['mode']) =>
+                mode === 'ONLY_IN_CLOUD' || (hybridFallbackVerified && hasLocalLanguageModelApi()),
+              ...(hybridFallbackVerified ? { hybridSetupDestination: setupDestination } : {}),
               providerHandling:
                 'Public or synthetic text only. Review exact payload before sending. Ordinary generation is not live search.',
               // F09 (web), P1 media (05.08), and P1 aggregate (05.09) intentionally omitted (OFF).
