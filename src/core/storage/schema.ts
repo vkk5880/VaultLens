@@ -2,10 +2,11 @@ import { z } from 'zod';
 import { boundedData } from '../contracts/worker-wire';
 import { dateOnly, instant, record, epoch, identity, source } from '../contracts/domain';
 
-const text = z.string().max(131072);
-const short = z.string().max(256);
 import {CHAT_DRAFT_LIMIT,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
 export {CHAT_PROMPT_LIMIT,CHAT_DRAFT_LIMIT,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
+
+const text = z.string().max(131072);
+const short = z.string().max(256);
 const storedResponseBytes = CHAT_RESPONSE_BYTES + 128;
 const money = z.object({ minor: z.number().int().safe(), currency: z.string().regex(/^[A-Z]{3}$/) }).strict();
 export const turnSchema = z.object({
