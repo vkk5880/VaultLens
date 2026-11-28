@@ -4,7 +4,7 @@ import type {VaultWorkspace} from '../core/knowledge/vault-workspace';
 import {VaultDrawer} from './VaultDrawer';
 import {VaultRecords} from './VaultRecords';
 
-export function VaultPanel({workspace}:{workspace:LocalWorkspace}){
+export function VaultPanel({workspace,onChanged}:{workspace:LocalWorkspace;onChanged?:()=>Promise<void>}){
  const [vault,setVault]=useState<VaultWorkspace|null>(null),[unavailable,setUnavailable]=useState(false);
  useEffect(()=>{
   let active=true;
@@ -12,15 +12,18 @@ export function VaultPanel({workspace}:{workspace:LocalWorkspace}){
   return()=>{active=false;};
  },[workspace]);
  if(!vault)return <section aria-label="Vault"><h2>Vault</h2><p>{unavailable?'Secure Vault unavailable.':'Opening Vault…'}</p></section>;
- return <ConnectedVault vault={vault} workspace={workspace}/>;
+ return <ConnectedVault vault={vault} workspace={workspace} {...(onChanged?{onChanged}:{})}/>;
 }
-function ConnectedVault({vault,workspace}:{vault:VaultWorkspace;workspace:LocalWorkspace}){
+function ConnectedVault({vault,workspace,onChanged}:{vault:VaultWorkspace;workspace:LocalWorkspace;onChanged?:()=>Promise<void>}){
  const view=useSyncExternalStore(vault.subscribe,vault.snapshot,vault.snapshot);
+ const [transition,setTransition]=useState('');
+ useEffect(()=>{setTransition('');},[view.generation]);
  return <VaultDrawer configured={view.configured} unlocked={view.unlocked} pending={view.pending}
   onUnlock={(password,setup)=>vault.unlock(password,setup)} onLock={()=>vault.lock()}>
   {view.unlocked&&<VaultRecords key={view.generation} vault={vault} moveEnabled={workspace.vaultMovesEnabled} syncEnabled={workspace.syncEnabled}
    onSync={async(id,rev)=>{await workspace.stageVaultSync(id,rev,true);}}
-   onReverse={async(id,rev)=>{const result=await workspace.moveToNormal(id,rev,true);if(result.cleanup!=='cleaned')throw new Error('CLEANUP_PENDING');}}
-   onResume={async()=>{const result=await workspace.resumeVaultMoves();if(result.remaining)throw new Error('CLEANUP_PENDING');}}/>}
+   onReverse={async(id,rev)=>{const result=await workspace.moveToNormal(id,rev,true);await onChanged?.();setTransition(result.cleanup==='cleaned'?'Moved to Normal storage; cleanup complete.':'Move committed; cleanup remains pending.');}}
+   onResume={async()=>{const result=await workspace.resumeVaultMoves();await onChanged?.();setTransition(result.remaining?`${result.remaining} Vault transitions remain pending.`:'No pending Vault transitions.');}}/>}
+  {view.unlocked&&transition&&<p role="status">{transition}</p>}
  </VaultDrawer>;
 }
