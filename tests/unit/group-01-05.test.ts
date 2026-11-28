@@ -4,8 +4,17 @@ import config from '../../firebase.json';
 describe('static hosting boundary', () => {
   it('publishes only the built static directory with restricted initial egress', () => {
     expect(config.hosting.public).toBe('dist');
-    expect(config.hosting.headers[0]?.headers).toContainEqual({ key: 'X-Content-Type-Options', value: 'nosniff' });
-    expect(config.hosting.headers[0]?.headers.find(h => h.key === 'Content-Security-Policy')?.value).toContain("connect-src 'none'");
+    const headers = config.hosting.headers[0]?.headers ?? [];
+    expect(headers).toContainEqual({ key: 'X-Content-Type-Options', value: 'nosniff' });
+    expect(headers).toContainEqual({ key: 'Referrer-Policy', value: 'no-referrer' });
+    const csp = headers.find(h => h.key === 'Content-Security-Policy')?.value ?? '';
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toMatch(/connect-src '(?:none|self)'/);
+    expect(csp).not.toContain("'unsafe-eval'");
+    expect(csp).not.toContain('https:');
+    expect(csp).not.toContain('*');
+    const assetsHeader = config.hosting.headers.find(rule => rule.source === '/assets/**')?.headers ?? [];
+    expect(assetsHeader.find(h => h.key === 'Cache-Control')?.value).toContain('immutable');
   });
   it('limits SPA rewrites to navigation paths, not missing assets', () => {
     const rewrite = config.hosting.rewrites[0];

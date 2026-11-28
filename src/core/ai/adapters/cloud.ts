@@ -108,7 +108,7 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
      if(signal.aborted||registry.signal.aborted)throw new Error('CANCELLED');
      if(timer.aborted)throw new Error('TIMEOUT');
      failed(error);
-    }finally{try{void Promise.resolve(iterator?.return?.()).catch(()=>{});}catch{/* settled */}}
+    }finally{try{void Promise.resolve(iterator?.return?.(undefined)).catch(()=>{});}catch{/* settled */}}
    })();
   },
  });

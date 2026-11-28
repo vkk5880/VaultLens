@@ -40,7 +40,7 @@ describe('exact backup revision selection',()=>{
  });
 });
 
-const note=(id=crypto.randomUUID(),profileId=crypto.randomUUID(),title='Example')=>normalRecord.parse({metadata:{schemaVersion:1,id,profileId,revision:1,kind:'note',policy:{storage:'NORMAL',egress:'CIPHERTEXT_ONLY',sync:'CIPHERTEXT_OPT_IN',version:1},createdAt:'2025-01-01T00:00:00.000Z',updatedAt:'2025-01-01T00:00:00.000Z',state:'active',origin:'captured',lineage:[]},payload:{title,tags:[],capturedAt:'2025-01-01T00:00:00.000Z',mime:null,hash:null,fields:{text:title}}});
+const note=(id:string=crypto.randomUUID(),profileId:string=crypto.randomUUID(),title='Example')=>normalRecord.parse({metadata:{schemaVersion:1,id,profileId,revision:1,kind:'note',policy:{storage:'NORMAL',egress:'CIPHERTEXT_ONLY',sync:'CIPHERTEXT_OPT_IN',version:1},createdAt:'2025-01-01T00:00:00.000Z',updatedAt:'2025-01-01T00:00:00.000Z',state:'active',origin:'captured',lineage:[]},payload:{title,tags:[],capturedAt:'2025-01-01T00:00:00.000Z',mime:null,hash:null,fields:{text:title}}});
 describe('closed archive provenance and deletion markers',()=>{
  it('requires exact source records and rebinds restored lineage with private policy',()=>{
   const parent=note(),child=note(crypto.randomUUID(),parent.metadata.profileId);

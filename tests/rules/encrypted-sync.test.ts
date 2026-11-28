@@ -11,16 +11,16 @@ const keyId=id(),namespace=id(),deviceId=id(),recordId=id();
 const settings={generation:2,normal:true,vault:false,normalKeyId:keyId,vaultKeyId:null};
 const key={version:1,namespace,tier:'NORMAL',writerDeviceId:deviceId};
 const device={generation:2,active:true,namespace,tier:'NORMAL',keyId};
-const claims=(user:string)=>({firebase:{sign_in_provider:'google.com',identities:{'google.com':[user]}}});
+const claims=(user:string)=>({firebase:{sign_in_provider:'google.com' as const,identities:{'google.com':[user]}}});
 let env:RulesTestEnvironment;
 function fixture(){
  const record={version:1,namespace,tier:'NORMAL',revision:id(),recordId,operationId:id(),deviceId,generation:2,keyId,
-  localRevision:1,baseRevision:null,tombstone:false,iv:'AAAAAAAAAAAAAAAA',ciphertext:'AAAAAAAAAAAAAAAAAAAAAA',digest:'a'.repeat(64)};
+  localRevision:1,baseRevision:null as string|null,tombstone:false,iv:'AAAAAAAAAAAAAAAA',ciphertext:'AAAAAAAAAAAAAAAAAAAAAA',digest:'a'.repeat(64)};
  const receipt={operationId:record.operationId,recordId,targetRevision:record.revision,generation:record.generation,
   digest:record.digest,deviceId,namespace,tier:record.tier,result:'applied'};
  return {record,receipt};
 }
-function owner():Firestore{return env.authenticatedContext(uid,claims(uid)).firestore();}
+function owner():Firestore{return env.authenticatedContext(uid,claims(uid)).firestore() as unknown as Firestore;}
 function write(db:Firestore,record:ReturnType<typeof fixture>['record'],receipt:ReturnType<typeof fixture>['receipt']){
  const batch=writeBatch(db);batch.set(doc(db,root+'/records/'+recordId),record);
  batch.set(doc(db,root+'/operations/'+receipt.operationId),receipt);return batch.commit();
@@ -55,8 +55,8 @@ describe('optional owner-scoped encrypted sync rules (isolated emulator only)',(
  },30000);
  it('rejects unauthenticated, anonymous and cross-owner access even with real documents',async()=>{
   const {record,receipt}=fixture();await assertSucceeds(write(owner(),record,receipt));
-  for(const c of [env.unauthenticatedContext(),env.authenticatedContext(uid,{firebase:{sign_in_provider:'anonymous',identities:{}}}),env.authenticatedContext(other,claims(other))]){
-   const db=c.firestore();await assertFails(getDocFromServer(doc(db,root+'/records/'+recordId)));
+  for(const c of [env.unauthenticatedContext(),env.authenticatedContext(uid,{firebase:{sign_in_provider:'anonymous' as const,identities:{}}}),env.authenticatedContext(other,claims(other))]){
+   const db=c.firestore() as unknown as Firestore;await assertFails(getDocFromServer(doc(db,root+'/records/'+recordId)));
    await assertFails(getDocFromServer(doc(db,root+'/operations/'+receipt.operationId)));
    await assertFails(write(db,record,receipt));
   }

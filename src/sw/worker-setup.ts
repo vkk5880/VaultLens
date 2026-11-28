@@ -3,7 +3,6 @@ import { ADMISSION_LOCK } from '../core/storage/writer-lock';
 import { DEVICE_ONLY,POLICY_EPOCH } from '../core/storage/db';
 import { CONFIG_KILL_KEY } from '../core/policy/config-kill';
 import { STATIC_SETUP_KEY,staticSetupDestination,staticSetupLeaseRemaining } from '../core/policy/static-setup';
-import { readManifest } from './cache-manifest';
 import type { OfflineManifest } from './cache-manifest';
 import { checkedAsset } from './cache-stage';
 import { readManifestResponse } from './static-transport';

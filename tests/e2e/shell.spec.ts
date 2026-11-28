@@ -8,7 +8,10 @@ test('fresh local shell and reload do not request third parties', async ({ page,
     await page.goto('/');
     await expect(page.getByRole('main', { name: 'VaultLens workspace' })).toBeVisible();
     await expect(page.getByRole('status').filter({hasText:'Device Only: on'})).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Send' })).toBeDisabled();
+    await expect(page.getByText('Cloud: disabled')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Select Google account' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Export encrypted backup' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Start a chat' })).toBeVisible();
     await page.reload();
     await expect(page.getByRole('main')).toBeVisible();
     await page.goto('/manifest.json?probe=synthetic-redaction-canary');

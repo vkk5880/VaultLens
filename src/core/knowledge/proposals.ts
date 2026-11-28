@@ -3,7 +3,6 @@ import type {OperationContext} from '../contracts/runtime';
 import type {KnowledgeRepository} from './repository';
 import {proposalSchema,reviewProposal} from './extraction';
 import {withWriter} from '../storage/writer-lock';
-import {readEpoch} from '../storage/transactions';
 import {captureValue} from './capture';
 import {normalRecord} from '../storage/schema';
 import type {Source} from '../contracts/domain';

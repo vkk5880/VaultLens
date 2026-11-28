@@ -54,7 +54,7 @@ export class RedactionReviewSession{
   if(!publicQuestion(question,this.#omissions))throw new Error('INVALID_INPUT');
   this.#question=question.trim();return this.preview();
  }
- preview(){if(this.ctx.signal.aborted||remainingMs(this.ctx)<=0){this.clear();return null;}
+ preview():Readonly<{original:string;question:string;warning:string}>|null{if(this.ctx.signal.aborted||remainingMs(this.ctx)<=0){this.clear();return null;}
   return this.#question?Object.freeze({original:this.#original,question:this.#question,warning:'Review all direct and indirect private facts. This is not anonymization.'}):null;
  }
  clear(){this.#generation++;this.#original='';this.#question='';this.#omissions=[];this.invalidateGrant();}

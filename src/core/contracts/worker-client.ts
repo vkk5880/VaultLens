@@ -46,11 +46,11 @@ export function runWorker(
     try { worker = createWorker(); }
     catch { activeOperations.delete(context.operationId); resolve(denied('INTERNAL')); return; }
     let terminal = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timerRef: { id: ReturnType<typeof setTimeout> | undefined } = { id: undefined };
     const finish = (outcome: Outcome, cancel = false) => {
       if (terminal) return;
       terminal = true;
-      clearTimeout(timer);
+      clearTimeout(timerRef.id);
       context.signal.removeEventListener('abort', onAbort);
       worker.removeEventListener('message', onMessage);
       worker.removeEventListener('error', onError);
@@ -95,7 +95,7 @@ export function runWorker(
     if (reason) { finish(denied(reason), true); return; }
     const budget = remainingMs(context);
     if (!budget) { finish(denied('TIMEOUT'), true); return; }
-    timer = setTimeout(() => finish(denied('TIMEOUT'), true), budget);
+    timerRef.id = setTimeout(() => finish(denied('TIMEOUT'), true), budget);
     const outgoing = parseWire({ ...request, remainingMs: budget }, limits);
     if (!outgoing) { finish(denied('INVALID_INPUT')); return; }
     try { worker.postMessage(outgoing, payloadTransfer(outgoing.type === 'REQUEST' ? outgoing.payload : undefined, limits)); } catch { onError(); }

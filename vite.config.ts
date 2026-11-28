@@ -10,7 +10,7 @@ export default defineConfig({
     headers: { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' },
   } : {},
   build: { manifest: 'manifest.json', sourcemap: false, target: 'es2022',
-    rollupOptions: { preserveEntrySignatures: 'strict', input: {
+    rollupOptions: { preserveEntrySignatures: 'exports-only', input: {
       app: resolve('index.html'), 'service-worker': resolve('src/sw/service-worker.ts'),
       'offline-setup': resolve('src/sw/register.ts'),
     } },

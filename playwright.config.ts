@@ -28,7 +28,7 @@ export default defineConfig({
     ...(probeHosted ? { testMatch: /(?:^|\/)(probe|feature-probe|performance-probe)\.spec\.ts$/ } : {}),
     use: { ...devices['Desktop Chrome'], channel: 'chrome', headless: false, baseURL: probeHosted ?? probeOrigin },
   }] : [
-    { name: 'chromium', use: { ...devices['Desktop Chrome'], baseURL: origin } },
+    { name: 'chromium', use: { ...devices['Desktop Chrome'], baseURL: origin, ...(process.env.VAULTLENS_CHROMIUM_PATH ? { launchOptions: { executablePath: process.env.VAULTLENS_CHROMIUM_PATH } } : {}) } },
     ...(hosted ? [{ name: 'hosted', use: { ...devices['Desktop Chrome'], baseURL: hosted } }] : []),
     ...(physical ? [{ name: 'physical-chrome', use: { ...devices['Desktop Chrome'], channel: 'chrome', headless: false, baseURL: origin } }] : []),
   ],

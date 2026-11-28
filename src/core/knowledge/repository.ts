@@ -139,7 +139,8 @@ export class KnowledgeRepository {
       await this.db.datasetManifest.delete([ctx.profileId,id]);
       await this.db.normalRecords.put({...old,value,policyEpoch});
       await this.db.dirty.put({profileId:ctx.profileId,id,revision:nextRevision,sequence,policyEpoch});
-      await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id,state:'FENCED',kind:'delete',revision:nextRevision,backupTier:portableDeletionTier(old.value.metadata)});
+      const backupTier=portableDeletionTier(old.value.metadata);
+      await this.db.mutationJournal.add({profileId:ctx.profileId,operationId:ctx.operationId,id,state:'FENCED',kind:'delete',revision:nextRevision,...(backupTier===undefined?{}:{backupTier})});
       const receipt={profileId:ctx.profileId,operationId:ctx.operationId,id,revision:nextRevision,policyEpoch,digest};
       await this.db.receipts.add(receipt);
       this.assertCurrent(ctx);

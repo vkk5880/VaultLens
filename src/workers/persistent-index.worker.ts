@@ -19,7 +19,7 @@ serveWorker(endpoint,generationCodec,async(input,context)=>{
    try{await directory.getFileHandle(file+suffix);throw new Error('INDEX_CLEANUP_PENDING');}
    catch(e){if(!(e instanceof DOMException)||e.name!=='NotFoundError')throw e;}
   }
-  return {action:'remove',removed:true};
+  return {action:'remove' as const,removed:true as const};
  }
  const db=new sqlite.oo1.OpfsDb('/'+file,input.action==='build'?'c':'r');
  try{
@@ -70,7 +70,7 @@ serveWorker(endpoint,generationCodec,async(input,context)=>{
    db.exec('COMMIT');
    if(db.selectValue('SELECT count(*) FROM records')!==input.rows.length||db.selectValue('SELECT count(*) FROM lexical')!==input.rows.length||
      db.selectValue('SELECT count(*) FROM chunks')!==input.rows.reduce((sum,row)=>sum+row.chunks.length,0))throw new Error('INDEX_INVALID');
-   return {action:'build',count:input.rows.length};
+   return {action:'build' as const,count:input.rows.length};
   }
   if(db.selectValue('SELECT count(*) FROM generation_meta WHERE profileId=? AND policyEpoch=? AND scopeHash=? AND version=?',[input.profileId,input.policyEpoch,input.scopeHash,INDEX_VERSION])!==1)throw new Error('INDEX_INVALID');
   if(db.selectValue('SELECT count(*) FROM records')!==input.count||db.selectValue('SELECT count(*) FROM lexical')!==input.count)throw new Error('INDEX_INVALID');
@@ -81,6 +81,6 @@ serveWorker(endpoint,generationCodec,async(input,context)=>{
    if(typeof value.id!=='string'||typeof value.score!=='number'||!Number.isFinite(value.score))throw new Error('INVALID_RESULT');
    rows.push({id:value.id,score:value.score});
   }});
-  return {action:'search',rows};
+  return {action:'search' as const,rows};
  }finally{db.close();}
 });

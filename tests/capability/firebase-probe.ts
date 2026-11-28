@@ -50,7 +50,7 @@ function imageFixture(format: 'png' | 'jpeg') {
   const mimeType = 'image/' + format;
   const encoded = canvas.toDataURL(mimeType).split(',')[1];
   if (!encoded) throw new Error('Encoding failed');
-  return [{ inlineData: { mimeType, data: encoded } }, { text: 'Name the dominant color with one word.' }];
+  return [{ type: 'inlineData' as const, inlineData: { mimeType, data: encoded } }, { type: 'text' as const, text: 'Name the dominant color with one word.' }];
 }
 
 function matchesFixture(fixture: Fixture, text: string): boolean {

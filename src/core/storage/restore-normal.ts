@@ -31,7 +31,7 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
  const backup=await verifyBackup(file,password,namespace,'NORMAL',current);
  try{
   const entries=new Map(backup.entries.map(e=>[e.metadata.id,e])),used=new Set<string>();
-  const staged=[],graph:ArchiveGroup[]=[];
+  const staged:{value:NormalRecord;history:NormalRecord[];blobs:{manifest:BlobManifest;bytes:Uint8Array}[]}[]=[],graph:ArchiveGroup[]=[];
   const tombstones:ReturnType<typeof parsePortableTombstone>[]=[];
   for(const entry of backup.entries){
    if(entry.metadata.kind==='tombstone'){tombstones.push(parsePortableTombstone(entry.metadata,entry.bytes));used.add(entry.metadata.id);continue;}
@@ -82,7 +82,7 @@ export async function restoreNormalBackup(db:KnowledgeDb,ctx:OperationContext,fi
     const id=value.metadata.id;
     for(const {manifest,bytes} of blobs){
      await reserveBlob(db,manifest,64*1024*1024);
-     const chunks=[];
+     const chunks:{profileId:string;id:string;offset:number;bytes:Uint8Array}[]=[];
      for(let offset=0;offset<bytes.length;offset+=CHUNK_BYTES)
       chunks.push({profileId:ctx.profileId,id:manifest.id,offset,bytes:bytes.slice(offset,offset+CHUNK_BYTES)});
      await db.blobChunks.bulkAdd(chunks);

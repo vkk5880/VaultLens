@@ -20,12 +20,13 @@ export function onlineLiveAdapter(controller:FirebaseOnlineController,options:Op
     if(app.options.projectId!==config.project)throw new Error('POLICY_DENIED');
     const lease=AbortSignal.any([signal,registry.signal,AbortSignal.timeout(15000)]);
     const model=getLiveGenerativeModel(getAI(app,{backend:new GoogleAIBackend()}),{model:config.model,generationConfig:{responseModalities:[ResponseModality.AUDIO]}});
-    let pending:Promise<LiveSession>|undefined;
+    const state:{pending?:Promise<LiveSession>}={};
     registry.add('group07-live',async()=>{
-     if(pending){const value=await abortable(pending,AbortSignal.timeout(15000));await abortable(value.close(),AbortSignal.timeout(15000));}
+     if(state.pending){const value=await abortable(state.pending,AbortSignal.timeout(15000));await abortable(value.close(),AbortSignal.timeout(15000));}
      await abortable(close(),AbortSignal.timeout(15000));
     });
-    pending=model.connect();
+    const pending=model.connect();
+    state.pending=pending;
     void pending.then(value=>{if(lease.aborted||!config.verified())void value.close().catch(()=>{});},()=>{});
     return abortable(pending,lease).then(value=>{
      if(lease.aborted||!config.verified()){void value.close().catch(()=>{});throw new Error('CANCELLED');}

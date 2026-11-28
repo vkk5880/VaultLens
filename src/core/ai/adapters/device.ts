@@ -46,7 +46,7 @@ export class DeviceAdapter{
    if(!['image/jpeg','image/png'].includes(mimeType)||data.length>180000||! /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(data))throw new Error('INVALID_INPUT');
    const bytes=atob(data);
    if(btoa(bytes)!==data||(mimeType==='image/png'?!bytes.startsWith('\x89PNG\r\n\x1a\n'):!bytes.startsWith('\xff\xd8\xff')))throw new Error('INVALID_INPUT');
-   input=[{text},{inlineData:{mimeType,data}}];
+   input=[{type:'text' as const,text},{type:'inlineData' as const,inlineData:{mimeType,data}}];
   }
   const timeout=Math.min(60000,stepTimeout,remainingMs(ctx));if(!Number.isFinite(timeout)||timeout<1)throw new Error('TIMEOUT');
   const result=await abortable(generate(this.#model,'ONLY_ON_DEVICE',input,combined,timeout),combined);
@@ -88,7 +88,7 @@ export class DeviceAdapter{
    if(ctx.signal.aborted||signal.aborted)throw new Error('CANCELLED');
    if(timer.aborted)throw new Error('TIMEOUT');
    throw error;
-  }finally{try{void Promise.resolve(iterator?.return?.()).catch(()=>{});}catch{/* settled */}}
+  }finally{try{void Promise.resolve(iterator?.return?.(undefined)).catch(()=>{});}catch{/* settled */}}
  }
  invalidate(){this.#generation++;this.#state='unavailable';}
 }

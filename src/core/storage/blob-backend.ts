@@ -28,7 +28,7 @@ export async function probeOpfs():Promise<boolean>{
 export async function writeBlob(db:KnowledgeDb,backend:'idb'|'opfs',profileId:string,id:string,bytes:Uint8Array){
  identity.parse(profileId);identity.parse(id);assertBlobSize(bytes.length);
  if(backend==='idb'){
-  const chunks=[];
+  const chunks:{profileId:string;id:string;offset:number;bytes:Uint8Array}[]=[];
   for(let offset=0;offset<bytes.length;offset+=CHUNK_BYTES)chunks.push({profileId,id,offset,bytes:bytes.slice(offset,offset+CHUNK_BYTES)});
   await db.transaction('rw',db.blobChunks,()=>db.blobChunks.bulkAdd(chunks));
  }else{

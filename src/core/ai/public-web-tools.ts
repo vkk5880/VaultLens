@@ -23,7 +23,7 @@ export function publicUrl(value:string):boolean{
 /** Every explicit URL in a URL Context prompt must be in the reviewed URL set.
  * Ambiguous punctuation and non-HTTPS URLs require a fresh, unambiguous review. */
 export function exactPublicUrls(query:string,urls:readonly string[]):boolean{
- const mentioned=query.match(/https?:\/\/[^\s<>"']+/gi)??[];
+ const mentioned:string[]=query.match(/https?:\/\/[^\s<>"']+/gi)??[];
  return mentioned.length>0&&mentioned.every(url=>urls.includes(url))&&urls.every(url=>mentioned.includes(url));
 }
 export function webFeatureVerified(evidence:WebEvidence|undefined,feature:WebFeature):boolean{

@@ -25,8 +25,8 @@ export function normalizeGrounding(response:Response,feature:WebFeature,urls:rea
  if(feature==='url-context'){
   const metadata=candidate.urlContextMetadata?.urlMetadata??[];
   if(metadata.length!==urls.length||metadata.some(item=>item.urlRetrievalStatus!==URLRetrievalStatus.URL_RETRIEVAL_STATUS_SUCCESS||
-   !urls.includes(item.retrievedUrl)))throw new Error('MODEL_UNAVAILABLE');
-  const retrieved=metadata.map(item=>item.retrievedUrl);
+   typeof item.retrievedUrl!=='string'||!urls.includes(item.retrievedUrl)))throw new Error('MODEL_UNAVAILABLE');
+  const retrieved=metadata.map(item=>item.retrievedUrl as string);
   if(new Set(retrieved).size!==urls.length)throw new Error('MODEL_UNAVAILABLE');
   return groundedDisplay({feature,text:result.text,sources:retrieved.map(url=>({url,title:url})),segments:[],retrieved},urls,displayVerified);
  }

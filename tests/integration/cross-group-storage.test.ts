@@ -15,12 +15,14 @@ afterEach(async()=>{await Dexie.delete('vaultlens-knowledge');});
 
 describe('canonical storage reconciliation',()=>{
  it('does not initialize a new privacy epoch over an existing draft',async()=>{
-  const db=await new KnowledgeDb().open();
+  const db=new KnowledgeDb();
+  await db.open();
   const profileId=crypto.randomUUID(),id=crypto.randomUUID();
   const draft={profileId,id,recordId:id,revision:1,policyEpoch:7,text:'existing draft',updatedAt:new Date().toISOString()};
   try{await db.drafts.put(draft);}finally{db.close();}
   await expect(openKnowledgeDb(()=>{})).rejects.toThrow('STORAGE_UNAVAILABLE');
-  const existing=await new KnowledgeDb().open();
+  const existing=new KnowledgeDb();
+  await existing.open();
   try{
    expect(await existing.drafts.get([profileId,id])).toEqual(draft);
    expect(await existing.settings.get(POLICY_EPOCH)).toBeUndefined();

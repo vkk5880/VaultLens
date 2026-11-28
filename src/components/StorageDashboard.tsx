@@ -19,6 +19,6 @@ export function StorageDashboard({usage,quota,persisted,recoveryEnabled,onReques
     <button type="button" disabled={!onRemoveListed} onClick={()=>{void onRemoveListed?.().catch(()=>{});}}>Remove listed local Normal records</button>
     <p>Use the unlocked Vault drawer to remove protected records. To wipe all site data, use browser site settings after backing up and resolving any remote cleanup. Local removal does not delete remote copies or earlier backups.</p>
     <button type="button" disabled={!onActivity} onClick={()=>{void onActivity?.().catch(()=>{});}}>Refresh privacy activity</button>
-    {activity&&<section aria-label="Recent privacy activity">{activity.length===0?<p>No activity available.</p>:<ul>{activity.map((row,i)=><li key={i}>{new Date(row.timestamp).toLocaleString()}: {row.outcome}</li>)}</ul>}</section>
+    {activity&&<section aria-label="Recent privacy activity">{activity.length===0?<p>No activity available.</p>:<ul>{activity.map((row,i)=><li key={i}>{new Date(row.timestamp).toLocaleString()}: {row.outcome}</li>)}</ul>}</section>}
   </section>;
 }

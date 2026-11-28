@@ -26,7 +26,7 @@ export function onlineCloudMediaAdapter(controller:FirebaseOnlineController,targ
     if(app.options.projectId!==config.project||registry.signal.aborted||!config.current())throw new Error('POLICY_DENIED');
     const model=getGenerativeModel(getAI(app,{backend:new GoogleAIBackend()}),{mode:InferenceMode.ONLY_IN_CLOUD,
      inCloudParams:{model:config.model,generationConfig:{temperature:config.temperature,maxOutputTokens:config.maxOutputTokens}}});
-    const input=[{text:payload.query},...payload.attachments.map(a=>({inlineData:{mimeType:a.mime,data:a.base64}}))];
+    const input=[{type:'text' as const,text:payload.query},...payload.attachments.map(a=>({type:'inlineData' as const,inlineData:{mimeType:a.mime,data:a.base64}}))];
     return generate(model,'ONLY_IN_CLOUD',input,AbortSignal.any([signal,registry.signal]),45000).then(result=>{
      if(result.observed!=='IN_CLOUD'||result.blocked||result.finish!=='STOP')throw new Error('MODEL_UNAVAILABLE');
      return result;

@@ -339,7 +339,7 @@ export class VaultRepository{
       await bumpEpoch(this.db,ctx.policyEpoch);
       await this.db.vaultEnvelopes.delete([ctx.profileId,id]);
       await this.db.mutationJournal.add({profileId:ctx.profileId,id,operationId:ctx.operationId,
-        revision:revision.parse(expected+1),kind:'delete',state:'CLEANED',backupTier});
+        revision:revision.parse(expected+1),kind:'delete',state:'CLEANED',...(backupTier===undefined?{}:{backupTier})});
       this.check(ctx,access);
     }));
     this.session.invalidate();notifyPolicyEpoch();

@@ -37,7 +37,7 @@ it('regenerates a sibling response without duplicating the original user turn',a
  const user={id:crypto.randomUUID(),parentId:null,branchId:crypto.randomUUID(),role:'user' as const,status:'complete' as const,text:'question',evidence:[]};
  const answer={...user,id:crypto.randomUUID(),parentId:user.id,role:'assistant' as const,text:'answer'};
  const current=captureValue(profile,{kind:'chat',title:'chat',tags:[],fields:{text:'question\nanswer',turns:[user,answer]}});
- const save=vi.fn(async (_ctx:unknown,value:NormalRecord,_expected:number)=>value);
+ const save=vi.fn(async (_ctx:unknown,value:NormalRecord)=>value);
  const repo={read:vi.fn(async()=>current),save} as unknown as KnowledgeRepository;
  const ctx=createOperation({operationId:crypto.randomUUID(),profileId:profile,policyEpoch:0,configVersion:1,capabilityVersion:1,purpose:'mutate'},120000,new AbortController().signal);
  await appendExchange(repo,ctx,current.metadata.id,current.metadata.revision,user.text,{text:'new answer',evidence:[],partial:false,inference:false},undefined,null,user.id);
@@ -56,7 +56,7 @@ it('extends the selected branch even when a different branch already forks from 
  const user={id:crypto.randomUUID(),parentId:null,branchId:crypto.randomUUID(),role:'user' as const,status:'complete' as const,text:'question',evidence:[]};
  const fork={...user,id:crypto.randomUUID(),parentId:user.id,branchId:crypto.randomUUID(),role:'assistant' as const,text:'alternative'};
  const current=captureValue(profile,{kind:'chat',title:'chat',tags:[],fields:{text:'question\nalternative',turns:[user,fork]}});
- const save=vi.fn(async (_ctx:unknown,value:NormalRecord,_expected:number)=>value);
+ const save=vi.fn(async (_ctx:unknown,value:NormalRecord)=>value);
  const repo={read:vi.fn(async()=>current),save} as unknown as KnowledgeRepository;
  const ctx=createOperation({operationId:crypto.randomUUID(),profileId:profile,policyEpoch:0,configVersion:1,capabilityVersion:1,purpose:'mutate'},120000,new AbortController().signal);
  await appendExchange(repo,ctx,current.metadata.id,current.metadata.revision,'followup',{text:'answer',evidence:[],partial:false,inference:false},undefined,user.id);

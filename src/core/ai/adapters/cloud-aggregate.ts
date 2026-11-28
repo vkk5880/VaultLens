@@ -27,9 +27,9 @@ export function onlineAggregateAdapter(controller:FirebaseOnlineController,targe
       toolConfig:{functionCallingConfig:{mode:result?FunctionCallingMode.NONE:FunctionCallingMode.ANY,
        ...(!result?{allowedFunctionNames:[PUBLIC_AGGREGATE]}:{})}}}});
     const input=result?[
-     {role:'user',parts:[{text:payload.query}]},
-     {role:'model',parts:[{functionCall:{name:PUBLIC_AGGREGATE,args:proposalSchema.parse(result.arguments)}}]},
-     {role:'function',parts:[{functionResponse:{name:PUBLIC_AGGREGATE,response:publicValueSchema.parse(result.result)}}]},
+     {role:'user' as const,parts:[{type:'text' as const,text:payload.query}]},
+     {role:'model' as const,parts:[{type:'functionCall' as const,functionCall:{name:PUBLIC_AGGREGATE,args:proposalSchema.parse(result.arguments)}}]},
+     {role:'function' as const,parts:[{type:'functionResponse' as const,functionResponse:{name:PUBLIC_AGGREGATE,response:publicValueSchema.parse(result.result)}}]},
     ]:undefined;
     // Stateless exact reconstruction: no SDK chat history or automatic second request.
     const pending=model.generateContent(input?{contents:input}:payload.query,{signal:combined,timeout:45000});
