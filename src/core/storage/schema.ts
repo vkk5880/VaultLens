@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { boundedData } from '../contracts/worker-wire';
-import { dateOnly, instant, record, epoch, identity, source } from '../contracts/domain';
+import { dateOnly, instant, record, epoch, identity, source, matchesSource } from '../contracts/domain';
 
 import {CHAT_DRAFT_LIMIT,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
 export {CHAT_PROMPT_LIMIT,CHAT_DRAFT_LIMIT,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
 
 const text = z.string().max(131072);
 const short = z.string().max(256);
+// Retain the existing read allowance for persisted response annotations.
 const storedResponseBytes = CHAT_RESPONSE_BYTES + 128;
 const money = z.object({ minor: z.number().int().safe(), currency: z.string().regex(/^[A-Z]{3}$/) }).strict();
 export const turnSchema = z.object({
@@ -14,6 +15,13 @@ export const turnSchema = z.object({
  text:z.string().min(1).max(storedResponseBytes),status:z.literal('complete'),evidence:z.array(source).max(32),
 }).strict().refine(t=>t.role==='user'?t.text.length<=CHAT_DRAFT_LIMIT:new TextEncoder().encode(t.text).length<=storedResponseBytes,'Turn exceeds storage limit');
 export type Turn = z.infer<typeof turnSchema>;
+
+/** A fork does not consume the tip of its parent branch. */
+export function threadBranchTips(turns: readonly Turn[]): Turn[] {
+  const tips = new Map<string, Turn>();
+  for (const turn of turns) tips.set(turn.branchId, turn);
+  return [...tips.values()];
+}
 export const threadSchema = z.object({text:z.string().max(131072),turns:z.array(turnSchema).max(256)}).strict()
  .superRefine((v,ctx)=>{
    if (v.text !== v.turns.map(t=>t.text).join('\n')) {
@@ -70,7 +78,7 @@ export const normalRecord = z.object({ metadata: record, payload }).strict().sup
   if (v.metadata.kind === 'chat') {
     const thread = threadSchema.parse(v.payload.fields);
     for (const turn of thread.turns) for (const evidence of turn.evidence) {
-      if (!v.metadata.lineage.some(s=>JSON.stringify(s)===JSON.stringify(evidence))) reject();
+      if (!v.metadata.lineage.some(s=>matchesSource(evidence,s))) reject();
     }
   }
   if (new TextEncoder().encode(JSON.stringify(v.payload)).length > 256 * 1024) reject();
