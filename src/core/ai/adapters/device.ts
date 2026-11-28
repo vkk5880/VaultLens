@@ -33,8 +33,11 @@ export class DeviceAdapter{
   }catch{if(generation===this.#generation)this.#state='error';throw new Error(signal.aborted?'CANCELLED':'MODEL_UNAVAILABLE');}
  }
  async run(ctx:OperationContext,prompt:DevicePrompt,signal:AbortSignal=ctx.signal,stepTimeout=60000){
+  const generation=this.#generation;
+  const combined=AbortSignal.any([ctx.signal,signal]);
   if(!this.authority.verified()||this.#state!=='ready'||!await this.authority.current(ctx))throw new Error('MODEL_UNAVAILABLE');
-  const combined=AbortSignal.any([ctx.signal,signal]);checkSignal(combined);const generation=this.#generation;
+  checkSignal(combined);
+  if(generation!==this.#generation||this.#state!=='ready'||!this.authority.verified())throw new Error('STALE_OPERATION');
   const text=typeof prompt==='string'?prompt:prompt.text;
   if(typeof text!=='string'||!text.trim()||new TextEncoder().encode(text).length>32768)throw new Error('INVALID_INPUT');
   let input:Parameters<Model['generateContent']>[0]=text;
@@ -47,20 +50,25 @@ export class DeviceAdapter{
   }
   const timeout=Math.min(60000,stepTimeout,remainingMs(ctx));if(!Number.isFinite(timeout)||timeout<1)throw new Error('TIMEOUT');
   const result=await abortable(generate(this.#model,'ONLY_ON_DEVICE',input,combined,timeout),combined);
-  if(generation!==this.#generation||!await this.authority.current(ctx)||combined.aborted)throw new Error('STALE_OPERATION');
+  if(!await this.authority.current(ctx)||generation!==this.#generation||!this.authority.verified()||combined.aborted)throw new Error('STALE_OPERATION');
   return result;
  }
  async stream(ctx:OperationContext,text:string,signal:AbortSignal,stepTimeout:number,chunk:(text:string)=>void|Promise<void>){
+  const generation=this.#generation;
   if(!this.authority.verified()||this.#state!=='ready'||!await this.authority.current(ctx)||
    typeof text!=='string'||!text.trim()||new TextEncoder().encode(text).length>32768)throw new Error('MODEL_UNAVAILABLE');
   const timeout=Math.min(60000,stepTimeout,remainingMs(ctx));
   if(!Number.isFinite(timeout)||timeout<1)throw new Error('TIMEOUT');
   const timer=AbortSignal.timeout(Math.floor(timeout));
-  const combined=AbortSignal.any([ctx.signal,signal,timer]),generation=this.#generation;
-  const check=async()=>{checkSignal(combined);if(generation!==this.#generation||!await this.authority.current(ctx))throw new Error('STALE_OPERATION');};
+  const combined=AbortSignal.any([ctx.signal,signal,timer]);
+  const check=async()=>{
+   checkSignal(combined);
+   if(!await this.authority.current(ctx)||generation!==this.#generation||this.#state!=='ready'||!this.authority.verified())throw new Error('STALE_OPERATION');
+   checkSignal(combined);
+  };
   const started=performance.now();await check();
   let iterator:ReturnType<Awaited<ReturnType<Model['generateContentStream']>>['stream'][typeof Symbol.asyncIterator]>|undefined;
-  let bytes=0;
+  let bytes=0,visible=true;
   try{
    const stream=await abortable(this.#model.generateContentStream(text,{signal:combined,timeout}),combined);
    iterator=stream.stream[Symbol.asyncIterator]();
@@ -70,8 +78,9 @@ export class DeviceAdapter{
     const source=responseSource(next.value,'ONLY_ON_DEVICE');
     const value=next.value.text();bytes+=new TextEncoder().encode(value).length;
     if(bytes>CHAT_RESPONSE_BYTES)throw new Error('QUOTA');
-    // Unknown chunks are withheld; the verified final remains available.
-    if(value&&source!=='UNKNOWN')await abortable(Promise.resolve(chunk(value)),combined);
+    // Once a chunk is unverifiable, suppress the rest of the preview to avoid a misleading gap.
+    if(source==='UNKNOWN')visible=false;
+    if(value&&visible)await abortable(Promise.resolve(chunk(value)),combined);
    }
    const response=await abortable(stream.response,combined);await check();
    return normalizeResponse(response,'ONLY_ON_DEVICE',started);
