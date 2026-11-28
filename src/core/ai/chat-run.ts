@@ -2,7 +2,7 @@ import {z} from 'zod';
 import type {OperationContext} from '../contracts/runtime';
 import {remainingMs,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
 import type {SafeError} from '../contracts/errors';
-import {failure} from '../contracts/errors';
+import {failure,errorCode} from '../contracts/errors';
 import type {Source} from '../contracts/domain';
 import {readPayload} from '../policy/payload';
 import type {AdmissionRequest} from '../policy/egress';
@@ -27,7 +27,8 @@ export class ChatRun{
   this.signal=AbortSignal.any([ctx.signal,this.#controller.signal]);
   this.signal.addEventListener('abort',()=>{this.#closed=true;},{once:true});
  }
- private async current(){return !this.#closed&&!this.signal.aborted&&remainingMs(this.ctx)>0&&await this.authority.current();}
+ private alive(){return !this.#closed&&!this.signal.aborted&&remainingMs(this.ctx)>0;}
+ private async current(){return this.alive()&&await this.authority.current()&&this.alive();}
  private event(body:EventBody){
   if(this.#closed||this.signal.aborted)return;
   this.authority.emit(Object.freeze({...body,runId:this.ctx.operationId,epoch:this.ctx.policyEpoch,sequence:this.#sequence++}) as ChatEvent);
@@ -38,23 +39,31 @@ export class ChatRun{
   if(this.#bytes+n>CHAT_RESPONSE_BYTES)throw new Error('QUOTA');this.#bytes+=n;this.event({kind:'chunk',text});
  }
  private valid(result:ModelResult){return result.finish==='STOP'&&!result.blocked&&!!result.text.trim()&&new TextEncoder().encode(result.text).length<=CHAT_RESPONSE_BYTES;}
- private async start(){if(this.#started||!await this.current())throw new Error('STALE_OPERATION');this.#started=true;this.event({kind:'start'});}
+ private claim(){if(this.#started||!this.alive())throw new Error('STALE_OPERATION');this.#started=true;}
+ private async start(){if(!await this.current())throw new Error('STALE_OPERATION');this.event({kind:'start'});}
+ private safeError(error:unknown):SafeError{
+  const parsed=errorCode.safeParse(error instanceof Error?error.message:null);
+  return failure(parsed.success?parsed.data:'MODEL_UNAVAILABLE');
+ }
  async local(run:(signal:AbortSignal,chunk:(text:string)=>Promise<void>)=>Promise<ModelResult>,evidence:readonly Source[]){
+  this.claim();
   try{
    await this.start();
+   if(!this.alive())return;
    const result=await run(this.signal,text=>this.chunk(text));
    if(!await this.current())return;
    if(!this.valid(result)||result.observed!=='ON_DEVICE')throw new Error('INVALID_INPUT');
    await this.authority.saveLocal(result.text,evidence);
    if(await this.current())this.event({kind:'final',text:result.text,observed:result.observed});
-  }catch{if(await this.current())this.event({kind:'error',error:failure('MODEL_UNAVAILABLE'),partial:this.#bytes>0});}
+  }catch(error){if(await this.current())this.event({kind:'error',error:this.safeError(error),partial:this.#bytes>0});}
   finally{this.#closed=true;}
  }
  async cloud(broker:EgressBroker,request:AdmissionRequest,adapterId:string,persist:PersistResult){
+  this.claim();
   try{
    if(request.context!==this.ctx)throw new Error('POLICY_DENIED');
    const mode=readPayload(request.candidate).config.mode;
-   await this.start();let final:ModelResult|undefined;
+   await this.start();if(!this.alive())return;let final:ModelResult|undefined;
    const cancel=()=>broker.cancelGrant(request.token);
    this.signal.addEventListener('abort',cancel,{once:true});
    try{
@@ -75,7 +84,7 @@ export class ChatRun{
      else this.event({kind:'error',error:failure(outcome.status==='denied'?'POLICY_DENIED':'MODEL_UNAVAILABLE'),partial:this.#bytes>0});
     }
    }finally{this.signal.removeEventListener('abort',cancel);}
-  }catch{if(await this.current())this.event({kind:'error',error:failure('INTERNAL'),partial:this.#bytes>0});}
+  }catch(error){if(await this.current())this.event({kind:'error',error:this.safeError(error),partial:this.#bytes>0});}
   finally{this.#closed=true;}
  }
  stop(){

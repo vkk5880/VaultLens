@@ -47,3 +47,24 @@ it('persists a full bounded response and rejects UTF-8 overflow',async()=>{
   expect(saveLocal).toHaveBeenCalledTimes(allowed?1:0);
  }
 });
+
+it('does not start a local effect after stop during an asynchronous scope check',async()=>{
+ const ctx=createOperation({operationId:crypto.randomUUID(),profileId:crypto.randomUUID(),policyEpoch:0,configVersion:1,capabilityVersion:1,purpose:'infer'},120000,new AbortController().signal);
+ let resolve!:(value:boolean)=>void;
+ const current=()=>new Promise<boolean>(r=>{resolve=r;});
+ const emit=vi.fn(),saveLocal=vi.fn(),model=vi.fn(),run=new ChatRun(ctx,{current,emit,saveLocal});
+ const pending=run.local(model,[]);
+ run.stop();resolve(true);await pending;
+ expect(model).not.toHaveBeenCalled();expect(saveLocal).not.toHaveBeenCalled();
+});
+
+it('rejects duplicate starts without closing the original run',async()=>{
+ const ctx=createOperation({operationId:crypto.randomUUID(),profileId:crypto.randomUUID(),policyEpoch:0,configVersion:1,capabilityVersion:1,purpose:'infer'},120000,new AbortController().signal);
+ const emit=vi.fn(),saveLocal=vi.fn(),run=new ChatRun(ctx,{current:async()=>true,emit,saveLocal});
+ const result={text:'answer',observed:'ON_DEVICE' as const,finish:'STOP',blocked:false,elapsedMs:1};
+ const model=vi.fn(async()=>result);
+ const pending=run.local(model,[]);
+ await expect(run.local(model,[])).rejects.toThrow('STALE_OPERATION');
+ await pending;expect(model).toHaveBeenCalledTimes(1);expect(saveLocal).toHaveBeenCalledTimes(1);
+ expect(emit.mock.calls.map(([event])=>event.kind)).toEqual(['start','final']);
+});
