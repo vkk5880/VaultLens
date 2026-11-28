@@ -82,7 +82,7 @@ export class LocalWorkspace {
  private onlineOpening:{kind:'inference'|'sync'|'backup';lease:AbortController}|undefined;
  private get localWorkBusy(){return this.starting>0||this.active.size>0;}
  private async openOnline<T>(kind:'inference'|'sync'|'backup',signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
-  if(signal.aborted||this.lifetime.signal.aborted||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline||this.vaultOpening)throw new Error('BUSY');
+  if(signal.aborted||this.lifetime.signal.aborted||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline||this.vaultOpening||this.vault?.busy)throw new Error('BUSY');
   const lease=new AbortController();this.onlineOpening={kind,lease};
   const combined=AbortSignal.any([signal,this.lifetime.signal,lease.signal]);
   try{
@@ -335,7 +335,7 @@ export class LocalWorkspace {
    activeJobs:Math.max(before,busy()),pendingWrites:state.pendingWrites});
  }
  async prepareOffline(explicit:boolean,signal:AbortSignal){
-  if(signal.aborted||this.localWorkBusy||this.inferenceBusy||this.online.busy||this.preparingOffline||this.vaultOpening||this.lifetime.signal.aborted)throw new Error('BUSY');
+  if(signal.aborted||this.localWorkBusy||this.inferenceBusy||this.online.busy||this.preparingOffline||this.vaultOpening||this.vault?.busy||this.lifetime.signal.aborted)throw new Error('BUSY');
   this.preparingOffline=true;
   if(this.vault?.snapshot().unlocked)try{await this.vault.lock();}catch{this.preparingOffline=false;throw new Error('POLICY_DENIED');}
   this.setupTask=this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));
