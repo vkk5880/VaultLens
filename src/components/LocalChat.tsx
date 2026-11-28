@@ -27,6 +27,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
  const [strict,setStrict]=useState(workspace.strictState);
  useEffect(()=>{const timer=window.setInterval(()=>{setStrict(workspace.strictState);setDeviceState(workspace.aiState);},250);return()=>window.clearInterval(timer);},[workspace]);
  useEffect(()=>()=>{const lease=active.current;active.current=null;if(lease){lease.abort();workspace.cancelAI();}},[workspace]);
+ useEffect(()=>()=>{if(proposal)workspace.cancelAI();},[workspace,proposal]);
  const id=record.metadata.id,revision=record.metadata.revision;
  useEffect(()=>{let active=true;void workspace.loadDraft(id,revision).then(t=>{if(active){setDraft(t??'');setReady(true);}}).catch(()=>{if(active)setStatus('Draft unavailable.');});return()=>{active=false;};},[workspace,id,revision]);
  const last=turns[turns.length-1];
@@ -38,12 +39,12 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
  const localRoute=preferLocal(mode,deviceState==='ready',workspace.cloudAIAvailable);
  const selectedParent=branchTip??last?.id??null;
  const localReady=localRoute&&ready&&deviceState==='ready'&&strict!=='ONLINE_ALLOWED';
- const ask=async(question:string,parentId?:string|null)=>{
+ const ask=async(question:string,parentId?:string|null,regenerateUserId?:string)=>{
   if(active.current||blocked||!localReady||!question.trim()||question.length>CHAT_PROMPT_LIMIT)return;
   const controller=new AbortController();active.current=controller;setBusy(true);setPartial('');
   const current=()=>active.current===controller&&!controller.signal.aborted;
   try{
-   const answer=await workspace.answerChat(id,revision,question,controller.signal,tools,value=>{if(current())setPartial(old=>(old+value).slice(0,CHAT_RESPONSE_BYTES));},parentId);
+   const answer=await workspace.answerChat(id,revision,question,controller.signal,tools,value=>{if(current())setPartial(old=>(old+value).slice(0,CHAT_RESPONSE_BYTES));},parentId,regenerateUserId);
    if(!current())return;
    if(answer.proposal){setProposal(answer.proposal);setStatus('Review proposed change. Nothing has been written.');}
    else{setDraft('');setFork(null);setBranchTip(null);setStatus('Local response saved.');await onChanged();}
@@ -63,7 +64,7 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
    {turn.evidence.map((ref,i)=><SourceViewer key={i} workspace={workspace} thread={id} revision={revision} turn={turn.id} reference={ref} label={'Source '+(i+1)}/>)}
    <SaveNote workspace={workspace} thread={id} revision={revision} turn={turn} onSaved={onChanged} disabled={busy||cloudActive||setup||!!proposal}/>
    {turn.role==='user'&&<button type="button" disabled={blocked||!localRoute} onClick={()=>{setDraft(turn.text);setFork({parentId:turn.parentId});}}>Edit and resend on device</button>}
-   {turn.role==='assistant'&&<button type="button" disabled={blocked||!localReady} onClick={()=>{const question=turns.find(t=>t.id===turn.parentId&&t.role==='user');if(question)void ask(question.text,question.parentId);}}>Regenerate on device</button>}
+   {turn.role==='assistant'&&<button type="button" disabled={blocked||!localReady||!turns.some(t=>t.id===turn.parentId&&t.role==='user'&&t.text.length<=CHAT_PROMPT_LIMIT)} onClick={()=>{const question=turns.find(t=>t.id===turn.parentId&&t.role==='user');if(question)void ask(question.text,question.parentId,question.id);}}>Regenerate on device</button>}
   </article>)}
   <VoiceControls workspace={workspace} id={id} revision={revision} lastResponse={visible.filter(t=>t.role==='assistant'&&t.status==='complete').at(-1)?.id} disabled={!ready||busy||cloudActive||setup||!!proposal} onTranscript={text=>setDraft(old=>[old,text].filter(Boolean).join(' ').slice(0,CHAT_DRAFT_LIMIT))}/>
   <label>Draft<textarea value={draft} onChange={e=>setDraft(e.target.value)} maxLength={CHAT_DRAFT_LIMIT} disabled={!ready||blocked}/></label>
@@ -73,9 +74,9 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
   {draft.length>CHAT_PROMPT_LIMIT&&<p>Inference prompts are limited to 4,000 characters. Longer text can still be saved as a draft.</p>}
   {workspace.modelDownloadAvailable&&deviceState!=='ready'&&<section aria-label="Model download">
    {!setup?<button type="button" disabled={blocked} onClick={()=>{
-    if(active.current)return;
+    if(active.current||blocked)return;
     const controller=new AbortController();active.current=controller;setBusy(true);
-    void workspace.openModelSetup(controller.signal).then(()=>{setSetup(true);setStatus('Model download permission opened. No prompt was sent.');}).catch(()=>{if(active.current===controller){active.current=null;setStatus('Model setup unavailable.');}}).finally(()=>setBusy(false));
+    void workspace.openModelSetup(controller.signal).then(()=>{if(active.current===controller&&!controller.signal.aborted){setSetup(true);setStatus('Model download permission opened. No prompt was sent.');}}).catch(()=>{if(active.current===controller){active.current=null;setStatus('Model setup unavailable.');}}).finally(()=>setBusy(false));
    }}>Authorize model download setup</button>:<>
     <button type="button" disabled={busy} onClick={()=>{
      const controller=active.current;if(!controller)return;setBusy(true);
@@ -86,13 +87,14 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
   </section>}
   {workspace.aiAvailable&&<>
    <button type="button" disabled={blocked||deviceState==='ready'} onClick={()=>{
+    if(active.current||blocked)return;
     const controller=new AbortController();active.current=controller;setBusy(true);
     void workspace.prepareAI(controller.signal,n=>setStatus('Preparing local model: '+Math.round(n*100)+'%'))
      .then(()=>setStatus('Local model ready.')).catch(()=>setStatus('Model preparation unavailable.')).finally(()=>{setDeviceState(workspace.aiState);if(active.current===controller){active.current=null;setBusy(false);}});
    }}>Prepare on-device model</button>
    <label><input type="checkbox" checked={tools} disabled={blocked} onChange={e=>setTools(e.target.checked)}/>Use local knowledge tools</label>
    <button type="button" disabled={blocked||!localReady||!draft.trim()||draft.length>CHAT_PROMPT_LIMIT} onClick={()=>void ask(draft,fork?fork.parentId:branchTip&&branchTip!==last?.id?branchTip:undefined)}>Ask on device</button>
-   {busy&&<button type="button" onClick={()=>{active.current?.abort();workspace.cancelAI();setPartial('');setStatus('Stop requested. Any already committed response remains saved.');}}>Stop</button>}
+   {busy&&active.current&&<button type="button" onClick={()=>{active.current?.abort();workspace.cancelAI();setPartial('');setStatus('Stop requested. Any already committed response remains saved.');}}>Stop</button>}
    {proposal&&<MutationReview preview={proposal} onConfirm={async(id,digest)=>{await workspace.confirmAI(id,digest);setProposal(null);await onChanged();}}
     onCancel={()=>{workspace.cancelAI();setProposal(null);}}/>}
   </>}
