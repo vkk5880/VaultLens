@@ -183,16 +183,17 @@ export class VaultRepository{
       (old.attachments?.length&&JSON.stringify(value.payload.fields)!==JSON.stringify(old.value.payload.fields)))
       throw new Error('INVALID_INPUT');
     const ciphertext=await sealPackage(this.cipher,access,{value,history:[...old.history,old.value],...(old.attachments?{attachments:old.attachments}:{}),...(deferredCloudIntent?{deferredCloudIntent:cloudIntentSchema.parse(deferredCloudIntent)}:{})});
-    await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
+    const nextEpoch=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
       this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
       await this.assertMutation(ctx,access,id,expected);
       const delta=ciphertext.length-before.ciphertext.length;
       if(delta)await reserveVaultBytes(this.db,ctx.profileId,delta);
-      await bumpEpoch(this.db,ctx.policyEpoch);
+      const epoch=await bumpEpoch(this.db,ctx.policyEpoch);
       await this.db.vaultEnvelopes.put({...before,revision:m.revision,ciphertext});
       this.check(ctx,access);
+      return epoch;
     }));
-    this.session.invalidate();notifyPolicyEpoch();return m.revision;
+    this.session.advanceEpoch(access,nextEpoch);notifyPolicyEpoch(this.session.token);return m.revision;
   }
   /** Separate explicit permission for ciphertext-only portable recovery, never sync or plaintext export. */
   async setBackupPermission(ctx:OperationContext,id:string,expected:number,enabled:boolean,confirmed:boolean){
@@ -208,14 +209,15 @@ export class VaultRepository{
       policy:{storage:'VAULT',egress:enabled?'CIPHERTEXT_ONLY':'NEVER',sync:'NEVER',version:revision.parse(m.policy.version+1)}}});
     const ciphertext=await sealPackage(this.cipher,access,{...old,value,history:[...old.history,old.value]});
     try{
-      await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
+      const nextEpoch=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
         await this.assertMutation(ctx,access,id,expected);
         const delta=ciphertext.length-row.ciphertext.length;if(delta)await reserveVaultBytes(this.db,ctx.profileId,delta);
-        await bumpEpoch(this.db,ctx.policyEpoch);
+        const epoch=await bumpEpoch(this.db,ctx.policyEpoch);
         await this.db.vaultEnvelopes.put({...row,revision:value.metadata.revision,ciphertext});
         this.check(ctx,access);
+        return epoch;
       }));
-      this.session.invalidate();notifyPolicyEpoch();return value.metadata.revision;
+      this.session.advanceEpoch(access,nextEpoch);notifyPolicyEpoch(this.session.token);return value.metadata.revision;
     }finally{ciphertext.fill(0);}
   }
   /** Explicit opt-in or approved revision. Both ciphertexts are prepared outside IDB. */
@@ -245,7 +247,7 @@ export class VaultRepository{
       this.check(ctx,access);
       return {revision:m.revision,policyEpoch};
     }));
-    this.session.invalidate();notifyPolicyEpoch();return result;
+    this.session.advanceEpoch(access,result.policyEpoch);notifyPolicyEpoch(this.session.token);return result;
   }
   async remove(ctx:OperationContext,id:string,expected:number,confirmed:boolean){
     if(!confirmed||ctx.purpose!=='mutate')throw new Error('POLICY_DENIED');
@@ -256,7 +258,7 @@ export class VaultRepository{
     const {value}=await openPackage(access,id,expected,before.ciphertext);
     const backupTier=portableDeletionTier(value.metadata);
     await assertNoVaultDependents(this.db,access,id);
-    await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
+    const nextEpoch=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[
       this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal,this.db.blobManifest,this.db.blobChunks,this.db.outbox],async()=>{
       const row=await this.assertMutation(ctx,access,id,expected);
       await fenceSyncOutbox(this.db,ctx.profileId,id,'VAULT');
@@ -264,13 +266,14 @@ export class VaultRepository{
       if(blobs.some(b=>b.partition!=='VAULT'||b.backend!=='idb'))throw new Error('POLICY_DENIED');
       for(const blob of blobs){await this.db.blobChunks.where('[profileId+id]').equals([ctx.profileId,blob.id]).delete();await this.db.blobManifest.delete([ctx.profileId,blob.id]);}
       await reserveVaultBytes(this.db,ctx.profileId,-row.ciphertext.length);
-      await bumpEpoch(this.db,ctx.policyEpoch);
+      const epoch=await bumpEpoch(this.db,ctx.policyEpoch);
       await this.db.vaultEnvelopes.delete([ctx.profileId,id]);
       await this.db.mutationJournal.add({profileId:ctx.profileId,id,operationId:ctx.operationId,
         revision:revision.parse(expected+1),kind:'delete',state:'CLEANED',...(backupTier===undefined?{}:{backupTier})});
       this.check(ctx,access);
+      return epoch;
     }));
-    this.session.invalidate();notifyPolicyEpoch();
+    this.session.advanceEpoch(access,nextEpoch);notifyPolicyEpoch(this.session.token);
   }
   private async assertMutation(ctx:OperationContext,access:VaultAccess,id:string,expected:number){
     this.check(ctx,access);

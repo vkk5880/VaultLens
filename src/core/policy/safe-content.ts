@@ -5,10 +5,33 @@ export type SafeBlock =
  | {kind:'list';ordered:boolean;items:string[]}
  | {kind:'table';header:string[];rows:string[][]};
 
-const LIMIT=131072;
+export const SAFE_MARKDOWN_LIMIT=131072;
+const LIMIT=SAFE_MARKDOWN_LIMIT;
 const fence=/^ {0,3}(`{3,}|~{3,})[^\n]*$/;
 const heading=/^ {0,3}(#{1,6})\s+(.+)$/;
 const list=/^ {0,3}([-+*]|\d{1,9}\.)\s+(.+)$/;
+const unsafeHtml=/<\/?[a-zA-Z!]/;
+const unsafeScheme=/(?:javascript|vbscript|data|file|blob):/i;
+const markdownLinkOrImage=/!?\[[^\]]*\]\([^)]*\)/;
+const unsafeMermaidDirective=/%%\{|\bclick\s+\S|\bhref\s+/i;
+const unsafeMathMacro=/\\(?:href|url|htmlClass|htmlStyle|htmlData|htmlId|includegraphics|def|gdef|edef|xdef|let|catcode)\b/i;
+
+export function isSafeMermaidSource(source:string):boolean {
+ return source.length<=4096&&!unsafeMermaidDirective.test(source)&&!unsafeHtml.test(source)&&
+  !unsafeScheme.test(source)&&!/https?:\/\//i.test(source);
+}
+export function isSafeMathSource(source:string):boolean {
+ return source.length<=2048&&!unsafeMathMacro.test(source)&&!unsafeHtml.test(source)&&!unsafeScheme.test(source);
+}
+/** Strict fail-closed gate for enhanced local Streamdown rendering; any unsafe construct forces literal fallback. */
+export function canUseStreamdown(value:string):boolean {
+ if(typeof value!=='string'||!value.length||value.length>LIMIT)return false;
+ const lines=value.replace(/\r\n?/g,'\n').split('\n');
+ if(lines.length>4096)return false;
+ if(unsafeHtml.test(value)||unsafeScheme.test(value)||markdownLinkOrImage.test(value)||
+  unsafeMermaidDirective.test(value)||unsafeMathMacro.test(value))return false;
+ return true;
+}
 function cells(line:string):string[] {
  return line.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(cell=>cell.trim());
 }

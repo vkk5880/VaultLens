@@ -33,7 +33,7 @@ export default defineConfig({
     use: { ...devices['Desktop Chrome'], channel: 'chrome', headless: false, baseURL: probeHosted ?? probeOrigin },
   }] : [
     { name: 'chromium', use: { ...devices['Desktop Chrome'], baseURL: origin, ...(chromiumExecutable ? { launchOptions: { executablePath: chromiumExecutable } } : {}) } },
-    ...(hosted ? [{ name: 'hosted', use: { ...devices['Desktop Chrome'], baseURL: hosted } }] : []),
+    ...(hosted ? [{ name: 'hosted', timeout: 180_000, use: { ...devices['Desktop Chrome'], baseURL: hosted, ...(chromiumExecutable ? { launchOptions: { executablePath: chromiumExecutable } } : {}) } }] : []),
     ...(physical ? [{ name: 'physical-chrome', use: { ...devices['Desktop Chrome'], channel: 'chrome', headless: false, baseURL: origin } }] : []),
   ],
   ...(probeHosted ? {} : { webServer: capability ? {

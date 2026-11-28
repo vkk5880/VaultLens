@@ -20,6 +20,11 @@ import { VaultWorkspace } from './vault-workspace';
 import { recoverStaticSetup } from '../policy/static-recovery';
 import type {WorkspaceRelease} from '../../sw/offline-setup';
 export type {WorkspaceRelease} from '../../sw/offline-setup';
+export {createWorkspaceRelease} from './workspace-release';
+import {hasLocalLanguageModelApi} from './workspace-release';
+import type {DeviceState} from '../ai/adapters/device';
+import {resultSchema} from '../tools/analytics-result';
+import type {AnalyticsDelegate} from '../tools/registry';
 import type {ReviewConflict} from '../sync/conflict-review';
 import {prepareNormalSync} from '../sync/sync-crypto';
 import {cleanupIntent} from '../sync/cleanup-adapter';
@@ -111,7 +116,6 @@ export class LocalWorkspace {
    !ctx.signal.aborted&&performance.now()<ctx.deadline&&this.active.get(ctx.operationId)===ctx&&['capture','retrieve','mutate'].includes(ctx.purpose);
   this.isCurrent=current;
   this.online=new WorkspaceOnlineRuntime(db,profileId,release);
-  this.inference=release?.inference?new WorkspaceInference(db,this.online.inferenceRuntime(),release.inference,async receipt=>this.cleanup(receipt.operationId)):undefined;
   this.repo=new KnowledgeRepository(db,{current,allowsReceipt:(ctx,receipt)=>current(ctx)&&ctx.profileId===receipt.profileId&&ctx.operationId===receipt.operationId&&ctx.purpose==='mutate',allows:(ctx,meta,op,effective)=>
    current(ctx)&&meta.profileId===profileId&&meta.policy.storage==='NORMAL'&&effective.storage==='NORMAL'&&
    (op==='read'||ctx.purpose==='capture'||ctx.purpose==='mutate')&&authorizeResolved(ctx,{
@@ -125,6 +129,22 @@ export class LocalWorkspace {
     return current(ctx)&&!!review&&allowsNormalPolicyChange(before,after,review);
    }});
   this.attachments=new AttachmentWorkspace(db,this.repo,current,release?.attachments);
+  const analyticsDelegate:AnalyticsDelegate|undefined=release?.inference?.analytics??(release?.attachments?.current('analytics')?{
+   verified:()=>this.attachments.available('analytics'),
+   run:async(ctx,args,source,signal)=>{
+    if(signal.aborted||!this.attachments.available('analytics'))throw new Error('MODEL_UNAVAILABLE');
+    const manifest=await this.attachments.csvLoad(ctx,source.id,source.revision);
+    if(!manifest)throw new Error('STALE_OPERATION');
+    const res=await this.attachments.csvQuery(ctx,manifest,{
+     version:1,datasetId:source.id,revision:source.revision,filters:[],groups:args.groupBy?[args.groupBy]:[],
+     aggregates:[args.operation==='count'?{op:'countRows'}:{op:args.operation,column:args.column}],order:[],limit:50,
+    });
+    return {handle:args.handle,revision:source.revision,complete:!res.truncated&&!res.manifest.partial,
+     filteredRows:res.filteredRows,rows:res.rows.map(r=>({groups:r.groups,value:r.aggregates[0]?.value??null,denominator:r.aggregates[0]?.denominator??'0'}))};
+   },
+   validate:value=>typeof value==='object'&&value!==null&&'handle' in value&&'filteredRows' in value&&'rows' in value&&Array.isArray((value as {rows:unknown}).rows)&&resultSchema!==undefined,
+  }:undefined);
+  this.inference=release?.inference?new WorkspaceInference(db,this.online.inferenceRuntime(),{...release.inference,...(analyticsDelegate?{analytics:analyticsDelegate}:{})},async receipt=>this.cleanup(receipt.operationId)):undefined;
   this.drafts=new ChatDrafts(db,this.repo,current);
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);
@@ -505,6 +525,8 @@ export class LocalWorkspace {
  get cloudAggregateAvailable(){return this.online.cloudAggregateAvailable;}
  get cloudMediaAvailable(){return this.online.cloudMediaAvailable;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
+ get configRefreshAvailable(){return this.online.configRefreshAvailable;}
+ refreshRoutingConfig(signal:AbortSignal){return this.openOnline('inference',signal,combined=>this.online.refreshRoutingConfig(combined));}
  async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:import('../ai/public-web-tools').GroundingSelection){
   if(grounding&&(mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
   const web=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
@@ -545,6 +567,8 @@ export class LocalWorkspace {
  }
  get aiAvailable(){return this.inference?.device.enabled===true;}
  get aiState(){return this.inference?.device.state??'unavailable';}
+ get deviceSupported(){return hasLocalLanguageModelApi();}
+ get deviceReadiness():DeviceState|'unsupported'{return hasLocalLanguageModelApi()?this.aiState:'unsupported';}
  async prepareAI(signal:AbortSignal,progress:(n:number)=>void){
   const inference=this.inference;
   if(!inference)throw new Error('MODEL_UNAVAILABLE');

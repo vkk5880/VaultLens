@@ -2,7 +2,7 @@
 
 VaultLens is a planned privacy-first AI workspace for field workers and anyone who needs to make sense of notes, receipts, documents, and spreadsheets on a laptop. It starts on desktop Chrome. You can ask questions, save the answers as editable notes, and decide when VaultLens can use a cloud model.
 
-**Project status** · Foundation source and test definitions have been authored on the draft implementation branch. Runtime, security, model and deployment verification remain open. Features below describe the planned product, not a released application.
+**Project status** · Core `P0` implementation, lockfile, deterministic CI (`lint`, `typecheck`, `unit`, `integration`, `rules`, `build`, Chromium E2E), Firestore deny-all deployment, and isolated Firebase Hosting HTTPS preview smoke tests are verified (`REDUCED_DEMO` candidate profile). Physical desktop Chrome Gemini Nano 4 (`ON_DEVICE`) hardware probes, open-source `/LICENSE` selection (while repository remains private), live channel promotion, demo video, and Devpost receipt remain open gates in [/docs/test-evidence/gates.md](/docs/test-evidence/gates.md). `F09` (Search Grounding / URL Context) and optional `P1`/`P2` features remain intentionally disabled end-to-end.
 
 ## A typical session
 
@@ -49,12 +49,12 @@ The web app uses React and TypeScript. Gemini Nano 4 handles supported on-device
 
 See the [execution index](/plans/00_EXECUTION_INDEX.md) for architecture, task order, and release checks. The [continuation backlog](/later-used.md) covers ideas such as passkey unlock, semantic search, and additional platforms.
 
-## Local setup (after implementation)
+## Local setup & judge verification
 
-- Use Node 24.22.3 LTS and npm 11.19.1 as pinned in the repository. Firebase 13.4.0 packages require Node 24.12 or newer.
-- The lockfile is currently missing. Resolve the exact pinned dependencies with `npm install` in a registry-enabled environment, review peer resolution and commit the generated lockfile. Use `npm ci` for subsequent clean installs. Never force peer resolution.
-- Copy `.env.example` to `.env.local` only after separate development and production Firebase web applications are registered. Use public web identifiers, never server credentials, Gemini secrets or App Check debug tokens.
-- Start the static shell with `npm run dev`. It deliberately does not initialize online services or accept chat requests.
-- When verification begins, run `npm run typecheck`, `npm run lint`, `npm run test`, `npm run build` and `npm run test:e2e`. Install the Playwright browser using the pinned local CLI first.
-- Real model probes require an isolated authorized test project, eligible desktop Chrome with the required built-in AI capabilities and sufficient model storage. Follow [capability evidence](/docs/test-evidence/capabilities.md). Production model access is not enabled.
-- Configure actual Firebase aliases and review the open-source license and notices before attempting a preview. See [Hosting evidence](/docs/test-evidence/hosting.md). Do not publish the probe harness.
+- Use `Node 24.22.3` LTS and `npm 11.19.1` as pinned in [/.nvmrc](/.nvmrc) and [/package.json](/package.json) (`firebase@13.4.0` requires `Node >= 24.12.0`).
+- Install locked dependencies cleanly with `npm ci` (all `1,376` packages and install scripts are audited via `node tests/integration/dependency-review.mjs`).
+- Copy `.env.example` to `.env.local` using public Firebase web identifiers (`demo-vaultlens` for authorized preview/testing) — never server credentials, Gemini API secrets, or App Check debug tokens.
+- Start the local workspace with `npm run dev` (`Device Only` starts ON with zero outbound requests).
+- Run the full local verification suite: `npm run lint`, `npm run typecheck`, `npm test`, `npm run test:integration`, `npm run test:rules`, `npm run build`, and `npm run test:e2e -- --project=chromium`.
+- For physical Chrome `>=139` Gemini Nano 4 (`ON_DEVICE`) + cloud (`gemini-3.5-flash-lite` via `GoogleAIBackend` + reCAPTCHA Enterprise App Check) capability probes, follow [/docs/test-evidence/capabilities.md](/docs/test-evidence/capabilities.md). For the `<3 min` judge walkthrough and synthetic demo pack, see [/docs/demo.md](/docs/demo.md).
+- Confirm open-source `/LICENSE` approval and third-party notices before making the repository public or promoting to the `live` Hosting channel. See [/docs/test-evidence/hosting.md](/docs/test-evidence/hosting.md) and [/docs/test-evidence/submission.md](/docs/test-evidence/submission.md).

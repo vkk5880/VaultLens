@@ -19,6 +19,7 @@ export class VaultSession {
   #locking=false;
   #disposed=false;
   #lastActivity=0;
+  readonly token=crypto.randomUUID();
   readonly keys:VaultKeys;
   constructor(private readonly db:KnowledgeDb,readonly profileId:string,readonly namespace:string,
       private readonly onChange:()=>void,readonly idleMs=300_000) {
@@ -80,6 +81,22 @@ export class VaultSession {
   /** Close admission synchronously before a durable invalidation can await. */
   beginLock():void{this.#locking=true;this.invalidate();}
   endLock():void{this.#locking=false;this.changed();}
+  /** Advance the unlocked session's epoch after a committed in-session mutation.
+   * Aborts the prior access handle so concurrent/stale work fails closed without locking this session.
+   */
+  advanceEpoch(access:VaultAccess,nextEpoch:number):void{
+    if(this.#disposed||this.#locking||this.#access!==access||access.signal.aborted||
+      !Number.isSafeInteger(nextEpoch)||nextEpoch!==access.policyEpoch+1){
+      this.invalidate();throw new Error('POLICY_DENIED');
+    }
+    const generation=++this.#generation,controller=new AbortController(),previous=this.#controller;
+    this.#controller=controller;
+    this.#access=Object.freeze({profileId:access.profileId,namespace:access.namespace,keyId:access.keyId,
+      generation,policyEpoch:nextEpoch,signal:controller.signal,key:access.key});
+    this.#lastActivity=performance.now();
+    previous?.abort();
+    this.changed();
+  }
   invalidate():void{
     ++this.#generation;this.#access=null;this.#controller?.abort();this.#controller=null;
     this.changed();

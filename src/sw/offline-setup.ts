@@ -99,6 +99,29 @@ export class WorkspaceOnlineRuntime{
  get cloudAggregateAvailable(){return this.cloudAvailable&&!!this.release?.inference?.cloud?.aggregate&&this.release?.attachments?.current('analytics')===true;}
  get cloudMediaAvailable(){return this.cloudAvailable&&!!this.release?.inference?.cloud?.media;}
  get cloudAvailable(){return this.release?.inference?.cloud?.current()===true&&this.release?.inference?.cloud?.providerTerms()===true;}
+ get configRefreshAvailable(){return this.cloudAvailable;}
+ async refreshRoutingConfig(signal:AbortSignal){
+  const target=this.release?.target;
+  if(!target||!this.configRefreshAvailable||this.#closed||this.#running||this.#connecting||this.#backupSession||
+   this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.sync.selection||this.onlineAllowed||
+   signal.aborted||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+  const lease=new AbortController();this.#inferenceLease=lease;
+  const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(30000)]);
+  try{
+   await this.#runtime.selectInferenceChat(null,true,1,combined);
+   if(await this.#runtime.boot(combined)!=='STRICT_READY'||await this.#runtime.allowOnline(true,combined)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+   if(!this.#controllerReady){
+    const prepared=await FirebaseOnlineController.prepare(target);
+    if(combined.aborted)throw new Error('CANCELLED');
+    this.#controller=new FirebaseOnlineController(this.db,this.#runtime,this.#session,this.#adapters,target,prepared);
+    this.sync.attachController(this.#controller);this.#controllerReady=true;
+   }
+   const controller=this.#controller;if(!controller)throw new Error('POLICY_DENIED');
+   await controller.start(true,combined);
+   if(combined.aborted||this.#inferenceLease!==lease)throw new Error('CANCELLED');
+   return await controller.refreshConfig(true,combined);
+  }finally{if(this.#inferenceLease===lease)await this.endInference().catch(()=>{});}
+ }
  async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection){
   const target=this.release?.target,release=this.release?.inference?.cloud;
   if(grounding&&(!release?.web||mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
