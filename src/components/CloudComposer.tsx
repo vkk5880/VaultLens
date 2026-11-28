@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState} from 'react';
+import {useCallback,useEffect,useRef,useState} from 'react';
 import {CHAT_PROMPT_LIMIT,appendChatPreview} from '../core/contracts/runtime';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 import type {CloudPreview} from '../core/ai/cloud-workspace';
@@ -28,21 +28,27 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  useEffect(()=>{const timer=window.setInterval(()=>setRouteReady(workspace.aiState==='ready'),250);return()=>window.clearInterval(timer);},[workspace]);
  const localPreferred=preferLocal(mode,routeReady,workspace.cloudAIAvailable);
  const current=(ticket:number)=>ticket===generation.current&&controller.current!==null&&!controller.current.signal.aborted;
- useEffect(()=>()=>{generation.current++;const lease=controller.current;controller.current=null;if(lease){lease.abort();void workspace.cancelCloudAI().catch(()=>{});}},[workspace,thread,revision]);
- useEffect(()=>{setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');if(mediaInput.current)mediaInput.current.value='';},[mode,parentId,question,regenerateUserId]);
- function cancel(){
+ useEffect(()=>()=>{generation.current++;const lease=controller.current;controller.current=null;if(lease){lease.abort();void workspace.cancelCloudAI().catch(()=>{});}},[workspace]);
+ const cancel=useCallback(()=>{
   const ticket=++generation.current;controller.current?.abort();controller.current=null;
   action.current=true;setBusy(true);
   void workspace.cancelCloudAI().catch(()=>{if(ticket===generation.current)setStatus('Device Only teardown pending.');}).finally(()=>{if(ticket===generation.current){action.current=false;setBusy(false);onActive(false);if(workspace.strictState!=='STRICT_READY')setStatus(old=>[old,'Cloud blocked; Device Only teardown is not verified.'].filter(Boolean).join(' '));}});
   setPreview(null);setCompletedAggregate('');setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setPartial('');setApproved(false);setPublicText('');if(mediaInput.current)mediaInput.current.value='';
- }
+ },[workspace,onActive]);
+ useEffect(()=>{
+  if(controller.current){cancel();return;}
+  setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');if(mediaInput.current)mediaInput.current.value='';
+ },[thread,revision,mode,parentId,question,regenerateUserId,cancel]);
  async function prepare(){
   if(disabled||busy||action.current||canStart?.()===false||!question.trim()||question.length>CHAT_PROMPT_LIMIT||controller.current||localPreferred)return;
+  const mediaAllowed=workspace.cloudMediaAvailable&&mode==='cloud-only'&&!aggregateMode&&regenerateUserId===undefined;
+  const aggregateAllowed=workspace.cloudAggregateAvailable&&mode==='cloud-only'&&parentId===undefined&&regenerateUserId===undefined;
+  if((mediaAllowed&&media.length>0&&!mediaConfirmed)||(aggregateMode&&(!aggregateAllowed||!aggregate)))return;
   action.current=true;
   const lease=new AbortController(),ticket=++generation.current;controller.current=lease;
   setBusy(true);onActive(true);setStatus('');setCompletedAggregate('');
   try{
-   const value=await workspace.prepareCloudAI(thread,revision,question,mode,lease.signal,media.length?{files:media,publicConfirmed:mediaConfirmed}:undefined,aggregateMode?aggregate??undefined:undefined,parentId,regenerateUserId);
+   const value=await workspace.prepareCloudAI(thread,revision,question,mode,lease.signal,mediaAllowed&&media.length?{files:media,publicConfirmed:mediaConfirmed}:undefined,aggregateMode&&aggregateAllowed?aggregate??undefined:undefined,parentId,regenerateUserId);
    if(ticket!==generation.current||lease.signal.aborted)return;
    setPreview(value);if(value.kind==='redaction')setPublicText(value.value.question);
   }catch{if(current(ticket)){cancel();setStatus('Cloud setup unavailable. Nothing was sent for inference.');}}
