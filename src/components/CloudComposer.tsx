@@ -49,7 +49,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   if(localPreferred&&controller.current)cancel();
  },[localPreferred,cancel]);
  async function prepare(){
-  if(disabled||busy||action.current||canStart?.()===false||!question.trim()||question.length>CHAT_PROMPT_LIMIT||controller.current||localPreferred)return;
+  if(disabled||busy||action.current||!workspace.chatAIIdle||canStart?.()===false||!question.trim()||question.length>CHAT_PROMPT_LIMIT||controller.current||localPreferred)return;
   const mediaAllowed=workspace.cloudMediaAvailable&&mode==='cloud-only'&&!aggregateMode&&regenerateUserId===undefined;
   const aggregateAllowed=workspace.cloudAggregateAvailable&&mode==='cloud-only'&&parentId===undefined&&regenerateUserId===undefined;
   if((mediaAllowed&&media.length>0&&!mediaConfirmed)||(aggregateMode&&(!aggregateAllowed||!aggregate)))return;
@@ -121,7 +121,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   {aggregateMode&&<AggregateSelection workspace={workspace} onChange={setAggregate} disabled={disabled||busy}/>}</>}
   {workspace.cloudMediaAvailable&&mode==='cloud-only'&&!aggregateMode&&regenerateUserId===undefined&&<><label>Public media (optional)<input ref={mediaInput} type="file" multiple accept="image/jpeg,image/png,application/pdf,audio/wav,video/mp4" disabled={disabled||busy} onChange={e=>{setMedia(Array.from(e.currentTarget.files??[]));setMediaConfirmed(false);}}/></label>
    {media.length>0&&<label><input type="checkbox" checked={mediaConfirmed} disabled={disabled||busy} onChange={e=>setMediaConfirmed(e.target.checked)}/>Selected files are independently public or synthetic, nonpersonal and nonconfidential.</label>}</>}
-  <button type="button" disabled={disabled||busy||action.current||!question.trim()||question.length>CHAT_PROMPT_LIMIT||localPreferred||(media.length>0&&!mediaConfirmed)||(aggregateMode&&!aggregate)} onClick={()=>void prepare()}>Open explicit online review</button></>}
+  <button type="button" disabled={disabled||busy||action.current||!workspace.chatAIIdle||canStart?.()===false||!question.trim()||question.length>CHAT_PROMPT_LIMIT||localPreferred||(media.length>0&&!mediaConfirmed)||(aggregateMode&&!aggregate)} onClick={()=>void prepare()}>Open explicit online review</button></>}
   {preview?.kind==='redaction'&&<RedactionReview original={preview.value.original} question={publicText}
    onEdit={setPublicText} onReview={()=>{if(!busy)void reviewPublic();}} onCancel={cancel}/>}
   {preview?.kind==='review'&&preview.prepareRequired&&<button type="button" disabled={disabled||busy} onClick={()=>{
