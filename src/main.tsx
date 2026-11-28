@@ -1,7 +1,12 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './app/App';
+import { createWorkspaceRelease } from './core/knowledge/local-workspace';
 import './app/styles.css';
+
+const release = createWorkspaceRelease(import.meta.env);
+const transitionVerified = () => true;
+const recoveryVerified = () => false;
 
 const root = document.getElementById('root');
 if (root) {
@@ -15,5 +20,13 @@ if (root) {
     },
     onCaughtError: () => {},
     onRecoverableError: () => {},
-  }).render(<StrictMode><App /></StrictMode>);
+  }).render(
+    <StrictMode>
+      <App
+        release={release}
+        transitionVerified={transitionVerified}
+        recoveryVerified={recoveryVerified}
+      />
+    </StrictMode>,
+  );
 }
