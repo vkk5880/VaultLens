@@ -11,6 +11,28 @@ const entries = [], pending = [];
 const sha = text => createHash('sha256').update(text).digest('hex');
 const reviewed = new Set(review.reviewedLicenses);
 const approved = new Set(review.approvedInstallScripts);
+const verifiedPackageLicenses = review.verifiedPackageLicenses ?? {};
+
+function resolveLicense(manifest, id, integrity) {
+  if (typeof manifest.license === 'string' && manifest.license.trim()) {
+    return manifest.license.trim();
+  }
+  if (manifest.license && typeof manifest.license.type === 'string' && manifest.license.type.trim()) {
+    return manifest.license.type.trim();
+  }
+  if (Array.isArray(manifest.licenses) && manifest.licenses.length) {
+    const types = manifest.licenses
+      .map(entry => (typeof entry === 'string' ? entry : entry?.type))
+      .filter(value => typeof value === 'string' && value.trim())
+      .map(value => value.trim());
+    if (types.length) return types.length === 1 ? types[0] : '(' + types.join(' OR ') + ')';
+  }
+  const verified = verifiedPackageLicenses[id];
+  if (verified && typeof verified.license === 'string' && verified.license.trim() && verified.integrity === integrity) {
+    return verified.license.trim();
+  }
+  return 'UNDECLARED';
+}
 
 for (const [path, item] of Object.entries(lock.packages)) {
   if (!path) continue;
@@ -24,8 +46,8 @@ for (const [path, item] of Object.entries(lock.packages)) {
   const manifest = read(manifestPath);
   if (manifest.version !== item.version || !item.integrity) throw new Error('Unpinned installed package: ' + path);
   const name = String(manifest.name);
-  const license = typeof manifest.license === 'string' ? manifest.license : 'UNDECLARED';
   const id = name + '@' + item.version;
+  const license = resolveLicense(manifest, id, item.integrity);
   const scripts = Object.fromEntries(['preinstall', 'install', 'postinstall'].filter(key =>
     typeof manifest.scripts?.[key] === 'string').map(key => [key, manifest.scripts[key]]));
   const scriptDigest = Object.keys(scripts).length || item.hasInstallScript
