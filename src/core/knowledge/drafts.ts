@@ -1,3 +1,5 @@
+import { CHAT_DRAFT_LIMIT } from '../storage/schema';
+import type { DraftRow } from '../storage/schema';
 import { identity,revision } from '../contracts/domain';
 import type { OperationContext } from '../contracts/runtime';
 import type { KnowledgeDb } from '../storage/db';
@@ -8,7 +10,11 @@ import {cloudIntentSchema} from './cloud-drafts';
 
 type DraftKind='message'|'cloud-review';
 const cloudKey=(thread:string)=>'cloud-review:'+thread;
-function legacyIntent(text:string){try{return cloudIntentSchema.safeParse(JSON.parse(text)).success;}catch{return false;}}
+function legacyIntent(row:DraftRow){
+ if(row.kind==='cloud-review')return true;
+ if(row.kind==='message')return false;
+ try{return cloudIntentSchema.safeParse(JSON.parse(row.text)).success;}catch{return false;}
+}
 
 export class ChatDrafts {
  constructor(private readonly db:KnowledgeDb,private readonly repo:KnowledgeRepository,
@@ -21,11 +27,11 @@ export class ChatDrafts {
  }
  async save(ctx:OperationContext,threadId:string,expected:number,text:string,kind:DraftKind='message'){
   identity.parse(threadId);revision.parse(expected);
-  if(typeof text!=='string'||text.length>32768)throw new Error('INVALID_INPUT');
+  if(typeof text!=='string'||text.length>CHAT_DRAFT_LIMIT)throw new Error('INVALID_INPUT');
   return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('rw',[this.db.settings,this.db.normalRecords,this.db.drafts],async()=>{
    await this.check(ctx,threadId,expected);
    const legacy=await this.db.drafts.get([ctx.profileId,threadId]);
-   if(legacy&&legacy.kind===undefined&&legacyIntent(legacy.text)){
+   if(legacy&&legacyIntent(legacy)){
     const key=cloudKey(threadId);
     if(!await this.db.drafts.get([ctx.profileId,key]))await this.db.drafts.put({...legacy,id:key,kind:'cloud-review'});
     await this.db.drafts.delete([ctx.profileId,threadId]);
@@ -41,10 +47,11 @@ export class ChatDrafts {
   return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.drafts],async()=>{
    await this.check(ctx,threadId,expected);
    const legacy=await this.db.drafts.get([ctx.profileId,threadId]);
-   const oldIntent=legacy&&legacy.kind===undefined&&legacyIntent(legacy.text);
+   const oldIntent=legacy&&legacyIntent(legacy);
    const row=kind==='cloud-review'?(await this.db.drafts.get([ctx.profileId,cloudKey(threadId)])??(oldIntent?legacy:undefined)):(oldIntent?undefined:legacy);
    await this.check(ctx,threadId,expected);
-   return row?.revision===expected&&row.policyEpoch===ctx.policyEpoch?row.text:null;
+   return row?.recordId===threadId&&row.revision===expected&&row.policyEpoch===ctx.policyEpoch&&
+    (row.kind===undefined||row.kind===kind)?row.text:null;
   }));
  }
 }
