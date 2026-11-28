@@ -250,8 +250,10 @@ export class CloudWorkspace{
    p.budget.dispatch();
    const outcome=await this.runtime.broker.dispatch(request,p.adapterId,data=>{
     if(!data||typeof data!=='object'||!('channel' in data)||data.channel!=='ephemeral-display-only'||!this.live(p))throw new Error('POLICY_DENIED');
-    const {channel:_,...raw}=data;
-    const value=groundedDisplay(raw,payload.urls,p.webEvidence!.displayVerified(payload.config.grounding as 'search'|'url-context'));
+    const raw=Object.fromEntries(Object.entries(data).filter(([key])=>key!=='channel'));
+    const feature=payload.config.grounding;
+    if(feature==='none')throw new Error('POLICY_DENIED');
+    const value=groundedDisplay(raw,payload.urls,p.webEvidence!.displayVerified(feature));
     if(!value||value.feature!==payload.config.grounding)throw new Error('INVALID_INPUT');
     this.#grounded=value;
    });
@@ -266,7 +268,7 @@ export class CloudWorkspace{
  }
  async readGrounding():Promise<GroundedDisplay|null>{
   const p=this.#pending;
-  if(!p||!this.#grounded||!await this.current(p)){this.#grounded=undefined;return null;}
+  if(!p||!this.#grounded||!await this.current(p)){if(this.#pending===p)this.#grounded=undefined;return null;}
   return this.#grounded??null;
  }
  async preparePreferred(){

@@ -505,7 +505,9 @@ export class LocalWorkspace {
  get cloudAggregateAvailable(){return this.online.cloudAggregateAvailable;}
  get cloudMediaAvailable(){return this.online.cloudMediaAvailable;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
- async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string){
+ async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:import('../ai/public-web-tools').GroundingSelection){
+  if(grounding&&(mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
+  const web=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
   return this.openOnline('inference',signal,async combined=>{
    const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
    if(!row||row.metadata.kind!=='chat'||row.metadata.revision!==expected||combined.aborted)throw new Error('STALE_OPERATION');
@@ -515,7 +517,7 @@ export class LocalWorkspace {
     const user=turns.find(turn=>turn.id===regenerateUserId);
     if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId||aggregate||media)throw new Error('STALE_OPERATION');
    }
-   return this.online.prepareInference(thread,expected,text,mode,combined,this.inference?.device,media,aggregate,parentId,regenerateUserId);
+   return this.online.prepareInference(thread,expected,text,mode,combined,this.inference?.device,media,aggregate,parentId,regenerateUserId,web);
   });
  }
  aggregateProposal(id:string){return this.online.aggregateProposal(id);}
@@ -525,6 +527,9 @@ export class LocalWorkspace {
  preparePreferredAI(){return this.online.preparePreferredInference();}
  approveCloudAI(id:string){return this.online.approveInference(id);}
  async sendCloudAI(id:string,onChunk?:(value:string)=>void){let trace:ExecutionTrace|undefined;const receipt=await this.online.sendInference(id,onChunk,value=>{trace=value;});this.trace=trace?{id:receipt.id,revision:receipt.revision,value:trace}:undefined;this.changed();await this.indexSaved(receipt.id,receipt.revision);await this.cleanup(receipt.operationId);return receipt;}
+ /** Display-only channel: no chat receipt, indexing, synthesis or persistence. */
+ sendGroundingAI(id:string){return this.online.sendGrounding(id);}
+ readGroundingAI(){return this.online.readGrounding();}
  async cancelCloudAI(){
    const opening=this.onlineOpening;
    if(opening?.kind==='inference'){opening.lease.abort();await opening.settled;}

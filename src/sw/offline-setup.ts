@@ -23,6 +23,8 @@ import type {ExecutionTrace} from '../core/ai/execution-trace';
 import {loadConfigSnapshot} from '../core/policy/config-controller';
 import type {DeviceHost} from '../core/ai/device-host';
 import type {ComposerMode} from '../core/ai/route-policy';
+import type {GroundingSelection} from '../core/ai/public-web-tools';
+import {webFeatureVerified,exactPublicUrls,publicUrl} from '../core/ai/public-web-tools';
 import type {InferenceRelease} from '../core/ai/workspace-inference';
 import type {PrivacyRuntime as InferenceRuntime} from '../core/policy/host-runtime';
 import type { OfflineManifest } from './cache-manifest';
@@ -97,8 +99,10 @@ export class WorkspaceOnlineRuntime{
  get cloudAggregateAvailable(){return this.cloudAvailable&&!!this.release?.inference?.cloud?.aggregate&&this.release?.attachments?.current('analytics')===true;}
  get cloudMediaAvailable(){return this.cloudAvailable&&!!this.release?.inference?.cloud?.media;}
  get cloudAvailable(){return this.release?.inference?.cloud?.current()===true&&this.release?.inference?.cloud?.providerTerms()===true;}
- async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string){
+ async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection){
   const target=this.release?.target,release=this.release?.inference?.cloud;
+  if(grounding&&(!release?.web||mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
+  const web=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
   if(aggregate&&!this.cloudAggregateAvailable)throw new Error('POLICY_DENIED');
   if(!target||!release||!this.cloudAvailable||this.#closed||this.#running||this.#connecting||this.#backupSession||
    this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.sync.selection||this.onlineAllowed||
@@ -108,6 +112,16 @@ export class WorkspaceOnlineRuntime{
   try{
    const config=await loadConfigSnapshot(this.db,release.project);
    if(!config||combined.aborted)throw new Error('MODEL_UNAVAILABLE');
+   if(web){
+    const evidence=release.web?.evidence(config.config.cloud_model);
+    const routing=effectiveConfig(config,release.project,Date.now(),{
+     models:release.models,cloud:true,search:webFeatureVerified(evidence,'search'),urlContext:webFeatureVerified(evidence,'url-context'),live:false,sync:false,
+    },false,await configKilled(this.db));
+    if(!evidence||!(web.feature==='search'?routing.search&&web.urls.length===0:
+     web.feature==='url-context'&&routing.urlContext&&web.urls.length<=8&&new Set(web.urls).size===web.urls.length&&
+     exactPublicUrls(question,web.urls)&&web.urls.every(url=>publicUrl(url)&&evidence.publicUrlVerified(url))))throw new Error('POLICY_DENIED');
+   }
+   if(combined.aborted||this.#inferenceLease!==lease)throw new Error('CANCELLED');
    await this.#runtime.selectInferenceChat(thread,false,config.version,combined);
    if(await this.#runtime.boot(combined)!=='STRICT_READY'||await this.#runtime.allowOnline(true,combined)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
    if(!this.#controllerReady){
@@ -118,10 +132,12 @@ export class WorkspaceOnlineRuntime{
    }
    const controller=this.#controller;if(!controller)throw new Error('POLICY_DENIED');
    await controller.start(true,combined);
+   if(combined.aborted||this.#inferenceLease!==lease)throw new Error('CANCELLED');
+   combined.addEventListener('abort',()=>{if(this.#inferenceLease===lease)void this.endInference().catch(()=>{});},{once:true});
    this.#cloud=new CloudWorkspace(this.db,this.#runtime,release,this.#adapters,controller,this.#quota);
    if(device)this.#cloud.attachDevice(device);
-   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate,parentId,regenerateUserId);
-  }catch(error){await this.endInference().catch(()=>{});throw error;}
+   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate,parentId,regenerateUserId,web);
+  }catch(error){if(this.#inferenceLease===lease)await this.endInference().catch(()=>{});throw error;}
  }
  editPublicQuestion(question:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.editPublic(question);}
  reviewPublicQuestion(){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.reviewPublic();}
@@ -133,6 +149,12 @@ export class WorkspaceOnlineRuntime{
   if(!this.#cloud)throw new Error('POLICY_DENIED');
   try{return await this.#cloud.send(id,onChunk,onTrace);}finally{await this.endInference().catch(()=>{});}
  }
+ async sendGrounding(id:string){
+  const cloud=this.#cloud;if(!cloud)throw new Error('POLICY_DENIED');
+  try{return await cloud.sendGrounding(id);}
+  catch(error){if(this.#cloud===cloud)await this.endInference().catch(()=>{});throw error;}
+ }
+ async readGrounding(){return this.#cloud?.readGrounding()??null;}
  async endInference(){
   if(this.#inferenceClosing)return this.#inferenceClosing;
   const lease=this.#inferenceLease;if(!lease)return;
