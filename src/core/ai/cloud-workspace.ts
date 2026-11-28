@@ -12,6 +12,7 @@ import type {PreparedCloudTransport} from './adapters/cloud';
 import type {FirebaseOnlineController} from '../../firebase/online-controller';
 import type {TransportAdapter} from '../policy/egress';
 import type {Payload} from '../policy/payload';
+import {CHAT_PROMPT_LIMIT,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
 import type {OperationContext} from '../contracts/runtime';
 import type {ReviewApproval,GrantBinding} from '../policy/consent';
 import type {ReviewState} from '../policy/review-session';
@@ -43,7 +44,7 @@ type PublicMode=ComposerMode;
 type Review=Extract<ReviewState,{status:'review'}>;
 type Redaction=NonNullable<ReturnType<RedactionReviewSession['preview']>>;
 export type CloudPreview={kind:'aggregate-review';value:Review;providerHandling:string;phase:'proposal'|'result'}|{kind:'redaction';value:Redaction}|{kind:'review';value:Review;providerHandling:string;prepareRequired:boolean};
-const normalized=z.object({text:z.string().min(1).max(49152).refine(text=>new TextEncoder().encode(text).length<=49152),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
+const normalized=z.object({text:z.string().min(1).max(CHAT_RESPONSE_BYTES).refine(text=>new TextEncoder().encode(text).length<=CHAT_RESPONSE_BYTES),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.literal('STOP'),blocked:z.literal(false),elapsedMs:z.number().nonnegative()}).strict();
 type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudget;thread:string;revision:number;
  original:string;mode:PublicMode;parentId:string|null|undefined;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession};
@@ -75,7 +76,7 @@ export class CloudWorkspace{
  }
  async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal,media?:CloudMediaSelection,aggregate?:AggregateSelection,parentId?:string|null):Promise<CloudPreview>{
   if(aggregate){if(media||mode!=='cloud-only'||parentId!==undefined)throw new Error('POLICY_DENIED');return this.prepareAggregate(question,aggregate,signal);}
-  if(this.#aggregate||this.#pending||this.#opening||signal.aborted||!this.release.current()||!this.release.providerTerms()||!question.trim()||question.length>4000)throw new Error('POLICY_DENIED');
+  if(this.#aggregate||this.#pending||this.#opening||signal.aborted||!this.release.current()||!this.release.providerTerms()||!question.trim()||question.length>CHAT_PROMPT_LIMIT)throw new Error('POLICY_DENIED');
   if(media&&(!this.release.media||mode!=='cloud-only'||!media.publicConfirmed||media.files.length<1||media.files.length>8))throw new Error('POLICY_DENIED');
   const opening=new AbortController();this.#opening=opening;
   let context:OperationContext|undefined,p:Pending|undefined;
@@ -212,7 +213,7 @@ export class CloudWorkspace{
    let bytes=0;
    const outcome=await this.runtime.broker.stream(request,p.adapterId,event=>{
     if(event.kind!=='chunk'||typeof event.data!=='string'||p.mode==='sanitize-cloud')return;
-    bytes+=new TextEncoder().encode(event.data).length;if(bytes>49152)throw new Error('QUOTA');
+    bytes+=new TextEncoder().encode(event.data).length;if(bytes>CHAT_RESPONSE_BYTES)throw new Error('QUOTA');
     if(!p.context.signal.aborted&&this.#pending===p)onChunk?.(event.data);
    },async(data,guard)=>{
     const result=normalized.safeParse(data);
