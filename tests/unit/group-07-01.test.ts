@@ -7,3 +7,11 @@ describe('workspace route intents',()=>{
   expect(preferLocal('auto',false)).toBe(false);expect(preferLocal('cloud-only',true)).toBe(false);
  });
 });
+
+it('only falls back from prefer-cloud when cloud is unavailable and the device is ready',()=>{
+ expect(preferLocal('prefer-cloud',true,false)).toBe(true);
+ expect(preferLocal('prefer-cloud',true,true)).toBe(false);
+ expect(preferLocal('prefer-cloud',false,false)).toBe(false);
+ expect(preferLocal('sanitize-cloud',true,false)).toBe(false);
+ expect(preferLocal('cloud-only',true,false)).toBe(false);
+});
