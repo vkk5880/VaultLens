@@ -46,3 +46,21 @@ it('regenerates a sibling response without duplicating the original user turn',a
  expect(next[2]).toMatchObject({parentId:user.id,role:'assistant',text:'new answer'});
  expect(next[2]!.branchId).not.toBe(answer.branchId);
 });
+
+it('rejects a flat thread projection that disagrees with completed turns',()=>{
+ const turn={id:crypto.randomUUID(),parentId:null,branchId:crypto.randomUUID(),role:'user',status:'complete',text:'question',evidence:[]};
+ expect(threadSchema.safeParse({text:'different text',turns:[turn]}).success).toBe(false);
+ expect(threadSchema.safeParse({text:turn.text,turns:[turn]}).success).toBe(true);
+});
+it('extends the selected branch even when a different branch already forks from its tip',async()=>{
+ const user={id:crypto.randomUUID(),parentId:null,branchId:crypto.randomUUID(),role:'user' as const,status:'complete' as const,text:'question',evidence:[]};
+ const fork={...user,id:crypto.randomUUID(),parentId:user.id,branchId:crypto.randomUUID(),role:'assistant' as const,text:'alternative'};
+ const current=captureValue(profile,{kind:'chat',title:'chat',tags:[],fields:{text:'question\nalternative',turns:[user,fork]}});
+ const save=vi.fn(async (_ctx:unknown,value:NormalRecord,_expected:number)=>value);
+ const repo={read:vi.fn(async()=>current),save} as unknown as KnowledgeRepository;
+ const ctx=createOperation({operationId:crypto.randomUUID(),profileId:profile,policyEpoch:0,configVersion:1,capabilityVersion:1,purpose:'mutate'},120000,new AbortController().signal);
+ await appendExchange(repo,ctx,current.metadata.id,current.metadata.revision,'followup',{text:'answer',evidence:[],partial:false,inference:false},undefined,user.id);
+ const next=threadSchema.parse(save.mock.calls[0]![1].payload.fields).turns;
+ expect(next.slice(2).map(turn=>turn.branchId)).toEqual([user.branchId,user.branchId]);
+ expect(next[2]!.parentId).toBe(user.id);
+});
