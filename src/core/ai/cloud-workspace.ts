@@ -160,12 +160,13 @@ export class CloudWorkspace{
   return {kind:'redaction',value};
  }
  async reviewPublic():Promise<CloudPreview>{
-  const p=this.#pending,value=p?.redaction?.preview();
-  if(!p||!value||this.#sending===p||!await this.current(p))throw new Error('POLICY_DENIED');
-  return this.review(p,value.question);
+  const p=this.#pending,value=p?.redaction?.preview(),revision=p?.redaction?.revision;
+  if(!p||!value||revision===undefined||this.#sending===p||!await this.current(p)||p.redaction?.revision!==revision)throw new Error('POLICY_DENIED');
+  return this.review(p,value.question,undefined,revision);
  }
- private async review(p:Pending,question:string,media?:CloudMediaSelection):Promise<CloudPreview>{
-  if(!publicQuestion(question,[])||!await this.current(p))throw new Error('POLICY_DENIED');
+ private async review(p:Pending,question:string,media?:CloudMediaSelection,redactionRevision?:number):Promise<CloudPreview>{
+  const unchanged=()=>p.mode!=='sanitize-cloud'||p.redaction?.revision===redactionRevision&&p.redaction?.preview()?.question===question;
+  if(!publicQuestion(question,[])||!await this.current(p)||!unchanged())throw new Error('POLICY_DENIED');
   const snapshot=await loadConfigSnapshot(this.db,this.release.project);
   const config=effectiveConfig(snapshot,this.release.project,Date.now(),{
    models:this.release.models,cloud:true,search:false,urlContext:false,live:false,sync:false,
@@ -199,7 +200,7 @@ export class CloudWorkspace{
   }
   const adapterId='group04:'+mode+':'+payload.model;
   const {onlineCloudAdapter}=await import('./adapters/cloud');
-  if(!await this.current(p))throw new Error('STALE_OPERATION');
+  if(!await this.current(p)||!unchanged()||this.#sending===p)throw new Error('STALE_OPERATION');
   const adapter=onlineCloudAdapter(this.controller,{destination:payload.destination,backend:payload.backend,
    project:payload.project,model:payload.model,mode,maxBytes:16384,temperature:payload.config.temperature,
    maxOutputTokens:payload.config.maxOutputTokens,stepTimeoutMs:()=>p.budget.stepTimeout(true),verified:()=>this.release.current()&&this.release.providerTerms(),
