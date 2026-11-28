@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application
+        android:name=".VaultLensApplication"
         android:allowBackup="false"
         android:label="VaultLens"
-        android:supportsRtl="true" />
+        android:supportsRtl="true">
+        <meta-data
+            android:name="firebase_app_check_debug_secret"
+            android:value="${firebaseAppCheckDebugSecret}" />
+    </application>
 </manifest>
