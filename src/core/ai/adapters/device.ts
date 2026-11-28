@@ -1,7 +1,7 @@
 import {getGenerativeModel,InferenceMode,Schema} from 'firebase/ai';
 import type {AI,OnDeviceParams} from 'firebase/ai';
 import type {OperationContext} from '../../contracts/runtime';
-import {remainingMs} from '../../contracts/runtime';
+import {remainingMs,CHAT_RESPONSE_BYTES} from '../../contracts/runtime';
 import {abortable} from '../../policy/stream';
 import {generate,checkSignal,normalizeResponse,responseSource} from './hybrid';
 import type {Model} from './hybrid';
@@ -69,7 +69,7 @@ export class DeviceAdapter{
     const next=await abortable(iterator.next(),combined);if(next.done)break;await check();
     const source=responseSource(next.value,'ONLY_ON_DEVICE');
     const value=next.value.text();bytes+=new TextEncoder().encode(value).length;
-    if(bytes>49152)throw new Error('QUOTA');
+    if(bytes>CHAT_RESPONSE_BYTES)throw new Error('QUOTA');
     // Unknown chunks are withheld; the verified final remains available.
     if(value&&source!=='UNKNOWN')await abortable(Promise.resolve(chunk(value)),combined);
    }
