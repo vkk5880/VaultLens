@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
-import {CHAT_PROMPT_LIMIT,CHAT_RESPONSE_BYTES} from '../core/storage/schema';
+import {CHAT_PROMPT_LIMIT,appendChatPreview} from '../core/contracts/runtime';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 import type {CloudPreview} from '../core/ai/cloud-workspace';
 import type {ComposerMode} from '../core/ai/route-policy';
@@ -11,8 +11,8 @@ import type {AggregateSelection as Selection} from '../core/ai/cloud-aggregate-s
 import {CloudReview} from './CloudReview';
 import {RedactionReview} from './RedactionReview';
 
-export function CloudComposer({workspace,thread,revision,question,disabled,onActive,onChanged,mode:controlledMode,parentId}:{
- workspace:LocalWorkspace;thread:string;revision:number;question:string;disabled:boolean;mode?:ComposerMode;parentId?:string|null|undefined;
+export function CloudComposer({workspace,thread,revision,question,disabled,onActive,onChanged,mode:controlledMode,parentId,regenerateUserId,canStart}:{
+ workspace:LocalWorkspace;thread:string;revision:number;question:string;disabled:boolean;mode?:ComposerMode;parentId?:string|null|undefined;regenerateUserId?:string|undefined;canStart?:()=>boolean;
  onActive:(value:boolean)=>void;onChanged:()=>Promise<void>;
 }){
  const [internalMode,setMode]=useState<ComposerMode>('auto'),[preview,setPreview]=useState<CloudPreview|null>(null);
@@ -27,22 +27,22 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  const [routeReady,setRouteReady]=useState(workspace.aiState==='ready');
  useEffect(()=>{const timer=window.setInterval(()=>setRouteReady(workspace.aiState==='ready'),250);return()=>window.clearInterval(timer);},[workspace]);
  const localPreferred=preferLocal(mode,routeReady,workspace.cloudAIAvailable);
- const current=(ticket:number)=>ticket===generation.current&&!controller.current?.signal.aborted;
+ const current=(ticket:number)=>ticket===generation.current&&controller.current!==null&&!controller.current.signal.aborted;
  useEffect(()=>()=>{generation.current++;const lease=controller.current;controller.current=null;if(lease){lease.abort();void workspace.cancelCloudAI().catch(()=>{});}},[workspace,thread,revision]);
- useEffect(()=>{setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');if(mediaInput.current)mediaInput.current.value='';},[mode,parentId,question]);
+ useEffect(()=>{setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');if(mediaInput.current)mediaInput.current.value='';},[mode,parentId,question,regenerateUserId]);
  function cancel(){
   const ticket=++generation.current;controller.current?.abort();controller.current=null;
   action.current=true;setBusy(true);
-  void workspace.cancelCloudAI().catch(()=>{if(current(ticket))setStatus('Device Only teardown pending.');}).finally(()=>{if(current(ticket)){action.current=false;setBusy(false);onActive(false);}});
+  void workspace.cancelCloudAI().catch(()=>{if(ticket===generation.current)setStatus('Device Only teardown pending.');}).finally(()=>{if(ticket===generation.current){action.current=false;setBusy(false);onActive(false);if(workspace.strictState!=='STRICT_READY')setStatus(old=>[old,'Cloud blocked; Device Only teardown is not verified.'].filter(Boolean).join(' '));}});
   setPreview(null);setCompletedAggregate('');setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setPartial('');setApproved(false);setPublicText('');if(mediaInput.current)mediaInput.current.value='';
  }
  async function prepare(){
-  if(disabled||busy||action.current||!question.trim()||question.length>CHAT_PROMPT_LIMIT||controller.current||localPreferred)return;
+  if(disabled||busy||action.current||canStart?.()===false||!question.trim()||question.length>CHAT_PROMPT_LIMIT||controller.current||localPreferred)return;
   action.current=true;
   const lease=new AbortController(),ticket=++generation.current;controller.current=lease;
   setBusy(true);onActive(true);setStatus('');setCompletedAggregate('');
   try{
-   const value=await workspace.prepareCloudAI(thread,revision,question,mode,lease.signal,media.length?{files:media,publicConfirmed:mediaConfirmed}:undefined,aggregateMode?aggregate??undefined:undefined,parentId);
+   const value=await workspace.prepareCloudAI(thread,revision,question,mode,lease.signal,media.length?{files:media,publicConfirmed:mediaConfirmed}:undefined,aggregateMode?aggregate??undefined:undefined,parentId,regenerateUserId);
    if(ticket!==generation.current||lease.signal.aborted)return;
    setPreview(value);if(value.kind==='redaction')setPublicText(value.value.question);
   }catch{if(current(ticket)){cancel();setStatus('Cloud setup unavailable. Nothing was sent for inference.');}}
@@ -77,7 +77,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  async function send(id:string){
   if(disabled||action.current||!controller.current||controller.current.signal.aborted)return;
   const ticket=generation.current;action.current=true;setBusy(true);
-  try{await workspace.sendCloudAI(id,value=>{if(current(ticket))setPartial(old=>(old+value).slice(0,CHAT_RESPONSE_BYTES));});if(current(ticket)){cancel();setStatus('Response saved locally.');await onChanged();}}
+  try{await workspace.sendCloudAI(id,value=>{if(current(ticket))setPartial(old=>appendChatPreview(old,value));});if(current(ticket)){cancel();setStatus('Response saved locally.');await onChanged();}}
   catch{if(current(ticket)){cancel();setStatus('Request did not complete. It may have reached the provider. Review again before retrying.');}}
   finally{if(current(ticket)){action.current=false;setBusy(false);}}
  }
@@ -86,9 +86,9 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   <p>Cloud is optional. Only independently public information may leave this device. History is excluded. Public media requires a separate capability gate and exact review.</p>
   {!preview&&<>{controlledMode===undefined&&<ChatControls mode={mode} disabled={disabled||busy} onChange={value=>{setMode(value);setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');}}/>}
   {localPreferred&&<p>On-device model ready. Use Ask on device; no cloud review is needed.</p>}
-  {workspace.cloudAggregateAvailable&&parentId===undefined&&mode==='cloud-only'&&<><label><input type="checkbox" checked={aggregateMode} disabled={disabled||busy} onChange={e=>{setAggregateMode(e.target.checked);setAggregate(null);setMedia([]);setMediaConfirmed(false);}}/>Use reviewed public aggregate</label>
+  {workspace.cloudAggregateAvailable&&parentId===undefined&&regenerateUserId===undefined&&mode==='cloud-only'&&<><label><input type="checkbox" checked={aggregateMode} disabled={disabled||busy} onChange={e=>{setAggregateMode(e.target.checked);setAggregate(null);setMedia([]);setMediaConfirmed(false);}}/>Use reviewed public aggregate</label>
   {aggregateMode&&<AggregateSelection workspace={workspace} onChange={setAggregate} disabled={disabled||busy}/>}</>}
-  {workspace.cloudMediaAvailable&&mode==='cloud-only'&&!aggregateMode&&<><label>Public media (optional)<input ref={mediaInput} type="file" multiple accept="image/jpeg,image/png,application/pdf,audio/wav,video/mp4" disabled={disabled||busy} onChange={e=>{setMedia(Array.from(e.currentTarget.files??[]));setMediaConfirmed(false);}}/></label>
+  {workspace.cloudMediaAvailable&&mode==='cloud-only'&&!aggregateMode&&regenerateUserId===undefined&&<><label>Public media (optional)<input ref={mediaInput} type="file" multiple accept="image/jpeg,image/png,application/pdf,audio/wav,video/mp4" disabled={disabled||busy} onChange={e=>{setMedia(Array.from(e.currentTarget.files??[]));setMediaConfirmed(false);}}/></label>
    {media.length>0&&<label><input type="checkbox" checked={mediaConfirmed} disabled={disabled||busy} onChange={e=>setMediaConfirmed(e.target.checked)}/>Selected files are independently public or synthetic, nonpersonal and nonconfidential.</label>}</>}
   <button type="button" disabled={disabled||busy||action.current||!question.trim()||question.length>CHAT_PROMPT_LIMIT||localPreferred||(media.length>0&&!mediaConfirmed)||(aggregateMode&&!aggregate)} onClick={()=>void prepare()}>Open explicit online review</button></>}
   {preview?.kind==='redaction'&&<RedactionReview original={preview.value.original} question={publicText}
