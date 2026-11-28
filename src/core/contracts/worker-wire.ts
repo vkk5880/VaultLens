@@ -28,6 +28,14 @@ export function boundedData(input: unknown, maxBytes = defaultWireLimits.jsonByt
     if (value.length > budget) return false;
     for (let i = 0; i < value.length; i++) {
       const code = value.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+        const low = value.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          i++;
+          if ((budget -= 4) < 0) return false;
+          continue;
+        }
+      }
       const bytes = code < 0x20 || (code >= 0xd800 && code <= 0xdfff) ? 6
         : code === 0x22 || code === 0x5c ? 2
         : code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
