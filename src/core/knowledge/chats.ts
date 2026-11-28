@@ -26,18 +26,20 @@ export async function appendTurn(repo: KnowledgeRepository,ctx: OperationContext
 
 /** Commit a user message and its completed assistant response atomically at the same revision. */
 export async function appendExchange(repo:KnowledgeRepository,ctx:OperationContext,threadId:string,expected:number,
- question:string,answer:{text:string;evidence:readonly Source[];partial:boolean;inference:boolean},guard?:ResultCommitGuard,parentId?:string|null){
+ question:string,answer:{text:string;evidence:readonly Source[];partial:boolean;inference:boolean},guard?:ResultCommitGuard,parentId?:string|null,regenerateUserId?:string){
  const current=await repo.read(ctx,threadId);
  if(!current||current.metadata.kind!=='chat'||current.metadata.revision!==expected)throw new Error('CONFLICT');
  const previous=threadSchema.parse(current.payload.fields).turns;
  const parent=parentId===undefined?previous.at(-1):parentId===null?undefined:previous.find(t=>t.id===parentId);
  if(parentId!==undefined&&parentId!==null&&!parent)throw new Error('STALE_OPERATION');
- const branchId=parent&&parentId===undefined?parent.branchId:crypto.randomUUID();
- const user=turnSchema.parse({id:crypto.randomUUID(),parentId:parent?.id??null,branchId,role:'user',text:question,status:'complete',evidence:[]});
+ const existingUser=regenerateUserId===undefined?undefined:previous.find(t=>t.id===regenerateUserId);
+ if(regenerateUserId!==undefined&&(!existingUser||existingUser.role!=='user'||existingUser.text!==question||existingUser.parentId!==(parent?.id??null)))throw new Error('STALE_OPERATION');
+ const branchId=!existingUser&&parent&&!previous.some(t=>t.parentId===parent.id)?parent.branchId:crypto.randomUUID();
+ const user=existingUser??turnSchema.parse({id:crypto.randomUUID(),parentId:parent?.id??null,branchId,role:'user',text:question,status:'complete',evidence:[]});
  const prefix=(answer.partial?'[Partial evidence] ':'')+(answer.inference?'[Uncited inference] ':'');
  const assistant=turnSchema.parse({id:crypto.randomUUID(),parentId:user.id,branchId,role:'assistant',
   text:prefix+answer.text,status:'complete',evidence:answer.evidence});
- const turns=[...previous,user,assistant],fields=threadSchema.parse({text:turns.map(t=>t.text).join('\n'),turns});
+ const turns=existingUser?[...previous,assistant]:[...previous,user,assistant],fields=threadSchema.parse({text:turns.map(t=>t.text).join('\n'),turns});
  const lineage=[...new Map([...current.metadata.lineage,...assistant.evidence].map(ref=>[JSON.stringify(ref),ref])).values()];
  const next=normalRecord.parse({...current,metadata:{...current.metadata,revision:expected+1,
   updatedAt:new Date().toISOString(),lineage,origin:lineage.length?'derived':'captured'},payload:{...current.payload,fields}});
