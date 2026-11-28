@@ -332,9 +332,9 @@ export class LocalWorkspace {
   const before=busy();
   const state=await this.db.transaction('r',[this.db.settings,this.db.mutationJournal,this.db.blobManifest,this.db.outbox],async()=>({
    epoch:await readEpoch(this.db),strict:(await this.db.settings.get(DEVICE_ONLY))?.value===true,
-   pendingWrites:await this.db.mutationJournal.where('profileId').equals(this.profileId).filter(row=>row.state!=='CLEANED').count()+await this.db.blobManifest.where('profileId').equals(this.profileId).filter(row=>row.state==='STAGED').count()+await this.db.outbox.where('profileId').equals(this.profileId).filter(row=>row.state==='pending'||row.state==='uncertain').count(),
+   pendingWrites:await this.db.mutationJournal.where('profileId').equals(this.profileId).filter(row=>row.state!=='CLEANED').count()+await this.db.blobManifest.where('profileId').equals(this.profileId).filter(row=>row.state==='STAGED').count()+await this.db.outbox.where('profileId').equals(this.profileId).filter(row=>row.state==='pending'||row.state==='uncertain').count()+await this.db.settings.where('key').startsWith('sync:cleanup:'+this.profileId+':').count(),
   }));
-  return Object.freeze({epoch:state.epoch,dbVersion:this.db.verno,acknowledged:state.strict&&!this.lifetime.signal.aborted,
+  return Object.freeze({epoch:state.epoch,dbVersion:this.db.verno,acknowledged:state.strict&&this.strictState==='STRICT_READY'&&!this.lifetime.signal.aborted,
    activeJobs:Math.max(before,busy()),pendingWrites:state.pendingWrites});
  }
  async prepareOffline(explicit:boolean,signal:AbortSignal){
