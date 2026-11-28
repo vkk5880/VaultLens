@@ -1,0 +1,145 @@
+package com.vaultlens.core.ui.consent
+
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.Density
+import com.vaultlens.core.ui.editor.MarkdownNoteEditorScreen
+import com.vaultlens.core.ui.editor.NoteEditorUiState
+import com.vaultlens.core.ui.theme.VaultLensTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w411dp-h915dp")
+class ConsentAndEditorUiTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun `SanitizeConsentSheet enforces public question validation before approving cloud send`() {
+        var approved = false
+        var draft by mutableStateOf("Summarize account [REDACTED_EMAIL_1]")
+        var valid by mutableStateOf(true)
+        var validationMsg by mutableStateOf<String?>(null)
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(density = 1f, fontScale = 2.0f)) {
+                VaultLensTheme {
+                    SanitizeConsentSheet(
+                        state = SanitizeConsentUiState(
+                            isOpen = true,
+                            originalQuestion = "Summarize account alice@secret.org",
+                            sanitizedDraft = draft,
+                            isPublicQuestionValid = valid,
+                            validationError = validationMsg,
+                            redactions = listOf(
+                                RedactionTokenUi("[REDACTED_EMAIL_1]", "EMAIL", "alice@secret.org"),
+                            ),
+                            canConfirmApprove = valid,
+                            blockedReason = null,
+                        ),
+                        onPublicQuestionChange = { updated ->
+                            draft = updated
+                            if (updated.contains("alice@secret.org")) {
+                                valid = false
+                                validationMsg = "Sensitive value must remain redacted before cloud send."
+                            } else {
+                                valid = updated.isNotBlank()
+                                validationMsg = if (valid) null else "Public question cannot be empty."
+                            }
+                        },
+                        onApproveAndSend = { approved = true },
+                        onCancel = {},
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("approve_sanitize_send_btn").assertIsEnabled()
+
+        // Re-inserting omitted secret invalidates approval and disables send
+        composeRule.onNodeWithTag("public_question_input")
+            .performTextReplacement("Summarize account alice@secret.org")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("public_question_validation_error").assertIsDisplayed()
+        composeRule.onNodeWithTag("approve_sanitize_send_btn").assertIsNotEnabled()
+
+        // Valid sanitized edit restores approval
+        composeRule.onNodeWithTag("public_question_input")
+            .performTextReplacement("Summarize quarterly status")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("approve_sanitize_send_btn").assertIsEnabled().performClick()
+        assertTrue(approved)
+    }
+
+    @Test
+    fun `NanoSetupCard renders downloading progress and MarkdownNoteEditor neutralizes hostile preview`() {
+        var preview by mutableStateOf(false)
+        var saved = false
+        var downloadClicked = false
+
+        composeRule.setContent {
+            VaultLensTheme {
+                androidx.compose.foundation.layout.Column {
+                    NanoSetupCard(
+                        state = NanoSetupUiState(
+                            status = NanoUiStatus.DOWNLOADABLE,
+                            downloadedBytes = 0L,
+                            totalBytes = 1000L,
+                            detailMessage = "Ready to download Gemini Nano 4",
+                        ),
+                        onDownload = { downloadClicked = true },
+                        onRetry = {},
+                    )
+                    MarkdownNoteEditorScreen(
+                        state = NoteEditorUiState(
+                            noteId = "n1",
+                            title = "Field Receipt Note",
+                            bodyMarkdown = "Paid [x](javascript:alert(1)) <script>steal()</script>",
+                            isVaultTier = true,
+                            previewMode = preview,
+                            dirty = true,
+                            wordCount = 5,
+                        ),
+                        onTitleChange = {},
+                        onBodyChange = {},
+                        onTogglePreview = { preview = it },
+                        onInsertSnippet = {},
+                        onSave = { saved = true },
+                        onBack = {},
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("nano_download_btn").performClick()
+        assertTrue(downloadClicked)
+
+        composeRule.onNodeWithTag("editor_mode_preview_btn").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("x [blocked link]", substring = true).assertIsDisplayed()
+
+        composeRule.onNodeWithTag("editor_save_btn").performClick()
+        assertTrue(saved)
+        assertEquals(true, preview)
+    }
+}
