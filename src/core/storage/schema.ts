@@ -4,9 +4,8 @@ import { dateOnly, instant, record, epoch, identity, source } from '../contracts
 
 const text = z.string().max(131072);
 const short = z.string().max(256);
-export const CHAT_PROMPT_LIMIT = 4000;
-export const CHAT_DRAFT_LIMIT = 32768;
-export const CHAT_RESPONSE_BYTES = 49152;
+import {CHAT_DRAFT_LIMIT,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
+export {CHAT_PROMPT_LIMIT,CHAT_DRAFT_LIMIT,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
 const storedResponseBytes = CHAT_RESPONSE_BYTES + 128;
 const money = z.object({ minor: z.number().int().safe(), currency: z.string().regex(/^[A-Z]{3}$/) }).strict();
 export const turnSchema = z.object({
