@@ -1,0 +1,126 @@
+package com.vaultlens.core.ui.chat
+
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.Density
+import com.vaultlens.core.contracts.ObservedInferenceSource
+import com.vaultlens.core.ui.theme.VaultLensTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w411dp-h915dp")
+class HybridChatScreenTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun `DeviceOnly locks cloud modes with explanation, Stop stops streaming, hostile markdown is inert, and stale citations disabled at 2x scale`() {
+        var stopped = false
+        var selectedModeExplanation by mutableStateOf<String?>(null)
+        var isGenerating by mutableStateOf(true)
+        var turnSource by mutableStateOf(ObservedInferenceSource.UNKNOWN)
+
+        val hostileMd = """
+            Hello [bad](javascript:alert(1))
+            <script>steal()</script>
+            ![tracker](https://evil.example/pixel.png)
+            [docs](https://example.org/docs)
+        """.trimIndent()
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(density = 1f, fontScale = 2.0f)) {
+                VaultLensTheme {
+                    HybridChatScreen(
+                        state = ChatUiState(
+                            isDeviceOnly = true,
+                            nanoReady = true,
+                            policyEpoch = 2L,
+                            threads = listOf(ChatThreadSummaryUi("c1", "Field Chat", false, "Now")),
+                            activeChatId = "c1",
+                            turns = listOf(
+                                ChatTurnUi(
+                                    turnId = "t1",
+                                    isUser = false,
+                                    markdownBody = hostileMd,
+                                    isStreaming = isGenerating,
+                                    observedSource = turnSource,
+                                    durationLabel = "120 ms",
+                                    citations = listOf(
+                                        CitationChipUi("h1", "Note 1", isStaleOrRestricted = true),
+                                        CitationChipUi("h2", "Note 2", isStaleOrRestricted = false),
+                                    ),
+                                )
+                            ),
+                            composerModes = listOf(
+                                ComposerModeOptionUi("AUTO", "Auto", false, false, null),
+                                ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", true, true, "Locked while Device Only shield is active."),
+                            ),
+                            isGenerating = isGenerating,
+                            statusAnnouncement = "Response complete",
+                            lockedModeExplanation = selectedModeExplanation,
+                        ),
+                        onSelectThread = {},
+                        onDraftChange = {},
+                        onSelectMode = { id ->
+                            if (id == "CLOUD_ONLY") {
+                                selectedModeExplanation = "Locked while Device Only shield is active."
+                            }
+                        },
+                        onToggleDeviceOnly = {},
+                        onSend = {},
+                        onStop = {
+                            stopped = true
+                            isGenerating = false
+                            turnSource = ObservedInferenceSource.ON_DEVICE
+                        },
+                        onRegenerate = {},
+                        onEditAndResend = {},
+                        onSaveAsNote = {},
+                        onCitationClick = {},
+                        onPickPhoto = {},
+                        onPickDocument = {},
+                        onDismissModeExplanation = { selectedModeExplanation = null },
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        // Hostile script/image neutralized and external link inert in DeviceOnly
+        composeRule.onNodeWithText("bad [blocked link]", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("[Image blocked: tracker]", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("docs (inert in Device Only)", substring = true).assertIsDisplayed()
+
+        // Stale citation disabled
+        composeRule.onNodeWithTag("citation_chip_h1").assertIsNotEnabled()
+
+        // Locked cloud mode chip explains reason when tapped
+        composeRule.onNodeWithTag("mode_chip_CLOUD_ONLY").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("locked_mode_explanation").assertIsDisplayed()
+
+        // Stop cancels generation and reveals Observed Source badge
+        composeRule.onNodeWithTag("stop_generation_btn").performClick()
+        composeRule.waitForIdle()
+        assertTrue(stopped)
+        composeRule.onNodeWithTag("observed_source_badge_t1").assertIsDisplayed()
+        assertEquals(ObservedInferenceSource.ON_DEVICE, turnSource)
+    }
+}
