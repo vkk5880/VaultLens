@@ -6,6 +6,12 @@ export const CHAT_PROMPT_LIMIT = 4000;
 export const CHAT_DRAFT_LIMIT = 32768;
 export const CHAT_RESPONSE_BYTES = 49152;
 
+/** Streaming is provisional; retain only complete chunks within the shared UTF-8 response budget. */
+export function appendChatPreview(previous:string,chunk:string):string {
+ const next=previous+chunk;
+ return next.length<=CHAT_RESPONSE_BYTES&&new TextEncoder().encode(next).byteLength<=CHAT_RESPONSE_BYTES?next:previous;
+}
+
 const snapshotSchema = z.object({
   operationId: identity, profileId: identity, policyEpoch: epoch,
   configVersion: revision, capabilityVersion: revision,
