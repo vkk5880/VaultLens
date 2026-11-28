@@ -1,6 +1,6 @@
 import {z} from 'zod';
 import type {OperationContext} from '../contracts/runtime';
-import {remainingMs} from '../contracts/runtime';
+import {remainingMs,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
 import type {SafeError} from '../contracts/errors';
 import {failure} from '../contracts/errors';
 import type {Source} from '../contracts/domain';
@@ -9,7 +9,7 @@ import type {AdmissionRequest} from '../policy/egress';
 import type {EgressBroker,PersistResult} from '../policy/dispatch';
 import type {ModelResult} from './adapters/hybrid';
 
-const finalSchema=z.object({text:z.string().max(49152),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
+const finalSchema=z.object({text:z.string().max(CHAT_RESPONSE_BYTES).refine(text=>new TextEncoder().encode(text).length<=CHAT_RESPONSE_BYTES),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.string().max(64),blocked:z.boolean(),elapsedMs:z.number().int().nonnegative()}).strict();
 export type ChatEvent=Readonly<({kind:'start'}|{kind:'chunk';text:string}|{kind:'final';text:string;observed:ModelResult['observed']}|
  {kind:'error';error:SafeError;partial:boolean}|{kind:'cancel';partial:boolean})&{runId:string;epoch:number;sequence:number}>;
@@ -35,9 +35,9 @@ export class ChatRun{
  private async chunk(text:string){
   if(!await this.current())return;
   const n=new TextEncoder().encode(text).length;
-  if(this.#bytes+n>49152)throw new Error('QUOTA');this.#bytes+=n;this.event({kind:'chunk',text});
+  if(this.#bytes+n>CHAT_RESPONSE_BYTES)throw new Error('QUOTA');this.#bytes+=n;this.event({kind:'chunk',text});
  }
- private valid(result:ModelResult){return result.finish==='STOP'&&!result.blocked&&!!result.text.trim()&&result.text.length<=32768;}
+ private valid(result:ModelResult){return result.finish==='STOP'&&!result.blocked&&!!result.text.trim()&&new TextEncoder().encode(result.text).length<=CHAT_RESPONSE_BYTES;}
  private async start(){if(this.#started||!await this.current())throw new Error('STALE_OPERATION');this.#started=true;this.event({kind:'start'});}
  async local(run:(signal:AbortSignal,chunk:(text:string)=>Promise<void>)=>Promise<ModelResult>,evidence:readonly Source[]){
   try{
@@ -62,7 +62,7 @@ export class ChatRun{
      // Broker applies events under the admission lock. No awaits or second dispatch in callback.
      if(event.kind==='chunk'&&typeof event.data==='string'){
       const n=new TextEncoder().encode(event.data).length;
-      if(this.#bytes+n>49152)throw new Error('QUOTA');this.#bytes+=n;
+      if(this.#bytes+n>CHAT_RESPONSE_BYTES)throw new Error('QUOTA');this.#bytes+=n;
       this.event({kind:'chunk',text:event.data});
      }
     },async(data,guard)=>{
