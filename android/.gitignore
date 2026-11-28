@@ -1,0 +1,27 @@
+# Gradle & Build
+.gradle/
+build/
+**/build/
+captures/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+
+# Local environment & secrets (NEVER commit)
+local.properties
+app/google-services.json
+**/google-services.json
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# Debug traces & test outputs
+*.hprof
+*.log
+android-test-traces/
