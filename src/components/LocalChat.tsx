@@ -16,7 +16,7 @@ import {MutationReview} from './MutationReview';
 import type {MutationPreview} from '../core/tools/mutation-review';
 import type {LocalWorkspace} from '../core/knowledge/local-workspace';
 
-export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;workspace:LocalWorkspace;onChanged:()=>Promise<void>}){
+export function LocalChat({record,workspace,onChanged,lockEpoch=0}:{record:NormalRecord;workspace:LocalWorkspace;onChanged:()=>Promise<void>;lockEpoch?:number}){
  const {turns}=threadSchema.parse(record.payload.fields);
  const [draft,setDraft]=useState(''),[ready,setReady]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
  const [cloudActive,setCloudActive]=useState(false),[partial,setPartial]=useState(''),[setup,setSetup]=useState(false);
@@ -73,8 +73,8 @@ export function LocalChat({record,workspace,onChanged}:{record:NormalRecord;work
   {visible.map(turn=><article key={turn.id} className="chat-turn" aria-label={turn.role==='assistant'?'Assistant response':'User message'}>
    <strong>{turn.role==='assistant'?'Assistant':'You'}</strong>
    {turn.role==='assistant'?<SafeMarkdown text={turn.text} enhanced={turn.status==='complete'}/>:<p style={{whiteSpace:'pre-wrap'}}>{turn.text}</p>}
-   {turn.evidence.map((ref,i)=><SourceViewer key={i} workspace={workspace} thread={id} revision={revision} turn={turn.id} reference={ref} label={'Source '+(i+1)}/>)}
-   <SaveNote workspace={workspace} thread={id} revision={revision} turn={turn} onSaved={onChanged} disabled={busy||cloudActive||setup||!!proposal}/>
+   {turn.evidence.map((ref,i)=><SourceViewer key={i} workspace={workspace} thread={id} revision={revision} turn={turn.id} reference={ref} label={'Source '+(i+1)} lockEpoch={lockEpoch}/>)}
+   <SaveNote workspace={workspace} thread={id} revision={revision} turn={turn} onSaved={onChanged} disabled={busy||cloudActive||setup||!!proposal} lockEpoch={lockEpoch}/>
    {turn.role==='user'&&<button type="button" disabled={blocked||!ready} onClick={()=>{setDraft(turn.text);setFork({parentId:turn.parentId});}}>Edit and resend</button>}
    {turn.role==='assistant'&&<button type="button" disabled={blocked||!ready||!hostIdle||(!localReady&&(localRoute||!workspace.cloudAIAvailable))||!turns.some(t=>t.id===turn.parentId&&t.role==='user'&&t.text.length<=CHAT_PROMPT_LIMIT)} onClick={()=>{const question=turns.find(t=>t.id===turn.parentId&&t.role==='user');if(!question||!canStartCloud())return;if(localReady)void ask(question.text,question.parentId,question.id);else{setDraft(question.text);setFork({parentId:question.parentId,regenerateUserId:question.id});}}}>Regenerate</button>}
   </article>)}

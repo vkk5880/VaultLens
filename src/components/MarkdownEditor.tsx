@@ -5,10 +5,10 @@ import {markdown} from '@codemirror/lang-markdown';
 import {SafeMarkdown} from './SafeMarkdown';
 
 const LIMIT=131072;
-interface EditorProps{value:string;onChange:(value:string)=>void;disabled?:boolean;styleNonce?:string|null}
+interface EditorProps{value:string;onChange:(value:string)=>void;disabled?:boolean;styleNonce?:string|null;sessionKey?:string|number}
 
 /** The enhanced editor is only mounted with host-verified local assets and a CSP style nonce. */
-function CodeMirrorDraft({value,onChange,disabled=false,styleNonce,onUnavailable}:EditorProps&{styleNonce:string;onUnavailable:()=>void}){
+function CodeMirrorDraft({value,onChange,disabled=false,styleNonce,sessionKey=0,onUnavailable}:EditorProps&{styleNonce:string;onUnavailable:()=>void}){
  const host=useRef<HTMLDivElement>(null),view=useRef<EditorView|null>(null);
  const editable=useRef(new Compartment());
  const latest=useRef({value,onChange,disabled,onUnavailable});
@@ -31,7 +31,7 @@ function CodeMirrorDraft({value,onChange,disabled=false,styleNonce,onUnavailable
    view.current=editor;
   }catch{editor?.destroy();latest.current.onUnavailable();}
   return()=>{editor?.destroy();if(view.current===editor)view.current=null;};
- },[styleNonce]);
+ },[styleNonce,sessionKey]);
  useEffect(()=>{
   const editor=view.current;if(!editor||editor.state.doc.toString()===value)return;
   editor.dispatch({changes:{from:0,to:editor.state.doc.length,insert:value}});
@@ -42,12 +42,13 @@ function CodeMirrorDraft({value,onChange,disabled=false,styleNonce,onUnavailable
  return <div ref={host}/>;
 }
 
-export function MarkdownEditor({value,onChange,disabled=false,styleNonce}:EditorProps){
+export function MarkdownEditor({value,onChange,disabled=false,styleNonce,sessionKey=0}:EditorProps){
  const [preview,setPreview]=useState(false),[editorFailed,setEditorFailed]=useState(false);
+ useEffect(()=>{setPreview(false);},[sessionKey]);
  return <div className="markdown-editor">
-  {styleNonce&&!editorFailed?<CodeMirrorDraft value={value} onChange={onChange} disabled={disabled} styleNonce={styleNonce} onUnavailable={()=>setEditorFailed(true)}/>:
+  {styleNonce&&!editorFailed?<CodeMirrorDraft value={value} onChange={onChange} disabled={disabled} styleNonce={styleNonce} sessionKey={sessionKey} onUnavailable={()=>setEditorFailed(true)}/>:
    <label>Markdown draft<textarea value={value} maxLength={LIMIT} disabled={disabled} onChange={e=>onChange(e.target.value)}/></label>}
   <button type="button" aria-expanded={preview} onClick={()=>setPreview(v=>!v)}>{preview?'Hide preview':'Preview Markdown'}</button>
-  {preview&&<SafeMarkdown text={value}/>}
+  {preview&&<SafeMarkdown text={value} enhanced/>}
  </div>;
 }

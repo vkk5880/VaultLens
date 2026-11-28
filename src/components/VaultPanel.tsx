@@ -4,7 +4,7 @@ import type {VaultWorkspace} from '../core/knowledge/vault-workspace';
 import {VaultDrawer} from './VaultDrawer';
 import {VaultRecords} from './VaultRecords';
 
-export function VaultPanel({workspace,onChanged}:{workspace:LocalWorkspace;onChanged?:()=>Promise<void>}){
+export function VaultPanel({workspace,onChanged,onLock}:{workspace:LocalWorkspace;onChanged?:()=>Promise<void>;onLock?:()=>void}){
  const [vault,setVault]=useState<VaultWorkspace|null>(null),[unavailable,setUnavailable]=useState(false);
  useEffect(()=>{
   let active=true;
@@ -12,12 +12,12 @@ export function VaultPanel({workspace,onChanged}:{workspace:LocalWorkspace;onCha
   return()=>{active=false;};
  },[workspace]);
  if(!vault)return <section aria-label="Vault"><h2>Vault</h2><p>{unavailable?'Secure Vault unavailable.':'Opening Vault…'}</p></section>;
- return <ConnectedVault vault={vault} workspace={workspace} {...(onChanged?{onChanged}:{})}/>;
+ return <ConnectedVault vault={vault} workspace={workspace} {...(onChanged?{onChanged}:{})} {...(onLock?{onLock}:{})}/>;
 }
-function ConnectedVault({vault,workspace,onChanged}:{vault:VaultWorkspace;workspace:LocalWorkspace;onChanged?:()=>Promise<void>}){
+function ConnectedVault({vault,workspace,onChanged,onLock}:{vault:VaultWorkspace;workspace:LocalWorkspace;onChanged?:()=>Promise<void>;onLock?:()=>void}){
  const view=useSyncExternalStore(vault.subscribe,vault.snapshot,vault.snapshot);
  const [transition,setTransition]=useState('');
- useEffect(()=>{setTransition('');},[view.generation]);
+ useEffect(()=>{setTransition('');if(!view.unlocked)onLock?.();},[view.generation,view.unlocked,onLock]);
  return <VaultDrawer configured={view.configured} unlocked={view.unlocked} pending={view.pending}
   onUnlock={(password,setup)=>vault.unlock(password,setup)} onLock={()=>vault.lock()}>
   {view.unlocked&&<VaultRecords key={view.generation} vault={vault} moveEnabled={workspace.vaultMovesEnabled} syncEnabled={workspace.syncEnabled}

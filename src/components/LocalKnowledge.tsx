@@ -27,6 +27,8 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
  const [view,setView]=useState<'all'|'chat'|'note'>('all');
  const [filters,setFilters]=useState<BrowserFilters>(defaultBrowserFilters);
  const [query,setQuery]=useState(''),[searchView,setSearchView]=useState<LocalSearchView|null>(null);
+ const [vaultLockEpoch,setVaultLockEpoch]=useState(0);
+ const onVaultLock=useCallback(()=>setVaultLockEpoch(n=>n+1),[]);
  const current=useRef<LocalWorkspace|null>(null),generation=useRef(0),searchGeneration=useRef(0);
  const selectedRef=useRef<string|null>(null);
  const selectRecord=useCallback((id:string|null)=>{selectedRef.current=id;setSelected(id);},[]);
@@ -103,7 +105,7 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
   {workspace&&<>
    <nav aria-label="Workspace sections"><a href="#workspace-chats">Chats</a> · <a href="#workspace-knowledge">Knowledge</a> · <a href="#workspace-vault">Vault</a> · <a href="#workspace-notes">Notes</a> · <a href="#workspace-settings">Settings</a></nav>
    <section id="workspace-chats"><h2>Ask anything</h2><button type="button" onClick={()=>void workspace.newChat('New chat').then(async r=>{await refresh();if(current.current===workspace){selectRecord(r.id);setView('chat');}}).catch(()=>setStatus('Unable to create chat.'))}>Start a chat</button><ChatSidebar records={records} selected={selected} onSelect={selectRecord}/></section>
-   <section id="workspace-vault"><VaultPanel workspace={workspace} onChanged={refresh}/></section>
+   <section id="workspace-vault"><VaultPanel workspace={workspace} onChanged={refresh} onLock={onVaultLock}/></section>
    <section id="workspace-settings"><Settings workspace={workspace}/><OfflineSetup workspace={workspace}/><WorkspaceStorage workspace={workspace} onChanged={refresh}/><WorkspaceSync workspace={workspace} selected={item??null} onChanged={refresh}/><PrivacyActivity workspace={workspace}/></section>
    <h2 id="workspace-knowledge">Knowledge</h2>
    <KnowledgeCapture onCapture={async input=>{const result=await workspace.capture(input);await refresh();if(result.index!=='READY')setStatus('Saved locally. Indexing pending.');}}/>
@@ -114,7 +116,7 @@ export function LocalKnowledge({release,transitionVerified,recoveryVerified}:{re
    {searchView?<LocalSearchResults view={searchView} onOpen={hit=>void openSearchHit(hit)}/>:
    <ul>{records.filter(r=>view==='all'||r.metadata.kind===view).map(r=><li key={r.metadata.id}><button type="button" onClick={()=>selectRecord(r.metadata.id)}>{r.payload.title||'Untitled'} ({r.metadata.kind})</button></li>)}</ul>}
    {item&&<div key={item.metadata.id+':'+item.metadata.revision}><p>Revision {item.metadata.revision} · {item.metadata.policy.egress} · {item.metadata.origin}</p>
-    {item.metadata.kind==='chat'?<LocalChat workspace={workspace} record={item} onChanged={refresh}/>:<LocalRecordEditor workspace={workspace} record={item} onChanged={refresh}/>}
+    {item.metadata.kind==='chat'?<LocalChat workspace={workspace} record={item} onChanged={refresh} lockEpoch={vaultLockEpoch}/>:<LocalRecordEditor workspace={workspace} record={item} onChanged={refresh} lockEpoch={vaultLockEpoch}/>}
     {item.metadata.kind==='document'&&<AttachmentPanel workspace={workspace} record={item} onChanged={refresh}/>}
     {item.metadata.kind==='chat'&&<button type="button" disabled={moving} onClick={()=>{const title=window.prompt('Rename chat',item.payload.title);if(title?.trim())void workspace.renameChat(item.metadata.id,item.metadata.revision,title).then(()=>refresh()).catch(()=>setStatus('Unable to rename chat.'));}}>Rename chat</button>}
     <LocalRecordPolicy workspace={workspace} record={item} onChanged={refresh}/>
