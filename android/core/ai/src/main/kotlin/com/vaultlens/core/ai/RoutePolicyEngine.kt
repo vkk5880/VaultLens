@@ -63,6 +63,9 @@ object RoutePolicyEngine {
             }
 
         if (input.strictDeviceOnly || input.chatLocalOnly || input.vaultActive || input.config.emergencyLocalOnly) {
+            if (input.strictDeviceOnly && input.mode == ComposerMode.CLOUD_ONLY) {
+                return RouteDecision(input.mode, null, RouteNextAction.BLOCKED, "cloud-locked-device-only", false)
+            }
             return onlyLocal()
         }
 

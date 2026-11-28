@@ -85,7 +85,13 @@ class HybridChatOrchestratorTest {
                 emit(HybridStreamChunk("total $12.50", ObservedInferenceSource.ON_DEVICE, true))
             }
         }
-        val adapter = HybridInferenceAdapter(broker, nanoMgr, transport, { epochStore.epoch.value })
+        val adapter = HybridInferenceAdapter(
+            broker = broker,
+            nanoReadinessManager = nanoMgr,
+            transport = transport,
+            activeEpochProvider = { epochStore.epoch.value },
+            nowElapsedMs = { clock.get() },
+        )
         val ramIndex = VaultRamSearchIndex(com.vaultlens.core.crypto.VaultSession(), backgroundScope)
         val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, com.vaultlens.core.crypto.VaultSession())
         val registry = BoundedToolRegistry(db, writerLock, retrieval, { epochStore.epoch.value })
@@ -128,7 +134,12 @@ class HybridChatOrchestratorTest {
 
             override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow<HybridStreamChunk> {}
         }
-        val adapter = HybridInferenceAdapter(broker, nanoMgr, transport, { epochStore.epoch.value })
+        val adapter = HybridInferenceAdapter(
+            broker = broker,
+            nanoReadinessManager = nanoMgr,
+            transport = transport,
+            activeEpochProvider = { epochStore.epoch.value },
+        )
         val ramIndex = VaultRamSearchIndex(com.vaultlens.core.crypto.VaultSession(), backgroundScope)
         val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, com.vaultlens.core.crypto.VaultSession())
         val registry = BoundedToolRegistry(db, writerLock, retrieval, { epochStore.epoch.value })

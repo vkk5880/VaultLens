@@ -83,7 +83,9 @@ class RedactionReviewSessionTest {
 
     @Test
     fun `Pass 1 rejects non-ON_DEVICE responses and edit() invalidates prior approval grants`() = runTest {
-        val ctx = OperationContext("22222222-2222-4222-8222-222222222222", profileId, 0L, 1L, 1L, OperationPurpose.INFER)
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+        val currentEpoch = epochStore.epoch.value
+        val ctx = OperationContext("22222222-2222-4222-8222-222222222222", profileId, currentEpoch, 1L, 1L, OperationPurpose.INFER)
         val invalidations = AtomicInteger(0)
 
         val badTransport = object : HybridTransportPort {
@@ -127,8 +129,7 @@ class RedactionReviewSessionTest {
         assertTrue(preview2.reviewGeneration > preview1.reviewGeneration)
 
         // Cloud pass sends ONLY approved public question, never original private text or omissions
-        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
-        val cloudGrant = EffectRequest.mint("33333333-3333-4333-8333-333333333333", profileId, epochStore.epoch.value, 0L, 0L, EffectKind.CLOUD_AI, true)
+        val cloudGrant = EffectRequest.mint("33333333-3333-4333-8333-333333333333", profileId, currentEpoch, 0L, 0L, EffectKind.CLOUD_AI, true)
         val rehydrated = session.executeCloudBridgeAndRehydrate(goodAdapter, "gemini-3-flash-preview", cloudGrant)
         assertEquals(listOf("When are quarterly estimated tax payments due?"), outboundPrompts)
         assertFalse(outboundPrompts.single().contains("Alice"))
