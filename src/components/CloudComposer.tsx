@@ -23,17 +23,18 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
  const [publicText,setPublicText]=useState(''),[partial,setPartial]=useState(''),[completedAggregate,setCompletedAggregate]=useState('');
  const controller=useRef<AbortController|null>(null);
  const generation=useRef(0), action=useRef(false);
+ const mediaInput=useRef<HTMLInputElement|null>(null);
  const [routeReady,setRouteReady]=useState(workspace.aiState==='ready');
  useEffect(()=>{const timer=window.setInterval(()=>setRouteReady(workspace.aiState==='ready'),250);return()=>window.clearInterval(timer);},[workspace]);
  const localPreferred=preferLocal(mode,routeReady,workspace.cloudAIAvailable);
  const current=(ticket:number)=>ticket===generation.current&&!controller.current?.signal.aborted;
  useEffect(()=>()=>{generation.current++;const lease=controller.current;controller.current=null;if(lease){lease.abort();void workspace.cancelCloudAI().catch(()=>{});}},[workspace,thread,revision]);
- useEffect(()=>{setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');},[mode,parentId,question]);
+ useEffect(()=>{setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setCompletedAggregate('');if(mediaInput.current)mediaInput.current.value='';},[mode,parentId,question]);
  function cancel(){
   const ticket=++generation.current;controller.current?.abort();controller.current=null;
   action.current=true;setBusy(true);
   void workspace.cancelCloudAI().catch(()=>{if(current(ticket))setStatus('Device Only teardown pending.');}).finally(()=>{if(current(ticket)){action.current=false;setBusy(false);onActive(false);}});
-  setPreview(null);setCompletedAggregate('');setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setPartial('');setApproved(false);setPublicText('');
+  setPreview(null);setCompletedAggregate('');setAggregateMode(false);setAggregate(null);setMedia([]);setMediaConfirmed(false);setPartial('');setApproved(false);setPublicText('');if(mediaInput.current)mediaInput.current.value='';
  }
  async function prepare(){
   if(disabled||busy||action.current||!question.trim()||question.length>CHAT_PROMPT_LIMIT||controller.current||localPreferred)return;
@@ -87,7 +88,7 @@ export function CloudComposer({workspace,thread,revision,question,disabled,onAct
   {localPreferred&&<p>On-device model ready. Use Ask on device; no cloud review is needed.</p>}
   {workspace.cloudAggregateAvailable&&parentId===undefined&&mode==='cloud-only'&&<><label><input type="checkbox" checked={aggregateMode} disabled={disabled||busy} onChange={e=>{setAggregateMode(e.target.checked);setAggregate(null);setMedia([]);setMediaConfirmed(false);}}/>Use reviewed public aggregate</label>
   {aggregateMode&&<AggregateSelection workspace={workspace} onChange={setAggregate} disabled={disabled||busy}/>}</>}
-  {workspace.cloudMediaAvailable&&mode==='cloud-only'&&!aggregateMode&&<><label>Public media (optional)<input type="file" multiple accept="image/jpeg,image/png,application/pdf,audio/wav,video/mp4" disabled={disabled||busy} onChange={e=>{setMedia(Array.from(e.currentTarget.files??[]));setMediaConfirmed(false);}}/></label>
+  {workspace.cloudMediaAvailable&&mode==='cloud-only'&&!aggregateMode&&<><label>Public media (optional)<input ref={mediaInput} type="file" multiple accept="image/jpeg,image/png,application/pdf,audio/wav,video/mp4" disabled={disabled||busy} onChange={e=>{setMedia(Array.from(e.currentTarget.files??[]));setMediaConfirmed(false);}}/></label>
    {media.length>0&&<label><input type="checkbox" checked={mediaConfirmed} disabled={disabled||busy} onChange={e=>setMediaConfirmed(e.target.checked)}/>Selected files are independently public or synthetic, nonpersonal and nonconfidential.</label>}</>}
   <button type="button" disabled={disabled||busy||action.current||!question.trim()||question.length>CHAT_PROMPT_LIMIT||localPreferred||(media.length>0&&!mediaConfirmed)||(aggregateMode&&!aggregate)} onClick={()=>void prepare()}>Open explicit online review</button></>}
   {preview?.kind==='redaction'&&<RedactionReview original={preview.value.original} question={publicText}
