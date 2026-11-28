@@ -39,6 +39,27 @@ class VaultAccessScope internal constructor(
 ) {
     fun isCurrent(activeGeneration: Long, activeEpoch: Long): Boolean =
         !job.isCancelled && unlockGeneration == activeGeneration && policyEpoch == activeEpoch
+
+    suspend fun sealWithAccess(
+        cipher: VaultCipher,
+        expected: EnvelopeIdentity,
+        plaintext: ByteArray,
+    ): CiphertextEnvelope = cipher.seal(
+        ctx = EncryptionContext(profileId = profileId, policyEpoch = policyEpoch, isCancelled = { job.isCancelled }),
+        dek = dek,
+        expected = expected,
+        plaintext = plaintext,
+    )
+
+    fun openWithAccess(
+        expected: EnvelopeIdentity,
+        envelope: CiphertextEnvelope,
+    ): ByteArray = VaultCipher.openEnvelope(
+        dek = dek,
+        expected = expected,
+        envelope = envelope,
+        isCancelled = { job.isCancelled },
+    )
 }
 
 /**
