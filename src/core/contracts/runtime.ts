@@ -2,6 +2,10 @@ import { z } from 'zod';
 import { identity, epoch, revision } from './domain';
 import { safeError } from './errors';
 
+export const CHAT_PROMPT_LIMIT = 4000;
+export const CHAT_DRAFT_LIMIT = 32768;
+export const CHAT_RESPONSE_BYTES = 49152;
+
 const snapshotSchema = z.object({
   operationId: identity, profileId: identity, policyEpoch: epoch,
   configVersion: revision, capabilityVersion: revision,
