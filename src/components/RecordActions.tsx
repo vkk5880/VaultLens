@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from 'react';
+import { useId, useRef, useState, type FormEvent } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import { ChatPrivacyAction } from './ChatPrivacyAction';
 import { UiButton, type UiIconName } from './UiButton';
@@ -6,6 +6,7 @@ import { UiBanner } from './UiFeedback';
 import { UiTextInput } from './UiField';
 import { UiDialog } from './UiOverlay';
 import { UiStatusPill, type UiStatusTone } from './UiStatus';
+import './vault.css';
 
 export interface RecordPrivacySnapshot {
   id: string;
@@ -55,6 +56,7 @@ export function RecordActions({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const moveFlightRef = useRef(false);
 
   const privacyValid =
     selectedPrivacy !== null &&
@@ -114,6 +116,25 @@ export function RecordActions({
     }
   }
 
+  async function handleGuardedMoveToVault() {
+    if (
+      moveFlightRef.current ||
+      moving ||
+      !vaultMovesEnabled ||
+      !privacyValid ||
+      selectedPrivacy.locked ||
+      selectedPrivacy.pending
+    ) {
+      return;
+    }
+    moveFlightRef.current = true;
+    try {
+      await onMoveToVault();
+    } finally {
+      moveFlightRef.current = false;
+    }
+  }
+
   return (
     <section className="vl-card vl-section" aria-label="Selected record actions">
       <div className="vl-section">
@@ -127,7 +148,9 @@ export function RecordActions({
           <span className="vl-text-meta">{originLabel}</span>
         </div>
         <details>
-          <summary className="vl-text-meta vl-record-details__summary">Technical record details</summary>
+          <summary className="vl-text-meta vl-record-details__summary">
+            Technical record details
+          </summary>
           <p className="vl-text-meta">
             Revision {record.metadata.revision} · {record.metadata.policy.storage} ·{' '}
             {record.metadata.policy.egress} · {record.metadata.policy.sync} ·{' '}
@@ -164,15 +187,19 @@ export function RecordActions({
 
       <ChatPrivacyAction
         locked={!privacyValid || selectedPrivacy.locked}
-        enabled={vaultMovesEnabled && privacyValid}
+        enabled={vaultMovesEnabled}
         pending={moving || (privacyValid && selectedPrivacy.pending)}
         remoteCleanupPending={privacyValid ? selectedPrivacy.remoteCleanupPending : false}
-        onMove={onMoveToVault}
+        onMove={handleGuardedMoveToVault}
       />
 
-      {!privacyValid && (
-        <p role="status">Privacy state unavailable or refreshing; move disabled.</p>
-      )}
+      <p
+        role="status"
+        aria-live="polite"
+        className={!privacyValid ? 'vl-vault-privacy-refresh' : 'vl-vault-status--empty'}
+      >
+        {!privacyValid ? 'Privacy state unavailable or refreshing; move disabled.' : ''}
+      </p>
 
       <UiDialog
         open={renameOpen}
