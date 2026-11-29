@@ -22,6 +22,7 @@ type QueueRow = Queue[number];
 export interface WorkspaceSyncProps {
   workspace: LocalWorkspace;
   selected: NormalRecord | null;
+  lockEpoch?: number | undefined;
   onChanged?: (() => Promise<void>) | undefined;
 }
 
@@ -157,7 +158,7 @@ function QueueItemCard({
   );
 }
 
-export function WorkspaceSync({ workspace, selected, onChanged }: WorkspaceSyncProps) {
+export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: WorkspaceSyncProps) {
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<
     'selected' | 'cancelled' | 'collision' | 'unavailable' | null
@@ -207,9 +208,23 @@ export function WorkspaceSync({ workspace, selected, onChanged }: WorkspaceSyncP
     resolver?.(retained);
   }
 
+  const prevLockEpoch = useRef(lockEpoch);
+
   useEffect(() => {
     setStageSecret('');
-  }, [selected?.metadata.id]);
+  }, [selected?.metadata.id, selected?.metadata.revision]);
+
+  useEffect(() => {
+    if (prevLockEpoch.current !== lockEpoch) {
+      prevLockEpoch.current = lockEpoch;
+      conflictChoice.current?.(null);
+      finishRetention(false);
+      setStageSecret('');
+      setCleanupId('');
+      setRecoveryEnvelope('');
+      setRecoveryPassword('');
+    }
+  }, [lockEpoch]);
 
   useEffect(() => {
     const unsubscribe = workspace.syncSubscribe(() => {
@@ -235,7 +250,10 @@ export function WorkspaceSync({ workspace, selected, onChanged }: WorkspaceSyncP
     };
   }, [workspace]);
 
-  const run = async (action: () => Promise<void>) => {
+  const run = async (
+    action: () => Promise<void>,
+    cancelledMessage = 'Sync operation cancelled. Local records were preserved.',
+  ) => {
     setBusy(true);
     setStatus('');
     try {
@@ -243,7 +261,7 @@ export function WorkspaceSync({ workspace, selected, onChanged }: WorkspaceSyncP
     } catch (err) {
       setStatus(
         err instanceof Error && err.message === 'CANCELLED'
-          ? 'Recovery key creation cancelled.'
+          ? cancelledMessage
           : 'Sync refused or unavailable. Local records were preserved.',
       );
     } finally {
@@ -341,7 +359,7 @@ export function WorkspaceSync({ workspace, selected, onChanged }: WorkspaceSyncP
                         ? 'Recovery material retained and local key initialized.'
                         : 'Recovery key creation cancelled.',
                     );
-                  })
+                  }, 'Recovery key creation cancelled.')
                 }
               >
                 Create Normal recovery key
@@ -469,7 +487,7 @@ export function WorkspaceSync({ workspace, selected, onChanged }: WorkspaceSyncP
               <ul className="vl-sync-queue-list">
                 {queue.map(row => (
                   <QueueItemCard
-                    key={row.id}
+                    key={`${row.id}:${lockEpoch ?? 0}`}
                     row={row}
                     busy={busy}
                     tierEnabled={row.tier === 'NORMAL' ? tiers.normal : tiers.vault}
@@ -493,7 +511,7 @@ export function WorkspaceSync({ workspace, selected, onChanged }: WorkspaceSyncP
                           'Conflict resolution staged. Reconnect and review before dispatch.',
                         );
                         setQueue(await workspace.syncQueue());
-                      });
+                      }, 'Conflict review cancelled. Local records were preserved.');
                     }}
                     onDispatch={(targetRow, secret) => {
                       if (

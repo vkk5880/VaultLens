@@ -235,7 +235,9 @@
 }
 
 .vl-composer__textarea:focus-visible {
-  outline: none;
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+  border-radius: 6px;
 }
 
 .vl-composer__toolbar {
@@ -340,6 +342,7 @@
     opacity: 1;
   }
 
+  .vl-composer__tool-toggle,
   .vl-branch-bar__select {
     min-height: var(--touch-target-min);
   }

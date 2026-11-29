@@ -11,6 +11,7 @@ import { recordChunks } from '../../src/core/knowledge/indexing';
 import { completedTurn, saveCompletedNote } from '../../src/core/knowledge/notes';
 import type { KnowledgeRepository } from '../../src/core/knowledge/repository';
 import { snapshotNormalBackup } from '../../src/core/storage/backup-snapshot';
+import { rebindArchiveRecord } from '../../src/core/storage/archive-graph';
 import { KnowledgeDb } from '../../src/core/storage/db';
 import { restoreNormalBackup } from '../../src/core/storage/restore-normal';
 import { normalRecord } from '../../src/core/storage/schema';
@@ -483,6 +484,47 @@ describe('UI-19.05 chat persistence compatibility gate', () => {
         expect(restoredThread.turns[1]?.blocks).toEqual([illustrativeBlock]);
       } finally {
         await restoreDb.delete();
+      }
+
+      // Cross-profile rebindArchiveRecord rebinds cited block.sources and reference-preview block.source
+      const citedUser: Turn = {
+        id: crypto.randomUUID(),
+        parentId: null,
+        branchId: crypto.randomUUID(),
+        role: 'user',
+        text: 'Show cited source',
+        status: 'complete',
+        evidence: [],
+      };
+      const citedAssistant: Turn = {
+        id: crypto.randomUUID(),
+        parentId: citedUser.id,
+        branchId: citedUser.branchId,
+        role: 'assistant',
+        text: 'Here is the cited source.',
+        status: 'complete',
+        evidence: [sourceRef],
+        blocks: [makeMetricBlock([sourceRef]), makeReferencePreviewBlock(sourceRef)],
+      };
+      const citedChat = captureValue(PROFILE_ID, {
+        kind: 'chat',
+        title: 'Cited Chat',
+        tags: [],
+        lineage: [sourceRef],
+        fields: {
+          text: `${citedUser.text}\n${citedAssistant.text}`,
+          turns: [citedUser, citedAssistant],
+        },
+      });
+      const reboundProfile = crypto.randomUUID();
+      const rebound = normalRecord.parse(rebindArchiveRecord(citedChat, reboundProfile));
+      const reboundThread = threadSchema.parse(rebound.payload.fields);
+      const reboundAssistant = reboundThread.turns.find(t => t.role === 'assistant')!;
+      expect(reboundAssistant.blocks?.[0]?.sources[0]?.profileId).toBe(reboundProfile);
+      const reboundPreview = reboundAssistant.blocks?.[1];
+      expect(reboundPreview?.kind).toBe('reference-preview');
+      if (reboundPreview?.kind === 'reference-preview') {
+        expect(reboundPreview.source.profileId).toBe(reboundProfile);
       }
     } finally {
       await db.delete();

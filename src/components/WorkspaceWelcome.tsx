@@ -71,8 +71,8 @@ export function WorkspaceWelcome({
         </span>
         <h1 className="vl-heading-welcome">Your knowledge. Your control.</h1>
         <p className="vl-welcome__subtitle">
-          Private local capture, deterministic spreadsheet math, and explicit consent
-          before a single byte leaves your device.
+          Device Only is on by default — private local capture, deterministic spreadsheet
+          math, and explicit consent before a single byte leaves your device.
         </p>
       </div>
 

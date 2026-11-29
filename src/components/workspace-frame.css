@@ -66,6 +66,14 @@
   color: var(--color-text);
 }
 
+.vl-shell__brand-title {
+  margin: 0;
+  font-size: var(--font-size-chat);
+  font-weight: var(--font-weight-page);
+  line-height: var(--line-height-heading);
+  color: var(--color-text);
+}
+
 .vl-shell__brand-icon {
   color: var(--color-primary);
   flex-shrink: 0;
@@ -345,6 +353,17 @@
 @media (max-width: 767px), (pointer: coarse) {
   .vl-nav-item,
   .vl-chat-history__item {
+    min-height: var(--touch-target-min);
+  }
+
+  .vl-shell[data-sidebar-collapsed="true"] .vl-nav-item {
+    width: var(--touch-target-min);
+    min-width: var(--touch-target-min);
+  }
+
+  .vl-record-details__summary {
+    display: inline-flex;
+    align-items: center;
     min-height: var(--touch-target-min);
   }
 }

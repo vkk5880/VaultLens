@@ -169,9 +169,11 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
         {!collapsed ? (
           <div className="vl-shell__brand">
             <UiIcon name="shield" size={24} className="vl-shell__brand-icon" />
-            <span>VaultLens</span>
+            <h1 className="vl-shell__brand-title">VaultLens</h1>
           </div>
-        ) : null}
+        ) : (
+          <h1 className="vl-sr-only">VaultLens</h1>
+        )}
         <UiButton
           variant="icon"
           icon={collapsed ? 'expand' : 'chevron'}

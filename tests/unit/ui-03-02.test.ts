@@ -164,9 +164,20 @@ describe('UI-03.02 workspace navigation and selection', () => {
 
       expect(openSpy).toHaveBeenCalledTimes(1);
 
+      const sidebar = view.host.querySelector('aside[aria-label="Workspace navigation"]');
       const nav = view.host.querySelector('nav[aria-label="Workspace sections"]');
+      expect(sidebar).not.toBeNull();
       expect(nav).not.toBeNull();
-      const buttons = Array.from(nav!.querySelectorAll('button'));
+      const buttons = [
+        ...Array.from(nav!.querySelectorAll<HTMLButtonElement>('button')).filter(
+          b => b.getAttribute('aria-label') !== 'Search',
+        ),
+        ...Array.from(
+          sidebar!.querySelectorAll<HTMLButtonElement>(
+            '.vl-shell__sidebar-footer button',
+          ),
+        ),
+      ];
       expect(buttons.map(b => b.textContent?.trim())).toEqual([
         'Chats',
         'Knowledge',

@@ -127,7 +127,7 @@ export function RecordActions({
           <span className="vl-text-meta">{originLabel}</span>
         </div>
         <details>
-          <summary className="vl-text-meta">Technical record details</summary>
+          <summary className="vl-text-meta vl-record-details__summary">Technical record details</summary>
           <p className="vl-text-meta">
             Revision {record.metadata.revision} · {record.metadata.policy.storage} ·{' '}
             {record.metadata.policy.egress} · {record.metadata.policy.sync} ·{' '}

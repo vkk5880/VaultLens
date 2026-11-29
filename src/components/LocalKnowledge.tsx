@@ -102,7 +102,7 @@ export function LocalKnowledge({
   const hasActiveOperation = useCallback(() => {
     if (moveLease.current) return true;
     const w = current.current;
-    return w !== null && !w.chatAIIdle;
+    return w !== null && !w.syncSelected && !w.chatAIIdle;
   }, []);
 
   const selectRecord = useCallback(
@@ -120,7 +120,9 @@ export function LocalKnowledge({
     (nextSection: WorkspaceSection) => {
       searchGeneration.current++;
       setSearchView(null);
-      applySelection(null);
+      if (nextSection !== 'settings') {
+        applySelection(null);
+      }
       sectionRef.current = nextSection;
       setSection(nextSection);
     },
@@ -328,6 +330,9 @@ export function LocalKnowledge({
       if (w) {
         w.cancelAI();
         await w.cancelCloudAI().catch(() => {});
+        if (w.onlineAllowed && !w.syncSelected) {
+          await w.endBackupSession?.().catch(() => {});
+        }
       }
       setPendingNav(null);
       if (target.kind === 'section') {
@@ -756,7 +761,12 @@ export function LocalKnowledge({
                 <Settings workspace={workspace} />
                 <OfflineSetup workspace={workspace} />
                 <WorkspaceStorage workspace={workspace} onChanged={refresh} />
-                <WorkspaceSync workspace={workspace} selected={item ?? null} onChanged={refresh} />
+                <WorkspaceSync
+                  workspace={workspace}
+                  selected={item ?? null}
+                  lockEpoch={vaultLockEpoch}
+                  onChanged={refresh}
+                />
                 <PrivacyActivity workspace={workspace} />
               </section>
             )}

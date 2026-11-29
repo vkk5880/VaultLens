@@ -39,8 +39,14 @@ export function validateArchiveGraph(groups:readonly ArchiveGroup[],authorize?:(
 /** Rebind only canonical source handles (including chat evidence), never arbitrary payload strings. */
 export function rebindArchiveRecord<T extends ArchiveRecord>(value:T,profileId:string):T{
  const ref=(s:Source)=>({...s,profileId});
+ const rebindBlock=<B extends NonNullable<ReturnType<typeof threadSchema.parse>['turns'][number]['blocks']>[number]>(b:B):B=>({
+  ...b,
+  sources:b.sources.map(ref),
+  ...(b.kind==='reference-preview'?{source:ref(b.source)}:{}),
+ });
  const fields=value.metadata.kind==='chat'?(()=>{const thread=threadSchema.parse(value.payload.fields);
-  return {...thread,turns:thread.turns.map(t=>({...t,evidence:t.evidence.map(ref)}))};})():value.payload.fields;
+  return {...thread,turns:thread.turns.map(t=>({...t,evidence:t.evidence.map(ref),
+   ...(t.blocks!==undefined?{blocks:t.blocks.map(rebindBlock)}:{})}))};})():value.payload.fields;
  return {...value,metadata:{...value.metadata,profileId,lineage:value.metadata.lineage.map(ref),
   policy:{...value.metadata.policy,egress:'NEVER',sync:'NEVER'}},payload:{...value.payload,fields}} as T;
 }

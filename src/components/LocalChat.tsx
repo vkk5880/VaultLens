@@ -367,7 +367,12 @@ export function LocalChat({
     <section aria-label="Local chat history" className="vl-chat">
       <div className="vl-chat-header">
         <InferenceStatus workspace={workspace} />
-        <ExecutionInspector workspace={workspace} id={id} revision={revision} />
+        <ExecutionInspector
+          key={lockEpoch}
+          workspace={workspace}
+          id={id}
+          revision={revision}
+        />
         <h3 className="vl-heading-card">{record.payload.title}</h3>
         <p className="vl-text-meta">
           {workspace.aiAvailable

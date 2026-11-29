@@ -36,8 +36,18 @@ export class VaultTransition{
       return {...ref,revision:target.revision,policyVersion:target.policyVersion};
     };
     const lineage=m.lineage.map(map);
+    const rebindTurnBlock=<B extends NonNullable<ReturnType<typeof threadSchema.parse>['turns'][number]['blocks']>[number]>(block:B):B=>{
+      const nextSources=block.sources.map(map);
+      if(block.kind==='reference-preview')return {...block,sources:nextSources,source:map(block.source)};
+      if('meta' in block&&block.meta?.datasetId){
+        const dsTarget=group.find(entry=>entry.id===block.meta?.datasetId);
+        if(dsTarget)return {...block,sources:nextSources,meta:{...block.meta,revision:dsTarget.revision}};
+      }
+      return {...block,sources:nextSources};
+    };
     const fields=m.kind==='chat'?(()=>{const thread=threadSchema.parse(value.payload.fields);
-      return {...thread,turns:thread.turns.map(turn=>({...turn,evidence:turn.evidence.map(map)}))};
+      return {...thread,turns:thread.turns.map(turn=>({...turn,evidence:turn.evidence.map(map),
+        ...(turn.blocks!==undefined?{blocks:turn.blocks.map(rebindTurnBlock)}:{})}))};
     })():value.payload.fields;
     const candidate=vaultPackage.parse({value:{metadata:{...m,lineage,state:'active',
       policy:{storage:'VAULT',egress:'NEVER',sync:'NEVER',version:revision.parse(m.policy.version+1)}},
