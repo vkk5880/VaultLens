@@ -19,6 +19,14 @@ export type CloudReviewProps = Readonly<{
   onEdit: () => void;
 }>;
 
+export function decodedByteLength(base64: string): number {
+  try {
+    return atob(base64).length;
+  } catch {
+    return Math.floor((base64.replace(/=+$/, '').length * 3) / 4);
+  }
+}
+
 export function CloudReview(props: CloudReviewProps) {
   return <Review key={props.reviewId ?? props.candidate.serialized} {...props} />;
 }
@@ -126,7 +134,7 @@ function Review({
               <div className="vl-consent-attachment__meta">
                 <strong>{item.filename}</strong>
                 <span className="vl-text-meta vl-tabular">
-                  {item.mime} · {atob(item.base64).length} decoded bytes ·{' '}
+                  {item.mime} · {decodedByteLength(item.base64)} decoded bytes ·{' '}
                   {item.base64.length} encoded characters
                 </span>
               </div>
@@ -256,6 +264,9 @@ export function CloudReviewSession({
             .then(ok => {
               setState(session.state());
               if (ok) onApproved();
+            })
+            .catch(() => {
+              setState(session.state());
             })
             .finally(() => setBusy(false));
         }}

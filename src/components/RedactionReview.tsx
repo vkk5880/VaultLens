@@ -27,6 +27,7 @@ export function RedactionReview({
   );
   const confirmed = confirmedQuestion === question;
   const questionBytes = new TextEncoder().encode(question).length;
+  const overLimit = questionBytes > 2048;
   const trimmedWarning = warning?.trim();
 
   return (
@@ -85,7 +86,12 @@ export function RedactionReview({
             value={question}
             maxLength={2048}
             minRows={4}
-            helperText={`${questionBytes} / 2048 characters max (independent public text only)`}
+            helperText={`${questionBytes} / 2048 UTF-8 bytes max (independent public text only)`}
+            error={
+              overLimit
+                ? `Public question must be at most 2048 UTF-8 bytes (currently ${questionBytes}).`
+                : undefined
+            }
             onChange={event => {
               setConfirmedQuestion(null);
               onEdit(event.target.value);
@@ -109,7 +115,7 @@ export function RedactionReview({
         <UiButton
           variant="primary"
           icon="eye"
-          disabled={!confirmed || !question.trim()}
+          disabled={!confirmed || !question.trim() || overLimit}
           onClick={() => {
             setConfirmedQuestion(null);
             onReview();

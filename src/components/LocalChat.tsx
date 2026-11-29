@@ -3,7 +3,6 @@ import type { KeyboardEvent } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import { threadSchema, threadBranchTips } from '../core/storage/schema';
 import { CHAT_PROMPT_LIMIT, CHAT_DRAFT_LIMIT, appendChatPreview } from '../core/contracts/runtime';
-import { InferenceStatus } from './InferenceStatus';
 import { VoiceControls } from './VoiceControls';
 import { ExecutionInspector } from './ExecutionInspector';
 import { CloudDrafts } from './CloudDrafts';
@@ -20,12 +19,39 @@ import type { MutationPreview } from '../core/tools/mutation-review';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { UiButton, UiIcon } from './UiButton';
 import { UiTextarea } from './UiField';
-import { UiMenu, UiToastStatus } from './UiFeedback';
+import { UiBanner, UiMenu, UiToastStatus } from './UiFeedback';
 import { UiChip, UiStatusPill } from './UiStatus';
 import './chat.css';
 
 const SCROLL_ANCHOR_THRESHOLD_PX = 80;
 const PROMPT_BUDGET_WARN_THRESHOLD = Math.floor(CHAT_PROMPT_LIMIT * 0.85);
+
+const STARTER_PROMPTS = [
+  {
+    id: 'summarize',
+    label: 'Summarize my recent notes',
+    prompt: 'Summarize the key points from my recent saved notes.',
+    useTools: true,
+  },
+  {
+    id: 'actions',
+    label: 'Find action items',
+    prompt: 'Find open action items and next steps across my saved workspace.',
+    useTools: true,
+  },
+  {
+    id: 'checklist',
+    label: 'Draft a checklist',
+    prompt: 'Draft a concise, step-by-step checklist for my next review.',
+    useTools: false,
+  },
+  {
+    id: 'compare',
+    label: 'Compare options',
+    prompt: 'Compare the pros, cons, and trade-offs of two approaches.',
+    useTools: false,
+  },
+] as const;
 
 function parseAssistantTurnMeta(text: string): {
   partialEvidence: boolean;
@@ -87,12 +113,17 @@ export function LocalChat({
   const [cloudActive, setCloudActive] = useState(false);
   const [partial, setPartial] = useState('');
   const [setup, setSetup] = useState(false);
-  const [deviceState, setDeviceState] = useState(workspace.aiState);
   const [tools, setTools] = useState(false);
   const [proposal, setProposal] = useState<MutationPreview | null>(null);
+  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
+  const [returningLocal, setReturningLocal] = useState(false);
   const active = useRef<AbortController | null>(null);
   const localWrite = useRef(false);
   const cloudLease = useRef(false);
+  const draftDirtyForRev = useRef(false);
+  const proposalRef = useRef<MutationPreview | null>(null);
+  proposalRef.current = proposal;
+  const copiedTimerRef = useRef<number | null>(null);
   const transcriptRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const onClearFollowUpRef = useRef(onClearFollowUp);
@@ -109,14 +140,14 @@ export function LocalChat({
   const [mode, setMode] = useState<ComposerMode>('auto');
   const [fork, setFork] = useState<{ parentId: string | null; regenerateUserId?: string } | null>(null);
   const [branchTip, setBranchTip] = useState<string | null>(null);
-  const [strict, setStrict] = useState(workspace.strictState);
-  const [hostIdle, setHostIdle] = useState(workspace.chatAIIdle);
+  const [, setSyncTick] = useState(0);
+  const strict = workspace.strictState;
+  const deviceState = workspace.aiState;
+  const hostIdle = workspace.chatAIIdle;
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      setStrict(workspace.strictState);
-      setDeviceState(workspace.aiState);
-      setHostIdle(workspace.chatAIIdle);
+      setSyncTick(n => (n + 1) % 1_000_000);
     }, 250);
     return () => window.clearInterval(timer);
   }, [workspace]);
@@ -135,26 +166,41 @@ export function LocalChat({
 
   useEffect(
     () => () => {
-      if (proposal) workspace.cancelAI();
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      if (proposalRef.current) workspace.cancelAI();
     },
-    [workspace, proposal],
+    [workspace],
   );
 
   const id = record.metadata.id;
   const revision = record.metadata.revision;
 
   useEffect(() => {
+    setReady(false);
+    setDraft('');
+    draftDirtyForRev.current = false;
+  }, [workspace, id]);
+
+  useEffect(() => {
     let mounted = true;
+    draftDirtyForRev.current = false;
     void workspace
       .loadDraft(id, revision)
       .then(t => {
         if (mounted) {
-          setDraft(t ?? '');
+          if (!draftDirtyForRev.current) {
+            setDraft(t ?? '');
+          }
           setReady(true);
         }
       })
       .catch(() => {
-        if (mounted) setStatus('Draft unavailable.');
+        if (mounted) {
+          setStatus('Draft unavailable.');
+          setReady(true);
+        }
       });
     return () => {
       mounted = false;
@@ -172,14 +218,17 @@ export function LocalChat({
 
   const last = turns[turns.length - 1];
   const tips = threadBranchTips(turns);
-  const activeBranchTipId = branchTip ?? last?.id ?? '';
+  const activeTip =
+    tips.find(turn => turn.id === branchTip) ??
+    tips.find(turn => turn.id === last?.id) ??
+    tips.at(-1);
+  const activeBranchTipId = activeTip?.id ?? '';
   const activeBranchIndex = Math.max(
     0,
     tips.findIndex(turn => turn.id === activeBranchTipId),
   );
   const visible = [] as typeof turns;
-  let cursor: (typeof turns)[number] | undefined =
-    turns.find(turn => turn.id === branchTip) ?? last;
+  let cursor: (typeof turns)[number] | undefined = activeTip ?? last;
   while (cursor) {
     visible.unshift(cursor);
     cursor = turns.find(turn => turn.id === cursor?.parentId);
@@ -209,7 +258,7 @@ export function LocalChat({
     } else if (partial || distanceFromBottom(el) > SCROLL_ANCHOR_THRESHOLD_PX) {
       setShowJumpToLatest(true);
     }
-  }, [partial, visible.length]);
+  }, [partial, visible.length, activeBranchTipId]);
 
   const handleTranscriptScroll = () => {
     const el = transcriptRef.current;
@@ -238,6 +287,7 @@ export function LocalChat({
   const readiness = workspace.deviceReadiness ?? deviceState;
 
   const updateDraft = (value: string) => {
+    draftDirtyForRev.current = true;
     setDraft(value);
     if (fork?.regenerateUserId !== undefined) setFork({ parentId: fork.parentId });
   };
@@ -254,7 +304,12 @@ export function LocalChat({
     }
   };
 
-  const ask = async (question: string, parentId?: string | null, regenerateUserId?: string) => {
+  const ask = async (
+    question: string,
+    parentId?: string | null,
+    regenerateUserId?: string,
+    toolsOverride?: boolean,
+  ) => {
     if (
       !canStartCloud() ||
       blocked ||
@@ -275,7 +330,7 @@ export function LocalChat({
         revision,
         question,
         controller.signal,
-        tools,
+        toolsOverride ?? tools,
         value => {
           if (current()) setPartial(old => appendChatPreview(old, value));
         },
@@ -287,6 +342,7 @@ export function LocalChat({
         setProposal(answer.proposal);
         setStatus('Review proposed change. Nothing has been written.');
       } else {
+        draftDirtyForRev.current = false;
         setDraft('');
         setFork(null);
         setBranchTip(null);
@@ -316,7 +372,7 @@ export function LocalChat({
     });
   };
 
-  const handleCopyResponse = async (text: string) => {
+  const handleCopyResponse = async (text: string, turnId: string) => {
     if (record.metadata.policy.storage !== 'NORMAL') return;
     if (
       typeof navigator === 'undefined' ||
@@ -328,6 +384,14 @@ export function LocalChat({
     }
     try {
       await navigator.clipboard.writeText(text);
+      setCopiedTurnId(turnId);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedTurnId(prev => (prev === turnId ? null : prev));
+      }, 1500);
       setStatus('Response copied locally.');
     } catch {
       setStatus('Clipboard unavailable.');
@@ -346,6 +410,7 @@ export function LocalChat({
     void saveLocal(async () => {
       try {
         await workspace.addUserTurn(id, revision, draft, parentId, branchId);
+        draftDirtyForRev.current = false;
         setDraft('');
         setFork(null);
         setBranchTip(null);
@@ -396,33 +461,84 @@ export function LocalChat({
 
   const isLocalGenerating = busy && active.current !== null && !setup;
   const isCloudRoute = !localRoute && workspace.cloudAIAvailable && strict !== 'STRICT_PENDING';
+  const canVerifyDeviceOnly = typeof workspace.enforceDeviceOnly === 'function';
+
+  const handleReturnToDeviceOnly = () => {
+    if (!canVerifyDeviceOnly || returningLocal || blocked) return;
+    setReturningLocal(true);
+    void workspace
+      .enforceDeviceOnly()
+      .then(() => {
+        setSyncTick(n => (n + 1) % 1_000_000);
+        setStatus(
+          workspace.strictState === 'STRICT_READY'
+            ? 'Device Only active.'
+            : 'Device Only verification is still pending.',
+        );
+      })
+      .catch(() => {
+        setStatus('Device Only teardown pending.');
+      })
+      .finally(() => {
+        setReturningLocal(false);
+      });
+  };
+
+  const handleStarterPrompt = (chip: (typeof STARTER_PROMPTS)[number]) => {
+    if (blocked || !ready) return;
+    if (localReady && workspace.aiAvailable) {
+      if (chip.useTools && !tools) {
+        setTools(true);
+      }
+      void ask(
+        chip.prompt,
+        fork
+          ? fork.parentId
+          : selectedParent === last?.id
+            ? undefined
+            : selectedParent,
+        fork?.regenerateUserId,
+        chip.useTools ? true : undefined,
+      );
+      return;
+    }
+    draftDirtyForRev.current = true;
+    updateDraft(chip.prompt);
+    composerTextareaRef.current?.focus();
+  };
+
+  const headerStatusPill = workspace.aiAvailable ? (
+    readiness === 'ready' ? (
+      <UiStatusPill tone="privacy" icon="check" label="On-device AI ready" />
+    ) : readiness === 'downloading' ? (
+      <UiStatusPill tone="warning" pending label="Preparing on-device AI" />
+    ) : (
+      <UiStatusPill tone="warning" icon="info" label="On-device AI setup needed" />
+    )
+  ) : (
+    <UiStatusPill tone="neutral" icon="note" label="Local save only" />
+  );
 
   return (
     <section aria-label="Local chat history" className="vl-chat">
       <div className="vl-chat-header">
-        <InferenceStatus workspace={workspace} />
+        <div className="vl-chat-header__top">
+          <h3 className="vl-heading-card">{record.payload.title}</h3>
+          <div className="vl-chat-header__meta">
+            {headerStatusPill}
+            {strict === 'ONLINE_ALLOWED' ? (
+              <UiStatusPill tone="cloud" icon="eye" label="Online session permitted" />
+            ) : strict === 'STRICT_PENDING' ? (
+              <UiStatusPill tone="warning" pending label="Verifying privacy…" />
+            ) : null}
+          </div>
+        </div>
         <ExecutionInspector
           workspace={workspace}
           id={id}
           revision={revision}
           lockEpoch={lockEpoch}
         />
-        <h3 className="vl-heading-card">{record.payload.title}</h3>
-        <p className="vl-text-meta">
-          {workspace.aiAvailable
-            ? 'Local AI: ' + readiness
-            : 'Local AI (' +
-              readiness +
-              ') is not configured in this browser. You can save messages and drafts locally.'}
-        </p>
-        <p role="status" className="vl-text-meta">
-          Device Only:{' '}
-          {strict === 'STRICT_READY'
-            ? 'on — verified by host'
-            : strict === 'ONLINE_ALLOWED'
-              ? 'off — authorized online session'
-              : 'on — pending host verification; cloud blocked'}
-        </p>
         {tips.length > 1 && (
           <div className="vl-branch-bar" role="group" aria-label="Conversation branches">
             <UiButton
@@ -484,6 +600,32 @@ export function LocalChat({
         onScroll={handleTranscriptScroll}
       >
         <div className="vl-container vl-chat-stream">
+          {visible.length === 0 && !partial && (
+            <section className="vl-card vl-chat-empty" aria-label="Chat starter prompts">
+              <div className="vl-chat-empty__copy">
+                <h4 className="vl-heading-card">Start a private conversation</h4>
+                <p className="vl-text-meta">
+                  {localReady
+                    ? 'Choose a starter prompt to send on device, or type your own message below.'
+                    : 'Choose a starter prompt to load into the composer, or type your own message below.'}
+                </p>
+              </div>
+              <div className="vl-chat-starter-chips">
+                {STARTER_PROMPTS.map(chip => (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    className="vl-chip vl-chat-starter-chip"
+                    disabled={blocked || !ready}
+                    onClick={() => handleStarterPrompt(chip)}
+                  >
+                    <UiIcon name={chip.useTools ? 'search' : 'chat'} size={14} />
+                    <span>{chip.label}</span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
           {visible.map(turn => {
             if (turn.role === 'user') {
               return (
@@ -505,8 +647,10 @@ export function LocalChat({
                       iconSize={16}
                       disabled={blocked || !ready}
                       onClick={() => {
+                        draftDirtyForRev.current = true;
                         setDraft(turn.text);
                         setFork({ parentId: turn.parentId });
+                        composerTextareaRef.current?.focus();
                       }}
                     >
                       Edit and resend
@@ -571,7 +715,7 @@ export function LocalChat({
                       blocked ||
                       !ready ||
                       !hostIdle ||
-                      (!localReady && (localRoute || !workspace.cloudAIAvailable)) ||
+                      (!localReady && !isCloudRoute) ||
                       !turns.some(
                         t =>
                           t.id === turn.parentId &&
@@ -586,8 +730,11 @@ export function LocalChat({
                       if (!question || !canStartCloud()) return;
                       if (localReady) void ask(question.text, question.parentId, question.id);
                       else {
+                        draftDirtyForRev.current = true;
                         setDraft(question.text);
                         setFork({ parentId: question.parentId, regenerateUserId: question.id });
+                        composerTextareaRef.current?.focus();
+                        setStatus('Loaded prompt into composer — open explicit online review below to regenerate.');
                       }
                     }}
                   >
@@ -605,10 +752,10 @@ export function LocalChat({
                   {turn.status === 'complete' && record.metadata.policy.storage === 'NORMAL' && (
                     <UiButton
                       variant="ghost"
-                      icon="copy"
+                      icon={copiedTurnId === turn.id ? 'check' : 'copy'}
                       iconSize={16}
                       disabled={blocked}
-                      onClick={() => void handleCopyResponse(turn.text)}
+                      onClick={() => void handleCopyResponse(turn.text, turn.id)}
                     >
                       Copy response
                     </UiButton>
@@ -709,6 +856,7 @@ export function LocalChat({
                 strictState={strict}
                 cloudAvailable={workspace.cloudAIAvailable}
                 onChange={setMode}
+                onVerifyDeviceOnly={canVerifyDeviceOnly ? handleReturnToDeviceOnly : undefined}
               />
               {workspace.aiAvailable && (
                 <label
@@ -755,7 +903,7 @@ export function LocalChat({
                       })
                       .finally(() => {
                         if (active.current === controller) {
-                          setDeviceState(workspace.aiState);
+                          setSyncTick(n => (n + 1) % 1_000_000);
                           active.current = null;
                           setBusy(false);
                         }
@@ -806,8 +954,11 @@ export function LocalChat({
                   variant="destructive"
                   icon="stop"
                   onClick={() => {
-                    active.current?.abort();
+                    const lease = active.current;
+                    active.current = null;
+                    lease?.abort();
                     workspace.cancelAI();
+                    setBusy(false);
                     setPartial('');
                     setStatus('Stop requested. Any already committed response remains saved.');
                   }}
@@ -818,7 +969,7 @@ export function LocalChat({
                 <UiStatusPill
                   tone="cloud"
                   icon="eye"
-                  label="Online route — use explicit online review below"
+                  label="Review below to send"
                 />
               ) : workspace.aiAvailable ? (
                 <UiButton
@@ -850,6 +1001,18 @@ export function LocalChat({
             </div>
           </div>
 
+          {localRoute &&
+            workspace.aiAvailable &&
+            deviceState !== 'ready' &&
+            !isCloudRoute &&
+            !setup && (
+              <p className="vl-composer__hint">
+                {workspace.cloudAIAvailable
+                  ? 'Prepare the on-device model to send privately, or switch routing intent for reviewed cloud options.'
+                  : 'Prepare the on-device model to send privately; you can still save messages and drafts via More actions.'}
+              </p>
+            )}
+
           <div className="vl-composer__aux">
             <VoiceControls
               workspace={workspace}
@@ -862,6 +1025,7 @@ export function LocalChat({
               }
               disabled={!ready || busy || cloudActive || setup || !!proposal}
               onTranscript={text => {
+                draftDirtyForRev.current = true;
                 setDraft(old =>
                   [old, text].filter(Boolean).join(' ').slice(0, CHAT_DRAFT_LIMIT),
                 );
@@ -931,7 +1095,7 @@ export function LocalChat({
                           .finally(() => {
                             if (active.current === controller) {
                               setSetup(false);
-                              setDeviceState(workspace.aiState);
+                              setSyncTick(n => (n + 1) % 1_000_000);
                               active.current = null;
                               setBusy(false);
                             }
@@ -982,6 +1146,29 @@ export function LocalChat({
           </div>
         </div>
 
+        {strict === 'ONLINE_ALLOWED' &&
+          !cloudActive &&
+          !busy &&
+          !setup &&
+          canVerifyDeviceOnly && (
+            <UiBanner
+              tone="info"
+              icon="cloud"
+              message="An online session is currently active. Return to Device Only to send a new private or reviewed request."
+              action={
+                <UiButton
+                  variant="outline"
+                  icon="shield"
+                  busy={returningLocal}
+                  disabled={returningLocal}
+                  onClick={handleReturnToDeviceOnly}
+                >
+                  Return to Device Only
+                </UiButton>
+              }
+            />
+          )}
+
         {proposal && (
           <MutationReview
             preview={proposal}
@@ -1014,7 +1201,14 @@ export function LocalChat({
           canStart={canStartCloud}
           disabled={busy || setup || !!proposal || !ready}
           onActive={onCloudActive}
-          onChanged={onChanged}
+          onChanged={async () => {
+            draftDirtyForRev.current = false;
+            setDraft('');
+            setFork(null);
+            setBranchTip(null);
+            onClearFollowUpRef.current?.();
+            await onChanged();
+          }}
         />
 
         <CloudDrafts
@@ -1023,6 +1217,7 @@ export function LocalChat({
           revision={revision}
           turns={turns.map(turn => turn.id)}
           disabled={busy || cloudActive || setup || !!proposal}
+          defaultExpanded={isCloudRoute}
         />
 
         <UiToastStatus message={status} />
