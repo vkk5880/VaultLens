@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { UiButton, type UiIconName } from './UiButton';
 import { UiBanner, UiEmptyState } from './UiFeedback';
+import { UiSelect } from './UiField';
 import { UiStatusPill, type UiStatusTone } from './UiStatus';
 import './settings.css';
 
 type Activity = Awaited<ReturnType<LocalWorkspace['privacyActivity']>>;
 type ActivityOutcome = Activity[number]['outcome'];
+type OutcomeFilter = 'all' | ActivityOutcome;
 
 export interface PrivacyActivityProps {
   workspace: LocalWorkspace;
@@ -27,6 +29,7 @@ export function PrivacyActivity({ workspace }: PrivacyActivityProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [status, setStatus] = useState('Loading local activity…');
+  const [filter, setFilter] = useState<OutcomeFilter>('all');
   const ticketRef = useRef(0);
 
   const loadActivity = useCallback(() => {
@@ -59,6 +62,8 @@ export function PrivacyActivity({ workspace }: PrivacyActivityProps) {
     };
   }, [loadActivity]);
 
+  const visibleRows = filter === 'all' ? rows : rows.filter(row => row.outcome === filter);
+
   return (
     <section aria-label="Privacy activity" className="vl-card vl-settings__card">
       <div className="vl-settings__card-header">
@@ -79,9 +84,30 @@ export function PrivacyActivity({ workspace }: PrivacyActivityProps) {
         secrets are stored or displayed here.
       </p>
 
-      <p role="status" className="vl-text-meta">
-        {status}
-      </p>
+      <div className="vl-activity-toolbar">
+        <p role="status" className="vl-text-meta">
+          {status}
+          {rows.length > 0 && filter !== 'all'
+            ? ` (${visibleRows.length} of ${rows.length} matching ${filter})`
+            : ''}
+        </p>
+        {rows.length > 0 ? (
+          <div className="vl-activity-filter">
+            <UiSelect
+              label="Filter by outcome"
+              value={filter}
+              onChange={event => setFilter(event.target.value as OutcomeFilter)}
+              options={[
+                { value: 'all', label: `All (${rows.length})` },
+                { value: 'approved', label: 'Approved' },
+                { value: 'denied', label: 'Denied' },
+                { value: 'cancelled', label: 'Cancelled' },
+                { value: 'failed', label: 'Failed' },
+              ]}
+            />
+          </div>
+        ) : null}
+      </div>
 
       {error ? (
         <UiBanner
@@ -94,7 +120,13 @@ export function PrivacyActivity({ workspace }: PrivacyActivityProps) {
           title="No recorded events."
           description="Policy approvals, denials, and cancellations on this device will appear here."
         />
-      ) : rows.length > 0 ? (
+      ) : !loading && visibleRows.length === 0 ? (
+        <UiEmptyState
+          icon="document"
+          title={`No ${filter} events recorded.`}
+          description="Select All to view all recorded local policy events."
+        />
+      ) : visibleRows.length > 0 ? (
         <div className="vl-activity-table-wrap">
           <table className="vl-activity-table">
             <thead>
@@ -106,7 +138,7 @@ export function PrivacyActivity({ workspace }: PrivacyActivityProps) {
               </tr>
             </thead>
             <tbody>
-              {rows.map((row, index) => {
+              {visibleRows.map((row, index) => {
                 const outcomeStyle = OUTCOME_STYLE[row.outcome] ?? {
                   tone: 'neutral' as const,
                   icon: 'info' as const,

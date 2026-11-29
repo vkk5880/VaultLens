@@ -292,6 +292,19 @@
 
 /* Privacy Activity Table & Offline Update Notice (UI-13.08) */
 
+.vl-activity-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-activity-filter {
+  min-width: 11rem;
+}
+
 .vl-activity-table-wrap {
   overflow-x: auto;
   border: 1px solid var(--color-border);

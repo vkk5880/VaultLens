@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { ConfigStatus } from './ConfigStatus';
@@ -87,7 +87,16 @@ export function Settings({
   >(null);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshMsg, setRefreshMsg] = useState('');
+  const [privacyMsg, setPrivacyMsg] = useState('');
+  const [prepareStatus, setPrepareStatus] = useState<'idle' | 'downloading' | 'error'>('idle');
+  const [prepareProgress, setPrepareProgress] = useState<number | undefined>(undefined);
+  const prepareAbortRef = useRef<AbortController | null>(null);
   const [theme, setTheme] = useState<ThemeOption>('system');
+  const [reducedMotion, setReducedMotion] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false,
+  );
 
   const handleChanged = useCallback(async () => {
     if (onChanged) {
@@ -99,6 +108,31 @@ export function Settings({
     setState(workspace.strictState);
     const timer = window.setInterval(() => setState(workspace.strictState), 400);
     return () => window.clearInterval(timer);
+  }, [workspace]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReducedMotion(media.matches);
+    const onMotionChange = (event: MediaQueryListEvent) => setReducedMotion(event.matches);
+    media.addEventListener?.('change', onMotionChange);
+    return () => media.removeEventListener?.('change', onMotionChange);
+  }, []);
+
+  useEffect(() => {
+    if (activeSection !== 'ai') {
+      prepareAbortRef.current?.abort();
+      prepareAbortRef.current = null;
+      setPrepareStatus('idle');
+      setPrepareProgress(undefined);
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    return () => {
+      prepareAbortRef.current?.abort();
+      prepareAbortRef.current = null;
+    };
   }, [workspace]);
 
   useEffect(() => {
@@ -145,7 +179,49 @@ export function Settings({
   }));
 
   const panelId = `${baseId}-panel-${activeSection}`;
-  const deviceReadiness = resolveSettingsDeviceReadiness(workspace);
+  const baseReadiness = resolveSettingsDeviceReadiness(workspace);
+  const deviceReadiness: DeviceReadiness =
+    prepareStatus === 'downloading'
+      ? { state: 'downloading', progress: prepareProgress }
+      : prepareStatus === 'error'
+        ? { state: 'error' }
+        : baseReadiness;
+  const browserLocale =
+    typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US';
+
+  const handlePrepareDeviceModel =
+    typeof workspace.prepareAI === 'function'
+      ? () => {
+          if (prepareAbortRef.current || busy) return;
+          const controller = new AbortController();
+          prepareAbortRef.current = controller;
+          setPrepareStatus('downloading');
+          setPrepareProgress(0);
+          void workspace
+            .prepareAI(controller.signal, value => {
+              if (!controller.signal.aborted && prepareAbortRef.current === controller) {
+                setPrepareProgress(value);
+              }
+            })
+            .then(() => {
+              if (!controller.signal.aborted && prepareAbortRef.current === controller) {
+                setPrepareStatus('idle');
+                setPrepareProgress(undefined);
+              }
+            })
+            .catch(() => {
+              if (!controller.signal.aborted && prepareAbortRef.current === controller) {
+                setPrepareStatus('error');
+                setPrepareProgress(undefined);
+              }
+            })
+            .finally(() => {
+              if (prepareAbortRef.current === controller) {
+                prepareAbortRef.current = null;
+              }
+            });
+        }
+      : undefined;
 
   return (
     <section aria-label="Privacy and appearance settings" className="vl-settings">
@@ -191,8 +267,12 @@ export function Settings({
                   <dd>English</dd>
                 </div>
                 <div className="vl-settings__fact-row">
+                  <dt>Browser locale</dt>
+                  <dd>{browserLocale}</dd>
+                </div>
+                <div className="vl-settings__fact-row">
                   <dt>Reduced motion</dt>
-                  <dd>Motion follows the system preference.</dd>
+                  <dd>{reducedMotion ? 'Reduced (system preference)' : 'Standard (follows system)'}</dd>
                 </div>
               </dl>
             </section>
@@ -245,10 +325,21 @@ export function Settings({
                   disabled={busy || state === 'STRICT_READY'}
                   onClick={() => {
                     setBusy(true);
+                    setPrivacyMsg('');
                     void workspace
                       .enforceDeviceOnly()
-                      .then(setState)
-                      .catch(() => setState('STRICT_PENDING'))
+                      .then(next => {
+                        setState(next);
+                        setPrivacyMsg(
+                          next === 'STRICT_READY'
+                            ? 'Device Only verified active.'
+                            : 'Local sessions closed. Prepare Offline setup and reload to verify strict offline isolation.',
+                        );
+                      })
+                      .catch(() => {
+                        setState('STRICT_PENDING');
+                        setPrivacyMsg('Could not complete strict verification; local protections remain enforced.');
+                      })
                       .finally(() => setBusy(false));
                   }}
                 >
@@ -256,16 +347,49 @@ export function Settings({
                 </UiButton>
               </div>
 
+              {privacyMsg ? (
+                <p aria-live="polite" className="vl-text-meta">
+                  {privacyMsg}
+                </p>
+              ) : null}
+
               {state === 'STRICT_READY' && (
                 <p className="vl-settings__lead">
-                  Device Only is verified active. All cloud, sync, search grounding, Live, and
-                  local-speech P1 gates remain off.
+                  Device Only is verified active. All cloud AI, encrypted sync, search grounding,
+                  and Live sessions remain off.
                 </p>
               )}
               <p className="vl-settings__lead">
                 Online access requires a separate explicit review or setup. Vault locking is
                 independent. Free quota: not verified here.
               </p>
+
+              <dl className="vl-settings__facts">
+                <div className="vl-settings__fact-row">
+                  <dt>Vault protection</dt>
+                  <dd>Independent password-derived AES-GCM lock</dd>
+                </div>
+                <div className="vl-settings__fact-row">
+                  <dt>Cloud AI</dt>
+                  <dd>
+                    {workspace.cloudAIAvailable
+                      ? 'Configured (requires per-request review in Chats)'
+                      : 'Not configured'}
+                  </dd>
+                </div>
+                <div className="vl-settings__fact-row">
+                  <dt>Encrypted sync</dt>
+                  <dd>{workspace.syncEnabled ? 'Available in Account & sync' : 'Unavailable'}</dd>
+                </div>
+                <div className="vl-settings__fact-row">
+                  <dt>Local speech</dt>
+                  <dd>
+                    {workspace.localSpeechAvailable
+                      ? 'Available in this browser session'
+                      : 'Unavailable in current mode or browser'}
+                  </dd>
+                </div>
+              </dl>
             </section>
           )}
 
@@ -274,6 +398,7 @@ export function Settings({
               <DeviceStatus
                 readiness={deviceReadiness}
                 deviceOnly={state !== 'ONLINE_ALLOWED'}
+                onPrepare={handlePrepareDeviceModel}
               />
               {config && (
                 <ConfigStatus

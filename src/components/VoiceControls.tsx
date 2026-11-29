@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import { browserSpeechSupport } from '../core/tools/local-speech';
 import { UiButton } from './UiButton';
 import { UiToastStatus } from './UiFeedback';
 import { UiStatusPill } from './UiStatus';
@@ -12,6 +13,7 @@ export interface VoiceControlsProps {
   readonly lastResponse: string | undefined;
   readonly disabled: boolean;
   readonly onTranscript: (text: string) => void;
+  readonly locale?: string | undefined;
 }
 
 function SpeakerIcon() {
@@ -42,6 +44,7 @@ export function VoiceControls({
   lastResponse,
   disabled,
   onTranscript,
+  locale = 'en-US',
 }: VoiceControlsProps) {
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
@@ -98,7 +101,7 @@ export function VoiceControls({
         const text = await workspace.dictateDraft(
           id,
           revision,
-          'en-US',
+          locale,
           lease.signal,
         );
         if (!lease.signal.aborted && active.current === lease) {
@@ -109,7 +112,7 @@ export function VoiceControls({
           id,
           revision,
           lastResponse,
-          'en-US',
+          locale,
           lease.signal,
         );
       }
@@ -118,8 +121,13 @@ export function VoiceControls({
       }
     } catch {
       if (!lease.signal.aborted && active.current === lease) {
+        const support = browserSpeechSupport();
+        const missingApi =
+          kind === 'dictate' ? !support.recognition : !support.synthesis;
         setStatus(
-          'Local speech unavailable or interrupted. Typed input preserved.',
+          missingApi
+            ? 'Local speech unavailable or interrupted. Typed input preserved. Web Speech API is not supported in this browser.'
+            : 'Local speech unavailable or interrupted. Typed input preserved.',
         );
       }
     } finally {
@@ -142,6 +150,7 @@ export function VoiceControls({
         <UiButton
           variant="outline"
           icon="mic"
+          aria-pressed={busy && activeKind === 'dictate'}
           disabled={disabled || busy || !speechAvailable}
           onClick={() => void run('dictate')}
         >
@@ -150,6 +159,7 @@ export function VoiceControls({
 
         <UiButton
           variant="outline"
+          aria-pressed={busy && activeKind === 'read'}
           disabled={disabled || busy || !lastResponse || !speechAvailable}
           onClick={() => void run('read')}
         >

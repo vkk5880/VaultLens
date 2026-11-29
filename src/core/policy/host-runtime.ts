@@ -115,8 +115,18 @@ export class PrivacyRuntime {
   this.#sessionId=crypto.randomUUID();
   this.#identity=this.validateIdentity({...this.#identity,unlockGeneration:generation});
  }
- async boot(signal:AbortSignal){return this.strict.boot(signal);}
- async enterStrict(signal:AbortSignal){return this.strict.enter(signal);}
+ async boot(signal:AbortSignal){
+  const state=await this.strict.boot(signal);
+  const epoch=this.strict.admittedEpoch;
+  if(state==='STRICT_READY'&&epoch!==null)this.#epoch=epoch;
+  return state;
+ }
+ async enterStrict(signal:AbortSignal){
+  const state=await this.strict.enter(signal);
+  const epoch=this.strict.admittedEpoch;
+  if(state==='STRICT_READY'&&epoch!==null)this.#epoch=epoch;
+  return state;
+ }
  async beginStaticSetup(explicit:boolean,signal:AbortSignal):Promise<boolean>{
   const epoch=await this.strict.beginStaticSetup(explicit,signal);
   if(epoch===null)return false;

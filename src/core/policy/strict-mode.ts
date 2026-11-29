@@ -121,7 +121,8 @@ export class StrictMode implements AdmissionCoordinator {
   return this.#state;
  }
  async exit(explicit:boolean,signal:AbortSignal):Promise<StrictState>{
-  if(explicit!==true||this.#state!=='STRICT_READY'||this.#disposed||!this.#tabs.supported||!this.lifecycle.canEnable())return this.#state;
+  if(explicit!==true||signal.aborted||this.#disposed||!this.#tabs.supported||!this.lifecycle.canEnable())return this.#state;
+  if(this.#state==='ONLINE_ALLOWED')return this.#state;
   this.#invalidate();const generation=this.#generation;
   try{
    const pref=await this.#tabs.setPreference(false,signal);

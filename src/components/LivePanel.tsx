@@ -6,6 +6,12 @@ import './settings.css';
 export interface LivePanelProps {
   state?: LiveState | undefined;
   onStop?: (() => void) | undefined;
+  onStart?: (() => void) | undefined;
+  startDisabled?: boolean | undefined;
+  onToggleMic?: ((enabled: boolean) => void) | undefined;
+  micActive?: boolean | undefined;
+  model?: string | undefined;
+  statusDetail?: string | undefined;
 }
 
 function liveStatePill(state: LiveState): {
@@ -30,8 +36,18 @@ function liveStatePill(state: LiveState): {
   }
 }
 
-export function LivePanel({ state = 'IDLE', onStop }: LivePanelProps) {
+export function LivePanel({
+  state = 'IDLE',
+  onStop,
+  onStart,
+  startDisabled = false,
+  onToggleMic,
+  micActive = false,
+  model,
+  statusDetail,
+}: LivePanelProps) {
   const active = state === 'CONNECTING' || state === 'ACTIVE' || state === 'STOPPING';
+  const canStart = Boolean(onStart) && (state === 'IDLE' || state === 'CLOSED' || state === 'ERROR');
   const pill = liveStatePill(state);
 
   return (
@@ -66,14 +82,41 @@ export function LivePanel({ state = 'IDLE', onStop }: LivePanelProps) {
               aria-hidden="true"
             />
             <p role="status" className="vl-live-panel__status-text">
-              {state} · microphone off unless separately authorized
+              {state} ·{' '}
+              {micActive && state === 'ACTIVE'
+                ? 'microphone live (tap Mute to stop capture)'
+                : 'microphone off unless separately authorized'}
+              {model ? ` · ${model}` : ''}
             </p>
           </div>
-          {active && (
+          {statusDetail ? <p className="vl-settings__lead">{statusDetail}</p> : null}
+          {(active || canStart) && (
             <div className="vl-settings__actions">
-              <UiButton variant="destructive" icon="stop" onClick={onStop}>
-                Stop Live session
-              </UiButton>
+              {canStart && onStart ? (
+                <UiButton
+                  variant="primary"
+                  icon="cloud"
+                  disabled={startDisabled}
+                  onClick={onStart}
+                >
+                  Start Live session
+                </UiButton>
+              ) : null}
+              {state === 'ACTIVE' && onToggleMic ? (
+                <UiButton
+                  variant={micActive ? 'secondary' : 'outline'}
+                  icon="mic"
+                  aria-pressed={micActive}
+                  onClick={() => onToggleMic(!micActive)}
+                >
+                  {micActive ? 'Mute microphone' : 'Enable microphone'}
+                </UiButton>
+              ) : null}
+              {active && (
+                <UiButton variant="destructive" icon="stop" onClick={onStop}>
+                  Stop Live session
+                </UiButton>
+              )}
             </div>
           )}
         </>
