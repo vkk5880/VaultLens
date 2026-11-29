@@ -61,19 +61,32 @@ html {
   --focus-ring-offset: 3px;
 
   --color-canvas: #F7F8FC;
-  --color-sidebar: #F2F4FA;
+  --color-sidebar: #F6F7FB;
   --color-surface: #FFFFFF;
   --color-surface-elevated: #FFFFFF;
-  --color-surface-muted: #EEF1F8;
+  --color-surface-muted: #F4F6FB;
   --color-selected: #EEEBFF;
   --color-text: #172033;
   --color-muted: #647084;
+  --color-on-selected-muted: #505C70;
   --color-text-secondary: var(--color-muted);
   --color-border: #E2E6EF;
-  --color-border-strong: #768398;
+  --color-border-strong: #727F95;
   --color-primary: #6154E8;
+  --color-primary-hover: #5245D9;
+  --color-primary-active: #4538C7;
   --color-on-primary: #FFFFFF;
   --color-focus: #6154E8;
+
+  --color-button-bg: #FFFFFF;
+  --color-button-bg-hover: #F3F5FA;
+  --color-button-bg-active: #EAEFF8;
+  --color-button-border: var(--color-border-strong);
+  --color-button-border-hover: #59667C;
+  --shadow-button: 0 1px 2px rgba(23, 32, 51, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  --shadow-button-hover: 0 2px 5px rgba(23, 32, 51, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --shadow-button-primary: 0 1px 2px rgba(97, 84, 232, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --shadow-button-primary-hover: 0 3px 8px rgba(97, 84, 232, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 
   --color-privacy: #087F65;
   --color-on-privacy: #FFFFFF;
@@ -111,12 +124,25 @@ html {
     --color-selected: #242044;
     --color-text: #F1F3F9;
     --color-muted: #A1AABD;
+    --color-on-selected-muted: #B8C1D4;
     --color-text-secondary: var(--color-muted);
     --color-border: #2A3142;
-    --color-border-strong: #6B768B;
+    --color-border-strong: #6E7A90;
     --color-primary: #A79AFF;
+    --color-primary-hover: #B8ADFF;
+    --color-primary-active: #9484FF;
     --color-on-primary: #0C0F17;
     --color-focus: #A79AFF;
+
+    --color-button-bg: #202637;
+    --color-button-bg-hover: #283046;
+    --color-button-bg-active: #1B2131;
+    --color-button-border: var(--color-border-strong);
+    --color-button-border-hover: #8895AC;
+    --shadow-button: 0 1px 2px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    --shadow-button-hover: 0 2px 6px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --shadow-button-primary: 0 1px 3px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    --shadow-button-primary-hover: 0 3px 8px rgba(167, 154, 255, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.28);
 
     --color-privacy: #34D399;
     --color-on-privacy: #0C0F17;
@@ -146,23 +172,35 @@ html {
 }
 
 :root[data-theme="light"],
-:root[style="color-scheme: light;"],
-:root[style="color-scheme: light"] {
+:root[style*="color-scheme: light"]:not([style*="color-scheme: light dark"]) {
   color-scheme: light;
   --color-canvas: #F7F8FC;
-  --color-sidebar: #F2F4FA;
+  --color-sidebar: #F6F7FB;
   --color-surface: #FFFFFF;
   --color-surface-elevated: #FFFFFF;
-  --color-surface-muted: #EEF1F8;
+  --color-surface-muted: #F4F6FB;
   --color-selected: #EEEBFF;
   --color-text: #172033;
   --color-muted: #647084;
+  --color-on-selected-muted: #505C70;
   --color-text-secondary: var(--color-muted);
   --color-border: #E2E6EF;
-  --color-border-strong: #768398;
+  --color-border-strong: #727F95;
   --color-primary: #6154E8;
+  --color-primary-hover: #5245D9;
+  --color-primary-active: #4538C7;
   --color-on-primary: #FFFFFF;
   --color-focus: #6154E8;
+
+  --color-button-bg: #FFFFFF;
+  --color-button-bg-hover: #F3F5FA;
+  --color-button-bg-active: #EAEFF8;
+  --color-button-border: var(--color-border-strong);
+  --color-button-border-hover: #59667C;
+  --shadow-button: 0 1px 2px rgba(23, 32, 51, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  --shadow-button-hover: 0 2px 5px rgba(23, 32, 51, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --shadow-button-primary: 0 1px 2px rgba(97, 84, 232, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --shadow-button-primary-hover: 0 3px 8px rgba(97, 84, 232, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 
   --color-privacy: #087F65;
   --color-on-privacy: #FFFFFF;
@@ -191,7 +229,7 @@ html {
 }
 
 :root[data-theme="dark"],
-:root[style*="color-scheme: dark"] {
+:root[style*="color-scheme: dark"]:not([style*="color-scheme: light dark"]) {
   color-scheme: dark;
   --color-canvas: #0C0F17;
   --color-sidebar: #111520;
@@ -201,12 +239,25 @@ html {
   --color-selected: #242044;
   --color-text: #F1F3F9;
   --color-muted: #A1AABD;
+  --color-on-selected-muted: #B8C1D4;
   --color-text-secondary: var(--color-muted);
   --color-border: #2A3142;
-  --color-border-strong: #6B768B;
+  --color-border-strong: #6E7A90;
   --color-primary: #A79AFF;
+  --color-primary-hover: #B8ADFF;
+  --color-primary-active: #9484FF;
   --color-on-primary: #0C0F17;
   --color-focus: #A79AFF;
+
+  --color-button-bg: #202637;
+  --color-button-bg-hover: #283046;
+  --color-button-bg-active: #1B2131;
+  --color-button-border: var(--color-border-strong);
+  --color-button-border-hover: #8895AC;
+  --shadow-button: 0 1px 2px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-button-hover: 0 2px 6px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --shadow-button-primary: 0 1px 3px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  --shadow-button-primary-hover: 0 3px 8px rgba(167, 154, 255, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.28);
 
   --color-privacy: #34D399;
   --color-on-privacy: #0C0F17;
@@ -238,7 +289,6 @@ body {
   margin: 0;
   width: 100%;
   min-width: 0;
-  overflow-x: clip;
   font-family: var(--font-sans);
   font-size: var(--font-size-body);
   font-weight: var(--font-weight-regular);
@@ -315,6 +365,16 @@ small, .vl-text-meta {
   font-weight: var(--font-weight-regular);
   line-height: var(--line-height-heading);
   color: var(--color-muted);
+}
+
+.vl-selected,
+[aria-selected="true"],
+[aria-current="page"],
+[aria-current="true"] {
+  background-color: var(--color-selected);
+  color: var(--color-text);
+  --color-muted: var(--color-on-selected-muted);
+  --color-text-secondary: var(--color-on-selected-muted);
 }
 
 .vl-tabular, table, th, td, [data-numeric="true"] {
@@ -439,6 +499,7 @@ pre {
 
 .vl-button-block {
   width: 100%;
+  justify-self: stretch;
 }
 
 button, input, select, textarea {
@@ -448,18 +509,95 @@ button, input, select, textarea {
 }
 
 button {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  justify-self: start;
+  width: auto;
+  min-height: var(--control-height-button);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--color-button-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-button-bg);
+  color: var(--color-text);
+  box-shadow: var(--shadow-button);
   font-size: var(--font-size-button);
   font-weight: var(--font-weight-button);
   line-height: var(--line-height-heading);
-  min-height: var(--control-height-button);
-  padding: var(--space-2) var(--space-4);
-  border-radius: var(--radius-control);
+  letter-spacing: -0.005em;
+  text-align: center;
+  text-decoration: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
   cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+button > svg {
+  flex-shrink: 0;
+}
+
+button:where(:hover:not(:disabled):not([aria-busy="true"])) {
+  background-color: var(--color-button-bg-hover);
+  border-color: var(--color-button-border-hover);
+  box-shadow: var(--shadow-button-hover);
+}
+
+button:where(:active:not(:disabled):not([aria-busy="true"])) {
+  background-color: var(--color-button-bg-active);
+  box-shadow: none;
+  transform: translateY(1px);
+}
+
+button:where([type="submit"]) {
+  background-color: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-on-primary);
+  box-shadow: var(--shadow-button-primary);
+}
+
+button:where([type="submit"]:hover:not(:disabled):not([aria-busy="true"])) {
+  background-color: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
+  box-shadow: var(--shadow-button-primary-hover);
+}
+
+button:where([type="submit"]:active:not(:disabled):not([aria-busy="true"])) {
+  background-color: var(--color-primary-active);
+  border-color: var(--color-primary-active);
+  box-shadow: none;
+  transform: translateY(1px);
+}
+
+button:where([aria-busy="true"]) {
+  cursor: progress;
+  opacity: 0.75;
+  box-shadow: none;
 }
 
 button:disabled {
   cursor: not-allowed;
-  opacity: 0.65;
+  opacity: 0.6;
+  box-shadow: none;
+}
+
+input:where(:not([type="checkbox"]):not([type="radio"]):not([type="file"])),
+select,
+textarea {
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  border: 1px solid var(--color-border-strong);
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
 }
 
 input, select {

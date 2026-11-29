@@ -41,15 +41,31 @@ function injectStylesheet(css: string): HTMLStyleElement {
   return style;
 }
 
-function readToken(name: string): string {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim().toUpperCase();
+function readToken(name: string, target: Element = document.documentElement): string {
+  let current: Element | null = target;
+  let raw = '';
+  while (current) {
+    raw = getComputedStyle(current).getPropertyValue(name).trim();
+    if (raw) break;
+    current = current.parentElement;
+  }
+  const varMatch = raw.match(/^var\(\s*(--[a-z0-9-]+)\s*\)$/i);
+  if (varMatch?.[1]) {
+    return readToken(varMatch[1], current ?? document.documentElement);
+  }
+  return raw.toUpperCase();
+}
+
+function extractMediaDarkBlock(css: string): string {
+  const mediaMatch = css.match(/@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{([\s\S]*?\})\s*\}/i);
+  return mediaMatch?.[1] ?? '';
 }
 
 function extractMediaDarkTokens(css: string): Record<string, string> {
   const tokens: Record<string, string> = {};
-  const mediaMatch = css.match(/@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{([\s\S]*?\})\s*\}/i);
-  if (!mediaMatch?.[1]) return tokens;
-  const declarationMatches = mediaMatch[1].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi);
+  const inner = extractMediaDarkBlock(css);
+  if (!inner) return tokens;
+  const declarationMatches = inner.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi);
   for (const match of declarationMatches) {
     const key = match[1];
     const value = match[2];
@@ -68,7 +84,7 @@ describe('UI-01.01 palette and theme tokens', () => {
     document.documentElement.removeAttribute('style');
   });
 
-  it('renders semantic light and dark tokens and preserves system preference and explicit theme selection', () => {
+  it('renders semantic light and dark tokens and preserves system preference and explicit theme selection even with extra inline styles', () => {
     const css = readFileSync(STYLES_PATH, 'utf8');
     expect(css).not.toMatch(/@import\s+url\(|https?:\/\//i);
     injectStylesheet(css);
@@ -100,7 +116,9 @@ describe('UI-01.01 palette and theme tokens', () => {
     expect(mediaDark['--color-primary']).toBe('#A79AFF');
     expect(mediaDark['--color-privacy']).toBe('#34D399');
 
-    // Explicit dark mode (both Settings colorScheme='dark' and data-theme='dark') renders dark tokens
+    // Coexisting inline properties on <html> must not break explicit dark/light/system selection
+    document.documentElement.style.setProperty('--scrollbar-compensation', '12px');
+
     document.documentElement.style.colorScheme = 'dark';
     expect(readToken('--color-canvas')).toBe('#0C0F17');
     expect(readToken('--color-sidebar')).toBe('#111520');
@@ -113,40 +131,75 @@ describe('UI-01.01 palette and theme tokens', () => {
     expect(readToken('--color-privacy')).toBe('#34D399');
     expect(readToken('--color-focus')).toBe('#A79AFF');
 
-    // Explicit light mode restores light tokens cleanly
     document.documentElement.style.colorScheme = 'light';
     expect(readToken('--color-canvas')).toBe('#F7F8FC');
     expect(readToken('--color-surface')).toBe('#FFFFFF');
     expect(readToken('--color-text')).toBe('#172033');
     expect(readToken('--color-primary')).toBe('#6154E8');
 
-    // data-theme attribute selection also switches tokens deterministically
-    document.documentElement.removeAttribute('style');
-    document.documentElement.dataset.theme = 'dark';
+    // Simulate active OS prefers-color-scheme: dark and verify explicit Light still overrides it
+    document.head.replaceChildren();
+    const simulatedDarkSystemCss = css.replace(
+      /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{([\s\S]*?\})\s*\}/i,
+      '$1',
+    );
+    injectStylesheet(simulatedDarkSystemCss);
+
+    // With system ('light dark') under simulated OS dark, dark tokens apply
+    document.documentElement.style.colorScheme = 'light dark';
     expect(readToken('--color-canvas')).toBe('#0C0F17');
     expect(readToken('--color-surface')).toBe('#171C29');
+
+    // Explicit Light overrides OS dark even when extra inline styles exist on :root
+    document.documentElement.style.colorScheme = 'light';
+    expect(readToken('--color-canvas')).toBe('#F7F8FC');
+    expect(readToken('--color-surface')).toBe('#FFFFFF');
+    expect(readToken('--color-text')).toBe('#172033');
+
+    // data-theme attribute selection also switches tokens deterministically over OS dark
+    document.documentElement.removeAttribute('style');
     document.documentElement.dataset.theme = 'light';
     expect(readToken('--color-canvas')).toBe('#F7F8FC');
     expect(readToken('--color-surface')).toBe('#FFFFFF');
+    document.documentElement.dataset.theme = 'dark';
+    expect(readToken('--color-canvas')).toBe('#0C0F17');
+    expect(readToken('--color-surface')).toBe('#171C29');
   });
 
-  it('meets WCAG 2.2 AA contrast minimums (4.5:1 normal text, 3:1 large text and non-text indicators) in both themes', () => {
+  it('meets WCAG 2.2 AA contrast minimums (4.5:1 normal text, 3:1 large text and non-text indicators) across all surfaces in both themes', () => {
     const css = readFileSync(STYLES_PATH, 'utf8');
     injectStylesheet(css);
+
+    const selectedContainer = document.createElement('div');
+    selectedContainer.className = 'vl-selected';
+    const selectedMeta = document.createElement('small');
+    selectedMeta.textContent = '2m ago';
+    selectedContainer.appendChild(selectedMeta);
+    document.body.appendChild(selectedContainer);
 
     for (const mode of ['light', 'dark'] as const) {
       document.documentElement.dataset.theme = mode;
 
       const canvas = readToken('--color-canvas');
+      const sidebar = readToken('--color-sidebar');
       const surface = readToken('--color-surface');
       const elevated = readToken('--color-surface-elevated');
+      const surfaceMuted = readToken('--color-surface-muted');
       const selected = readToken('--color-selected');
+      const buttonBg = readToken('--color-button-bg');
+      const buttonBgHover = readToken('--color-button-bg-hover');
+      const buttonBgActive = readToken('--color-button-bg-active');
+
       const text = readToken('--color-text');
       const muted = readToken('--color-muted');
+      const onSelectedMuted = readToken('--color-on-selected-muted');
       const primary = readToken('--color-primary');
+      const primaryHover = readToken('--color-primary-hover');
+      const primaryActive = readToken('--color-primary-active');
       const onPrimary = readToken('--color-on-primary');
       const focus = readToken('--color-focus');
       const borderStrong = readToken('--color-border-strong');
+      const buttonBorderHover = readToken('--color-button-border-hover');
 
       const privacy = readToken('--color-privacy');
       const onPrivacy = readToken('--color-on-privacy');
@@ -159,12 +212,23 @@ describe('UI-01.01 palette and theme tokens', () => {
       const danger = readToken('--color-danger');
       const onDanger = readToken('--color-on-danger');
 
-      // Normal text >= 4.5:1 against canvas, surface, elevated, and selected surfaces
-      for (const bg of [canvas, surface, elevated, selected]) {
+      const neutralSurfaces = [canvas, sidebar, surface, elevated, surfaceMuted];
+      const allSurfaces = [...neutralSurfaces, selected];
+
+      // Primary body text >= 4.5:1 across all surfaces and interactive button states
+      for (const bg of [...allSurfaces, buttonBg, buttonBgHover, buttonBgActive]) {
         expect(contrastRatio(text, bg)).toBeGreaterThanOrEqual(4.5);
       }
-      for (const bg of [canvas, surface, elevated]) {
+
+      // Secondary/muted text >= 4.5:1 across all neutral surfaces, and auto-upgraded on selected surfaces
+      for (const bg of neutralSurfaces) {
         expect(contrastRatio(muted, bg)).toBeGreaterThanOrEqual(4.5);
+      }
+      expect(contrastRatio(onSelectedMuted, selected)).toBeGreaterThanOrEqual(4.5);
+      expect(readToken('--color-muted', selectedContainer)).toBe(onSelectedMuted);
+
+      // Solid accent/status tokens >= 4.5:1 on main canvas, surface, and elevated backgrounds
+      for (const bg of [canvas, surface, elevated]) {
         expect(contrastRatio(primary, bg)).toBeGreaterThanOrEqual(4.5);
         expect(contrastRatio(privacy, bg)).toBeGreaterThanOrEqual(4.5);
         expect(contrastRatio(cloud, bg)).toBeGreaterThanOrEqual(4.5);
@@ -173,25 +237,31 @@ describe('UI-01.01 palette and theme tokens', () => {
         expect(contrastRatio(danger, bg)).toBeGreaterThanOrEqual(4.5);
       }
 
-      // Foreground pairs on solid semantic fills >= 4.5:1
+      // Foreground pairs on solid semantic fills (including primary hover/active button states) >= 4.5:1
       expect(contrastRatio(onPrimary, primary)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(onPrimary, primaryHover)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(onPrimary, primaryActive)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(onPrivacy, privacy)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(onCloud, cloud)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(onVault, vault)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(onWarning, warning)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(onDanger, danger)).toBeGreaterThanOrEqual(4.5);
 
-      // Subtle semantic surface/text pairs >= 4.5:1
+      // Semantic text tokens >= 4.5:1 on both subtle semantic surfaces AND all 6 layout surfaces
       for (const semantic of ['privacy', 'cloud', 'vault', 'warning', 'danger'] as const) {
         const subtleBg = readToken(`--color-${semantic}-surface`);
         const subtleFg = readToken(`--color-${semantic}-text`);
         expect(contrastRatio(subtleFg, subtleBg)).toBeGreaterThanOrEqual(4.5);
+        for (const bg of allSurfaces) {
+          expect(contrastRatio(subtleFg, bg)).toBeGreaterThanOrEqual(4.5);
+        }
       }
 
-      // Large text and non-text indicators (focus outline, control/indicator border) >= 3:1
-      for (const bg of [canvas, surface, elevated]) {
+      // Focus ring and control/indicator borders >= 3:1 across all surfaces and button fills
+      for (const bg of [...allSurfaces, buttonBg, buttonBgHover]) {
         expect(contrastRatio(focus, bg)).toBeGreaterThanOrEqual(3);
         expect(contrastRatio(borderStrong, bg)).toBeGreaterThanOrEqual(3);
+        expect(contrastRatio(buttonBorderHover, bg)).toBeGreaterThanOrEqual(3);
       }
     }
   });
