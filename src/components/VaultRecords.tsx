@@ -7,6 +7,7 @@ import { UiBanner } from './UiFeedback';
 import { UiPasswordInput, UiSelect, UiTextarea, UiTextInput } from './UiField';
 import { UiDialog } from './UiOverlay';
 import { UiStatusPill } from './UiStatus';
+import { assessPassphraseStrength, utf8ByteLength } from './VaultDrawer';
 import './vault.css';
 
 type VaultListItem = Awaited<ReturnType<VaultWorkspace['list']>>[number];
@@ -32,9 +33,12 @@ export interface VaultRecordsProps {
   onResume: () => Promise<void>;
   syncEnabled: boolean;
   onSync: (id: string, rev: number) => Promise<void>;
+  onStatus?: ((message: string) => void) | undefined;
+  onPasswordOutcome?: ((outcome: 'success' | 'error') => void) | undefined;
 }
 
 const NOOP_SUBSCRIBE = () => () => {};
+const MAX_VAULT_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 
 const KIND_ICONS: Record<string, UiIconName> = {
   note: 'note',
@@ -47,6 +51,32 @@ function iconForKind(kind: string): UiIconName {
   return KIND_ICONS[kind] ?? 'note';
 }
 
+function isPreviewableMime(mime: string | null): boolean {
+  return (
+    mime !== null &&
+    (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml')
+  );
+}
+
+function describeVaultError(err: unknown): string {
+  const code = err instanceof Error ? err.message : '';
+  switch (code) {
+    case 'QUOTA':
+    case 'STORAGE_FULL':
+      return 'Encrypted storage limit reached or item exceeds the maximum allowed size.';
+    case 'CONFLICT':
+      return 'This record changed since it was opened. Select it again and retry.';
+    case 'BLOB_DAMAGED':
+      return 'Encrypted attachment integrity verification failed.';
+    case 'INVALID_INPUT':
+      return 'Check your input and try again.';
+    case 'CLEANUP_PENDING':
+      return 'Another protected record depends on this item. Update or remove dependent records first.';
+    default:
+      return 'Protected operation could not be completed. Unlock again if the session changed.';
+  }
+}
+
 export function VaultRecords({
   vault,
   moveEnabled,
@@ -54,6 +84,8 @@ export function VaultRecords({
   onResume,
   syncEnabled,
   onSync,
+  onStatus,
+  onPasswordOutcome,
 }: VaultRecordsProps) {
   const view = useSyncExternalStore(
     typeof vault.subscribe === 'function' ? vault.subscribe : NOOP_SUBSCRIBE,
@@ -71,7 +103,7 @@ export function VaultRecords({
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [preview, setPreview] = useState('');
   const [pendingAction, setPendingAction] = useState<PendingVaultAction | null>(null);
-  const [error, setError] = useState(false);
+  const [errorMessage, setErrorMessage] = useState('');
   const [busy, setBusy] = useState(false);
 
   const contentId = useId();
@@ -96,8 +128,10 @@ export function VaultRecords({
 
   const clear = useCallback(() => {
     setSelected(null);
+    setKind('note');
     setTitle('');
     setText('');
+    setErrorMessage('');
     clearTransientSensitive();
   }, [clearTransientSensitive]);
 
@@ -117,8 +151,8 @@ export function VaultRecords({
       .then(rows => {
         if (current(ticket)) setItems(rows);
       })
-      .catch(() => {
-        if (current(ticket)) setError(true);
+      .catch(err => {
+        if (current(ticket)) setErrorMessage(describeVaultError(err));
       });
     return () => {
       active.current = false;
@@ -129,15 +163,15 @@ export function VaultRecords({
   const execute = async (work: () => Promise<void>, refresh = false) => {
     const ticket = ++generation.current;
     setBusy(true);
-    setError(false);
+    setErrorMessage('');
     try {
       await work();
       if (refresh && current(ticket)) {
         const rows = await vault.list();
         if (current(ticket)) setItems(rows);
       }
-    } catch {
-      if (current(ticket)) setError(true);
+    } catch (err) {
+      if (current(ticket)) setErrorMessage(describeVaultError(err));
     } finally {
       if (current(ticket)) setBusy(false);
     }
@@ -157,6 +191,7 @@ export function VaultRecords({
   };
 
   const handleSelectItem = (item: VaultListItem) => {
+    setErrorMessage('');
     clearTransientSensitive();
     if (item.kind === 'secret') {
       setPendingAction({ kind: 'reveal-secret', item });
@@ -174,14 +209,42 @@ export function VaultRecords({
     return null;
   }
 
+  const isDocument = selected?.metadata.kind === 'document';
+  const isChat = selected?.metadata.kind === 'chat';
+  const isSecret = selected?.metadata.kind === 'secret' || (!selected && kind === 'secret');
+  const policyLockedForEdit = Boolean(
+    selected &&
+      (selected.metadata.policy.egress !== 'NEVER' ||
+        selected.metadata.policy.sync !== 'NEVER'),
+  );
+  const canMoveToNormal = Boolean(
+    selected &&
+      selected.metadata.kind !== 'secret' &&
+      moveEnabled &&
+      selected.metadata.lineage.length === 0 &&
+      selected.metadata.policy.sync === 'NEVER',
+  );
+  const canStageSync = Boolean(
+    selected &&
+      ['note', 'chat'].includes(selected.metadata.kind) &&
+      syncEnabled &&
+      selected.metadata.lineage.length === 0 &&
+      selected.metadata.policy.sync === 'NEVER',
+  );
+
   const attachmentIds =
     selected?.metadata.kind === 'document' &&
-    selected.payload.mime?.startsWith('text/') &&
+    isPreviewableMime(selected.payload.mime) &&
     Array.isArray(selected.payload.fields.attachmentIds)
       ? selected.payload.fields.attachmentIds.filter(
           (id): id is string => typeof id === 'string',
         )
       : [];
+
+  const nextPasswordStrength =
+    passwordOpen && nextPassword.length > 0
+      ? assessPassphraseStrength(nextPassword)
+      : null;
 
   return (
     <div className="vl-vault-workspace">
@@ -190,6 +253,8 @@ export function VaultRecords({
         icon="shield"
         message="Vault records stay encrypted at rest on this device. Browser extensions or compromised application code can access unlocked content, and memory clearing is best effort."
       />
+
+      {errorMessage ? <UiBanner tone="danger" message={errorMessage} /> : null}
 
       <div className="vl-vault-browser">
         <div className="vl-card vl-vault-list-pane">
@@ -203,7 +268,10 @@ export function VaultRecords({
               icon="plus"
               block
               disabled={busy}
-              onClick={clear}
+              onClick={() => {
+                clear();
+                onStatus?.('');
+              }}
             >
               New protected record
             </UiButton>
@@ -225,11 +293,23 @@ export function VaultRecords({
                   const file = event.currentTarget.files?.[0];
                   event.currentTarget.value = '';
                   clearTransientSensitive();
-                  if (file) {
-                    void execute(async () => {
-                      await vault.captureDocument(file);
-                    }, true);
+                  if (!file) return;
+                  if (file.size < 1) {
+                    setErrorMessage('Cannot store an empty (0-byte) file.');
+                    return;
                   }
+                  if (file.size > MAX_VAULT_ATTACHMENT_BYTES) {
+                    setErrorMessage('File exceeds the 15 MB encrypted attachment limit.');
+                    return;
+                  }
+                  if (file.name.length > 256) {
+                    setErrorMessage('File name must be 256 characters or fewer.');
+                    return;
+                  }
+                  void execute(async () => {
+                    await vault.captureDocument(file);
+                    onStatus?.('Encrypted attachment stored locally.');
+                  }, true);
                 }}
               />
             </label>
@@ -285,11 +365,21 @@ export function VaultRecords({
                 {selected ? selected.payload.title || 'Untitled' : 'New protected record'}
               </h3>
               {selected ? (
-                <UiStatusPill
-                  tone="vault"
-                  icon={iconForKind(selected.metadata.kind)}
-                  label={selected.metadata.kind}
-                />
+                <div className="vl-vault-detail-header-actions">
+                  <UiStatusPill
+                    tone="vault"
+                    icon={iconForKind(selected.metadata.kind)}
+                    label={selected.metadata.kind}
+                  />
+                  <UiButton
+                    variant="ghost"
+                    icon="eye-off"
+                    disabled={busy}
+                    onClick={clear}
+                  >
+                    Hide &amp; close
+                  </UiButton>
+                </div>
               ) : null}
             </div>
 
@@ -297,20 +387,43 @@ export function VaultRecords({
               className="vl-vault-form"
               onSubmit={event => {
                 event.preventDefault();
+                if (busy || isDocument || policyLockedForEdit) return;
                 const value = selected;
                 const name = title;
                 const body = text;
                 const type = kind;
-                clear();
+
+                if (value?.metadata.kind === 'chat') {
+                  if (!body.trim()) {
+                    setErrorMessage('Enter a message before saving.');
+                    return;
+                  }
+                } else if (!name.trim() && !body.trim()) {
+                  setErrorMessage('Enter a title or content before saving.');
+                  return;
+                }
+
                 void execute(async () => {
                   if (value) {
                     if (value.metadata.kind === 'chat') {
                       await vault.appendChat(value, body);
+                      clear();
+                      onStatus?.('Encrypted message added to chat.');
                     } else {
                       await vault.replace(value, name, body);
+                      clear();
+                      onStatus?.('Saved new encrypted revision.');
                     }
                   } else {
                     await vault.capture(type, name, body);
+                    clear();
+                    onStatus?.(
+                      type === 'secret'
+                        ? 'Encrypted secret saved locally.'
+                        : type === 'chat'
+                          ? 'Encrypted chat saved locally.'
+                          : 'Encrypted note saved locally.',
+                    );
                   }
                 }, true);
               }}
@@ -329,6 +442,7 @@ export function VaultRecords({
                     const value = event.target.value;
                     if (value === 'note' || value === 'chat' || value === 'secret') {
                       setKind(value);
+                      if (errorMessage) setErrorMessage('');
                     }
                   }}
                 />
@@ -338,15 +452,48 @@ export function VaultRecords({
                 label="Title"
                 value={title}
                 maxLength={256}
-                disabled={
-                  busy ||
-                  selected?.metadata.kind === 'chat' ||
-                  selected?.metadata.kind === 'document'
+                helperText={
+                  !selected && kind === 'secret'
+                    ? 'Secret titles appear as "Protected secret" in the record list until you confirm reveal.'
+                    : undefined
                 }
-                onChange={event => setTitle(event.target.value)}
+                disabled={busy || isChat || isDocument || policyLockedForEdit}
+                onChange={event => {
+                  setTitle(event.target.value);
+                  if (errorMessage) setErrorMessage('');
+                }}
               />
 
-              {selected?.metadata.kind === 'chat' ? (
+              {isDocument && selected ? (
+                <div className="vl-vault-doc-meta">
+                  <dl className="vl-vault-doc-meta__list">
+                    <div className="vl-vault-doc-meta__row">
+                      <dt>File type</dt>
+                      <dd>{selected.payload.mime ?? 'application/octet-stream'}</dd>
+                    </div>
+                    <div className="vl-vault-doc-meta__row">
+                      <dt>Stored</dt>
+                      <dd>{new Date(selected.payload.capturedAt).toLocaleString()}</dd>
+                    </div>
+                    {selected.payload.hash ? (
+                      <div className="vl-vault-doc-meta__row">
+                        <dt>Integrity (SHA-256)</dt>
+                        <dd className="vl-tabular">
+                          {selected.payload.hash.slice(0, 12)}…
+                        </dd>
+                      </div>
+                    ) : null}
+                  </dl>
+                  {!isPreviewableMime(selected.payload.mime) ? (
+                    <p className="vl-vault-governance-desc">
+                      Encrypted binary file stored locally. Inline preview is available for
+                      UTF-8 text files up to 64 KiB.
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {isChat && selected ? (
                 <>
                   <pre className="vl-vault-chat-transcript">
                     {selected.payload.fields.text}
@@ -355,12 +502,13 @@ export function VaultRecords({
                     <UiButton
                       variant="outline"
                       icon="cloud"
-                      disabled={busy}
+                      disabled={busy || policyLockedForEdit}
                       onClick={() => {
                         const value = selected;
-                        clear();
                         void execute(async () => {
                           await vault.deferCloudReview(value, []);
+                          clear();
+                          onStatus?.('Encrypted review reminder saved locally.');
                         });
                       }}
                     >
@@ -395,32 +543,51 @@ export function VaultRecords({
                 </>
               ) : null}
 
-              <UiTextarea
-                id={contentId}
-                label={selected?.metadata.kind === 'chat' ? 'New message' : 'Content'}
-                value={text}
-                maxLength={
-                  selected?.metadata.kind === 'chat' || (!selected && kind === 'chat')
-                    ? 32768
-                    : 131072
-                }
-                disabled={busy || selected?.metadata.kind === 'document'}
-                onChange={event => setText(event.target.value)}
-              />
+              {!isDocument ? (
+                <UiTextarea
+                  id={contentId}
+                  label={isChat ? 'New message' : 'Content'}
+                  value={text}
+                  helperText={
+                    isSecret
+                      ? 'Stored encrypted on this device; never sent to AI models or cloud sync.'
+                      : undefined
+                  }
+                  maxLength={
+                    isChat || (!selected && kind === 'chat') ? 32768 : 131072
+                  }
+                  disabled={busy || policyLockedForEdit}
+                  onChange={event => {
+                    setText(event.target.value);
+                    if (errorMessage) setErrorMessage('');
+                  }}
+                />
+              ) : null}
+
+              {policyLockedForEdit && selected ? (
+                <p className="vl-vault-governance-desc">
+                  {selected.metadata.policy.sync !== 'NEVER'
+                    ? 'Editing is locked because this revision is staged for encrypted sync.'
+                    : 'Editing is locked while encrypted backup is permitted for this revision. Revoke encrypted backup below to edit.'}
+                </p>
+              ) : null}
 
               <div className="vl-vault-actions-row">
-                <UiButton
-                  type="submit"
-                  variant="primary"
-                  busy={busy}
-                  disabled={
-                    busy ||
-                    (Boolean(selected) &&
-                      !['note', 'chat', 'secret'].includes(selected!.metadata.kind))
-                  }
-                >
-                  {selected ? 'Save revision' : 'Save encrypted record'}
-                </UiButton>
+                {!isDocument ? (
+                  <UiButton
+                    type="submit"
+                    variant="primary"
+                    busy={busy}
+                    disabled={
+                      busy ||
+                      policyLockedForEdit ||
+                      (Boolean(selected) &&
+                        !['note', 'chat', 'secret'].includes(selected!.metadata.kind))
+                    }
+                  >
+                    {selected ? 'Save revision' : 'Save encrypted record'}
+                  </UiButton>
+                ) : null}
 
                 {attachmentIds.map(id => (
                   <UiButton
@@ -429,6 +596,7 @@ export function VaultRecords({
                     icon="eye"
                     disabled={busy}
                     onClick={() => {
+                      setErrorMessage('');
                       clearTransientSensitive();
                       setPendingAction({
                         kind: 'preview-attachment',
@@ -474,6 +642,28 @@ export function VaultRecords({
                   Revision {selected.metadata.revision}
                 </span>
               </div>
+              <div className="vl-vault-policy-pills">
+                <UiStatusPill
+                  tone={selected.metadata.policy.egress === 'NEVER' ? 'neutral' : 'vault'}
+                  icon="shield"
+                  label={
+                    selected.metadata.policy.egress === 'NEVER'
+                      ? 'Backup: Off'
+                      : 'Backup: Permitted'
+                  }
+                />
+                {selected.metadata.kind !== 'secret' ? (
+                  <UiStatusPill
+                    tone={selected.metadata.policy.sync === 'NEVER' ? 'neutral' : 'cloud'}
+                    icon="cloud"
+                    label={
+                      selected.metadata.policy.sync === 'NEVER'
+                        ? 'Sync: Off'
+                        : 'Sync: Staged'
+                    }
+                  />
+                ) : null}
+              </div>
               <p className="vl-vault-governance-desc">
                 Permissions apply strictly to the exact revision shown above. Vault secrets
                 never leave encrypted protection or enter AI inference.
@@ -487,6 +677,7 @@ export function VaultRecords({
                     disabled={busy}
                     onClick={() => {
                       const enabled = selected.metadata.policy.egress === 'NEVER';
+                      setErrorMessage('');
                       clearTransientSensitive();
                       setPendingAction({
                         kind: 'backup-permission',
@@ -507,8 +698,9 @@ export function VaultRecords({
                   <UiButton
                     variant="outline"
                     icon="cloud"
-                    disabled={busy || !syncEnabled}
+                    disabled={busy || !canStageSync}
                     onClick={() => {
+                      setErrorMessage('');
                       clearTransientSensitive();
                       setPendingAction({
                         kind: 'stage-sync',
@@ -525,8 +717,9 @@ export function VaultRecords({
                   <UiButton
                     variant="outline"
                     icon="unlock"
-                    disabled={busy || !moveEnabled}
+                    disabled={busy || !canMoveToNormal}
                     onClick={() => {
+                      setErrorMessage('');
                       clearTransientSensitive();
                       setPendingAction({
                         kind: 'move-normal',
@@ -540,6 +733,13 @@ export function VaultRecords({
                 ) : null}
               </div>
 
+              {selected.metadata.lineage.length > 0 ? (
+                <p className="vl-vault-governance-desc">
+                  Derived records with provenance lineage remain confined to the Vault and
+                  cannot move back to Normal storage or stage independent sync.
+                </p>
+              ) : null}
+
               <div className="vl-vault-danger-zone">
                 <span className="vl-vault-governance-desc">
                   Permanently removes this record and its local Vault history.
@@ -550,6 +750,7 @@ export function VaultRecords({
                   icon="trash"
                   disabled={busy}
                   onClick={() => {
+                    setErrorMessage('');
                     clearTransientSensitive();
                     setPendingAction({
                       kind: 'delete-record',
@@ -575,6 +776,7 @@ export function VaultRecords({
               aria-controls={passwordOpen ? passwordSectionId : undefined}
               disabled={busy}
               onClick={() => {
+                setErrorMessage('');
                 clearTransientSensitive();
                 setPasswordOpen(prev => !prev);
               }}
@@ -600,10 +802,22 @@ export function VaultRecords({
                   const next = nextPassword;
                   clearTransientSensitive();
                   if (!old || !next) {
-                    setError(true);
+                    setErrorMessage('Enter both your current and new Vault passphrases.');
                     return;
                   }
-                  void execute(() => vault.changePassword(old, next));
+                  if (utf8ByteLength(next) > 1024) {
+                    setErrorMessage('New passphrase must be 1024 bytes or fewer.');
+                    return;
+                  }
+                  void execute(async () => {
+                    try {
+                      await vault.changePassword(old, next);
+                      onPasswordOutcome?.('success');
+                    } catch (err) {
+                      onPasswordOutcome?.('error');
+                      throw err;
+                    }
+                  });
                 }}
               >
                 <UiPasswordInput
@@ -614,7 +828,7 @@ export function VaultRecords({
                   disabled={busy}
                   onChange={event => {
                     setOld(event.target.value);
-                    if (error) setError(false);
+                    if (errorMessage) setErrorMessage('');
                   }}
                 />
                 <UiPasswordInput
@@ -625,15 +839,34 @@ export function VaultRecords({
                   disabled={busy}
                   onChange={event => {
                     setNext(event.target.value);
-                    if (error) setError(false);
+                    if (errorMessage) setErrorMessage('');
                   }}
                 />
+                {nextPasswordStrength ? (
+                  <div className="vl-vault-strength" aria-live="polite">
+                    <div className="vl-vault-strength__row">
+                      <span className="vl-vault-strength__label">
+                        New passphrase strength:{' '}
+                        <strong>{nextPasswordStrength.label}</strong>
+                      </span>
+                    </div>
+                    <div className="vl-vault-strength__bar" aria-hidden="true">
+                      <span
+                        className={`vl-vault-strength__fill vl-vault-strength__fill--${nextPasswordStrength.level}`}
+                      />
+                    </div>
+                    <span className="vl-vault-strength__hint">
+                      {nextPasswordStrength.hint}
+                    </span>
+                  </div>
+                ) : null}
                 <div className="vl-vault-actions-row">
                   <UiButton
                     type="button"
                     variant="ghost"
                     disabled={busy}
                     onClick={() => {
+                      setErrorMessage('');
                       clearTransientSensitive();
                       setPasswordOpen(false);
                     }}
@@ -747,10 +980,16 @@ export function VaultRecords({
               onClick={() => {
                 if (pendingAction?.kind !== 'backup-permission') return;
                 const { id, revision, enabled } = pendingAction;
-                clear();
+                setPendingAction(null);
                 void execute(async () => {
                   await vault.setBackupPermission(id, revision, enabled, true);
-                });
+                  clear();
+                  onStatus?.(
+                    enabled
+                      ? 'Encrypted backup permission enabled for this revision.'
+                      : 'Encrypted backup permission revoked.',
+                  );
+                }, true);
               }}
             >
               Confirm backup permission
@@ -785,8 +1024,12 @@ export function VaultRecords({
               onClick={() => {
                 if (pendingAction?.kind !== 'stage-sync') return;
                 const { id, revision } = pendingAction;
-                clear();
-                void execute(() => onSync(id, revision));
+                setPendingAction(null);
+                void execute(async () => {
+                  await onSync(id, revision);
+                  clear();
+                  onStatus?.('Revision staged for encrypted sync.');
+                }, true);
               }}
             >
               Confirm sync staging
@@ -855,7 +1098,10 @@ export function VaultRecords({
                 if (pendingAction?.kind !== 'delete-record') return;
                 const { id, revision } = pendingAction;
                 clear();
-                void execute(() => vault.remove(id, revision, true), true);
+                void execute(async () => {
+                  await vault.remove(id, revision, true);
+                  onStatus?.('Protected record deleted from this device.');
+                }, true);
               }}
             >
               Confirm delete
@@ -869,13 +1115,6 @@ export function VaultRecords({
           prior contents and are unaffected.
         </p>
       </UiDialog>
-
-      {error ? (
-        <UiBanner
-          tone="danger"
-          message="Protected operation could not be completed. Unlock again if the session changed."
-        />
-      ) : null}
     </div>
   );
 }

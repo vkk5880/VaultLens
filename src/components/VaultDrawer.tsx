@@ -6,6 +6,11 @@ import { UiPasswordInput } from './UiField';
 import { UiStatusPill } from './UiStatus';
 import './vault.css';
 
+export interface VaultLockNotice {
+  tone: 'info' | 'danger';
+  message: string;
+}
+
 export interface VaultDrawerProps {
   configured: boolean;
   unlocked: boolean;
@@ -13,7 +18,47 @@ export interface VaultDrawerProps {
   onUnlock(password: string, setup: boolean): Promise<void>;
   onLock(): Promise<void>;
   storageReady?: boolean | undefined;
+  lockNotice?: VaultLockNotice | null | undefined;
+  onClearLockNotice?: (() => void) | undefined;
   children?: ReactNode | undefined;
+}
+
+export type PassphraseStrength = 'weak' | 'fair' | 'strong';
+
+export function assessPassphraseStrength(value: string): {
+  level: PassphraseStrength;
+  label: string;
+  hint: string;
+} {
+  let classes = 0;
+  if (/[a-z]/.test(value)) classes++;
+  if (/[A-Z]/.test(value)) classes++;
+  if (/[0-9]/.test(value)) classes++;
+  if (/[^A-Za-z0-9]/.test(value)) classes++;
+
+  if (value.length >= 14 && classes >= 3) {
+    return {
+      level: 'strong',
+      label: 'Strong',
+      hint: 'Strong independent passphrase.',
+    };
+  }
+  if (value.length >= 10 && classes >= 2) {
+    return {
+      level: 'fair',
+      label: 'Fair',
+      hint: 'Add more length or symbols for stronger protection.',
+    };
+  }
+  return {
+    level: 'weak',
+    label: 'Weak',
+    hint: 'Use at least 12 characters with mixed words, numbers, or symbols.',
+  };
+}
+
+export function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
 }
 
 function VaultLockShieldIcon() {
@@ -44,6 +89,8 @@ export function VaultDrawer({
   onUnlock,
   onLock,
   storageReady = true,
+  lockNotice,
+  onClearLockNotice,
   children,
 }: VaultDrawerProps) {
   const [password, setPassword] = useState('');
@@ -67,6 +114,7 @@ export function VaultDrawer({
     if (busy || pending) return;
     setErrorMessage('');
     setMismatchError('');
+    onClearLockNotice?.();
 
     const value = password;
     const confirmation = confirm;
@@ -75,6 +123,11 @@ export function VaultDrawer({
 
     if (!value) {
       setErrorMessage('Enter your Vault passphrase.');
+      return;
+    }
+
+    if (utf8ByteLength(value) > 1024) {
+      setErrorMessage('Passphrase must be 1024 bytes or fewer.');
       return;
     }
 
@@ -88,7 +141,11 @@ export function VaultDrawer({
     try {
       await onUnlock(value, !configured);
     } catch {
-      setErrorMessage('Vault operation could not be completed.');
+      setErrorMessage(
+        configured
+          ? 'Incorrect passphrase or Vault could not be unlocked. Wait a moment before retrying if you had recent failed attempts.'
+          : 'Could not create Vault. Check your passphrase and try again.',
+      );
     } finally {
       setBusy(false);
     }
@@ -99,17 +156,25 @@ export function VaultDrawer({
     setErrorMessage('');
     setPassword('');
     setConfirm('');
+    onClearLockNotice?.();
     setLocking(true);
     try {
       await onLock();
     } catch {
-      setErrorMessage('Vault operation could not be completed.');
+      setErrorMessage('Vault could not be locked cleanly. Close this tab if the session persists.');
     } finally {
       setLocking(false);
     }
   }
 
   const showUnlockedSession = unlocked && !pending;
+  const strength = !configured && password.length > 0 ? assessPassphraseStrength(password) : null;
+  const confirmHint =
+    !configured && !mismatchError && confirm.length > 0
+      ? password === confirm
+        ? 'Passphrases match.'
+        : 'Passphrases do not match yet.'
+      : undefined;
 
   return (
     <section aria-label="Vault" className="vl-vault-root">
@@ -161,6 +226,10 @@ export function VaultDrawer({
             </div>
           ) : null}
 
+          {lockNotice && !errorMessage ? (
+            <UiBanner tone={lockNotice.tone} message={lockNotice.message} />
+          ) : null}
+
           <form className="vl-vault-gate__form" onSubmit={event => void handleSubmit(event)}>
             <UiPasswordInput
               label="Password"
@@ -172,8 +241,25 @@ export function VaultDrawer({
                 setPassword(event.target.value);
                 if (mismatchError) setMismatchError('');
                 if (errorMessage) setErrorMessage('');
+                onClearLockNotice?.();
               }}
             />
+
+            {strength ? (
+              <div className="vl-vault-strength" aria-live="polite">
+                <div className="vl-vault-strength__row">
+                  <span className="vl-vault-strength__label">
+                    Passphrase strength: <strong>{strength.label}</strong>
+                  </span>
+                </div>
+                <div className="vl-vault-strength__bar" aria-hidden="true">
+                  <span
+                    className={`vl-vault-strength__fill vl-vault-strength__fill--${strength.level}`}
+                  />
+                </div>
+                <span className="vl-vault-strength__hint">{strength.hint}</span>
+              </div>
+            ) : null}
 
             {!configured ? (
               <UiPasswordInput
@@ -181,12 +267,14 @@ export function VaultDrawer({
                 autoComplete="new-password"
                 value={confirm}
                 error={mismatchError || undefined}
+                helperText={confirmHint}
                 required
                 disabled={busy || pending}
                 onChange={event => {
                   setConfirm(event.target.value);
                   if (mismatchError) setMismatchError('');
                   if (errorMessage) setErrorMessage('');
+                  onClearLockNotice?.();
                 }}
               />
             ) : null}
