@@ -1,0 +1,212 @@
+/* Application shell frame & viewport layout (UI-03.01) */
+
+.vl-shell {
+  display: grid;
+  grid-template-columns: 264px minmax(0, 1fr);
+  width: 100%;
+  min-width: 0;
+  min-height: 100dvh;
+  height: 100dvh;
+  background-color: var(--color-canvas);
+  color: var(--color-text);
+}
+
+.vl-shell[data-has-studio="true"] {
+  grid-template-columns: 264px minmax(0, 1fr) 340px;
+}
+
+.vl-shell[data-sidebar-collapsed="true"] {
+  grid-template-columns: 64px minmax(0, 1fr);
+}
+
+.vl-shell[data-sidebar-collapsed="true"][data-has-studio="true"] {
+  grid-template-columns: 64px minmax(0, 1fr) 340px;
+}
+
+.vl-shell__sidebar {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background-color: var(--color-sidebar);
+  border-right: 1px solid var(--color-border);
+  overflow-y: auto;
+}
+
+.vl-shell__sidebar-default {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+
+.vl-shell__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 40px;
+  font-size: var(--font-size-chat);
+  font-weight: var(--font-weight-page);
+  color: var(--color-text);
+}
+
+.vl-shell__brand-icon {
+  color: var(--color-primary);
+  flex-shrink: 0;
+}
+
+.vl-shell__center {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+
+.vl-shell__topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: 64px;
+  min-height: 64px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 0 var(--space-4);
+  background-color: var(--color-canvas);
+  border-bottom: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-shell__topbar-left {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-shell__topbar-title {
+  font-size: var(--font-size-section);
+  font-weight: var(--font-weight-section);
+  line-height: var(--line-height-heading);
+  overflow-wrap: anywhere;
+}
+
+.vl-shell__topbar-slot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex: 1 1 0%;
+  min-width: 0;
+}
+
+.vl-shell__mobile-toggle {
+  display: none;
+}
+
+.vl-shell__scroll {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  scroll-padding-bottom: var(--space-16);
+}
+
+.vl-shell__studio {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  min-height: 0;
+  padding: var(--space-4);
+  background-color: var(--color-surface);
+  border-left: 1px solid var(--color-border);
+  overflow-y: auto;
+}
+
+.vl-shell__backdrop {
+  display: none;
+}
+
+@media (max-width: 1023px) {
+  .vl-shell,
+  .vl-shell[data-has-studio="true"] {
+    grid-template-columns: 64px minmax(0, 1fr);
+  }
+
+  .vl-shell__studio {
+    position: fixed;
+    top: 64px;
+    right: 0;
+    bottom: 0;
+    width: min(90vw, 480px);
+    z-index: 40;
+    box-shadow: var(--vl-overlay-shadow, 0 12px 32px rgba(12, 15, 23, 0.14));
+  }
+}
+
+@media (max-width: 767px) {
+  .vl-shell,
+  .vl-shell[data-has-studio="true"],
+  .vl-shell[data-sidebar-collapsed="true"],
+  .vl-shell[data-sidebar-collapsed="true"][data-has-studio="true"] {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    min-height: 100dvh;
+  }
+
+  .vl-shell__mobile-toggle {
+    display: inline-flex;
+    min-width: var(--touch-target-min);
+    min-height: var(--touch-target-min);
+  }
+
+  .vl-shell__sidebar {
+    display: none;
+  }
+
+  .vl-shell[data-mobile-nav-open="true"] .vl-shell__sidebar {
+    display: flex;
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(85vw, 300px);
+    z-index: 50;
+    box-shadow: var(--vl-overlay-shadow, 0 12px 32px rgba(12, 15, 23, 0.14));
+  }
+
+  .vl-shell[data-mobile-nav-open="true"] .vl-shell__backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 45;
+    background-color: rgba(12, 15, 23, 0.44);
+    border: 0;
+    border-radius: 0;
+    padding: 0;
+    min-height: 0;
+    box-shadow: none;
+  }
+
+  .vl-shell__studio {
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100dvw;
+    height: 100dvh;
+    border-left: 0;
+    z-index: 60;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-shell,
+  .vl-shell__sidebar,
+  .vl-shell__studio {
+    transition: none;
+  }
+}
