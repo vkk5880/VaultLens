@@ -118,6 +118,7 @@ export function LocalKnowledge({
   const sectionRef = useRef<WorkspaceSection>(section);
   sectionRef.current = section;
   const moveLease = useRef(false);
+  const vaultBootingRef = useRef(false);
   const [moving, setMoving] = useState(false);
 
   const applySelection = useCallback((id: string | null, explicitRecord?: NormalRecord) => {
@@ -138,7 +139,8 @@ export function LocalKnowledge({
   const hasActiveOperation = useCallback(() => {
     if (moveLease.current) return true;
     const w = current.current;
-    return w !== null && !w.syncSelected && !w.chatAIIdle;
+    if (w === null || w.syncSelected || vaultBootingRef.current) return false;
+    return !w.chatAIIdle;
   }, []);
 
   const selectRecord = useCallback(
@@ -244,6 +246,7 @@ export function LocalKnowledge({
     applySelection(null);
     setSearchView(null);
     setPendingNav(null);
+    vaultBootingRef.current = false;
 
     void LocalWorkspace.open(
       () => {
@@ -285,6 +288,7 @@ export function LocalKnowledge({
         current.current = w;
         setWorkspace(w);
         void refresh();
+        vaultBootingRef.current = true;
         void w
           .openVault()
           .then(v => {
@@ -292,7 +296,12 @@ export function LocalKnowledge({
               setVault(v);
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            if (current.current === w) {
+              vaultBootingRef.current = false;
+            }
+          });
         void w
           .recoverStartup()
           .then(async result => {

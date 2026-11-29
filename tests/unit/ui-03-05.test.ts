@@ -321,4 +321,52 @@ describe('UI-03.05 cross-view lifecycle and guarded navigation', () => {
       view.unmount();
     }
   });
+
+  it('allows immediate section navigation to Settings while initial root openVault() is still settling', async () => {
+    const harness = createVaultHarness();
+    let vaultBootPending = true;
+    let resolveVault!: (value: typeof harness.vault) => void;
+    const openVaultPromise = new Promise<typeof harness.vault>(resolve => {
+      resolveVault = resolve;
+    });
+
+    const fakeWorkspace = createFakeWorkspace(harness.vault, {
+      openVault: vi.fn(() => openVaultPromise),
+    });
+    Object.defineProperty(fakeWorkspace, 'chatAIIdle', {
+      configurable: true,
+      get: () => !vaultBootPending,
+    });
+    vi.spyOn(LocalWorkspace, 'open').mockResolvedValue(fakeWorkspace);
+
+    const view = renderIntoBody(createElement(LocalKnowledge));
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // Click Settings while initial root openVault() is still pending
+      const settingsBtn = Array.from(view.host.querySelectorAll('button')).find(
+        b => b.textContent?.trim() === 'Settings',
+      ) as HTMLButtonElement;
+      act(() => {
+        settingsBtn.click();
+      });
+
+      expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+      expect(
+        view.host.querySelector('[aria-label="Privacy and appearance settings"]'),
+      ).not.toBeNull();
+
+      // Finish initial openVault() boot
+      await act(async () => {
+        vaultBootPending = false;
+        resolveVault(harness.vault);
+        await openVaultPromise;
+      });
+    } finally {
+      view.unmount();
+    }
+  });
 });
