@@ -140,3 +140,77 @@
     transition: none;
   }
 }
+
+/* Storage & Maintenance Dashboard (UI-13.02) */
+
+.vl-storage-stack {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.vl-storage-card {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.vl-storage-card__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-storage-quota {
+  margin: 0;
+  font-size: var(--font-size-body);
+  font-weight: var(--font-weight-nav);
+  color: var(--color-text);
+}
+
+.vl-storage-file-label {
+  display: inline-grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.vl-storage-file-label__text {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-nav);
+  color: var(--color-muted);
+}
+
+.vl-storage-file-input {
+  max-width: 100%;
+  min-height: var(--control-height-button);
+  font-size: var(--font-size-button);
+  color: var(--color-text);
+}
+
+.vl-storage-danger {
+  border-color: var(--color-danger);
+  background-color: var(--color-danger-surface);
+}
+
+.vl-storage-danger .vl-settings__lead {
+  color: var(--color-danger-text);
+}
+
+.vl-storage-activity-list {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-storage-file-input {
+    min-height: var(--touch-target-min);
+  }
+}
