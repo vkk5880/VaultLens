@@ -1,5 +1,6 @@
 import type { FirebaseApp } from 'firebase/app';
 import type { FirebaseConfigResult } from './config';
+export { readRuntimeFirebaseConfig } from './config';
 
 export type BootstrapResult =
   | { state: 'ready'; app: FirebaseApp }
