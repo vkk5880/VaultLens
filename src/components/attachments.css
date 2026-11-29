@@ -320,3 +320,164 @@
     transition: none;
   }
 }
+
+/* Optional format previews & stepped workbook dataset importer (UI-10.03) */
+
+.vl-optional-panel {
+  border-radius: var(--radius-card);
+}
+
+.vl-attach-table-wrap {
+  width: 100%;
+  max-height: 20rem;
+  overflow: auto;
+  border-top: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-attach-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  font-variant-numeric: tabular-nums;
+}
+
+.vl-attach-table th,
+.vl-attach-table td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.vl-attach-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background-color: var(--color-surface-muted);
+  color: var(--color-text);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+}
+
+.vl-attach-frames {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vl-attach-frame-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  font-size: var(--font-size-body);
+}
+
+.vl-workbook-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-workbook-steps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.vl-workbook-fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-workbook-legend {
+  padding: 0 var(--space-2);
+  font-size: var(--font-size-button);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+}
+
+.vl-workbook-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-workbook-col-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+  min-width: 0;
+}
+
+.vl-workbook-col-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+}
+
+.vl-workbook-checks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.vl-workbook-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: var(--control-height-input);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+  font-size: var(--font-size-body);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.vl-workbook-check input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  accent-color: var(--color-primary);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-workbook-check {
+    min-height: var(--touch-target-min);
+  }
+}
