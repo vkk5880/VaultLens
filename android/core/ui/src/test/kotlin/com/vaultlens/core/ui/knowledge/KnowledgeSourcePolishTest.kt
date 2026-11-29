@@ -15,6 +15,7 @@ import com.vaultlens.core.contracts.Utf16Offsets
 import com.vaultlens.core.ui.theme.VaultLensTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -251,5 +252,83 @@ class KnowledgeSourcePolishTest {
         composeRule.onNodeWithText("Page 3 of 120").assertIsDisplayed()
         composeRule.onNodeWithTag("source_viewer_partial_banner").assertIsDisplayed()
         composeRule.onNodeWithText("Partial import: first 100 pages indexed", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun `KnowledgeBrowserScreen renders cohesive New Note header and SourceViewerSheet triggers Edit Note and Ask AI`() {
+        val noteSource = KnowledgeSourceUi(
+            sourceId = "note_42",
+            title = "Field Site Notes",
+            sourceKind = "NOTE",
+            tierLabel = "NORMAL",
+            sensitivity = "SANITIZE_AND_CLOUD",
+            sizeLabel = "2 KB",
+            updatedLabel = "Today",
+            isVault = false,
+            isLocked = false,
+            canDelete = true,
+            canMoveToVault = true,
+            rawContentPreview = "Site inspection passed all checks.",
+        )
+        val csvSource = KnowledgeSourceUi(
+            sourceId = "csv_7",
+            title = "Q4 Ledger",
+            sourceKind = "CSV",
+            tierLabel = "NORMAL",
+            sensitivity = "SANITIZE_AND_CLOUD",
+            sizeLabel = "18 KB",
+            updatedLabel = "Today",
+            isVault = false,
+            isLocked = false,
+            canDelete = true,
+            canMoveToVault = true,
+            rawContentPreview = "category,amount\nTravel,120",
+        )
+
+        var newNoteClicked = false
+        var editedNoteId: String? = null
+        var askedSourceId: String? = null
+        var selected by mutableStateOf<KnowledgeSourceUi?>(noteSource)
+
+        composeRule.setContent {
+            VaultLensTheme {
+                KnowledgeBrowserScreen(
+                    state = KnowledgeBrowserUiState(
+                        sources = listOf(noteSource, csvSource),
+                        selectedSource = selected,
+                    ),
+                    onQueryChange = {},
+                    onFilterChange = {},
+                    onImportFile = {},
+                    onImportCsv = {},
+                    onSelectSource = { selected = it },
+                    onDismissViewer = { selected = null },
+                    onMoveToVault = {},
+                    onDeleteSource = {},
+                    windowWidthDpOverride = 840,
+                    onNewNote = { newNoteClicked = true },
+                    onEditNote = { editedNoteId = it },
+                    onAskAboutSource = { askedSourceId = it.sourceId },
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("knowledge_new_note_btn").assertIsDisplayed().performClick()
+        assertTrue(newNoteClicked)
+
+        // Note source exposes both Edit Note and Ask AI
+        composeRule.onNodeWithTag("source_viewer_edit_note_btn").assertIsDisplayed().performClick()
+        assertEquals("note_42", editedNoteId)
+
+        composeRule.onNodeWithTag("source_viewer_ask_ai_btn").assertIsDisplayed().performClick()
+        assertEquals("note_42", askedSourceId)
+
+        // Non-note CSV source exposes Ask AI but hides Edit Note
+        selected = csvSource
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("source_viewer_edit_note_btn").assertDoesNotExist()
+        composeRule.onNodeWithTag("source_viewer_ask_ai_btn").assertIsDisplayed().performClick()
+        assertEquals("csv_7", askedSourceId)
     }
 }

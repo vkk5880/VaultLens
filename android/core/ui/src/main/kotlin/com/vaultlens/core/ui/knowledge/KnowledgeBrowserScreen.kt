@@ -103,7 +103,8 @@ private fun sourceKindIcon(kind: String): ImageVector = when (kind.uppercase()) 
 
 /**
  * Adaptive local document/note/CSV knowledge manager (`ListDetailPaneScaffold`) enforcing
- * NEVER-egress visibility, locked-Vault zero-leak sealing, and AlertDialog-confirmed deletion.
+ * NEVER-egress visibility, locked-Vault zero-leak sealing, cohesive authoring/import header,
+ * and AlertDialog-confirmed deletion.
  */
 @OptIn(
     ExperimentalMaterial3AdaptiveApi::class,
@@ -124,6 +125,9 @@ fun KnowledgeBrowserScreen(
     modifier: Modifier = Modifier,
     windowWidthDpOverride: Int? = null,
     onPageChange: ((String, Int) -> Unit)? = null,
+    onNewNote: (() -> Unit)? = null,
+    onEditNote: ((String) -> Unit)? = null,
+    onAskAboutSource: ((KnowledgeSourceUi) -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
     val shellPosture = LocalAdaptiveShellPosture.current
@@ -159,25 +163,53 @@ fun KnowledgeBrowserScreen(
                         .testTag("knowledge_list_pane"),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("knowledge_header_bar"),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
                             text = "Knowledge Corpus",
                             style = MaterialTheme.typography.headlineMedium,
                             color = trust.primaryInk,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.align(Alignment.CenterVertically),
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (onNewNote != null) {
+                                Button(
+                                    onClick = onNewNote,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = trust.onDeviceTeal,
+                                        contentColor = trust.canvasBackground,
+                                    ),
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("knowledge_new_note_btn"),
+                                ) {
+                                    Icon(
+                                        imageVector = VaultIcons.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text("New Note", modifier = Modifier.padding(start = 6.dp))
+                                }
+                            }
                             OutlinedButton(
                                 onClick = onImportFile,
-                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("knowledge_import_file_btn"),
                             ) { Text("Import") }
                             OutlinedButton(
                                 onClick = onImportCsv,
-                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("knowledge_import_csv_btn"),
                             ) { Text("CSV") }
                         }
                     }
@@ -317,7 +349,7 @@ fun KnowledgeBrowserScreen(
                                     text = if (hasFilters) {
                                         "No sources matched your current search or tier filter."
                                     } else {
-                                        "Import local PDFs, text notes, or CSV datasets to search and ask privately."
+                                        "Create a Markdown note or import local PDFs, text files, or CSV datasets to search and ask privately."
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = trust.mutedMetadata,
@@ -506,6 +538,8 @@ fun KnowledgeBrowserScreen(
                                     { page -> handler(selected.sourceId, page) }
                                 },
                                 showCloseAction = true,
+                                onEditNote = onEditNote,
+                                onAskAboutSource = onAskAboutSource,
                             )
                         } else {
                             Card(
@@ -527,7 +561,7 @@ fun KnowledgeBrowserScreen(
                                         color = trust.primaryInk,
                                     )
                                     Text(
-                                        text = "Select a local document, note, or dataset from the list to inspect its policy posture, cited span, or page coverage.",
+                                        text = "Select a local document, note, or dataset from the list to inspect its policy posture, cited span, edit notes, or ask AI.",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = trust.mutedMetadata,
                                     )
@@ -557,6 +591,8 @@ fun KnowledgeBrowserScreen(
                 onPageChange = onPageChange?.let { handler ->
                     { page -> handler(selected.sourceId, page) }
                 },
+                onEditNote = onEditNote,
+                onAskAboutSource = onAskAboutSource,
             )
         }
     }

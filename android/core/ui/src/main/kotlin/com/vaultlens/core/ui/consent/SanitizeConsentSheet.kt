@@ -34,16 +34,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
 
 private const val MAX_PUBLIC_QUESTION_UTF8_BYTES = 2048
+private val REDACTION_BRACKET_REGEX = Regex("""\[REDACTED[^\]]*]|\[PII/Secrets]""")
 
 @Immutable
 data class RedactionTokenUi(
@@ -62,15 +72,79 @@ data class SanitizeConsentUiState(
     val redactions: List<RedactionTokenUi> = emptyList(),
     val canConfirmApprove: Boolean = true,
     val blockedReason: String? = null,
-    val targetModelLabel: String = "Gemini Cloud",
+    val targetModelLabel: String = "gemini-3-flash-preview",
     val attachmentCount: Int = 0,
     val historyPostureLabel: String = "Single-turn public query · Tools disabled",
     val requiresFreshApprovalAfterEdit: Boolean = false,
 )
 
+private fun buildHighlightedOriginalText(
+    original: String,
+    redactions: List<RedactionTokenUi>,
+    highlightBg: Color,
+    highlightFg: Color,
+): AnnotatedString = buildAnnotatedString {
+    append(original)
+    val sensitiveLiterals = redactions
+        .map { it.replacementPreview }
+        .filter { it.isNotBlank() && original.contains(it) }
+        .distinct()
+    sensitiveLiterals.forEach { token ->
+        var searchFrom = 0
+        while (searchFrom < original.length) {
+            val found = original.indexOf(token, startIndex = searchFrom)
+            if (found < 0) break
+            addStyle(
+                style = SpanStyle(
+                    background = highlightBg,
+                    color = highlightFg,
+                    fontWeight = FontWeight.SemiBold,
+                    textDecoration = TextDecoration.LineThrough,
+                ),
+                start = found,
+                end = found + token.length,
+            )
+            searchFrom = found + token.length
+        }
+    }
+}
+
+private fun rememberOutboundPlaceholderHighlight(
+    redactions: List<RedactionTokenUi>,
+    highlightBg: Color,
+    highlightFg: Color,
+): VisualTransformation = VisualTransformation { raw ->
+    val content = raw.text
+    val styled = buildAnnotatedString {
+        append(content)
+        val style = SpanStyle(
+            background = highlightBg,
+            color = highlightFg,
+            fontWeight = FontWeight.SemiBold,
+        )
+        REDACTION_BRACKET_REGEX.findAll(content).forEach { match ->
+            addStyle(style, match.range.first, match.range.last + 1)
+        }
+        redactions
+            .map { it.placeholder }
+            .filter { it.isNotBlank() && content.contains(it) }
+            .distinct()
+            .forEach { placeholder ->
+                var from = 0
+                while (from < content.length) {
+                    val idx = content.indexOf(placeholder, startIndex = from)
+                    if (idx < 0) break
+                    addStyle(style, idx, idx + placeholder.length)
+                    from = idx + placeholder.length
+                }
+            }
+    }
+    TransformedText(styled, OffsetMapping.Identity)
+}
+
 /**
  * Adaptive exact-review consent surface (`<600.dp` stacked modal; `>=600.dp` side-by-side 2-column diff)
- * gating reviewed Sanitize & Cloud dispatches.
+ * gating reviewed Sanitize & Cloud dispatches with highlighted redaction placeholders vs stripped original tokens.
  */
 @Composable
 fun SanitizeConsentSheet(
@@ -95,6 +169,8 @@ fun SanitizeConsentSheet(
         state.canConfirmApprove &&
         state.validationError == null &&
         withinByteCap
+
+    val directionHint = if (isSideBySide) "on the right" else "below"
 
     Card(
         modifier = modifier
@@ -128,7 +204,7 @@ fun SanitizeConsentSheet(
                         color = trust.primaryInk,
                     )
                     Text(
-                        text = "Only the edited public payload on the right leaves this device. Private context stays local.",
+                        text = "Only the reviewed public payload $directionHint is sent to Gemini. Private context stays on this device.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = trust.mutedMetadata,
                     )
@@ -209,11 +285,16 @@ fun SanitizeConsentSheet(
                         contentColor = trust.canvasBackground,
                     ),
                     modifier = Modifier
-                        .weight(1f)
+                        .weight(1.3f)
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("approve_sanitize_send_btn"),
                 ) {
-                    Text("Approve & Send")
+                    Icon(
+                        imageVector = VaultIcons.Sparkle,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text("Approve & Send to Gemini", modifier = Modifier.padding(start = 6.dp))
                 }
             }
         }
@@ -264,6 +345,19 @@ private fun LocalContextDiffPanel(
             }
 
             if (showOriginal) {
+                val highlightedOriginal = remember(
+                    state.originalQuestion,
+                    state.redactions,
+                    trust.blockedContainer,
+                    trust.blockedCrimson,
+                ) {
+                    buildHighlightedOriginalText(
+                        original = state.originalQuestion,
+                        redactions = state.redactions,
+                        highlightBg = trust.blockedContainer,
+                        highlightFg = trust.blockedCrimson,
+                    )
+                }
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = trust.deviceOnlyContainer,
@@ -275,20 +369,21 @@ private fun LocalContextDiffPanel(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = "Local Original (Never Sent)",
+                            text = "Local Original (Stripped spans highlighted)",
                             style = MaterialTheme.typography.labelMedium,
                             color = trust.deviceOnlyAmber,
                         )
                         Text(
-                            text = state.originalQuestion,
+                            text = highlightedOriginal,
                             style = MaterialTheme.typography.bodyMedium,
                             color = trust.primaryInk,
+                            modifier = Modifier.testTag("sanitize_original_highlighted_text"),
                         )
                     }
                 }
             } else {
                 Text(
-                    text = "Collapsed by default to prevent shoulder-surfing. Toggle to compare.",
+                    text = "Collapsed by default to prevent shoulder-surfing. Toggle to compare stripped tokens.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = trust.mutedMetadata,
                 )
@@ -308,7 +403,7 @@ private fun LocalContextDiffPanel(
                         AssistChip(
                             onClick = {},
                             enabled = false,
-                            label = { Text("${token.category}: ${token.placeholder}") },
+                            label = { Text("${token.category} → ${token.placeholder}") },
                         )
                     }
                 }
@@ -331,6 +426,18 @@ private fun OutboundPayloadPanel(
         ?: state.blockedReason
         ?: if (overByteLimit) "Payload exceeds $MAX_PUBLIC_QUESTION_UTF8_BYTES B UTF-8 cap." else null
 
+    val placeholderTransformation = remember(
+        state.redactions,
+        trust.approvedCloudContainer,
+        trust.approvedCloudSky,
+    ) {
+        rememberOutboundPlaceholderHighlight(
+            redactions = state.redactions,
+            highlightBg = trust.approvedCloudContainer,
+            highlightFg = trust.approvedCloudSky,
+        )
+    }
+
     Surface(
         modifier = modifier,
         shape = MaterialTheme.shapes.medium,
@@ -341,11 +448,34 @@ private fun OutboundPayloadPanel(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = "Exact Outbound Cloud Payload",
-                style = MaterialTheme.typography.titleMedium,
-                color = trust.approvedCloudSky,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Exact Outbound Cloud Payload",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = trust.approvedCloudSky,
+                    modifier = Modifier.weight(1f),
+                )
+                if (state.redactions.isNotEmpty()) {
+                    Surface(
+                        shape = MaterialTheme.shapes.extraSmall,
+                        color = trust.onDeviceContainer,
+                        border = BorderStroke(1.dp, trust.onDeviceBorder),
+                        modifier = Modifier.testTag("sanitize_redaction_summary_badge"),
+                    ) {
+                        val count = state.redactions.size
+                        Text(
+                            text = "$count redacted",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = trust.onDeviceTeal,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
 
             Surface(
                 shape = MaterialTheme.shapes.small,
@@ -374,6 +504,7 @@ private fun OutboundPayloadPanel(
                 value = state.sanitizedDraft,
                 onValueChange = onPublicQuestionChange,
                 label = { Text("Exact Outbound Cloud Question") },
+                visualTransformation = placeholderTransformation,
                 shape = MaterialTheme.shapes.small,
                 minLines = 3,
                 modifier = Modifier
@@ -389,7 +520,7 @@ private fun OutboundPayloadPanel(
             ) {
                 if (editedSinceOpen) {
                     Text(
-                        text = "Edited — fresh Approve & Send confirmation required",
+                        text = "Edited — tap Approve & Send to Gemini to confirm",
                         style = MaterialTheme.typography.labelMedium,
                         color = trust.deviceOnlyAmber,
                         modifier = Modifier.weight(1f),

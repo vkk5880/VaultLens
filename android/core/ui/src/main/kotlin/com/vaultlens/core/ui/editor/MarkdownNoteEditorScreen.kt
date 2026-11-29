@@ -11,11 +11,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -24,6 +27,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -52,11 +56,14 @@ data class NoteEditorUiState(
     val isLocked: Boolean = false,
     val saveStatusLabel: String = "",
     val conflictMessage: String? = null,
+    val allowCloudAi: Boolean = true,
+    val allowEncryptedSync: Boolean = true,
 )
 
 /**
- * Markdown note editor with segmented Edit/Preview switch, unsaved-draft confirmation,
- * revision-conflict preservation, Vault zero-leak lock isolation, and safe preview rendering.
+ * Markdown note editor with segmented Edit/Preview switch, per-note Hybrid Cloud AI & Encrypted Sync
+ * policy controls (plus 1-tap Local Only posture), unsaved-draft confirmation, revision-conflict
+ * preservation, Vault zero-leak lock isolation, and safe preview rendering.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -69,13 +76,42 @@ fun MarkdownNoteEditorScreen(
     onSave: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onToggleAllowCloudAi: (Boolean) -> Unit = {},
+    onToggleAllowEncryptedSync: (Boolean) -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     var showDiscardDialog by remember(state.noteId) { mutableStateOf(false) }
+    val isLocalOnlyNormal = !state.isVaultTier && !state.allowCloudAi && !state.allowEncryptedSync
+
+    val badgeBg = when {
+        state.isVaultTier -> trust.vaultContainer
+        isLocalOnlyNormal -> trust.deviceOnlyContainer
+        !state.allowCloudAi -> trust.onDeviceContainer
+        else -> trust.approvedCloudContainer
+    }
+    val badgeBorder = when {
+        state.isVaultTier -> trust.vaultBorder
+        isLocalOnlyNormal -> trust.deviceOnlyBorder
+        !state.allowCloudAi -> trust.onDeviceBorder
+        else -> trust.approvedCloudBorder
+    }
+    val badgeFg = when {
+        state.isVaultTier -> trust.vaultIndigo
+        isLocalOnlyNormal -> trust.deviceOnlyAmber
+        !state.allowCloudAi -> trust.onDeviceTeal
+        else -> trust.approvedCloudSky
+    }
+    val badgeLabel = when {
+        state.isVaultTier -> "VAULT · Secure Offline Note"
+        isLocalOnlyNormal -> "LOCAL ONLY · Note"
+        !state.allowCloudAi -> "LOCAL AI · Encrypted Sync"
+        else -> "NORMAL · Hybrid AI Note"
+    }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(12.dp)
             .testTag("markdown_note_editor"),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -107,16 +143,14 @@ fun MarkdownNoteEditorScreen(
 
             Surface(
                 shape = MaterialTheme.shapes.extraSmall,
-                color = if (state.isVaultTier) trust.vaultContainer else trust.approvedCloudContainer,
-                border = BorderStroke(
-                    1.dp,
-                    if (state.isVaultTier) trust.vaultBorder else trust.approvedCloudBorder,
-                ),
+                color = badgeBg,
+                border = BorderStroke(1.dp, badgeBorder),
+                modifier = Modifier.testTag("editor_posture_badge"),
             ) {
                 Text(
-                    text = if (state.isVaultTier) "VAULT · Secure Offline Note" else "NORMAL · Note",
+                    text = badgeLabel,
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (state.isVaultTier) trust.vaultIndigo else trust.approvedCloudSky,
+                    color = badgeFg,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                 )
             }
@@ -206,6 +240,121 @@ fun MarkdownNoteEditorScreen(
                 .testTag("editor_title_input"),
         )
 
+        if (!state.isVaultTier) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = trust.surfaceContainer,
+                border = BorderStroke(1.dp, trust.outlineSubtle),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("editor_privacy_controls_card"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (isLocalOnlyNormal) VaultIcons.Shield else VaultIcons.Cloud,
+                                contentDescription = null,
+                                tint = if (isLocalOnlyNormal) trust.deviceOnlyAmber else trust.approvedCloudSky,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Note Privacy & Sync",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = trust.primaryInk,
+                            )
+                        }
+                        FilterChip(
+                            selected = isLocalOnlyNormal,
+                            onClick = {
+                                if (isLocalOnlyNormal) {
+                                    onToggleAllowCloudAi(true)
+                                    onToggleAllowEncryptedSync(true)
+                                } else {
+                                    if (state.allowCloudAi) onToggleAllowCloudAi(false)
+                                    if (state.allowEncryptedSync) onToggleAllowEncryptedSync(false)
+                                }
+                            },
+                            leadingIcon = if (isLocalOnlyNormal) {
+                                {
+                                    Icon(
+                                        imageVector = VaultIcons.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            label = { Text("Local Only") },
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("editor_local_only_chip"),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "Allow Gemini Cloud AI",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = trust.primaryInk,
+                            )
+                            Text(
+                                text = "Ground Hybrid & Sanitized Cloud answers on this note",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = trust.mutedMetadata,
+                            )
+                        }
+                        Switch(
+                            checked = state.allowCloudAi,
+                            onCheckedChange = onToggleAllowCloudAi,
+                            modifier = Modifier.testTag("editor_allow_cloud_ai_switch"),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "Encrypted Cloud Sync",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = trust.primaryInk,
+                            )
+                            Text(
+                                text = "Sync end-to-end AES-256-GCM encrypted copy across your devices",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = trust.mutedMetadata,
+                            )
+                        }
+                        Switch(
+                            checked = state.allowEncryptedSync,
+                            onCheckedChange = onToggleAllowEncryptedSync,
+                            modifier = Modifier.testTag("editor_allow_encrypted_sync_switch"),
+                        )
+                    }
+                }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -282,7 +431,7 @@ fun MarkdownNoteEditorScreen(
             ) {
                 SafeMarkdownBlock(
                     markdown = state.bodyMarkdown,
-                    isDeviceOnly = state.isVaultTier,
+                    isDeviceOnly = state.isVaultTier || !state.allowCloudAi,
                     onInternalCitationClick = {},
                     onExternalLinkConfirmed = {},
                     onCopyCodeBlock = {},
