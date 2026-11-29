@@ -15,6 +15,17 @@ import com.vaultlens.core.crypto.EnvelopeIdentity
 import com.vaultlens.core.crypto.EnvelopePurpose
 import com.vaultlens.core.crypto.KeyUsageBudget
 import com.vaultlens.core.crypto.VaultDek
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -43,10 +54,25 @@ data class PreparedSyncOperation(
     val supersedes: String? = null,
 )
 
+data class UnsealedSyncRecord(
+    val recordId: String,
+    val targetRevision: String,
+    val localRevision: Long,
+    val baseRevision: String?,
+    val tombstone: Boolean,
+    val tier: StorageTier,
+    val kind: RecordKind,
+    val title: String,
+    val body: String,
+    val canonicalJson: String,
+    val operation: SyncOperation,
+)
+
 object SyncCrypto {
     private const val IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
     private val random = SecureRandom()
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     fun pointerIdentity(header: SyncHeader, keyId: String): EnvelopeIdentity =
         EnvelopeIdentity(
@@ -69,6 +95,77 @@ object SyncCrypto {
         return jsonArray.toByteArray(Charsets.UTF_8)
     }
 
+    /**
+     * Builds a deterministic, Web-compatible `NormalRecord` JSON payload suitable for
+     * sealing inside a [SyncOperation].
+     */
+    fun buildCanonicalNormalRecordJson(
+        metadata: RecordMetadata,
+        title: String,
+        body: String,
+        tags: List<String> = emptyList(),
+        capturedAt: String = metadata.createdAt,
+    ): String {
+        val kindSerial = metadata.kind.name.lowercase()
+        val stateSerial = metadata.state.name.lowercase()
+        val originSerial = metadata.origin.name.lowercase()
+
+        val obj = buildJsonObject {
+            put(
+                "metadata",
+                buildJsonObject {
+                    put("schemaVersion", metadata.schemaVersion)
+                    put("id", metadata.id)
+                    put("profileId", metadata.profileId)
+                    put("revision", metadata.revision)
+                    put("kind", kindSerial)
+                    put(
+                        "policy",
+                        buildJsonObject {
+                            put("storage", metadata.policy.storage.name)
+                            put("egress", metadata.policy.egress.name)
+                            put("sync", metadata.policy.sync.name)
+                            put("version", metadata.policy.version)
+                        },
+                    )
+                    put("createdAt", metadata.createdAt)
+                    put("updatedAt", metadata.updatedAt)
+                    put("state", stateSerial)
+                    put("lineage", JsonArray(emptyList()))
+                    put("origin", originSerial)
+                },
+            )
+            put(
+                "payload",
+                buildJsonObject {
+                    put("title", title)
+                    put(
+                        "tags",
+                        buildJsonArray {
+                            for (tag in tags) add(JsonPrimitive(tag))
+                        },
+                    )
+                    put("capturedAt", capturedAt)
+                    put("mime", JsonNull)
+                    put("hash", JsonNull)
+                    put(
+                        "fields",
+                        when (metadata.kind) {
+                            RecordKind.CHAT -> buildJsonObject {
+                                put("text", body)
+                                put("turns", JsonArray(emptyList()))
+                            }
+                            else -> buildJsonObject {
+                                put("text", body)
+                            }
+                        },
+                    )
+                },
+            )
+        }
+        return json.encodeToString(JsonObject.serializer(), obj)
+    }
+
     suspend fun prepareNormalSync(
         budget: KeyUsageBudget,
         access: SyncEncryptionAccess,
@@ -84,6 +181,45 @@ object SyncCrypto {
         record: SyncRecordPayloadInput,
         supersedes: String? = null,
     ): PreparedSyncOperation = prepareRecordSync(budget, access, header, record, StorageTier.VAULT, supersedes)
+
+    suspend fun prepareNormalTombstone(
+        budget: KeyUsageBudget,
+        access: SyncEncryptionAccess,
+        header: SyncHeader,
+        supersedes: String? = null,
+    ): PreparedSyncOperation = prepareTombstoneSync(budget, access, header, StorageTier.NORMAL, supersedes)
+
+    suspend fun prepareTombstoneSync(
+        budget: KeyUsageBudget,
+        access: SyncEncryptionAccess,
+        header: SyncHeader,
+        expectedTier: StorageTier = StorageTier.NORMAL,
+        supersedes: String? = null,
+    ): PreparedSyncOperation {
+        if (!access.dek.canEncrypt ||
+            !access.isCurrent() ||
+            header.tier != expectedTier ||
+            !header.tombstone ||
+            header.namespace != access.namespace ||
+            header.policyEpoch != access.policyEpoch + 1L
+        ) {
+            throw CryptoPolicyException("POLICY_DENIED")
+        }
+        val tombstoneJson = buildJsonObject {
+            put(
+                "metadata",
+                buildJsonObject {
+                    put("id", header.recordId)
+                    put("profileId", access.profileId)
+                    put("revision", header.localRevision)
+                    put("state", "deleted")
+                },
+            )
+            put("tombstone", true)
+        }
+        val plain = json.encodeToString(JsonObject.serializer(), tombstoneJson).toByteArray(Charsets.UTF_8)
+        return sealWithBudget(budget, access, header, plain, supersedes)
+    }
 
     private suspend fun prepareRecordSync(
         budget: KeyUsageBudget,
@@ -117,6 +253,16 @@ object SyncCrypto {
         }
 
         val bytes = record.canonicalRecordJson.toByteArray(Charsets.UTF_8)
+        return sealWithBudget(budget, access, header, bytes, supersedes)
+    }
+
+    private suspend fun sealWithBudget(
+        budget: KeyUsageBudget,
+        access: SyncEncryptionAccess,
+        header: SyncHeader,
+        bytes: ByteArray,
+        supersedes: String?,
+    ): PreparedSyncOperation {
         try {
             if (bytes.size > SyncWireCodec.MAX_PLAINTEXT_BYTES) {
                 throw CryptoPolicyException("QUOTA")
@@ -195,8 +341,90 @@ object SyncCrypto {
                 throw CryptoPolicyException("STALE_OPERATION")
             }
             plain
+        } catch (e: CryptoPolicyException) {
+            throw e
         } catch (_: Exception) {
             throw CryptoPolicyException("POLICY_DENIED")
         }
+    }
+
+    /**
+     * Fail-closed verification & decryption of a pulled [RemoteRecordSnapshot] into
+     * verified plaintext metadata and content.
+     */
+    fun unsealRemoteRecord(
+        dek: VaultDek,
+        snapshot: RemoteRecordSnapshot,
+        expectedUid: String,
+        expectedNamespace: String,
+        expectedKeyId: String,
+        isCancelled: () -> Boolean = { false },
+    ): UnsealedSyncRecord {
+        val wire = snapshot.wire ?: throw CryptoPolicyException("INVALID_INPUT")
+        val op = runCatching { SyncWireCodec.parseOperation(wire) }
+            .getOrElse { throw CryptoPolicyException("INVALID_INPUT") }
+        if (op.uid != expectedUid ||
+            op.namespace != expectedNamespace ||
+            op.sealed.identity.keyId != expectedKeyId ||
+            op.recordId != snapshot.recordId ||
+            op.targetRevision != snapshot.revision ||
+            op.tombstone != snapshot.tombstone ||
+            isCancelled()
+        ) {
+            throw CryptoPolicyException("POLICY_DENIED")
+        }
+        if (snapshot.digestHex != null && SyncWireCodec.operationDigest(wire) != snapshot.digestHex) {
+            throw CryptoPolicyException("POLICY_DENIED")
+        }
+
+        val plainBytes = openSyncOperation(dek, op.toHeader(), expectedKeyId, wire, isCancelled)
+        val canonicalJson = try {
+            plainBytes.toString(Charsets.UTF_8)
+        } finally {
+            plainBytes.fill(0)
+        }
+
+        val root = runCatching { json.parseToJsonElement(canonicalJson).jsonObject }.getOrNull()
+        val metaObj = root?.get("metadata") as? JsonObject
+        val payloadObj = root?.get("payload") as? JsonObject
+        val fieldsObj = payloadObj?.get("fields") as? JsonObject
+
+        val metaId = (metaObj?.get("id") as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (metaId != null && metaId != op.recordId) {
+            throw CryptoPolicyException("POLICY_DENIED")
+        }
+
+        val kindRaw = (metaObj?.get("kind") as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val kind = RecordKind.entries.firstOrNull {
+            it.name.equals(kindRaw, ignoreCase = true)
+        } ?: RecordKind.NOTE
+
+        val title = (payloadObj?.get("title") as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: (root?.get("title") as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: ""
+
+        val body = if (op.tombstone) {
+            ""
+        } else {
+            (fieldsObj?.get("text") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: (payloadObj?.get("text") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: (root?.get("text") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: (root?.get("body") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: canonicalJson
+        }
+
+        return UnsealedSyncRecord(
+            recordId = op.recordId,
+            targetRevision = op.targetRevision,
+            localRevision = op.localRevision,
+            baseRevision = op.baseRevision,
+            tombstone = op.tombstone,
+            tier = op.tier,
+            kind = kind,
+            title = title,
+            body = body,
+            canonicalJson = canonicalJson,
+            operation = op,
+        )
     }
 }

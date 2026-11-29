@@ -1,13 +1,15 @@
 package com.vaultlens.core.sync
 
 import com.google.firebase.FirebaseApp
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.MemoryCacheSettings
-import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.TransactionOptions
+import com.vaultlens.core.contracts.StorageTier
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -16,11 +18,15 @@ data class RemoteRecordSnapshot(
     val revision: String,
     val tombstone: Boolean,
     val wire: String?,
+    val tier: StorageTier = StorageTier.NORMAL,
+    val operationId: String? = null,
+    val digestHex: String? = null,
 )
 
 data class RemoteReceiptSnapshot(
     val operationId: String,
     val digestHex: String,
+    val result: String = "applied",
 )
 
 sealed class SyncDispatchOutcome {
@@ -34,18 +40,18 @@ interface RemoteSyncGateway {
     suspend fun lookupReceiptServerOnly(uid: String, operationId: String): RemoteReceiptSnapshot?
     suspend fun applyOperationTransaction(op: SyncOperation, digestHex: String): SyncDispatchOutcome
     suspend fun deleteRemoteNormalRecord(uid: String, recordId: String)
+    suspend fun fetchRemoteRecordsServerOnly(uid: String): List<RemoteRecordSnapshot> = emptyList()
 }
 
 /**
  * Configures FirebaseFirestore strictly with `MemoryCacheSettings` (non-persistent cache)
  * so the Firestore SDK never caches or auto-replays queued mutations offline.
- * All reconciliation reads pass `Source.SERVER` and transactions use `maxAttempts = 1`.
+ * `firestoreSettings` is applied ONCE per FirebaseApp/FirebaseFirestore instance before first use.
+ * All reconciliation and pull reads pass `Source.SERVER` and transactions use `maxAttempts = 1`.
  */
 class FirestoreSyncStore(
     private val firestoreProvider: (FirebaseApp) -> FirebaseFirestore = { app ->
-        FirebaseFirestore.getInstance(app).apply {
-            firestoreSettings = buildNonPersistentSettings()
-        }
+        defaultConfiguredFirestore(app)
     },
 ) : RemoteSyncGateway {
 
@@ -62,7 +68,37 @@ class FirestoreSyncStore(
         }
         if (!snap.exists()) return null
         val digest = snap.getString("digest") ?: return null
-        return RemoteReceiptSnapshot(operationId = operationId, digestHex = digest)
+        val result = snap.getString("result") ?: snap.getString("status") ?: "applied"
+        return RemoteReceiptSnapshot(operationId = operationId, digestHex = digest, result = result)
+    }
+
+    override suspend fun fetchRemoteRecordsServerOnly(uid: String): List<RemoteRecordSnapshot> {
+        require(uid.isNotBlank()) { "INVALID_INPUT" }
+        val db = firestoreProvider(FirebaseApp.getInstance())
+        val recordsCol = db.collection("users").document(uid).collection("records")
+        val collected = mutableListOf<RemoteRecordSnapshot>()
+        var cursor: DocumentSnapshot? = null
+
+        while (true) {
+            var query = recordsCol.limit(REMOTE_FETCH_PAGE_SIZE)
+            if (cursor != null) {
+                query = query.startAfter(cursor)
+            }
+            val snap = suspendCancellableCoroutine { cont ->
+                query.get(Source.SERVER)
+                    .addOnSuccessListener { cont.resume(it) }
+                    .addOnFailureListener { cont.resumeWithException(it) }
+            }
+            val docs = snap.documents
+            for (doc in docs) {
+                collected.add(snapshotToRemoteRecord(uid, doc))
+            }
+            if (docs.size < REMOTE_FETCH_PAGE_SIZE.toInt()) {
+                break
+            }
+            cursor = docs.last()
+        }
+        return collected
     }
 
     override suspend fun applyOperationTransaction(
@@ -78,52 +114,48 @@ class FirestoreSyncStore(
         return suspendCancellableCoroutine { cont ->
             db.runTransaction(txOpts) { tx ->
                 val existingOp = tx.get(opDoc)
+                val existingRec = tx.get(recDoc)
+                val remoteRev = if (existingRec.exists()) {
+                    existingRec.getString("revision") ?: existingRec.getString("targetRevision")
+                } else {
+                    null
+                }
+                val remoteTombstone = if (existingRec.exists()) {
+                    existingRec.getBoolean("tombstone") ?: false
+                } else {
+                    false
+                }
+
                 if (existingOp.exists()) {
                     val remoteDigest = existingOp.getString("digest")
+                    val remoteResult = existingOp.getString("result") ?: existingOp.getString("status") ?: "applied"
                     return@runTransaction if (remoteDigest == digestHex) {
-                        SyncDispatchOutcome.AlreadyConfirmedByReceipt
+                        if (remoteResult == "conflict") {
+                            SyncDispatchOutcome.ConflictDetected(remoteRev ?: "", remoteTombstone)
+                        } else {
+                            SyncDispatchOutcome.AlreadyConfirmedByReceipt
+                        }
                     } else {
                         SyncDispatchOutcome.Rejected("CONFLICT")
                     }
                 }
-                val existingRec = tx.get(recDoc)
-                val remoteRev = if (existingRec.exists()) existingRec.getString("targetRevision") else null
-                val remoteTombstone = if (existingRec.exists()) (existingRec.getBoolean("tombstone") ?: false) else false
 
                 // Never resurrect a remote tombstone
                 if (remoteTombstone && !op.tombstone) {
                     val conflictDoc = recDoc.collection("conflicts").document(op.operationId)
-                    tx.set(conflictDoc, mapOf("wire" to SyncWireCodec.canonicalOperation(op), "digest" to digestHex))
-                    tx.set(opDoc, mapOf("operationId" to op.operationId, "digest" to digestHex, "status" to "conflict"))
+                    tx.set(conflictDoc, recordDocumentMap(op, digestHex))
+                    tx.set(opDoc, receiptDocumentMap(op, digestHex, "conflict"))
                     return@runTransaction SyncDispatchOutcome.ConflictDetected(remoteRev ?: "", true)
                 }
                 if (remoteRev != op.baseRevision) {
                     val conflictDoc = recDoc.collection("conflicts").document(op.operationId)
-                    tx.set(conflictDoc, mapOf("wire" to SyncWireCodec.canonicalOperation(op), "digest" to digestHex))
-                    tx.set(opDoc, mapOf("operationId" to op.operationId, "digest" to digestHex, "status" to "conflict"))
+                    tx.set(conflictDoc, recordDocumentMap(op, digestHex))
+                    tx.set(opDoc, receiptDocumentMap(op, digestHex, "conflict"))
                     return@runTransaction SyncDispatchOutcome.ConflictDetected(remoteRev ?: "", remoteTombstone)
                 }
 
-                tx.set(
-                    recDoc,
-                    mapOf(
-                        "recordId" to op.recordId,
-                        "tier" to op.tier.name,
-                        "targetRevision" to op.targetRevision,
-                        "tombstone" to op.tombstone,
-                        "wire" to SyncWireCodec.canonicalOperation(op),
-                    ),
-                    SetOptions.merge(),
-                )
-                tx.set(
-                    opDoc,
-                    mapOf(
-                        "operationId" to op.operationId,
-                        "recordId" to op.recordId,
-                        "digest" to digestHex,
-                        "status" to "applied",
-                    ),
-                )
+                tx.set(recDoc, recordDocumentMap(op, digestHex))
+                tx.set(opDoc, receiptDocumentMap(op, digestHex, "applied"))
                 SyncDispatchOutcome.Applied
             }
                 .addOnSuccessListener { cont.resume(it) }
@@ -139,8 +171,13 @@ class FirestoreSyncStore(
         val txOpts = TransactionOptions.Builder().setMaxAttempts(1).build()
         suspendCancellableCoroutine<Unit> { cont ->
             db.runTransaction(txOpts) { tx ->
+                val cleanupSnap = tx.get(cleanupDoc)
                 tx.delete(recDoc)
-                tx.set(cleanupDoc, mapOf("recordId" to recordId, "cleaned" to true))
+                if (cleanupSnap.exists() && cleanupSnap.getString("state") == "active") {
+                    tx.update(cleanupDoc, "state", "complete")
+                } else {
+                    tx.set(cleanupDoc, mapOf("recordId" to recordId, "cleaned" to true))
+                }
                 null
             }
                 .addOnSuccessListener { cont.resume(Unit) }
@@ -148,7 +185,136 @@ class FirestoreSyncStore(
         }
     }
 
+    private fun snapshotToRemoteRecord(uid: String, doc: DocumentSnapshot): RemoteRecordSnapshot {
+        val recordId = doc.getString("recordId") ?: doc.id
+        val revision = doc.getString("revision") ?: doc.getString("targetRevision") ?: ""
+        val tombstone = doc.getBoolean("tombstone") ?: false
+        val tier = when (doc.getString("tier")) {
+            "VAULT" -> StorageTier.VAULT
+            else -> StorageTier.NORMAL
+        }
+        val operationId = doc.getString("operationId")
+        val digestHex = doc.getString("digest")
+        val rawWire = doc.getString("wire")
+        val resolvedWire = if (!rawWire.isNullOrBlank()) {
+            runCatching {
+                SyncWireCodec.parseOperation(rawWire)
+                if (digestHex != null && SyncWireCodec.operationDigest(rawWire) != digestHex) {
+                    null
+                } else {
+                    rawWire
+                }
+            }.getOrNull()
+        } else {
+            reconstructWireFromDoc(uid, recordId, revision, tombstone, tier, operationId, digestHex, doc)
+        }
+        return RemoteRecordSnapshot(
+            recordId = recordId,
+            revision = revision,
+            tombstone = tombstone,
+            wire = resolvedWire,
+            tier = tier,
+            operationId = operationId,
+            digestHex = digestHex,
+        )
+    }
+
+    private fun reconstructWireFromDoc(
+        uid: String,
+        recordId: String,
+        revision: String,
+        tombstone: Boolean,
+        tier: StorageTier,
+        operationId: String?,
+        digestHex: String?,
+        doc: DocumentSnapshot,
+    ): String? {
+        val namespace = doc.getString("namespace") ?: return null
+        val opId = operationId ?: return null
+        val deviceId = doc.getString("deviceId") ?: return null
+        val generation = doc.getLong("generation") ?: return null
+        val keyId = doc.getString("keyId") ?: return null
+        val localRevision = doc.getLong("localRevision") ?: return null
+        val baseRevision = doc.getString("baseRevision")
+        val iv = doc.getString("iv") ?: return null
+        val ciphertext = doc.getString("ciphertext") ?: return null
+
+        return runCatching {
+            SyncWireCodec.reconstructFromRemoteFields(
+                uid = uid,
+                recordId = recordId,
+                namespace = namespace,
+                tier = tier,
+                revision = revision,
+                operationId = opId,
+                deviceId = deviceId,
+                generation = generation,
+                keyId = keyId,
+                localRevision = localRevision,
+                baseRevision = baseRevision,
+                tombstone = tombstone,
+                iv = iv,
+                ciphertext = ciphertext,
+                expectedDigestHex = digestHex,
+            )
+        }.getOrNull()
+    }
+
+    private fun recordDocumentMap(op: SyncOperation, digestHex: String): Map<String, Any?> = mapOf(
+        "version" to op.version,
+        "namespace" to op.namespace,
+        "tier" to op.tier.name,
+        "revision" to op.targetRevision,
+        "recordId" to op.recordId,
+        "operationId" to op.operationId,
+        "deviceId" to op.deviceId,
+        "generation" to op.generation,
+        "keyId" to op.sealed.identity.keyId,
+        "localRevision" to op.localRevision,
+        "baseRevision" to op.baseRevision,
+        "tombstone" to op.tombstone,
+        "iv" to op.sealed.iv,
+        "ciphertext" to op.sealed.ciphertext,
+        "digest" to digestHex,
+    )
+
+    private fun receiptDocumentMap(
+        op: SyncOperation,
+        digestHex: String,
+        result: String,
+    ): Map<String, Any> = mapOf(
+        "operationId" to op.operationId,
+        "recordId" to op.recordId,
+        "targetRevision" to op.targetRevision,
+        "generation" to op.generation,
+        "digest" to digestHex,
+        "deviceId" to op.deviceId,
+        "namespace" to op.namespace,
+        "tier" to op.tier.name,
+        "result" to result,
+    )
+
     companion object {
+        private const val REMOTE_FETCH_PAGE_SIZE = 100L
+        private val configuredInstances = ConcurrentHashMap<String, Boolean>()
+
+        /**
+         * Returns the FirebaseFirestore instance for [app] configured ONCE with
+         * [buildNonPersistentSettings] before first network use.
+         */
+        fun defaultConfiguredFirestore(app: FirebaseApp): FirebaseFirestore {
+            val db = FirebaseFirestore.getInstance(app)
+            val instanceKey = "${app.name}:${System.identityHashCode(db)}"
+            if (configuredInstances.putIfAbsent(instanceKey, true) == null) {
+                runCatching {
+                    if (db.firestoreSettings.cacheSettings !is MemoryCacheSettings) {
+                        db.firestoreSettings = buildNonPersistentSettings()
+                    }
+                }
+            }
+            return db
+        }
+
         /** Mandatory non-persistent cache configuration preventing silent SDK offline replay. */
         fun buildNonPersistentSettings(): FirebaseFirestoreSettings =
             FirebaseFirestoreSettings.Builder()

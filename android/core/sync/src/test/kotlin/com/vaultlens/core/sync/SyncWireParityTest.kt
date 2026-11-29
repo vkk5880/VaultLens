@@ -128,4 +128,96 @@ class SyncWireParityTest {
         }
         assertTrue(quotaDenied)
     }
+
+    @Test
+    fun `reconstructFromRemoteFields, unsealRemoteRecord, tombstone sealing, and STALE_OPERATION preservation`() = runTest {
+        val parsedGolden = SyncWireCodec.parseOperation(goldenSyncWire)
+        val reconstructed = SyncWireCodec.reconstructFromRemoteFields(
+            uid = parsedGolden.uid,
+            recordId = parsedGolden.recordId,
+            namespace = parsedGolden.namespace,
+            tier = parsedGolden.tier,
+            revision = parsedGolden.targetRevision,
+            operationId = parsedGolden.operationId,
+            deviceId = parsedGolden.deviceId,
+            generation = parsedGolden.generation,
+            keyId = parsedGolden.sealed.identity.keyId,
+            localRevision = parsedGolden.localRevision,
+            baseRevision = parsedGolden.baseRevision,
+            tombstone = parsedGolden.tombstone,
+            iv = parsedGolden.sealed.iv,
+            ciphertext = parsedGolden.sealed.ciphertext,
+            expectedDigestHex = goldenSyncDigest,
+        )
+        assertEquals(goldenSyncDigest, SyncWireCodec.operationDigest(reconstructed))
+
+        val keyEnv = json.decodeFromString(KeyEnvelope.serializer(), goldenEnvelopeJson)
+        val dek = KeyEnvelopeService.unlockReadOnlyKey("vault-passphrase-!@#", keyEnv, keyEnv.namespace, keyEnv.keyId)
+        val goldenSnap = RemoteRecordSnapshot(
+            recordId = parsedGolden.recordId,
+            revision = parsedGolden.targetRevision,
+            tombstone = false,
+            wire = reconstructed,
+            digestHex = goldenSyncDigest,
+        )
+        val unsealedGolden = SyncCrypto.unsealRemoteRecord(
+            dek = dek,
+            snapshot = goldenSnap,
+            expectedUid = parsedGolden.uid,
+            expectedNamespace = parsedGolden.namespace,
+            expectedKeyId = keyEnv.keyId,
+        )
+        assertEquals("Synced Note", unsealedGolden.title)
+        assertEquals(parsedGolden.recordId, unsealedGolden.recordId)
+
+        // Verify post-decrypt cancellation preserves STALE_OPERATION instead of masking as POLICY_DENIED
+        var calls = 0
+        var staleThrown = false
+        try {
+            SyncCrypto.openSyncOperation(dek, parsedGolden.toHeader(), keyEnv.keyId, goldenSyncWire) {
+                calls++
+                calls >= 2
+            }
+        } catch (e: CryptoPolicyException) {
+            staleThrown = e.message == "STALE_OPERATION"
+        }
+        assertTrue(staleThrown)
+
+        // Verify NormalRecord canonical JSON + Tombstone round-trip
+        val namespace = "11111111-1111-4111-8111-111111111111"
+        val profileId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        val recordId = "55555555-5555-4555-8555-555555555555"
+        val freshEnv = KeyEnvelopeService.createKeyEnvelope("sync-pw", namespace)
+        val rwDek = KeyEnvelopeService.unlockKeyEnvelope("sync-pw", freshEnv, namespace, freshEnv.keyId)
+        val budget = object : KeyUsageBudget {
+            override suspend fun reserve(profileId: String, namespace: String, keyId: String, policyEpoch: Long, isCancelled: () -> Boolean) = 1L
+        }
+        val access = SyncEncryptionAccess(profileId, freshEnv.keyId, namespace, policyEpoch = 1L, dek = rwDek) { true }
+        val tombstoneHeader = SyncHeader(
+            operationId = "77777777-7777-4777-8777-777777777777",
+            uid = "aliceGoogleUid01",
+            namespace = namespace,
+            tier = StorageTier.NORMAL,
+            deviceId = "44444444-4444-4444-8444-444444444444",
+            generation = 2L,
+            policyEpoch = 2L,
+            recordId = recordId,
+            localRevision = 2L,
+            baseRevision = "66666666-6666-4666-8666-666666666666",
+            targetRevision = "88888888-8888-4888-8888-888888888888",
+            tombstone = true,
+        )
+        val tombOp = SyncCrypto.prepareNormalTombstone(budget, access, tombstoneHeader)
+        val tombSnap = RemoteRecordSnapshot(
+            recordId = recordId,
+            revision = tombstoneHeader.targetRevision,
+            tombstone = true,
+            wire = tombOp.wire,
+            digestHex = tombOp.digestHex,
+        )
+        val unsealedTomb = SyncCrypto.unsealRemoteRecord(rwDek, tombSnap, "aliceGoogleUid01", namespace, freshEnv.keyId)
+        assertTrue(unsealedTomb.tombstone)
+        assertEquals("", unsealedTomb.body)
+        assertEquals(2L, unsealedTomb.localRevision)
+    }
 }
