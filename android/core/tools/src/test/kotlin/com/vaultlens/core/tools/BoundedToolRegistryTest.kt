@@ -14,7 +14,10 @@ import com.vaultlens.core.storage.ScopedRetrieval
 import com.vaultlens.core.storage.VaultLensDatabase
 import com.vaultlens.core.storage.VaultRamSearchIndex
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -138,16 +141,122 @@ class BoundedToolRegistryTest {
         )
         assertEquals("0.3", (addOk as ToolExecutionResult.Success).payload["result"])
 
-        // propose_save leaves canonical normal_records untouched (count == 1)
+        // propose_save with quotes, backslashes, and newlines writes valid RFC-8259 JSON and leaves canonical normal_records untouched
         val beforeCount = db.normalRecordDao().countByProfile(profileId)
+        val trickySummary = "Remember C:\\Vault\\budget\n\"Q4\" = $1,250.50"
         val propRes = registry.execute(
             ctx,
             "propose_save",
-            mapOf("summary" to JsonPrimitive("Remember budget 100")),
+            mapOf("summary" to JsonPrimitive(trickySummary)),
             RetrievalScope.LOCAL_READ,
             table,
         )
         assertEquals("PROPOSAL_CREATED", (propRes as ToolExecutionResult.Success).payload["status"])
         assertEquals(beforeCount, db.normalRecordDao().countByProfile(profileId))
+
+        val storedProposalJson = db.openHelper.readableDatabase
+            .query("SELECT valueJson FROM proposals WHERE profileId = ?", arrayOf(profileId))
+            .use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                cursor.getString(0)
+            }
+        val parsedProposal = Json.parseToJsonElement(storedProposalJson).jsonObject
+        assertEquals("propose_save", parsedProposal["action"]?.jsonPrimitive?.content)
+        assertEquals(trickySummary, parsedProposal["summary"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `aggregates canonical CSV dataset out-of-the-box and enforces CLOUD_ELIGIBLE egress checks`() = runTest {
+        val ramIndex = VaultRamSearchIndex(vaultSession, backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, vaultSession)
+        val registry = BoundedToolRegistry(db, writerLock, retrieval, { epoch.get() })
+
+        val csvRecordId = "44444444-4444-4444-8444-444444444444"
+        val csvBody = "Category,Amount\r\nMeals,\"$1,250.50\"\r\nMeals,($250.50)\r\nTravel,$400.00\r\n"
+        db.normalRecordDao().upsert(
+            NormalRecordEntity(
+                profileId = profileId,
+                id = csvRecordId,
+                revision = 2L,
+                kind = "dataset",
+                title = "Q4 Expenses.csv",
+                storageTier = "NORMAL",
+                egressPolicy = "NEVER",
+                syncPolicy = "NEVER",
+                policyVersion = 1L,
+                policyEpoch = 1L,
+                recordJson = csvBody,
+                payloadBytes = csvBody.length.toLong(),
+                updatedAt = "2026-11-29T12:00:00.000Z",
+            )
+        )
+
+        val ctx = OperationContext("55555555-5555-4555-8555-555555555555", profileId, 1L, 1L, 1L, OperationPurpose.INFER)
+        val table = EvidenceTable(profileId, 1L)
+        val handle = table.register(
+            RetrievedEvidence(csvRecordId, 2L, 1L, StorageTier.NORMAL, "Q4 Expenses.csv", csvBody.take(80), 1.0)
+        )
+
+        // Local read aggregates $1,250.50 - $250.50 + $400.00 = 1400.00 and returns grouped series
+        val localAgg = registry.execute(
+            ctx = ctx,
+            toolName = "aggregate_dataset",
+            args = mapOf(
+                "handle" to JsonPrimitive(handle),
+                "metricColumn" to JsonPrimitive("Amount"),
+                "operation" to JsonPrimitive("SUM"),
+                "groupByColumn" to JsonPrimitive("Category"),
+            ),
+            retrievalScope = RetrievalScope.LOCAL_READ,
+            evidenceTable = table,
+        )
+        assertTrue(localAgg is ToolExecutionResult.Success)
+        val payload = (localAgg as ToolExecutionResult.Success).payload
+        assertEquals("1400.00", payload["total"])
+        assertEquals("USD", payload["currency"])
+        assertEquals("3", payload["rowCount"])
+        assertTrue(payload["series"].orEmpty().contains("Meals=1000.00 (2)"))
+        assertTrue(payload["series"].orEmpty().contains("Travel=400.00 (1)"))
+
+        // Cloud-eligible scope blocks NEVER-egress dataset
+        val cloudDenied = registry.execute(
+            ctx = ctx,
+            toolName = "aggregate_dataset",
+            args = mapOf(
+                "handle" to JsonPrimitive(handle),
+                "metricColumn" to JsonPrimitive("Amount"),
+                "operation" to JsonPrimitive("SUM"),
+            ),
+            retrievalScope = RetrievalScope.CLOUD_ELIGIBLE,
+            evidenceTable = table,
+        )
+        assertTrue(cloudDenied is ToolExecutionResult.DeniedOrInvalid)
+
+        // Formatted currency calculate works for matching currency and rejects mismatched currencies
+        val calcUsd = registry.execute(
+            ctx = ctx,
+            toolName = "calculate",
+            args = mapOf(
+                "op" to JsonPrimitive("+"),
+                "a" to JsonPrimitive("$1,250.50"),
+                "b" to JsonPrimitive("($250.50)"),
+            ),
+            retrievalScope = RetrievalScope.LOCAL_READ,
+            evidenceTable = table,
+        )
+        assertEquals("1000", (calcUsd as ToolExecutionResult.Success).payload["result"])
+
+        val calcMismatch = registry.execute(
+            ctx = ctx,
+            toolName = "calculate",
+            args = mapOf(
+                "op" to JsonPrimitive("add"),
+                "a" to JsonPrimitive("$100.00"),
+                "b" to JsonPrimitive("€50.00"),
+            ),
+            retrievalScope = RetrievalScope.LOCAL_READ,
+            evidenceTable = table,
+        )
+        assertTrue(calcMismatch is ToolExecutionResult.DeniedOrInvalid)
     }
 }

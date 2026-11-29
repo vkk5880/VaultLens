@@ -50,16 +50,21 @@ class IngestionRejectedException(message: String) : RuntimeException(message)
 
 /**
  * Bounded document & image ingestion pipeline with magic-byte MIME verification,
- * image decompression-bomb protection (`<= 4096x4096` / `<= 25 MiB` decoded ARGB),
- * NFC UTF-8 normalization, 1-based PDF page locators, and SHA-256 content addressing.
+ * real-world Android `ContentResolver` MIME + extension normalization (`.pdf`, `.md`,
+ * `.txt`, `.json`, `.csv`, `.tsv`), image decompression-bomb protection
+ * (`<= 4096x4096` / `<= 25 MiB` decoded ARGB), NFC UTF-8 normalization,
+ * 1-based PDF page locators, and SHA-256 content addressing.
  */
 class DocumentIngestor(
-    private val context: Context,
+    context: Context,
     private val blobStore: AttachmentBlobStore,
 ) {
+    private val appContext: Context = context.applicationContext ?: context
+
     init {
-        PDFBoxResourceLoader.init(context.applicationContext ?: context)
+        ensurePdfBoxInitialized(appContext)
     }
+
     suspend fun ingest(
         rawFilename: String,
         claimedMime: String,
@@ -77,12 +82,14 @@ class DocumentIngestor(
         if (claimedMime.contains('\u0000')) {
             throw IngestionRejectedException("INVALID_INPUT")
         }
-        val detectedMime = detectMagicMime(bytes, claimedMime.lowercase().trim())
-
-        when (detectedMime) {
-            "image/jpeg", "image/png" -> validateImageBounds(bytes)
-            "application/pdf" -> Unit
-            "text/plain", "text/markdown", "application/json", "text/csv" -> decodeStrictUtf8(bytes)
+        val detectedMime = detectMagicMime(bytes, safeName, claimedMime)
+        val decodedText = when (detectedMime) {
+            "image/jpeg", "image/png" -> {
+                validateImageBounds(bytes)
+                null
+            }
+            "application/pdf" -> null
+            in SUPPORTED_TEXT_MIMES -> decodeStrictUtf8(bytes)
             else -> throw IngestionRejectedException("INVALID_INPUT")
         }
 
@@ -106,7 +113,8 @@ class DocumentIngestor(
                 chunks = emptyList(),
             )
             else -> {
-                val normalized = Normalizer.normalize(decodeStrictUtf8(bytes), Normalizer.Form.NFC)
+                val rawText = (decodedText ?: decodeStrictUtf8(bytes)).removePrefix("\uFEFF")
+                val normalized = Normalizer.normalize(rawText, Normalizer.Form.NFC)
                     .replace("\r\n", "\n")
                     .replace('\r', '\n')
                 IngestedDocument(
@@ -132,7 +140,7 @@ class DocumentIngestor(
         return trimmed
     }
 
-    private fun detectMagicMime(bytes: ByteArray, claimedMime: String): String {
+    private fun detectMagicMime(bytes: ByteArray, safeName: String, claimedMime: String): String {
         if (bytes.size >= 3 &&
             bytes[0] == 0xFF.toByte() &&
             bytes[1] == 0xD8.toByte() &&
@@ -152,19 +160,71 @@ class DocumentIngestor(
         ) {
             return "image/png"
         }
-        if (bytes.size >= 5 &&
-            bytes[0] == '%'.code.toByte() &&
-            bytes[1] == 'P'.code.toByte() &&
-            bytes[2] == 'D'.code.toByte() &&
-            bytes[3] == 'F'.code.toByte() &&
-            bytes[4] == '-'.code.toByte()
-        ) {
+        if (hasPdfMagicHeader(bytes)) {
             return "application/pdf"
         }
-        return when (claimedMime) {
-            "text/plain", "text/markdown", "application/json", "text/csv" -> claimedMime
+
+        val baseMime = claimedMime.substringBefore(';').trim().lowercase()
+        val ext = safeName.substringAfterLast('.', missingDelimiterValue = "").lowercase()
+        if (ext in KNOWN_BINARY_EXTENSIONS) {
+            throw IngestionRejectedException("INVALID_INPUT")
+        }
+
+        val extMime = when (ext) {
+            "md", "markdown" -> "text/markdown"
+            "txt", "text", "log" -> "text/plain"
+            "json" -> "application/json"
+            "csv" -> "text/csv"
+            "tsv" -> "text/tab-separated-values"
+            else -> null
+        }
+
+        val claimMime = when (baseMime) {
+            "text/plain" -> "text/plain"
+            "text/markdown", "text/x-markdown", "application/markdown" -> "text/markdown"
+            "application/json", "text/json" -> "application/json"
+            "text/csv", "text/comma-separated-values", "application/csv", "application/x-csv" -> "text/csv"
+            "text/tab-separated-values", "text/tsv", "application/tab-separated-values", "application/tsv" ->
+                "text/tab-separated-values"
+            "application/octet-stream", "", "*/*" ->
+                extMime ?: throw IngestionRejectedException("INVALID_INPUT")
+            "application/vnd.ms-excel" ->
+                if (extMime == "text/csv" || extMime == "text/tab-separated-values") {
+                    extMime
+                } else {
+                    throw IngestionRejectedException("INVALID_INPUT")
+                }
             else -> throw IngestionRejectedException("INVALID_INPUT")
         }
+
+        // Upgrade generic text/plain Android provider claims when the filename extension is more specific
+        return if (claimMime == "text/plain" && extMime != null) extMime else claimMime
+    }
+
+    private fun hasPdfMagicHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 5) return false
+        var offset = 0
+        if (bytes.size >= 8 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            offset = 3
+        }
+        while (offset < minOf(bytes.size - 5, 16) &&
+            (bytes[offset] == ' '.code.toByte() ||
+                bytes[offset] == '\t'.code.toByte() ||
+                bytes[offset] == '\r'.code.toByte() ||
+                bytes[offset] == '\n'.code.toByte())
+        ) {
+            offset++
+        }
+        return offset + 5 <= bytes.size &&
+            bytes[offset] == '%'.code.toByte() &&
+            bytes[offset + 1] == 'P'.code.toByte() &&
+            bytes[offset + 2] == 'D'.code.toByte() &&
+            bytes[offset + 3] == 'F'.code.toByte() &&
+            bytes[offset + 4] == '-'.code.toByte()
     }
 
     private fun validateImageBounds(bytes: ByteArray) {
@@ -207,12 +267,17 @@ class DocumentIngestor(
     }
 
     private fun decodeStrictUtf8(bytes: ByteArray): String {
+        for (b in bytes) {
+            if (b == 0.toByte()) {
+                throw IngestionRejectedException("INVALID_INPUT")
+            }
+        }
         val decoder = Charsets.UTF_8.newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
         return try {
             decoder.decode(ByteBuffer.wrap(bytes)).toString()
-        } catch (e: CharacterCodingException) {
+        } catch (_: CharacterCodingException) {
             throw IngestionRejectedException("INVALID_INPUT")
         }
     }
@@ -223,6 +288,7 @@ class DocumentIngestor(
         blob: StoredBlobResult,
         bytes: ByteArray,
     ): IngestedDocument {
+        ensurePdfBoxInitialized(appContext)
         val doc = try {
             PDDocument.load(ByteArrayInputStream(bytes))
         } catch (_: Exception) {
@@ -233,7 +299,9 @@ class DocumentIngestor(
             if (totalPages <= 0) throw IngestionRejectedException("INVALID_INPUT")
             val cappedPages = minOf(totalPages, MAX_PDF_PAGES)
             val partial = totalPages > MAX_PDF_PAGES
-            val stripper = PDFTextStripper()
+            val stripper = PDFTextStripper().apply {
+                sortByPosition = true
+            }
 
             val sb = StringBuilder()
             val locators = mutableListOf<PageLocator>()
@@ -242,28 +310,37 @@ class DocumentIngestor(
             for (pageNum in 1..cappedPages) {
                 stripper.startPage = pageNum
                 stripper.endPage = pageNum
-                val rawPage = stripper.getText(pdf) ?: ""
-                val normPage = Normalizer.normalize(rawPage, Normalizer.Form.NFC)
+                val rawPage = runCatching { stripper.getText(pdf) }.getOrElse {
+                    throw IngestionRejectedException("INVALID_INPUT")
+                } ?: ""
+                val normPage = Normalizer.normalize(rawPage.removePrefix("\uFEFF"), Normalizer.Form.NFC)
                     .replace("\r\n", "\n")
                     .replace('\r', '\n')
                     .trim()
                 if (sb.isNotEmpty() && normPage.isNotEmpty()) {
                     sb.append('\n')
                 }
-                val start = sb.length.toLong()
+                val pageStart = sb.length.toLong()
                 sb.append(normPage)
-                val end = sb.length.toLong()
-                locators.add(PageLocator(page = pageNum, start = start, end = end))
-                if (normPage.isNotEmpty() && chunks.size < MAX_CHUNKS) {
-                    chunks.add(
-                        TextChunk(
-                            index = chunks.size,
-                            text = normPage,
-                            start = start,
-                            end = end,
-                            page = pageNum,
+                val pageEnd = sb.length.toLong()
+                locators.add(PageLocator(page = pageNum, start = pageStart, end = pageEnd))
+
+                var pageOffset = 0
+                while (pageOffset < normPage.length && chunks.size < MAX_CHUNKS) {
+                    val sliceEnd = minOf(normPage.length, pageOffset + CHUNK_CHAR_SIZE)
+                    val sliceText = normPage.substring(pageOffset, sliceEnd)
+                    if (sliceText.isNotEmpty()) {
+                        chunks.add(
+                            TextChunk(
+                                index = chunks.size,
+                                text = sliceText,
+                                start = pageStart + pageOffset.toLong(),
+                                end = pageStart + sliceEnd.toLong(),
+                                page = pageNum,
+                            )
                         )
-                    )
+                    }
+                    pageOffset = sliceEnd
                 }
             }
 
@@ -306,5 +383,32 @@ class DocumentIngestor(
         const val CHUNK_CHAR_SIZE = 2000
         const val MAX_IMAGE_DIMENSION = 4096
         const val MAX_DECODED_IMAGE_BYTES = 25L * 1024L * 1024L
+
+        private val pdfBoxInitLock = Any()
+
+        private val SUPPORTED_TEXT_MIMES = setOf(
+            "text/plain",
+            "text/markdown",
+            "application/json",
+            "text/csv",
+            "text/tab-separated-values",
+        )
+
+        private val KNOWN_BINARY_EXTENSIONS = setOf(
+            "png", "jpg", "jpeg", "pdf", "gif", "webp", "bmp", "heic", "heif",
+            "zip", "gz", "tar", "7z", "rar", "apk", "aab", "dex", "exe", "dll",
+            "so", "bin", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "mp3",
+            "mp4", "m4a", "wav", "ogg", "flac", "mov", "avi", "mkv", "sqlite", "db",
+        )
+
+        internal fun ensurePdfBoxInitialized(context: Context) {
+            if (!PDFBoxResourceLoader.isReady()) {
+                synchronized(pdfBoxInitLock) {
+                    if (!PDFBoxResourceLoader.isReady()) {
+                        PDFBoxResourceLoader.init(context.applicationContext ?: context)
+                    }
+                }
+            }
+        }
     }
 }
