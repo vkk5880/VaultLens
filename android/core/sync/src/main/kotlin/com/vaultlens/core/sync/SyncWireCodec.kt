@@ -173,4 +173,62 @@ object SyncWireCodec {
         require(brokerEnvelope(wire) == value) { "INVALID_INPUT" }
         return parseOperation(wire)
     }
+
+    /**
+     * Reconstructs canonical SyncOperation wire JSON from split Firestore record fields
+     * (matching Web `remoteOperation` in `remote-transaction.ts`) and verifies the digest
+     * when provided.
+     */
+    fun reconstructFromRemoteFields(
+        uid: String,
+        recordId: String,
+        namespace: String,
+        tier: StorageTier,
+        revision: String,
+        operationId: String,
+        deviceId: String,
+        generation: Long,
+        keyId: String,
+        localRevision: Long,
+        baseRevision: String?,
+        tombstone: Boolean,
+        iv: String,
+        ciphertext: String,
+        expectedDigestHex: String? = null,
+    ): String {
+        val op = SyncOperation(
+            version = 1,
+            operationId = operationId,
+            uid = uid,
+            namespace = namespace,
+            tier = tier,
+            deviceId = deviceId,
+            generation = generation,
+            policyEpoch = 0L,
+            recordId = recordId,
+            localRevision = localRevision,
+            baseRevision = baseRevision,
+            targetRevision = revision,
+            tombstone = tombstone,
+            sealed = CiphertextEnvelope(
+                identity = EnvelopeIdentity(
+                    version = 1,
+                    purpose = EnvelopePurpose.SYNC,
+                    namespace = namespace,
+                    tier = tier,
+                    id = recordId,
+                    revision = localRevision,
+                    schemaVersion = 1,
+                    keyId = keyId,
+                ),
+                iv = iv,
+                ciphertext = ciphertext,
+            ),
+        )
+        val wire = canonicalOperation(op)
+        if (expectedDigestHex != null && operationDigest(wire) != expectedDigestHex) {
+            throw IllegalStateException("CONFLICT")
+        }
+        return wire
+    }
 }

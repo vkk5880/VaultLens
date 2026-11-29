@@ -1,10 +1,22 @@
 package com.vaultlens.core.sync
 
+import com.vaultlens.core.contracts.EgressPolicy
+import com.vaultlens.core.contracts.RecordKind
+import com.vaultlens.core.contracts.RecordMetadata
+import com.vaultlens.core.contracts.RecordOrigin
+import com.vaultlens.core.contracts.RecordPolicy
+import com.vaultlens.core.contracts.RecordState
 import com.vaultlens.core.contracts.StorageTier
+import com.vaultlens.core.contracts.SyncPolicy
+import com.vaultlens.core.crypto.KeyUsageBudget
+import com.vaultlens.core.storage.NormalRecordEntity
 import com.vaultlens.core.storage.OutboxEntity
 import com.vaultlens.core.storage.ProfileWriterLock
 import com.vaultlens.core.storage.StorageQuotaException
 import com.vaultlens.core.storage.VaultLensDatabase
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import java.util.UUID
 import kotlin.math.min
 
 /**
@@ -49,6 +61,172 @@ class DurableSyncOutbox(
     }
 
     /**
+     * Seals a [RecordMetadata] + plaintext payload into a canonical encrypted [SyncOperation]
+     * and enqueues it in the durable outbox as `pending`.
+     */
+    suspend fun enqueueEncryptedUpsert(
+        profileId: String,
+        uid: String,
+        deviceId: String,
+        generation: Long,
+        budget: KeyUsageBudget,
+        access: SyncEncryptionAccess,
+        metadata: RecordMetadata,
+        title: String,
+        body: String,
+        baseRevision: String? = null,
+        targetRevision: String = UUID.randomUUID().toString(),
+        operationId: String = UUID.randomUUID().toString(),
+        tags: List<String> = emptyList(),
+        headerPolicyEpoch: Long = access.policyEpoch + 1L,
+        canonicalRecordJsonOverride: String? = null,
+    ): PreparedSyncOperation {
+        val header = SyncHeader(
+            operationId = operationId,
+            uid = uid,
+            namespace = access.namespace,
+            tier = metadata.policy.storage,
+            deviceId = deviceId,
+            generation = generation,
+            policyEpoch = headerPolicyEpoch,
+            recordId = metadata.id,
+            localRevision = metadata.revision,
+            baseRevision = baseRevision,
+            targetRevision = targetRevision,
+            tombstone = false,
+        )
+        val canonicalJson = canonicalRecordJsonOverride
+            ?: SyncCrypto.buildCanonicalNormalRecordJson(metadata, title, body, tags)
+        val input = SyncRecordPayloadInput(
+            metadata = metadata,
+            title = title,
+            canonicalRecordJson = canonicalJson,
+        )
+        val prepared = when (metadata.policy.storage) {
+            StorageTier.NORMAL -> SyncCrypto.prepareNormalSync(budget, access, header, input)
+            StorageTier.VAULT -> SyncCrypto.prepareVaultSync(budget, access, header, input)
+        }
+        enqueuePending(
+            profileId = profileId,
+            operationId = prepared.operation.operationId,
+            recordId = prepared.operation.recordId,
+            tier = prepared.operation.tier,
+            wireJson = prepared.wire,
+        )
+        return prepared
+    }
+
+    /**
+     * Convenience overload that converts a Room [NormalRecordEntity] into a canonical
+     * [RecordMetadata] + encrypted [SyncOperation] and enqueues it in the durable outbox.
+     */
+    suspend fun enqueueEncryptedUpsert(
+        entity: NormalRecordEntity,
+        uid: String,
+        deviceId: String,
+        generation: Long,
+        budget: KeyUsageBudget,
+        access: SyncEncryptionAccess,
+        baseRevision: String? = null,
+        targetRevision: String = UUID.randomUUID().toString(),
+        operationId: String = UUID.randomUUID().toString(),
+        headerPolicyEpoch: Long = access.policyEpoch + 1L,
+    ): PreparedSyncOperation {
+        val tier = StorageTier.valueOf(entity.storageTier.uppercase())
+        val egress = EgressPolicy.valueOf(entity.egressPolicy.uppercase())
+        val sync = SyncPolicy.valueOf(entity.syncPolicy.uppercase())
+        val kind = RecordKind.entries.firstOrNull {
+            it.name.equals(entity.kind, ignoreCase = true)
+        } ?: RecordKind.NOTE
+
+        val metadata = RecordMetadata(
+            id = entity.id,
+            profileId = entity.profileId,
+            revision = entity.revision,
+            kind = kind,
+            policy = RecordPolicy(
+                storage = tier,
+                egress = egress,
+                sync = sync,
+                version = entity.policyVersion,
+            ),
+            createdAt = entity.updatedAt,
+            updatedAt = entity.updatedAt,
+            state = RecordState.ACTIVE,
+            origin = RecordOrigin.CAPTURED,
+        )
+
+        val canonicalOverride = runCatching {
+            val el = json.parseToJsonElement(entity.recordJson)
+            if (el is JsonObject && el.containsKey("metadata") && el.containsKey("payload")) {
+                entity.recordJson
+            } else {
+                null
+            }
+        }.getOrNull()
+
+        return enqueueEncryptedUpsert(
+            profileId = entity.profileId,
+            uid = uid,
+            deviceId = deviceId,
+            generation = generation,
+            budget = budget,
+            access = access,
+            metadata = metadata,
+            title = entity.title,
+            body = entity.recordJson,
+            baseRevision = baseRevision,
+            targetRevision = targetRevision,
+            operationId = operationId,
+            headerPolicyEpoch = headerPolicyEpoch,
+            canonicalRecordJsonOverride = canonicalOverride,
+        )
+    }
+
+    /**
+     * Seals an encrypted tombstone [SyncOperation] for [recordId] and enqueues it as `pending`.
+     */
+    suspend fun enqueueTombstone(
+        profileId: String,
+        uid: String,
+        deviceId: String,
+        generation: Long,
+        budget: KeyUsageBudget,
+        access: SyncEncryptionAccess,
+        recordId: String,
+        localRevision: Long,
+        baseRevision: String?,
+        tier: StorageTier = StorageTier.NORMAL,
+        targetRevision: String = UUID.randomUUID().toString(),
+        operationId: String = UUID.randomUUID().toString(),
+        headerPolicyEpoch: Long = access.policyEpoch + 1L,
+    ): PreparedSyncOperation {
+        val header = SyncHeader(
+            operationId = operationId,
+            uid = uid,
+            namespace = access.namespace,
+            tier = tier,
+            deviceId = deviceId,
+            generation = generation,
+            policyEpoch = headerPolicyEpoch,
+            recordId = recordId,
+            localRevision = localRevision,
+            baseRevision = baseRevision,
+            targetRevision = targetRevision,
+            tombstone = true,
+        )
+        val prepared = SyncCrypto.prepareTombstoneSync(budget, access, header, tier)
+        enqueuePending(
+            profileId = profileId,
+            operationId = prepared.operation.operationId,
+            recordId = prepared.operation.recordId,
+            tier = prepared.operation.tier,
+            wireJson = prepared.wire,
+        )
+        return prepared
+    }
+
+    /**
      * Persists `uncertain` BEFORE network dispatch so crashes/lost ACKs trigger
      * read-only reconciliation rather than blind replay.
      */
@@ -73,6 +251,23 @@ class DurableSyncOutbox(
             db.outboxDao().upsert(updated)
         }
         return updated
+    }
+
+    /**
+     * Restores `uncertain` back to `pending` ONLY when pre-flight admission failed
+     * before any network call was attempted.
+     */
+    suspend fun restorePendingFromUncertain(
+        profileId: String,
+        operationId: String,
+    ) {
+        writerLock.withProfileTransaction(db, profileId) {
+            val row = db.outboxDao().listByProfile(profileId).firstOrNull { it.operationId == operationId }
+                ?: return@withProfileTransaction
+            if (row.state == STATE_UNCERTAIN) {
+                db.outboxDao().upsert(row.copy(state = STATE_PENDING))
+            }
+        }
     }
 
     suspend fun transitionState(
@@ -100,7 +295,12 @@ class DurableSyncOutbox(
 
     suspend fun list(profileId: String): List<OutboxEntity> = db.outboxDao().listByProfile(profileId)
 
+    suspend fun listPendingAndUncertain(profileId: String): List<OutboxEntity> =
+        list(profileId).filter { it.state == STATE_PENDING || it.state == STATE_UNCERTAIN }
+
     companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+
         const val STATE_PENDING = "pending"
         const val STATE_UNCERTAIN = "uncertain"
         const val STATE_CONFIRMED = "confirmed"

@@ -1,15 +1,27 @@
 package com.vaultlens.core.sync
 
+import com.vaultlens.core.crypto.VaultDek
 import com.vaultlens.core.policy.EffectRequest
 import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.ScopedEffect
+import kotlinx.coroutines.CancellationException
+
+data class SyncBatchSummary(
+    val totalAttempted: Int,
+    val confirmedCount: Int,
+    val conflictCount: Int,
+    val quarantinedCount: Int,
+    val failedCount: Int,
+    val outcomes: List<Pair<String, SyncDispatchOutcome>> = emptyList(),
+)
 
 /**
- * Coordinates fail-closed online sync dispatch exclusively through NetworkAdmissionBroker.
- * - Baseline `syncReleaseEnabled` remains `false` until two-device sync verification passes.
+ * Coordinates fail-closed online sync push & pull exclusively through NetworkAdmissionBroker.
+ * - Baseline `syncReleaseEnabled` defaults to `false` for unit test isolation; host wiring passes `true`.
  * - Persists `uncertain` in Room outbox BEFORE dispatch.
  * - Reconciles `uncertain` via read-only server receipt lookup (never blind replay).
+ * - Pulls remote encrypted records exclusively via `Source.SERVER` under `ScopedEffect.SyncRead`.
  */
 class SyncEngine(
     private val outbox: DurableSyncOutbox,
@@ -42,8 +54,17 @@ class SyncEngine(
         outbox.markUncertainBeforeDispatch(profileId, operationId, nowMs)
 
         val effect = ScopedEffect.SyncWrite(uid = op.uid, envelopeJson = row.wireJson)
-        val outcome = broker.executeEffect(grant, effect) {
-            gateway.applyOperationTransaction(op, digest)
+        var gatewayAttempted = false
+        val outcome = try {
+            broker.executeEffect(grant, effect) {
+                gatewayAttempted = true
+                gateway.applyOperationTransaction(op, digest)
+            }
+        } catch (e: PolicyDeniedException) {
+            if (!gatewayAttempted) {
+                outbox.restorePendingFromUncertain(profileId, operationId)
+            }
+            throw e
         }
         when (outcome) {
             SyncDispatchOutcome.Applied,
@@ -55,6 +76,130 @@ class SyncEngine(
                 outbox.transitionState(profileId, operationId, DurableSyncOutbox.STATE_QUARANTINED)
         }
         return outcome
+    }
+
+    suspend fun dispatchAllPending(
+        profileId: String,
+        grantBuilder: () -> EffectRequest,
+    ): SyncBatchSummary = dispatchAllPending(
+        profileId = profileId,
+        writeGrantBuilder = grantBuilder,
+        inspectGrantBuilder = grantBuilder,
+    )
+
+    suspend fun dispatchAllPending(
+        profileId: String,
+        writeGrantBuilder: () -> EffectRequest,
+        inspectGrantBuilder: () -> EffectRequest,
+    ): SyncBatchSummary {
+        if (!syncReleaseEnabled) {
+            return SyncBatchSummary(
+                totalAttempted = 0,
+                confirmedCount = 0,
+                conflictCount = 0,
+                quarantinedCount = 0,
+                failedCount = 0,
+            )
+        }
+        val rows = outbox.listPendingAndUncertain(profileId)
+            .withIndex()
+            .sortedWith(
+                compareBy<IndexedValue<com.vaultlens.core.storage.OutboxEntity>>(
+                    {
+                        runCatching { SyncWireCodec.parseOperation(it.value.wireJson).localRevision }
+                            .getOrDefault(Long.MAX_VALUE)
+                    },
+                    { it.index },
+                ),
+            )
+            .map { it.value }
+
+        var confirmed = 0
+        var conflicts = 0
+        var quarantined = 0
+        var failed = 0
+        val outcomes = mutableListOf<Pair<String, SyncDispatchOutcome>>()
+
+        for (row in rows) {
+            val grant = if (row.state == DurableSyncOutbox.STATE_UNCERTAIN) {
+                inspectGrantBuilder()
+            } else {
+                writeGrantBuilder()
+            }
+            val outcome = try {
+                dispatchNext(profileId, row.operationId, grant)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                failed++
+                outcomes.add(row.operationId to SyncDispatchOutcome.Rejected(t.message ?: "DISPATCH_FAILED"))
+                continue
+            }
+            outcomes.add(row.operationId to outcome)
+            when (outcome) {
+                SyncDispatchOutcome.Applied,
+                SyncDispatchOutcome.AlreadyConfirmedByReceipt -> confirmed++
+                is SyncDispatchOutcome.ConflictDetected -> conflicts++
+                is SyncDispatchOutcome.Rejected -> {
+                    val currentState = outbox.list(profileId)
+                        .firstOrNull { it.operationId == row.operationId }
+                        ?.state
+                    when (currentState) {
+                        DurableSyncOutbox.STATE_CONFLICT -> conflicts++
+                        DurableSyncOutbox.STATE_QUARANTINED -> quarantined++
+                        else -> failed++
+                    }
+                }
+            }
+        }
+
+        return SyncBatchSummary(
+            totalAttempted = rows.size,
+            confirmedCount = confirmed,
+            conflictCount = conflicts,
+            quarantinedCount = quarantined,
+            failedCount = failed,
+            outcomes = outcomes,
+        )
+    }
+
+    suspend fun pullRemoteRecords(
+        uid: String,
+        grant: EffectRequest,
+    ): List<RemoteRecordSnapshot> {
+        if (!syncReleaseEnabled) {
+            throw PolicyDeniedException("SYNC_FLAG_DISABLED")
+        }
+        require(uid.isNotBlank()) { "INVALID_INPUT" }
+        return broker.executeEffect(grant, ScopedEffect.SyncRead(uid = uid)) {
+            gateway.fetchRemoteRecordsServerOnly(uid)
+        }
+    }
+
+    suspend fun pullAndUnsealRemoteRecords(
+        uid: String,
+        grant: EffectRequest,
+        dek: VaultDek,
+        expectedNamespace: String,
+        expectedKeyId: String,
+        isCancelled: () -> Boolean = { false },
+    ): List<UnsealedSyncRecord> {
+        val snapshots = pullRemoteRecords(uid, grant)
+        return snapshots.mapNotNull { snap ->
+            val wire = snap.wire ?: return@mapNotNull null
+            val parsed = runCatching { SyncWireCodec.parseOperation(wire) }.getOrNull() ?: return@mapNotNull null
+            if (parsed.sealed.identity.keyId != expectedKeyId || parsed.namespace != expectedNamespace) {
+                return@mapNotNull null
+            }
+            SyncCrypto.unsealRemoteRecord(
+                dek = dek,
+                snapshot = snap,
+                expectedUid = uid,
+                expectedNamespace = expectedNamespace,
+                expectedKeyId = expectedKeyId,
+                isCancelled = isCancelled,
+            )
+        }
     }
 
     suspend fun reconcileUncertain(
@@ -72,8 +217,13 @@ class SyncEngine(
         } ?: return SyncDispatchOutcome.Rejected("UNCERTAIN_NO_RECEIPT")
 
         return if (receipt.digestHex == expectedDigest) {
-            outbox.transitionState(profileId, op.operationId, DurableSyncOutbox.STATE_CONFIRMED)
-            SyncDispatchOutcome.AlreadyConfirmedByReceipt
+            if (receipt.result == "conflict") {
+                outbox.transitionState(profileId, op.operationId, DurableSyncOutbox.STATE_CONFLICT)
+                SyncDispatchOutcome.ConflictDetected("", false)
+            } else {
+                outbox.transitionState(profileId, op.operationId, DurableSyncOutbox.STATE_CONFIRMED)
+                SyncDispatchOutcome.AlreadyConfirmedByReceipt
+            }
         } else {
             outbox.transitionState(profileId, op.operationId, DurableSyncOutbox.STATE_CONFLICT)
             SyncDispatchOutcome.Rejected("CONFLICT")
