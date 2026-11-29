@@ -1,11 +1,13 @@
 package com.vaultlens.core.policy
 
+import com.vaultlens.core.contracts.ContractBudgets
 import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.RecordPolicy
 import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.SyncPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -82,5 +84,56 @@ class SafeContentPolicyTest {
         val confirmedSecretCopy = SafeContentPolicy.evaluateClipboardCopy(vaultCipherOnly, isSecret = true, onlineScope, true)
         assertTrue(confirmedSecretCopy.allowed)
         assertTrue(confirmedSecretCopy.osClipboardRetentionWarning)
+        assertNotNull(confirmedSecretCopy.userMessage)
+    }
+
+    @Test
+    fun `SafeContentPolicy blocks tab entities, astral truncation spoofs, and hostless https URLs`() {
+        val obfuscated = SafeContentPolicy.sanitizeMarkdown(
+            "[x](java&tab;script:alert(1)) [y](java&#x1003a;script:alert(1)) [z](https:example.com) [w](https:///path)",
+            StrictState.ONLINE_ALLOWED,
+            hostConfirmed = true,
+        )
+        assertEquals(4, obfuscated.links.size)
+        obfuscated.links.forEach { link ->
+            assertFalse(link.isClickable)
+            assertNull(link.resolvedHref)
+            assertNotNull(SafeContentPolicy.explainBlockedReason(link.blockedReason))
+        }
+    }
+
+    @Test
+    fun `PublicQuestionGuard allows everyday punctuation, code, math, dates, and newlines while catching PII with diagnostics`() {
+        val everyday = """
+            Compare 2026-11-29 vs 2025-2026 tax brackets:
+            1) Formula: ∑(i=1..8) i² ≈ 204, √16 = 4, π ≈ 3.14
+            2) Sequence: 1 2 3 4 5 6 7 8 and steps (1) (2) (3) (4) (5) (6) (7) (8)
+            3) Code: `Authorization: Bearer <token>` with `api_key=<YOUR_KEY>` and `password=""`
+            4) Reference: https://developer.android.com/guide (compare http:// vs https://)
+        """.trimIndent()
+        assertTrue(PublicQuestionGuard.isPublicQuestionValid(everyday))
+        assertNull(PublicQuestionGuard.explainViolation(everyday))
+
+        val longChatPrompt = "Explain Kotlin coroutines.\n".repeat(120) // ~2880 bytes > 2048, <= 4000
+        assertFalse(PublicQuestionGuard.isPublicQuestionValid(longChatPrompt))
+        assertTrue(PublicQuestionGuard.isPublicQuestionValid(longChatPrompt, maxUtf8Bytes = ContractBudgets.CHAT_PROMPT_LIMIT))
+
+        assertNotNull(PublicQuestionGuard.explainViolation("Email alice@example.com"))
+        assertNotNull(PublicQuestionGuard.explainViolation("Call (555) 123-4567"))
+        assertNotNull(PublicQuestionGuard.explainViolation("SSN 123-45-6789"))
+        assertNotNull(PublicQuestionGuard.explainViolation("Account 12345678"))
+        assertNotNull(PublicQuestionGuard.explainViolation("sk-proj-abcdefghijklmnop1234"))
+        assertNotNull(PublicQuestionGuard.explainViolation("http://localhost:8080/admin"))
+        assertNotNull(PublicQuestionGuard.explainViolation("https://192.168.1.25/secret"))
+        assertNotNull(PublicQuestionGuard.explainViolation("http://example.com/login"))
+        assertFalse(
+            PublicQuestionGuard.isPublicQuestionValid(
+                "See https://developer.android.com/guide",
+                allowPublicHttpsUrls = false,
+            )
+        )
+        val omissionMsg = PublicQuestionGuard.explainViolation("What about ＡｃｍｅＣｏｒｐ?", listOf("AcmeCorp"))
+        assertNotNull(omissionMsg)
+        assertFalse(omissionMsg!!.contains("AcmeCorp", ignoreCase = true))
     }
 }

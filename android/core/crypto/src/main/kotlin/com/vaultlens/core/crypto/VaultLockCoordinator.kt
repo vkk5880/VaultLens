@@ -42,6 +42,9 @@ class VaultLockCoordinator(
     init {
         scope.launch(Dispatchers.Unconfined) {
             vaultSession.isUnlocked.collect { unlocked ->
+                if (unlocked) {
+                    lastActivityElapsedMs = nowElapsedMs()
+                }
                 _requireSecureWindow.value = unlocked || secretRevealed.value
             }
         }

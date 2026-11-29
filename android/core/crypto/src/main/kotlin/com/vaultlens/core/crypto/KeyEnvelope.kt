@@ -93,16 +93,64 @@ object KeyEnvelopeService {
         envelope: KeyEnvelope,
     ): KeyEnvelope {
         val rawDek = extractVerifiedRawDek(oldPassword, envelope, envelope.namespace, envelope.keyId)
+        var nextKek: SecretKey? = null
+        var verifyDek: VaultDek? = null
         return try {
             val nextKdf = KeyDerivation.freshKdf(envelope.kdf.iterations)
-            val nextKek = KeyDerivation.deriveKek(newPassword, nextKdf)
+            nextKek = KeyDerivation.deriveKek(newPassword, nextKdf)
             val candidate = envelope.copy(
                 kdf = nextKdf,
                 wrapped = sealBox(nextKek, rawDek, wrapAad(envelope.version, envelope.namespace, envelope.keyId, nextKdf)),
             )
             // Verify candidate before returning
-            unlockKeyEnvelope(newPassword, candidate, envelope.namespace, envelope.keyId)
+            verifyDek = unlockKeyEnvelope(newPassword, candidate, envelope.namespace, envelope.keyId)
             candidate
+        } finally {
+            rawDek.fill(0)
+            nextKek?.let { runCatching { it.destroy() } }
+            verifyDek?.let { runCatching { it.key.destroy() } }
+        }
+    }
+
+    /**
+     * Verifies [rawDek] (e.g., unsealed from hardware-backed AndroidKeyStore) against
+     * [envelope]'s canary and (namespace, keyId) binding before creating a [VaultDek].
+     * Always zeroizes [rawDek] before returning or throwing.
+     */
+    fun verifyCanaryAndCreateDek(
+        rawDek: ByteArray,
+        envelope: KeyEnvelope,
+        namespace: String,
+        keyId: String,
+        canEncrypt: Boolean = true,
+    ): VaultDek {
+        return try {
+            if (envelope.version != 1 || envelope.namespace != namespace || envelope.keyId != keyId || rawDek.size != DEK_BYTES) {
+                throw CryptoPolicyException("POLICY_DENIED")
+            }
+            Base64UrlCodec.decode(envelope.canary.iv, IV_BYTES, IV_BYTES)
+            Base64UrlCodec.decode(
+                envelope.canary.ciphertext,
+                CANARY_BYTES.size + GCM_TAG_BYTES,
+                CANARY_BYTES.size + GCM_TAG_BYTES,
+            )
+            val dek = SecretKeySpec(rawDek, "AES")
+            val check = openBox(
+                key = dek,
+                box = envelope.canary,
+                aad = canaryAad(envelope.version, envelope.namespace, envelope.keyId),
+                expectedPlaintextSize = CANARY_BYTES.size,
+            )
+            try {
+                if (!check.contentEquals(CANARY_BYTES)) {
+                    throw CryptoPolicyException("POLICY_DENIED")
+                }
+            } finally {
+                check.fill(0)
+            }
+            VaultDek(dek, canEncrypt = canEncrypt)
+        } catch (_: Exception) {
+            throw CryptoPolicyException("POLICY_DENIED")
         } finally {
             rawDek.fill(0)
         }

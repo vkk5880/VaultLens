@@ -3,16 +3,29 @@ package com.vaultlens.core.crypto
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
+import com.vaultlens.core.contracts.EgressPolicy
+import com.vaultlens.core.contracts.RecordKind
+import com.vaultlens.core.contracts.RecordMetadata
+import com.vaultlens.core.contracts.RecordOrigin
+import com.vaultlens.core.contracts.RecordPolicy
+import com.vaultlens.core.contracts.RecordState
+import com.vaultlens.core.contracts.StorageTier
+import com.vaultlens.core.contracts.SyncPolicy
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.spec.GCMParameterSpec
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VaultSessionTest {
@@ -117,5 +130,212 @@ class VaultSessionTest {
         assertFalse(session.isUnlocked.value)
         assertFalse(coordinator.requireSecureWindow.value)
         assertEquals(2L, epochBumps.get())
+    }
+
+    @Test
+    fun `unlock after long lock-screen idle refreshes activity timer`() = runTest {
+        val envelope = makeEnvelope()
+        val session = VaultSession()
+        val clock = AtomicLong(1_000L)
+        val coordinator = VaultLockCoordinator(
+            vaultSession = session,
+            scope = backgroundScope,
+            idleTimeoutMs = 5_000L,
+            nowElapsedMs = { clock.get() },
+        )
+
+        // User stays on lock screen for 20s before unlocking
+        clock.set(21_000L)
+        session.unlock("22222222-2222-4222-8222-222222222222", "correct-horse-battery", envelope, 1L, nowMs = 21_000L)
+        assertFalse(coordinator.checkIdleTimeout())
+        assertTrue(session.isUnlocked.value)
+
+        // Locks only after full 5s idle window post-unlock
+        clock.set(26_500L)
+        assertTrue(coordinator.checkIdleTimeout())
+        assertFalse(session.isUnlocked.value)
+    }
+
+    @Test
+    fun `portable encrypted vault archive exports zero plaintext and restores across profiles`() = runTest {
+        val sourceNamespace = "11111111-1111-4111-8111-111111111111"
+        val sourceProfileId = "22222222-2222-4222-8222-222222222222"
+        val destNamespace = "33333333-3333-4333-8333-333333333333"
+        val destProfileId = "44444444-4444-4444-8444-444444444444"
+
+        val sourceEnvelope = KeyEnvelopeService.createKeyEnvelope("archive-pass-123", sourceNamespace)
+        val sourceSession = VaultSession()
+        val sourceAccess = sourceSession.unlock(sourceProfileId, "archive-pass-123", sourceEnvelope, 1L)
+        val cipher = VaultCipher(
+            object : KeyUsageBudget {
+                private val count = AtomicLong(0L)
+                override suspend fun reserve(
+                    profileId: String,
+                    namespace: String,
+                    keyId: String,
+                    policyEpoch: Long,
+                    isCancelled: () -> Boolean,
+                ): Long = count.incrementAndGet()
+            }
+        )
+
+        val notePkg = VaultPackage(
+            value = VaultPackageEntry(
+                metadata = RecordMetadata(
+                    id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    profileId = sourceProfileId,
+                    revision = 1L,
+                    kind = RecordKind.NOTE,
+                    policy = RecordPolicy(StorageTier.VAULT, EgressPolicy.NEVER, SyncPolicy.NEVER, 1L),
+                    createdAt = "2026-11-29T10:00:00Z",
+                    updatedAt = "2026-11-29T10:00:00Z",
+                    state = RecordState.ACTIVE,
+                    origin = RecordOrigin.CAPTURED,
+                ),
+                title = "Passport Renewal Note",
+                tags = listOf("travel"),
+                capturedAt = "2026-11-29T10:00:00Z",
+                text = "Appointment code 987654 at embassy",
+            )
+        )
+        val secretPkg = VaultPackage(
+            value = VaultPackageEntry(
+                metadata = RecordMetadata(
+                    id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                    profileId = sourceProfileId,
+                    revision = 2L,
+                    kind = RecordKind.SECRET,
+                    policy = RecordPolicy(StorageTier.VAULT, EgressPolicy.CIPHERTEXT_ONLY, SyncPolicy.NEVER, 1L),
+                    createdAt = "2026-11-29T10:05:00Z",
+                    updatedAt = "2026-11-29T10:05:00Z",
+                    state = RecordState.ACTIVE,
+                    origin = RecordOrigin.CAPTURED,
+                ),
+                title = "Master Recovery PIN",
+                capturedAt = "2026-11-29T10:05:00Z",
+                text = "super-secret-recovery-pin-42",
+            )
+        )
+
+        val sealedNote = VaultPackageCodec.sealPackage(cipher, sourceAccess, notePkg)
+        val sealedSecret = VaultPackageCodec.sealPackage(cipher, sourceAccess, secretPkg)
+
+        val archiveJson = VaultBackupArchiveCodec.encodeRawEnvelopes(
+            namespace = sourceNamespace,
+            keyEnvelope = sourceEnvelope,
+            rawEnvelopes = listOf(
+                (notePkg.value.metadata.id to 1L) to sealedNote,
+                (secretPkg.value.metadata.id to 2L) to sealedSecret,
+            ),
+            exportedAt = "2026-11-29T10:10:00Z",
+        )
+
+        // Zero plaintext leakage check
+        assertFalse(archiveJson.contains("Passport Renewal Note"))
+        assertFalse(archiveJson.contains("super-secret-recovery-pin-42"))
+        assertFalse(archiveJson.contains("archive-pass-123"))
+
+        // Wrong passphrase fails closed
+        val wrongPass = assertThrows(CryptoPolicyException::class.java) {
+            VaultBackupArchiveCodec.decodeAndVerifyArchive(archiveJson, "wrong-pass", destProfileId)
+        }
+        assertEquals("POLICY_DENIED", wrongPass.message)
+
+        // Tampered ID inside archive fails AAD verification
+        val tamperedJson = archiveJson.replace(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        )
+        val tamperedErr = assertThrows(CryptoPolicyException::class.java) {
+            VaultBackupArchiveCodec.decodeAndVerifyArchive(tamperedJson, "archive-pass-123", destProfileId)
+        }
+        assertEquals("POLICY_DENIED", tamperedErr.message)
+
+        // Restore into a brand-new phone/profile session
+        val destEnvelope = KeyEnvelopeService.createKeyEnvelope("new-device-pass", destNamespace)
+        val destSession = VaultSession()
+        val destAccess = destSession.unlock(destProfileId, "new-device-pass", destEnvelope, 1L)
+
+        val restored = VaultBackupArchiveCodec.restoreArchiveIntoSession(
+            cipher = cipher,
+            access = destAccess,
+            jsonString = archiveJson,
+            passphrase = "archive-pass-123",
+        )
+        assertEquals(2, restored.size)
+        restored.forEach { (pkg, reSealedBytes) ->
+            assertEquals(destProfileId, pkg.value.metadata.profileId)
+            val reopened = VaultPackageCodec.openPackage(destAccess, pkg.value.metadata.id, pkg.value.metadata.revision, reSealedBytes)
+            assertEquals(pkg.value.text, reopened.value.text)
+            assertEquals(destProfileId, reopened.value.metadata.profileId)
+        }
+    }
+
+    @Test
+    fun `biometric keystore reports unsupported on JVM and supports crypto-object DEK wrapping`() = runTest {
+        // On plain JVM unit tests, AndroidKeyStore is absent and fails gracefully
+        assertFalse(VaultBiometricKeyStore.isSupported())
+        assertNull(VaultBiometricKeyStore.createEncryptCipher())
+
+        val envelope = makeEnvelope()
+        val session = VaultSession()
+        val profileId = "22222222-2222-4222-8222-222222222222"
+        val access = session.unlock(profileId, "correct-horse-battery", envelope, 1L, nowMs = 1_000L)
+
+        // Without cipherOverride on JVM, sealing fails closed with POLICY_DENIED
+        var deniedOnJvm = false
+        try {
+            session.sealBiometricQuickUnlock(access)
+        } catch (e: CryptoPolicyException) {
+            deniedOnJvm = e.message == "POLICY_DENIED"
+        }
+        assertTrue(deniedOnJvm)
+
+        // Simulate a hardware-backed Cipher passed by BiometricPrompt.CryptoObject
+        val keyGen = KeyGenerator.getInstance("AES").apply { init(256) }
+        val hardwareKey = keyGen.generateKey()
+        val encCipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, hardwareKey) }
+        val sealedBio = session.sealBiometricQuickUnlock(access, cipherOverride = encCipher)
+
+        session.lock(LockReason.MANUAL)
+        assertFalse(session.isUnlocked.value)
+
+        // Unlock using matching decrypt cipher succeeds and verifies KeyEnvelope canary
+        val iv = Base64UrlCodec.decode(sealedBio.iv, 12, 12)
+        val decCipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, hardwareKey, GCMParameterSpec(128, iv))
+        }
+        val bioAccess = session.unlockWithBiometric(
+            profileId = profileId,
+            sealed = sealedBio,
+            envelope = envelope,
+            policyEpoch = 2L,
+            cipherOverride = decCipher,
+            nowMs = 2_000L,
+        )
+        assertTrue(session.isUnlocked.value)
+        assertTrue(session.isCurrent(bioAccess, 2L))
+        assertArrayEquals(access.dek.key.encoded, bioAccess.dek.key.encoded)
+
+        // Wrong KeyEnvelope (canary mismatch) fails closed and triggers backoff
+        val otherEnvelope = KeyEnvelopeService.createKeyEnvelope("other-pass", envelope.namespace)
+        val decCipher2 = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, hardwareKey, GCMParameterSpec(128, iv))
+        }
+        var canaryFailed = false
+        try {
+            session.unlockWithBiometric(
+                profileId = profileId,
+                sealed = sealedBio,
+                envelope = otherEnvelope,
+                policyEpoch = 2L,
+                cipherOverride = decCipher2,
+                nowMs = 3_000L,
+            )
+        } catch (e: CryptoPolicyException) {
+            canaryFailed = e.message == "POLICY_DENIED"
+        }
+        assertTrue(canaryFailed)
+        assertEquals(500L, session.remainingLockoutMs(nowMs = 3_000L))
     }
 }

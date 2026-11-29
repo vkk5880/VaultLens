@@ -6,10 +6,13 @@ import com.vaultlens.core.contracts.RecordMetadata
 import com.vaultlens.core.contracts.RecordOrigin
 import com.vaultlens.core.contracts.RecordState
 import com.vaultlens.core.contracts.StorageTier
+import com.vaultlens.core.contracts.parseUtcInstant
 import com.vaultlens.core.contracts.requireUuid
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.time.Instant
+import java.util.Base64
 
 @Serializable
 data class VaultAttachmentRef(
@@ -184,6 +187,265 @@ object VaultPackageCodec {
             pkg
         } finally {
             plain.fill(0)
+        }
+    }
+}
+
+/**
+ * Portable encrypted representation of a single sealed Vault envelope inside an
+ * [EncryptedVaultBackupArchive]. Contains zero plaintext title, tags, or body.
+ */
+@Serializable
+data class SerializedVaultEnvelopeItem(
+    val id: String,
+    val revision: Long,
+    val envelopeVersion: Int = 1,
+    val ciphertextBase64: String,
+) {
+    init {
+        requireUuid(id, "id")
+        require(revision >= 1L) { "INVALID_INPUT" }
+        require(envelopeVersion == 1) { "INVALID_INPUT" }
+        require(ciphertextBase64.isNotBlank() && ciphertextBase64.length <= MAX_ITEM_B64_CHARS) { "INVALID_INPUT" }
+    }
+
+    companion object {
+        const val MAX_ITEM_B64_CHARS = ((CiphertextEnvelope.MAX_CIPHERTEXT_B64_CHARS + 2048) * 4 + 2) / 3 + 16
+    }
+}
+
+/**
+ * Self-contained `.vaultlens.json` encrypted Vault backup archive.
+ * Bundles the Vault's [KeyEnvelope] (wrapped DEK + canary, zero plaintext passphrase)
+ * alongside sealed [SerializedVaultEnvelopeItem] entries so users can export, wipe or
+ * switch phones, verify with their archive passphrase, and re-seal into an active session.
+ */
+@Serializable
+data class EncryptedVaultBackupArchive(
+    val formatVersion: Int = 1,
+    val exportedAt: String,
+    val namespace: String,
+    val keyEnvelope: KeyEnvelope,
+    val envelopes: List<SerializedVaultEnvelopeItem>,
+) {
+    init {
+        require(formatVersion == 1) { "INVALID_INPUT" }
+        parseUtcInstant(exportedAt)
+        requireUuid(namespace, "namespace")
+        require(keyEnvelope.namespace == namespace) { "INVALID_INPUT" }
+        require(envelopes.size <= MAX_ARCHIVE_ENVELOPES) { "INVALID_INPUT" }
+        require(envelopes.mapTo(HashSet(envelopes.size)) { it.id }.size == envelopes.size) { "INVALID_INPUT" }
+    }
+
+    companion object {
+        const val MAX_ARCHIVE_ENVELOPES = 2_000
+    }
+}
+
+object VaultBackupArchiveCodec {
+    private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
+    const val FILE_EXTENSION = ".vaultlens.json"
+    const val MAX_ARCHIVE_JSON_CHARS = 64 * 1024 * 1024
+
+    fun toSerializedItem(
+        id: String,
+        revision: Long,
+        sealedEnvelopeBytes: ByteArray,
+        envelopeVersion: Int = 1,
+    ): SerializedVaultEnvelopeItem {
+        val maxJsonLen = CiphertextEnvelope.MAX_CIPHERTEXT_B64_CHARS + 2048
+        if (sealedEnvelopeBytes.isEmpty() || sealedEnvelopeBytes.size > maxJsonLen || envelopeVersion != 1) {
+            throw CryptoPolicyException("INVALID_INPUT")
+        }
+        return SerializedVaultEnvelopeItem(
+            id = id,
+            revision = revision,
+            envelopeVersion = envelopeVersion,
+            ciphertextBase64 = Base64UrlCodec.encode(sealedEnvelopeBytes),
+        )
+    }
+
+    fun encodeArchive(archive: EncryptedVaultBackupArchive): String =
+        json.encodeToString(archive)
+
+    fun encodeArchive(
+        namespace: String,
+        keyEnvelope: KeyEnvelope,
+        envelopes: List<SerializedVaultEnvelopeItem>,
+        exportedAt: String = Instant.now().toString(),
+    ): String = encodeArchive(
+        EncryptedVaultBackupArchive(
+            formatVersion = 1,
+            exportedAt = exportedAt,
+            namespace = namespace,
+            keyEnvelope = keyEnvelope,
+            envelopes = envelopes,
+        )
+    )
+
+    fun encodeRawEnvelopes(
+        namespace: String,
+        keyEnvelope: KeyEnvelope,
+        rawEnvelopes: List<Pair<Pair<String, Long>, ByteArray>>,
+        exportedAt: String = Instant.now().toString(),
+    ): String = encodeArchive(
+        namespace = namespace,
+        keyEnvelope = keyEnvelope,
+        envelopes = rawEnvelopes.map { (idRev, bytes) ->
+            toSerializedItem(id = idRev.first, revision = idRev.second, sealedEnvelopeBytes = bytes)
+        },
+        exportedAt = exportedAt,
+    )
+
+    fun decodeAndVerifyArchive(
+        jsonString: String,
+        passphrase: String,
+        profileId: String,
+    ): List<VaultPackageEntry> =
+        decodeAndVerifyPackages(jsonString = jsonString, passphrase = passphrase, profileId = profileId)
+            .map { it.value }
+
+    fun decodeAndVerifyPackages(
+        jsonString: String,
+        passphrase: String,
+        profileId: String,
+    ): List<VaultPackage> {
+        try {
+            requireUuid(profileId, "profileId")
+        } catch (_: Exception) {
+            throw CryptoPolicyException("INVALID_INPUT")
+        }
+        if (jsonString.isBlank() || jsonString.length > MAX_ARCHIVE_JSON_CHARS) {
+            throw CryptoPolicyException("INVALID_INPUT")
+        }
+        if (passphrase.isEmpty()) {
+            throw CryptoPolicyException("POLICY_DENIED")
+        }
+        val archive = try {
+            json.decodeFromString(EncryptedVaultBackupArchive.serializer(), jsonString)
+        } catch (_: Exception) {
+            throw CryptoPolicyException("INVALID_INPUT")
+        }
+
+        val readOnlyDek = KeyEnvelopeService.unlockReadOnlyKey(
+            password = passphrase,
+            envelope = archive.keyEnvelope,
+            namespace = archive.namespace,
+            keyId = archive.keyEnvelope.keyId,
+        )
+        return try {
+            archive.envelopes.map { item ->
+                val sealedBytes = decodeSerializedItemBytes(item)
+                val envelope = try {
+                    json.decodeFromString(
+                        CiphertextEnvelope.serializer(),
+                        sealedBytes.toString(Charsets.UTF_8),
+                    )
+                } catch (_: Exception) {
+                    throw CryptoPolicyException("INVALID_INPUT")
+                } finally {
+                    sealedBytes.fill(0)
+                }
+                val expectedIdentity = EnvelopeIdentity(
+                    version = 1,
+                    purpose = EnvelopePurpose.RECORD,
+                    namespace = archive.namespace,
+                    tier = StorageTier.VAULT,
+                    id = item.id,
+                    revision = item.revision,
+                    schemaVersion = 1,
+                    keyId = archive.keyEnvelope.keyId,
+                )
+                val plain = VaultCipher.openEnvelope(
+                    dek = readOnlyDek,
+                    expected = expectedIdentity,
+                    envelope = envelope,
+                    isCancelled = { false },
+                )
+                try {
+                    val pkg = try {
+                        json.decodeFromString(VaultPackage.serializer(), plain.toString(Charsets.UTF_8))
+                    } catch (_: Exception) {
+                        throw CryptoPolicyException("INVALID_INPUT")
+                    }
+                    val m = pkg.value.metadata
+                    if (m.id != item.id || m.revision != item.revision) {
+                        throw CryptoPolicyException("POLICY_DENIED")
+                    }
+                    rebindPackage(pkg, profileId)
+                } finally {
+                    plain.fill(0)
+                }
+            }
+        } finally {
+            runCatching { readOnlyDek.key.destroy() }
+        }
+    }
+
+    /**
+     * Verifies and decrypts an archive with [passphrase], rebinds all entries to [access]'s
+     * profileId, and re-seals every package under the active [access] session key.
+     */
+    suspend fun restoreArchiveIntoSession(
+        cipher: VaultCipher,
+        access: VaultAccessScope,
+        jsonString: String,
+        passphrase: String,
+    ): List<Pair<VaultPackage, ByteArray>> {
+        val packages = decodeAndVerifyPackages(
+            jsonString = jsonString,
+            passphrase = passphrase,
+            profileId = access.profileId,
+        )
+        return packages.map { pkg ->
+            val sealedBytes = VaultPackageCodec.sealPackage(cipher, access, pkg)
+            pkg to sealedBytes
+        }
+    }
+
+    fun rebindPackage(pkg: VaultPackage, targetProfileId: String): VaultPackage {
+        val reboundValue = rebindEntryProfile(pkg.value, targetProfileId)
+        val reboundHistory = pkg.history.map { rebindEntryProfile(it, targetProfileId) }
+        return if (reboundValue === pkg.value && reboundHistory == pkg.history) {
+            pkg
+        } else {
+            pkg.copy(value = reboundValue, history = reboundHistory)
+        }
+    }
+
+    private fun rebindEntryProfile(entry: VaultPackageEntry, targetProfileId: String): VaultPackageEntry {
+        if (entry.metadata.profileId == targetProfileId &&
+            entry.metadata.lineage.all { it.profileId == targetProfileId }
+        ) {
+            return entry
+        }
+        val reboundLineage = entry.metadata.lineage.map { it.copy(profileId = targetProfileId) }
+        return entry.copy(
+            metadata = entry.metadata.copy(
+                profileId = targetProfileId,
+                lineage = reboundLineage,
+            )
+        )
+    }
+
+    private fun decodeSerializedItemBytes(item: SerializedVaultEnvelopeItem): ByteArray {
+        val maxJsonLen = CiphertextEnvelope.MAX_CIPHERTEXT_B64_CHARS + 2048
+        val encoded = item.ciphertextBase64
+        return try {
+            if (encoded.contains('+') || encoded.contains('/') || encoded.contains('=')) {
+                val decoded = Base64.getDecoder().decode(encoded)
+                if (decoded.isEmpty() || decoded.size > maxJsonLen) {
+                    decoded.fill(0)
+                    throw CryptoPolicyException("INVALID_INPUT")
+                }
+                decoded
+            } else {
+                Base64UrlCodec.decode(encoded, 1, maxJsonLen)
+            }
+        } catch (e: CryptoPolicyException) {
+            throw e
+        } catch (_: Exception) {
+            throw CryptoPolicyException("INVALID_INPUT")
         }
     }
 }
