@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import {
   MAX_CHART_POINTS,
   MAX_CHART_SERIES,
@@ -18,15 +18,16 @@ export type BoundChartBlock = Extract<BoundResponseBlock, { kind: 'chart' }>;
 export interface SeriesVisualStyle {
   readonly color: string;
   readonly dash?: string | undefined;
+  readonly borderStyle: 'solid' | 'dashed' | 'dotted';
   readonly marker: 'circle' | 'square' | 'diamond' | 'triangle' | 'cross';
 }
 
 export const CHART_SERIES_PALETTE: readonly SeriesVisualStyle[] = [
-  { color: 'var(--color-primary)', marker: 'circle' },
-  { color: 'var(--color-privacy)', dash: '8 4', marker: 'square' },
-  { color: 'var(--color-cloud)', dash: '4 3', marker: 'diamond' },
-  { color: 'var(--color-vault)', dash: '8 3 2 3', marker: 'triangle' },
-  { color: 'var(--color-warning)', dash: '2 3', marker: 'cross' },
+  { color: 'var(--color-primary)', borderStyle: 'solid', marker: 'circle' },
+  { color: 'var(--color-privacy)', dash: '8 4', borderStyle: 'dashed', marker: 'square' },
+  { color: 'var(--color-cloud)', dash: '4 3', borderStyle: 'dashed', marker: 'diamond' },
+  { color: 'var(--color-vault)', dash: '8 3 2 3', borderStyle: 'dashed', marker: 'triangle' },
+  { color: 'var(--color-warning)', dash: '2 3', borderStyle: 'dotted', marker: 'cross' },
 ] as const;
 
 export interface AnalyticsChartProps {
@@ -132,7 +133,6 @@ function buildSeriesFromResult(
   const headers = resultHeaders(result);
   const queryAggs = result.query.aggregates;
 
-  // Pivot 2-group-column queries into multi-series for grouped/stacked bar when <= 5 secondary categories
   if (
     (requestedKind === 'grouped-bar' || requestedKind === 'stacked-bar') &&
     result.query.groups.length === 2 &&
@@ -240,6 +240,15 @@ function buildSeriesFromResult(
   return { series: built, nonAdditive };
 }
 
+function formatSeriesMeta(s: BoundChartSeries, pt: BoundChartPoint | undefined): string {
+  const parts: string[] = [];
+  if (s.currency) parts.push(s.currency);
+  else if (s.unit) parts.push(s.unit);
+  if (s.scale > 0) parts.push(`scale ${s.scale}`);
+  if (pt?.denominator !== undefined) parts.push(`n = ${pt.denominator}`);
+  return parts.join(' · ');
+}
+
 /** The table always preserves exact result strings; visuals never supply authoritative values. */
 export function AnalyticsChart({
   result,
@@ -251,6 +260,10 @@ export function AnalyticsChart({
   compact = false,
 }: AnalyticsChartProps) {
   const [exportStatus, setExportStatus] = useState('');
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [liveReadout, setLiveReadout] = useState('');
+  const [hiddenSeries, setHiddenSeries] = useState<ReadonlySet<number>>(() => new Set());
+
   const requestedKind: ChartKind = kind ?? block?.chartKind ?? 'bar';
 
   const normalized = result
@@ -263,10 +276,31 @@ export function AnalyticsChart({
   const seriesList = normalized.series;
   const pointCount = seriesList[0]?.points.length ?? 0;
 
+  const chartIdentity =
+    block?.blockId ??
+    (result
+      ? `${result.manifest.source.id}:${result.manifest.source.revision}:${requestedKind}:${aggregate ?? 'all'}:${seriesList.length}`
+      : `${requestedKind}:${seriesList.map(s => s.label).join('|')}`);
+
+  useEffect(() => {
+    setActiveIndex(null);
+    setLiveReadout('');
+    setHiddenSeries(new Set());
+  }, [chartIdentity]);
+
+  const visibleSeriesIndices = seriesList
+    .map((_, idx) => idx)
+    .filter(idx => !hiddenSeries.has(idx));
+  const activeSeriesIndices =
+    visibleSeriesIndices.length > 0
+      ? visibleSeriesIndices
+      : seriesList.length > 0
+        ? [0]
+        : [];
+
   const isTruncated = Boolean(result?.truncated || block?.meta?.truncated);
   const isPartial = Boolean(result?.manifest.partial || block?.meta?.partial);
 
-  // Check safePlot across all series points
   const plottedSeries = seriesList.map(s =>
     s.points.map((pt, idx) => ({
       y: safePlot(pt.value),
@@ -287,7 +321,6 @@ export function AnalyticsChart({
       pts.every(p => p.y !== null && (!p.hasExplicitX || p.x !== null)),
     );
 
-  // Domain ordering check for line and area charts
   const inferredResultOrdered = (() => {
     if (!result) return true;
     if (result.query.order.length > 0 || result.query.groups.length === 0) return true;
@@ -349,14 +382,16 @@ export function AnalyticsChart({
       const sameUnit =
         first !== undefined &&
         seriesList.every(
-          s => (s.currency ?? null) === (first.currency ?? null) && (s.unit ?? null) === (first.unit ?? null),
+          s =>
+            (s.currency ?? null) === (first.currency ?? null) &&
+            (s.unit ?? null) === (first.unit ?? null),
         );
       let conflictingSigns = false;
       for (let i = 0; i < pointCount; i++) {
         let hasPos = false;
         let hasNeg = false;
-        for (const pts of plottedSeries) {
-          const val = pts[i]?.y ?? 0;
+        for (const sIdx of activeSeriesIndices) {
+          const val = plottedSeries[sIdx]?.[i]?.y ?? 0;
           if (val > 0) hasPos = true;
           if (val < 0) hasNeg = true;
         }
@@ -379,23 +414,23 @@ export function AnalyticsChart({
     seriesList.map(s => s.label).join(', ') || 'aggregate',
   );
 
-  // Compute y/x coordinate scales
+  // Compute y/x coordinate scales over active visible series
   const allNumericValues: number[] = [];
   if (basePlotValid) {
     if (effectiveKind === 'stacked-bar') {
       for (let i = 0; i < pointCount; i++) {
         let posSum = 0;
         let negSum = 0;
-        for (const pts of plottedSeries) {
-          const v = pts[i]?.y ?? 0;
+        for (const sIdx of activeSeriesIndices) {
+          const v = plottedSeries[sIdx]?.[i]?.y ?? 0;
           if (v >= 0) posSum += v;
           else negSum += v;
         }
         allNumericValues.push(posSum, negSum);
       }
     } else {
-      for (const pts of plottedSeries) {
-        for (const p of pts) {
+      for (const sIdx of activeSeriesIndices) {
+        for (const p of plottedSeries[sIdx] ?? []) {
           allNumericValues.push(p.y ?? 0);
         }
       }
@@ -409,12 +444,11 @@ export function AnalyticsChart({
   const yCoord = (value: number) => 176 - ((value - minVal) / valSpan) * 148;
   const xBandCenter = (index: number) => 20 + step * (index + 0.5);
 
-  // Scatter explicit numeric x-scale when points carry explicit x coordinates
   const useExplicitScatterX =
     effectiveKind === 'scatter' &&
-    plottedSeries.some(pts => pts.some(p => p.hasExplicitX));
+    activeSeriesIndices.some(sIdx => (plottedSeries[sIdx] ?? []).some(p => p.hasExplicitX));
   const scatterXValues = useExplicitScatterX
-    ? plottedSeries.flatMap(pts => pts.map(p => p.x ?? 0))
+    ? activeSeriesIndices.flatMap(sIdx => (plottedSeries[sIdx] ?? []).map(p => p.x ?? 0))
     : [];
   const minScatterX = useExplicitScatterX ? Math.min(...scatterXValues) : 0;
   const maxScatterX = useExplicitScatterX ? Math.max(...scatterXValues) : 1;
@@ -426,14 +460,102 @@ export function AnalyticsChart({
     return 48 + ((rawX - minScatterX) / scatterXSpan) * 544;
   };
 
-  // Horizontal bar scale
   const hLeft = 136;
   const hWidth = 484;
   const hRowStep = 156 / Math.max(1, pointCount);
   const xHoriz = (value: number) => hLeft + ((value - minVal) / valSpan) * hWidth;
   const yHorizCenter = (index: number) => 24 + hRowStep * (index + 0.5);
 
-  // Header metadata for standalone result mode
+  const safeActiveIndex =
+    basePlotValid && activeIndex !== null && activeIndex >= 0 && activeIndex < pointCount
+      ? activeIndex
+      : null;
+
+  function buildPointSummary(idx: number): string {
+    const catLabel = seriesList[0]?.points[idx]?.label ?? `Item ${idx + 1}`;
+    const details = activeSeriesIndices.map(sIdx => {
+      const s = seriesList[sIdx]!;
+      const pt = s.points[idx];
+      const valText = pt?.value ?? '—';
+      const meta = formatSeriesMeta(s, pt);
+      return `${s.label}: ${valText}${meta ? ` (${meta})` : ''}`;
+    });
+    return `${catLabel} — ${details.join('; ')}`;
+  }
+
+  function stepActiveIndex(nextIdx: number) {
+    if (!basePlotValid || pointCount === 0) return;
+    const clamped = Math.max(0, Math.min(pointCount - 1, nextIdx));
+    setActiveIndex(clamped);
+    setLiveReadout(buildPointSummary(clamped));
+  }
+
+  function handleFigureKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if (!basePlotValid || pointCount === 0) return;
+    switch (event.key) {
+      case 'ArrowRight':
+      case 'ArrowDown':
+        event.preventDefault();
+        stepActiveIndex(safeActiveIndex === null ? 0 : safeActiveIndex + 1);
+        break;
+      case 'ArrowLeft':
+      case 'ArrowUp':
+        event.preventDefault();
+        stepActiveIndex(safeActiveIndex === null ? pointCount - 1 : safeActiveIndex - 1);
+        break;
+      case 'Home':
+        event.preventDefault();
+        stepActiveIndex(0);
+        break;
+      case 'End':
+        event.preventDefault();
+        stepActiveIndex(pointCount - 1);
+        break;
+      case 'Escape':
+        if (safeActiveIndex !== null) {
+          event.preventDefault();
+          setActiveIndex(null);
+          setLiveReadout('');
+        }
+        break;
+    }
+  }
+
+  function handleSvgMouseMove(event: MouseEvent<SVGSVGElement>) {
+    if (!basePlotValid || pointCount === 0 || effectiveKind === 'donut') return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    if (effectiveKind === 'horizontal-bar') {
+      const relY = ((event.clientY - rect.top) / rect.height) * 220;
+      const idx = Math.floor((relY - 24) / hRowStep);
+      if (idx >= 0 && idx < pointCount) {
+        setActiveIndex(idx);
+      }
+      return;
+    }
+    const relX = ((event.clientX - rect.left) / rect.width) * 640;
+    const idx = Math.floor((relX - 20) / step);
+    if (idx >= 0 && idx < pointCount) {
+      setActiveIndex(idx);
+    }
+  }
+
+  function toggleLegendSeries(seriesIdx: number) {
+    setHiddenSeries(prev => {
+      const next = new Set(prev);
+      if (next.has(seriesIdx)) {
+        next.delete(seriesIdx);
+        return next;
+      }
+      const currentlyVisible = seriesList.length - next.size;
+      if (currentlyVisible <= 1) {
+        return prev;
+      }
+      next.add(seriesIdx);
+      return next;
+    });
+  }
+
   const selectedAggIndex = aggregate ?? 0;
   const selectedAgg = result?.query.aggregates[selectedAggIndex];
   const selectedCol =
@@ -507,69 +629,76 @@ export function AnalyticsChart({
     const zeroY = yCoord(0);
 
     if (effectiveKind === 'bar') {
-      const values = (plottedSeries[0] ?? []).map(p => p.y ?? 0);
+      const sIdx = activeSeriesIndices[0] ?? 0;
+      const values = (plottedSeries[sIdx] ?? []).map(p => p.y ?? 0);
+      const style = CHART_SERIES_PALETTE[sIdx % CHART_SERIES_PALETTE.length]!;
       return values.map((value, index) => (
         <rect
           key={index}
+          data-point-index={index}
           x={xBandCenter(index) - step * 0.3}
           y={Math.min(zeroY, yCoord(value))}
           width={step * 0.6}
           height={Math.max(1, Math.abs(yCoord(value) - zeroY))}
           rx={3}
-          fill="var(--color-primary)"
+          fill={style.color}
           stroke={value < 0 ? 'var(--color-danger)' : undefined}
           strokeDasharray={value < 0 ? '3 2' : undefined}
+          onMouseEnter={() => setActiveIndex(index)}
         />
       ));
     }
 
     if (effectiveKind === 'grouped-bar') {
-      const sCount = Math.max(1, plottedSeries.length);
+      const sCount = Math.max(1, activeSeriesIndices.length);
       const groupWidth = step * 0.72;
       const barWidth = Math.max(2, groupWidth / sCount - 2);
       const rects: React.ReactElement[] = [];
       for (let i = 0; i < pointCount; i++) {
         const bandStart = xBandCenter(i) - groupWidth / 2;
-        for (let s = 0; s < sCount; s++) {
-          const val = plottedSeries[s]?.[i]?.y ?? 0;
-          const style = CHART_SERIES_PALETTE[s % CHART_SERIES_PALETTE.length]!;
+        activeSeriesIndices.forEach((sIdx, slotIdx) => {
+          const val = plottedSeries[sIdx]?.[i]?.y ?? 0;
+          const style = CHART_SERIES_PALETTE[sIdx % CHART_SERIES_PALETTE.length]!;
           rects.push(
             <rect
-              key={`${i}-${s}`}
-              x={bandStart + s * (groupWidth / sCount) + 1}
+              key={`${i}-${sIdx}`}
+              data-point-index={i}
+              x={bandStart + slotIdx * (groupWidth / sCount) + 1}
               y={Math.min(zeroY, yCoord(val))}
               width={barWidth}
               height={Math.max(1, Math.abs(yCoord(val) - zeroY))}
               rx={2}
               fill={style.color}
+              onMouseEnter={() => setActiveIndex(i)}
             />,
           );
-        }
+        });
       }
       return rects;
     }
 
     if (effectiveKind === 'stacked-bar') {
-      const sCount = Math.max(1, plottedSeries.length);
       const barWidth = Math.max(4, step * 0.58);
       const rects: React.ReactElement[] = [];
       for (let i = 0; i < pointCount; i++) {
         let running = 0;
-        for (let s = 0; s < sCount; s++) {
-          const val = plottedSeries[s]?.[i]?.y ?? 0;
+        for (const sIdx of activeSeriesIndices) {
+          const val = plottedSeries[sIdx]?.[i]?.y ?? 0;
           const next = running + val;
           const yTop = Math.min(yCoord(running), yCoord(next));
           const yBottom = Math.max(yCoord(running), yCoord(next));
-          const style = CHART_SERIES_PALETTE[s % CHART_SERIES_PALETTE.length]!;
+          const style = CHART_SERIES_PALETTE[sIdx % CHART_SERIES_PALETTE.length]!;
           rects.push(
             <rect
-              key={`${i}-${s}`}
+              key={`${i}-${sIdx}`}
+              data-point-index={i}
               x={xBandCenter(i) - barWidth / 2}
               y={yTop}
               width={barWidth}
               height={Math.max(1, yBottom - yTop)}
               rx={1.5}
               fill={style.color}
+              onMouseEnter={() => setActiveIndex(i)}
             />,
           );
           running = next;
@@ -579,8 +708,9 @@ export function AnalyticsChart({
     }
 
     if (effectiveKind === 'area') {
-      return plottedSeries.map((pts, s) => {
-        const style = CHART_SERIES_PALETTE[s % CHART_SERIES_PALETTE.length]!;
+      return activeSeriesIndices.map(sIdx => {
+        const pts = plottedSeries[sIdx] ?? [];
+        const style = CHART_SERIES_PALETTE[sIdx % CHART_SERIES_PALETTE.length]!;
         const coords = pts.map((p, idx) => ({
           x: xBandCenter(idx),
           y: yCoord(p.y ?? 0),
@@ -593,7 +723,7 @@ export function AnalyticsChart({
           .join(' ');
         const areaPath = `M ${firstX} ${zeroY} ${coords.map(c => `L ${c.x} ${c.y}`).join(' ')} L ${lastX} ${zeroY} Z`;
         return (
-          <g key={s}>
+          <g key={sIdx}>
             <path d={areaPath} fill={style.color} fillOpacity={0.18} stroke="none" />
             <path
               d={lineSegments}
@@ -610,13 +740,14 @@ export function AnalyticsChart({
     }
 
     if (effectiveKind === 'line') {
-      return plottedSeries.map((pts, s) => {
-        const style = CHART_SERIES_PALETTE[s % CHART_SERIES_PALETTE.length]!;
+      return activeSeriesIndices.map(sIdx => {
+        const pts = plottedSeries[sIdx] ?? [];
+        const style = CHART_SERIES_PALETTE[sIdx % CHART_SERIES_PALETTE.length]!;
         const pointsAttr = pts
           .map((p, idx) => `${xBandCenter(idx)},${yCoord(p.y ?? 0)}`)
           .join(' ');
         return (
-          <g key={s}>
+          <g key={sIdx}>
             <polyline
               points={pointsAttr}
               fill="none"
@@ -629,26 +760,30 @@ export function AnalyticsChart({
             {pts.map((p, idx) => {
               const cx = xBandCenter(idx);
               const cy = yCoord(p.y ?? 0);
-              if (s === 0) {
+              if (sIdx === 0) {
                 return (
                   <circle
                     key={idx}
+                    data-point-index={idx}
                     cx={cx}
                     cy={cy}
                     r="4"
                     fill={style.color}
                     stroke="var(--color-surface)"
                     strokeWidth={1.5}
+                    onMouseEnter={() => setActiveIndex(idx)}
                   />
                 );
               }
               return (
                 <path
                   key={idx}
+                  data-point-index={idx}
                   d={markerPath(style.marker, cx, cy, 4)}
                   fill={style.marker === 'cross' ? 'none' : style.color}
                   stroke={style.marker === 'cross' ? style.color : 'var(--color-surface)'}
                   strokeWidth={style.marker === 'cross' ? 2 : 1.5}
+                  onMouseEnter={() => setActiveIndex(idx)}
                 />
               );
             })}
@@ -658,33 +793,38 @@ export function AnalyticsChart({
     }
 
     if (effectiveKind === 'scatter') {
-      return plottedSeries.map((pts, s) => {
-        const style = CHART_SERIES_PALETTE[s % CHART_SERIES_PALETTE.length]!;
+      return activeSeriesIndices.map(sIdx => {
+        const pts = plottedSeries[sIdx] ?? [];
+        const style = CHART_SERIES_PALETTE[sIdx % CHART_SERIES_PALETTE.length]!;
         return (
-          <g key={s}>
+          <g key={sIdx}>
             {pts.map((p, idx) => {
-              const cx = scatterXCoord(idx, s);
+              const cx = scatterXCoord(idx, sIdx);
               const cy = yCoord(p.y ?? 0);
-              if (s === 0) {
+              if (sIdx === 0) {
                 return (
                   <circle
                     key={idx}
+                    data-point-index={idx}
                     cx={cx}
                     cy={cy}
                     r="4"
                     fill={style.color}
                     stroke="var(--color-surface)"
                     strokeWidth={1.5}
+                    onMouseEnter={() => setActiveIndex(idx)}
                   />
                 );
               }
               return (
                 <path
                   key={idx}
+                  data-point-index={idx}
                   d={markerPath(style.marker, cx, cy, 4)}
                   fill={style.marker === 'cross' ? 'none' : style.color}
                   stroke={style.marker === 'cross' ? style.color : 'var(--color-surface)'}
                   strokeWidth={style.marker === 'cross' ? 2 : 1.5}
+                  onMouseEnter={() => setActiveIndex(idx)}
                 />
               );
             })}
@@ -699,8 +839,9 @@ export function AnalyticsChart({
   function renderSvgContent() {
     if (effectiveKind === 'horizontal-bar') {
       const zeroX = xHoriz(0);
-      const pts = plottedSeries[0] ?? [];
-      const rawPoints = seriesList[0]?.points ?? [];
+      const sIdx = activeSeriesIndices[0] ?? 0;
+      const pts = plottedSeries[sIdx] ?? [];
+      const rawPoints = seriesList[sIdx]?.points ?? [];
       const barHeight = Math.max(6, Math.min(24, hRowStep * 0.62));
       return (
         <>
@@ -720,6 +861,19 @@ export function AnalyticsChart({
             stroke="var(--color-border-strong)"
             strokeWidth={1}
           />
+          {safeActiveIndex !== null && (
+            <line
+              data-chart-crosshair="true"
+              x1={hLeft}
+              x2="620"
+              y1={yHorizCenter(safeActiveIndex)}
+              y2={yHorizCenter(safeActiveIndex)}
+              stroke="var(--color-text)"
+              strokeDasharray="3 3"
+              strokeWidth={1}
+              pointerEvents="none"
+            />
+          )}
           {pts.map((p, idx) => {
             const val = p.y ?? 0;
             const targetX = xHoriz(val);
@@ -737,6 +891,7 @@ export function AnalyticsChart({
                   {label}
                 </text>
                 <rect
+                  data-point-index={idx}
                   x={Math.min(zeroX, targetX)}
                   y={cy - barHeight / 2}
                   width={Math.max(1, Math.abs(targetX - zeroX))}
@@ -745,6 +900,7 @@ export function AnalyticsChart({
                   fill="var(--color-primary)"
                   stroke={val < 0 ? 'var(--color-danger)' : undefined}
                   strokeDasharray={val < 0 ? '3 2' : undefined}
+                  onMouseEnter={() => setActiveIndex(idx)}
                 />
               </g>
             );
@@ -760,25 +916,48 @@ export function AnalyticsChart({
       const pts = plottedSeries[0] ?? [];
       const total = pts.reduce((acc, p) => acc + (p.y ?? 0), 0) || 1;
       let angle = -Math.PI / 2;
+      let activeMidAngle: number | null = null;
+      const sliceNodes = pts.map((p, idx) => {
+        const val = p.y ?? 0;
+        const sweep = (val / total) * Math.PI * 2;
+        const nextAngle = angle + sweep;
+        if (safeActiveIndex === idx) {
+          activeMidAngle = angle + sweep / 2;
+        }
+        const d = describeDonutArc(320, 102, 70, 42, angle, nextAngle);
+        angle = nextAngle;
+        const style = CHART_SERIES_PALETTE[idx % CHART_SERIES_PALETTE.length]!;
+        return (
+          <path
+            key={idx}
+            data-point-index={idx}
+            d={d}
+            fill={style.color}
+            stroke="var(--color-surface)"
+            strokeWidth={1.5}
+            onMouseEnter={() => setActiveIndex(idx)}
+          />
+        );
+      });
+      const radialTarget =
+        activeMidAngle !== null ? polarToCartesian(320, 102, 78, activeMidAngle) : null;
+
       return (
         <>
-          {pts.map((p, idx) => {
-            const val = p.y ?? 0;
-            const sweep = (val / total) * Math.PI * 2;
-            const nextAngle = angle + sweep;
-            const d = describeDonutArc(320, 102, 70, 42, angle, nextAngle);
-            angle = nextAngle;
-            const style = CHART_SERIES_PALETTE[idx % CHART_SERIES_PALETTE.length]!;
-            return (
-              <path
-                key={idx}
-                d={d}
-                fill={style.color}
-                stroke="var(--color-surface)"
-                strokeWidth={1.5}
-              />
-            );
-          })}
+          {sliceNodes}
+          {radialTarget && (
+            <line
+              data-chart-crosshair="true"
+              x1="320"
+              y1="102"
+              x2={radialTarget.x}
+              y2={radialTarget.y}
+              stroke="var(--color-text)"
+              strokeDasharray="3 3"
+              strokeWidth={1.25}
+              pointerEvents="none"
+            />
+          )}
           <text
             x="320"
             y="106"
@@ -795,6 +974,13 @@ export function AnalyticsChart({
         </>
       );
     }
+
+    const crossX =
+      safeActiveIndex !== null
+        ? effectiveKind === 'scatter'
+          ? scatterXCoord(safeActiveIndex, activeSeriesIndices[0] ?? 0)
+          : xBandCenter(safeActiveIndex)
+        : null;
 
     return (
       <>
@@ -825,6 +1011,19 @@ export function AnalyticsChart({
             strokeWidth={1}
           />
         )}
+        {crossX !== null && (
+          <line
+            data-chart-crosshair="true"
+            x1={crossX}
+            x2={crossX}
+            y1="24"
+            y2="180"
+            stroke="var(--color-text)"
+            strokeDasharray="3 3"
+            strokeWidth={1}
+            pointerEvents="none"
+          />
+        )}
         {renderCartesianMarks()}
         <text x="20" y="206" fontSize="11" fill="var(--color-muted)">
           {boundLabel('Result row order · ' + seriesSummaryLabel + ' · visual approximation')}
@@ -832,6 +1031,11 @@ export function AnalyticsChart({
       </>
     );
   }
+
+  const activeCategoryLabel =
+    safeActiveIndex !== null
+      ? seriesList[0]?.points[safeActiveIndex]?.label ?? `Item ${safeActiveIndex + 1}`
+      : null;
 
   const chartBody = (
     <>
@@ -841,13 +1045,135 @@ export function AnalyticsChart({
         </p>
       )}
 
+      {basePlotValid && seriesList.length >= 2 && (
+        <div
+          className="vl-analytics-actions"
+          role="group"
+          aria-label="Chart series filter"
+        >
+          {seriesList.map((s, sIdx) => {
+            const isVisible = !hiddenSeries.has(sIdx);
+            const style = CHART_SERIES_PALETTE[sIdx % CHART_SERIES_PALETTE.length]!;
+            return (
+              <button
+                key={sIdx}
+                type="button"
+                className={isVisible ? 'vl-chip vl-selected' : 'vl-chip'}
+                aria-pressed={isVisible}
+                onClick={() => toggleLegendSeries(sIdx)}
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    display: 'inline-block',
+                    width: '9px',
+                    height: '9px',
+                    borderRadius: style.marker === 'circle' ? '9999px' : '2px',
+                    backgroundColor: style.color,
+                    opacity: isVisible ? 1 : 0.35,
+                  }}
+                />
+                <span
+                  aria-hidden="true"
+                  style={{
+                    display: 'inline-block',
+                    width: '14px',
+                    height: 0,
+                    borderTop: `2px ${style.borderStyle} ${style.color}`,
+                    opacity: isVisible ? 1 : 0.35,
+                  }}
+                />
+                <span className="vl-chip__label">{s.label}</span>
+              </button>
+            );
+          })}
+          <span className="vl-text-meta" style={{ color: 'var(--color-muted)' }}>
+            Legend filter affects chart display only
+          </span>
+        </div>
+      )}
+
       {basePlotValid && (
-        <figure className="vl-analytics-chart-figure">
+        <figure
+          className="vl-analytics-chart-figure"
+          tabIndex={0}
+          aria-label={`Interactive ${effectiveKind} chart scrubber — use Left and Right Arrow keys to inspect exact values`}
+          onKeyDown={handleFigureKeyDown}
+          onMouseLeave={event => {
+            if (document.activeElement !== event.currentTarget) {
+              setActiveIndex(null);
+            }
+          }}
+        >
+          {safeActiveIndex !== null && (
+            <div
+              data-chart-callout="true"
+              className="vl-tabular"
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 'var(--space-2)',
+                marginBottom: 'var(--space-2)',
+                padding: 'var(--space-2) var(--space-3)',
+                borderRadius: 'var(--radius-control)',
+                border: '1px solid var(--color-border)',
+                backgroundColor: 'var(--color-surface-elevated)',
+                fontSize: 'var(--font-size-meta)',
+                color: 'var(--color-text)',
+              }}
+            >
+              <strong>{activeCategoryLabel}</strong>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-3)' }}>
+                {activeSeriesIndices.map(sIdx => {
+                  const s = seriesList[sIdx]!;
+                  const pt = s.points[safeActiveIndex];
+                  const valText = pt?.value ?? '—';
+                  const meta = formatSeriesMeta(s, pt);
+                  const style = CHART_SERIES_PALETTE[sIdx % CHART_SERIES_PALETTE.length]!;
+                  return (
+                    <span
+                      key={sIdx}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          display: 'inline-block',
+                          width: '8px',
+                          height: '8px',
+                          borderRadius: '9999px',
+                          backgroundColor: style.color,
+                        }}
+                      />
+                      <span>{s.label}:</span>
+                      <strong>{valText}</strong>
+                      {meta ? (
+                        <span style={{ color: 'var(--color-muted)' }}>({meta})</span>
+                      ) : null}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div
+            role="status"
+            aria-live="polite"
+            data-chart-live="true"
+            className="vl-sr-only"
+          >
+            {liveReadout}
+          </div>
+
           <svg
             className="vl-analytics-chart-svg"
             viewBox="0 0 640 220"
             role="img"
             aria-label={effectiveKind + ' chart of ' + seriesSummaryLabel + '; exact values in table'}
+            onMouseMove={handleSvgMouseMove}
           >
             {renderSvgContent()}
           </svg>

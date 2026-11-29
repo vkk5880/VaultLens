@@ -1,22 +1,24 @@
-import { Component } from 'react';
+import { Component, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   MAX_RESPONSE_BLOCKS,
   type BoundResponseBlock,
   type ObservedEngine,
   type ResponseBlockKind,
+  type ResponseColumn,
   type ResponseGrounding,
 } from '../core/contracts/response-blocks';
 import type { Source } from '../core/contracts/domain';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { Turn } from '../core/storage/schema';
+import { AnalyticsChart } from './AnalyticsChart';
 import { ResponseDiagram } from './ResponseDiagram';
 import { ResponseFacts } from './ResponseFacts';
-import { ResponseTable } from './ResponseTable';
+import { ResponseTable, type ResponseTableCell } from './ResponseTable';
 import { SafeMarkdown } from './SafeMarkdown';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
 import { UiBanner } from './UiFeedback';
-import { UiStatusPill, type UiStatusTone } from './UiStatus';
+import { UiStatusPill, UiTabs, type UiStatusTone } from './UiStatus';
 import './rich-response.css';
 
 export type RichResponseOpenHandler = (
@@ -248,6 +250,83 @@ interface RichBlockBodyContext {
   onOpenWorkspace?: RichResponseOpenHandler | undefined;
 }
 
+const CHART_VIEW_TABS = [
+  { id: 'chart', label: 'Chart' },
+  { id: 'table', label: 'Table' },
+] as const;
+
+interface RichChartBlockProps {
+  block: Extract<BoundResponseBlock, { kind: 'chart' }>;
+  onExpand?: ((triggerEl: HTMLElement) => void) | undefined;
+}
+
+function RichChartBlock({ block, onExpand }: RichChartBlockProps) {
+  const [viewMode, setViewMode] = useState<'chart' | 'table'>('chart');
+
+  useEffect(() => {
+    setViewMode('chart');
+  }, [block.blockId]);
+
+  const { columns, rows, totalRows } = useMemo(() => {
+    const pointLen = block.series[0]?.points.length ?? 0;
+    const categoryCol: ResponseColumn = {
+      id: 'category',
+      label: 'Category',
+      type: 'string',
+      scale: 0,
+      unit: null,
+      currency: null,
+    };
+    const seriesCols: ResponseColumn[] = block.series.map((s, idx) => ({
+      id: `s${idx + 1}`,
+      label: s.label,
+      type: s.scale > 0 ? 'decimal' : 'integer',
+      scale: s.scale,
+      unit: s.unit,
+      currency: s.currency,
+    }));
+    const builtRows: ResponseTableCell[][] = Array.from({ length: pointLen }, (_, rowIdx) => [
+      block.series[0]?.points[rowIdx]?.label ?? null,
+      ...block.series.map(s => s.points[rowIdx]?.value ?? null),
+    ]);
+    const declaredCount = block.meta ? Number(block.meta.groupCount) || pointLen : pointLen;
+    return {
+      columns: [categoryCol, ...seriesCols],
+      rows: builtRows,
+      totalRows: Math.max(builtRows.length, declaredCount),
+    };
+  }, [block]);
+
+  return (
+    <div style={{ display: 'grid', gap: 'var(--space-3)', minWidth: 0 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--space-2)' }}>
+        <UiTabs
+          variant="segmented"
+          label={`${block.title} view`}
+          tabs={CHART_VIEW_TABS}
+          activeId={viewMode}
+          onSelect={id => {
+            if (id === 'chart' || id === 'table') {
+              setViewMode(id);
+            }
+          }}
+        />
+      </div>
+      {viewMode === 'chart' ? (
+        <AnalyticsChart block={block} compact />
+      ) : (
+        <ResponseTable
+          columns={columns}
+          rows={rows}
+          totalRows={totalRows}
+          mode="inline"
+          onExpand={onExpand}
+        />
+      )}
+    </div>
+  );
+}
+
 function renderDefaultBlockBody(
   block: BoundResponseBlock,
   context: RichBlockBodyContext,
@@ -267,13 +346,14 @@ function renderDefaultBlockBody(
       );
     case 'chart':
       return (
-        <div className="vl-rich-card__summary-list">
-          {block.series.map((s, idx) => (
-            <div key={idx}>
-              <strong>{s.label}</strong> ({block.chartKind}, {s.points.length} points)
-            </div>
-          ))}
-        </div>
+        <RichChartBlock
+          block={block}
+          onExpand={
+            context.onOpenWorkspace
+              ? triggerEl => context.onOpenWorkspace?.(context.turnId, block.blockId, triggerEl)
+              : undefined
+          }
+        />
       );
     case 'table':
       return (
