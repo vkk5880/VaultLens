@@ -380,3 +380,57 @@
     transition: none;
   }
 }
+
+/* Vault Move & Pending Cleanup Controls (UI-08.03) */
+
+.vl-vault-move-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-vault-move-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-vault-move-dialog-list {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.vl-vault-move-dialog-item {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+}
+
+.vl-vault-move-dialog-term {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+}
+
+.vl-vault-move-dialog-desc {
+  margin: 0;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  color: var(--color-muted);
+}
+
+.vl-vault-privacy-refresh {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+  color: var(--color-muted);
+}
