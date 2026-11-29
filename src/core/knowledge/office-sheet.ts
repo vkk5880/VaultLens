@@ -16,7 +16,7 @@ export function inspectWorkbook(files:ReadonlyMap<string,Uint8Array>,check:()=>v
   const id=attr(tag,'Id'),target=attr(tag,'Target');
   if(!id||!target||rels.has(id))throw new Error('INVALID_INPUT');
   if(/(?:^|\/)\.\.(?:\/|$)/.test(target))throw new Error('INVALID_INPUT');
-  rels.set(id,target.startsWith('/')?target.slice(1):'xl/'+target);
+  rels.set(id,target.startsWith('/')?target.slice(1):'xl/'+target.replace(/^\.\//,''));
  }},check);
  let dateSystem:'1900'|'1904'='1900';
  visitXml(requireFile(files,'xl/workbook.xml'),{open:tag=>{
@@ -29,10 +29,10 @@ export function inspectWorkbook(files:ReadonlyMap<string,Uint8Array>,check:()=>v
  }},check);
  const shared:string[]=[];const sharedFile=files.get('xl/sharedStrings.xml');
  if(sharedFile){
-  let item:string|null=null,inText=false,bytes=0;
-  visitXml(sharedFile,{open:tag=>{if(tag.local==='si')item='';if(tag.local==='t')inText=true;},
+  let item:string|null=null,inText=false,phonetic=false,bytes=0;
+  visitXml(sharedFile,{open:tag=>{if(tag.local==='si')item='';if(tag.local==='rPh')phonetic=true;if(tag.local==='t'&&!phonetic)inText=true;},
    text:t=>{if(item!==null&&inText){item+=t;if(item.length>MAX_CELL)throw new Error('QUOTA');}},
-   close:tag=>{if(tag.local==='t')inText=false;if(tag.local==='si'&&item!==null){
+   close:tag=>{if(tag.local==='t')inText=false;if(tag.local==='rPh')phonetic=false;if(tag.local==='si'&&item!==null){
     bytes+=encoder.encode(item).length;if(shared.length>=MAX_ROWS*2||bytes>32*1024*1024)throw new Error('QUOTA');shared.push(item);item=null;
    }}},check);
  }
@@ -54,7 +54,7 @@ export function inspectWorkbook(files:ReadonlyMap<string,Uint8Array>,check:()=>v
    close:tag=>{
     if(tag.local==='v'||tag.local==='t')read=false;
     if(tag.local!=='c'||!cell)return;
-    let value:string|null=cell.hasValue?cell.v:null;
+    let value:string|null=cell.hasValue&&!(cell.v===''&&(cell.t==='n'||cell.t==='b'))?cell.v:null;
     let kind:SheetCell['kind']=cell.t==='b'?'boolean':cell.t==='n'?'number':cell.t==='e'?'error':'string';
     if(cell.t==='s'&&value!==null){if(!/^\d+$/.test(value)||shared[Number(value)]===undefined)throw new Error('INVALID_INPUT');value=shared[Number(value)]!;}
     if(cell.formula)kind=value===null?'formula-missing':'formula-cache';

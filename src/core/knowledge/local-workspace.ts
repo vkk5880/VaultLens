@@ -23,7 +23,7 @@ import { recoverStaticSetup } from '../policy/static-recovery';
 import type {WorkspaceRelease} from '../../sw/offline-setup';
 export type {WorkspaceRelease} from '../../sw/offline-setup';
 export {createWorkspaceRelease} from './workspace-release';
-import {hasLocalLanguageModelApi} from './workspace-release';
+import {createWorkspaceRelease,hasLocalLanguageModelApi} from './workspace-release';
 import type {DeviceState} from '../ai/adapters/device';
 import type {AnalyticsResult} from '../tools/analytics-result';
 import {AnalyticsResultHandoff,createWorkspaceAnalyticsDelegate} from '../tools/analytics-agent-adapter';
@@ -123,7 +123,7 @@ export class LocalWorkspace {
  private readonly drafts:ChatDrafts;
  private readonly index:IndexJobs;
  private readonly ingestion:IngestionJobs;
- private readonly changes:BroadcastChannel;
+ private readonly changes:BroadcastChannel|undefined;
  private readonly isCurrent:(ctx:OperationContext)=>boolean;
  private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void,
   private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean,private readonly recoveryVerified:()=>boolean,private readonly release?:WorkspaceRelease){
@@ -161,20 +161,21 @@ export class LocalWorkspace {
   this.drafts=new ChatDrafts(db,this.repo,current);
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);
-  this.changes=new BroadcastChannel('vaultlens:knowledge-changed');
-  this.changes.onmessage=()=>{this.trace=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.cancelAI();onChange();};
+  this.changes=typeof BroadcastChannel==='function'?new BroadcastChannel('vaultlens:knowledge-changed'):undefined;
+  if(this.changes)this.changes.onmessage=()=>{this.trace=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.cancelAI();onChange();};
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
   ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false,recoveryVerified:()=>boolean=()=>false,release?:WorkspaceRelease){
+  const resolvedRelease=release??createWorkspaceRelease(((import.meta as {env?:Readonly<Record<string,unknown>>}).env)??{});
   const db=await openKnowledgeDb(onBlocked,beforeUpgrade);
   try{await recoverStaticSetup(db,AbortSignal.timeout(10000));
-   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability,transitionVerified,recoveryVerified,release);
+   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability,transitionVerified,recoveryVerified,resolvedRelease);
    try{await workspace.run('mutate',ctx=>repairCanonicalBudget(db,workspace.repo,ctx));return workspace;}
    catch(error){workspace.close();throw error;}
   }
   catch(error){db.close();throw error;}
  }
- close(){this.trace=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.onlineOpening?.lease.abort();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
+ close(){this.trace=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.onlineOpening?.lease.abort();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes?.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async openVault(){
   if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
@@ -409,7 +410,7 @@ export class LocalWorkspace {
     return result;
   }finally{if(!registered)this.starting--;this.active.delete(operationId);}
  }
- private changed(){this.attachments.close();this.changes.postMessage({type:'invalidate'});}
+ private changed(){this.attachments.close();this.changes?.postMessage({type:'invalidate'});}
  private persistent(ctx:OperationContext){
   return new PersistentIndex(this.db,this.repo,()=>{
    if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
@@ -701,10 +702,11 @@ export class LocalWorkspace {
    const row=await this.repo.read(ctx,id);if(!row||row.metadata.revision!==revision||row.metadata.kind!=='chat')throw new Error('STALE_OPERATION');
    const lease=new AbortController(),combined=AbortSignal.any([ctx.signal,operationSignal,lease.signal]);
    const current=()=>this.isCurrent(ctx)&&!combined.aborted&&this.strictState==='STRICT_READY'&&!this.vault?.snapshot().unlocked;
-   const channel=new BroadcastChannel('vaultlens:policy-invalidated');channel.onmessage=()=>lease.abort();
+   const channel=typeof BroadcastChannel==='function'?new BroadcastChannel('vaultlens:policy-invalidated'):undefined;
+   if(channel)channel.onmessage=()=>lease.abort();
    const timer=setInterval(()=>{if(!current())lease.abort();else void this.repo.assertEpoch(ctx).catch(()=>lease.abort());},100);
    try{await this.repo.assertEpoch(ctx);if(!current())throw new Error('POLICY_DENIED');const result=await work(current,combined,row);await this.repo.assertEpoch(ctx);if(!current())throw new Error('STALE_OPERATION');return result;}
-   finally{clearInterval(timer);channel.close();lease.abort();}
+   finally{clearInterval(timer);channel?.close();lease.abort();}
   },operationSignal));
  }
  async dictateDraft(id:string,revision:number,locale:string,signal:AbortSignal){

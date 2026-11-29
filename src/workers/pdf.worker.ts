@@ -6,6 +6,7 @@ import { localBinaryCodec,unpackLocal,encodeResult } from '../core/knowledge/loc
 import { z } from 'zod';
 const selection=z.object({start:z.number().int().min(1).max(100),end:z.number().int().min(1).max(100)}).strict();
 GlobalWorkerOptions.workerSrc=workerUrl;
+GlobalWorkerOptions.workerPort=null;
 const endpoint=globalThis as unknown as Parameters<typeof serveWorker>[0];
 serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
  const {metadata,bytes}=unpackLocal(packet),{start,end}=selection.parse(metadata);
@@ -14,14 +15,16 @@ serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
  const options={data:new Uint8Array(bytes),disableAutoFetch:true,disableStream:true,disableRange:true,
   useWorkerFetch:false,useSystemFonts:false,disableFontFace:true,useWasm:false,isEvalSupported:false,
   stopAtErrors:true,enableXfa:false,verbosity:0};
- const nested=new Worker(workerUrl,{type:'module'});
- GlobalWorkerOptions.workerPort=nested;
+ GlobalWorkerOptions.workerSrc=workerUrl;
+ GlobalWorkerOptions.workerPort=null;
  const loading=getDocument(options);
- const stop=()=>{void loading.destroy().catch(()=>{});nested.terminate();};
+ const stop=()=>{void loading.destroy().catch(()=>{});};
  ctx.signal.addEventListener('abort',stop,{once:true});
  const check=()=>{if(ctx.signal.aborted||performance.now()>=ctx.deadline)throw new Error('CANCELLED');};
+ const encoder=new TextEncoder();
  try{
   const doc=await loading.promise;check();
+  if(doc.numPages<1)throw new Error('INVALID_INPUT');
   if(doc.numPages>100||end>doc.numPages)throw new Error('QUOTA');
   const pages:{page:number;text:string}[]=[],missing:number[]=[];
   let chars=0,totalBytes=0;
@@ -38,7 +41,7 @@ serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
        for(const item of part.value.items){
         if(!('str' in item))continue;
         const piece=item.str+(item.hasEOL?'\n':' ');
-        chars+=piece.length;totalBytes+=new TextEncoder().encode(piece).length;
+        chars+=piece.length;totalBytes+=encoder.encode(piece).length;
         if(chars>131072||totalBytes>131072)throw new Error('QUOTA');
         text+=piece;
        }
@@ -57,6 +60,6 @@ serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
    status:!pages.some(p=>p.text.trim())?'no-text':partial?'partial':'text'});
  }finally{
   ctx.signal.removeEventListener('abort',stop);
-  try{await loading.destroy();}finally{GlobalWorkerOptions.workerPort=null;nested.terminate();}
+  await loading.destroy().catch(()=>{});
  }
 });

@@ -85,37 +85,47 @@ function parseProjectPolicy(env: Readonly<Record<string, unknown>>, config: Publ
   });
 }
 
+function isEnvEnabled(raw: unknown): boolean {
+  return raw === '1' || raw === 'true' || raw === true;
+}
+
 /**
- * Composes a fail-closed P0 WorkspaceRelease.
+ * Composes a fail-closed WorkspaceRelease from verified runtime environment configuration.
  * - Zero network calls or Firebase SDK initialization on boot.
- * - All P1/P2 features (sync, portable backup, Office/OCR/video, cloud media/aggregate, local speech/language, Live)
- *   and F09 (Search Grounding / URL Context) remain strictly disabled end-to-end.
+ * - Online AI, Encrypted Sync, Portable Backup, Office, and On-Device features remain strictly
+ *   fail-closed unless their required configuration, policy, and verification flags pass.
  */
 export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = {}): WorkspaceRelease {
   const firebaseConfig = readFirebaseConfig(env);
   const policy = firebaseConfig.state === 'configured' ? parseProjectPolicy(env, firebaseConfig.config) : null;
   const models = parseVerifiedModels(env.VITE_VAULTLENS_VERIFIED_MODELS);
-  const deviceVerified = firebaseConfig.state === 'configured' && env.VITE_VAULTLENS_DEVICE_VERIFIED === '1';
-  const structuredVerified = deviceVerified && env.VITE_VAULTLENS_DEVICE_STRUCTURED_VERIFIED === '1';
-  const imageVerified = deviceVerified && env.VITE_VAULTLENS_DEVICE_IMAGE_VERIFIED === '1';
+  const deviceVerified = firebaseConfig.state === 'configured' && isEnvEnabled(env.VITE_VAULTLENS_DEVICE_VERIFIED);
+  const structuredVerified = deviceVerified && isEnvEnabled(env.VITE_VAULTLENS_DEVICE_STRUCTURED_VERIFIED);
+  const imageVerified = deviceVerified && isEnvEnabled(env.VITE_VAULTLENS_DEVICE_IMAGE_VERIFIED);
   const onlineVerified =
     firebaseConfig.state === 'configured' &&
     policy !== null &&
     models.length > 0 &&
-    env.VITE_VAULTLENS_ONLINE_VERIFIED === '1';
+    isEnvEnabled(env.VITE_VAULTLENS_ONLINE_VERIFIED);
   const hybridFallbackVerified =
-    onlineVerified && deviceVerified && env.VITE_VAULTLENS_HYBRID_FALLBACK_VERIFIED === '1';
+    onlineVerified && deviceVerified && isEnvEnabled(env.VITE_VAULTLENS_HYBRID_FALLBACK_VERIFIED);
+  const syncVerified = onlineVerified && isEnvEnabled(env.VITE_VAULTLENS_SYNC_VERIFIED);
+  const backupVerified = onlineVerified && isEnvEnabled(env.VITE_VAULTLENS_BACKUP_VERIFIED);
+  const officeVerified = isEnvEnabled(env.VITE_VAULTLENS_OFFICE_VERIFIED);
 
   const activeConfig = firebaseConfig.state === 'configured' ? firebaseConfig.config : FAIL_CLOSED_CONFIG;
   const activePolicy = policy ?? FAIL_CLOSED_POLICY;
   const setupDestination = `https://firebaseappcheck.googleapis.com/v1/projects/${activePolicy.projectId}`;
 
   return Object.freeze({
-    // P1 optional sync (06.06-06.11) and portable backup (06.05) strictly disabled.
-    current: () => false,
-    authDestination: '',
-    firestoreDestination: '',
-    backupCurrent: () => false,
+    current: () => syncVerified,
+    authDestination: syncVerified
+      ? `https://identitytoolkit.googleapis.com/v1/projects/${activePolicy.projectId}`
+      : '',
+    firestoreDestination: syncVerified
+      ? `https://firestore.googleapis.com/v1/projects/${activePolicy.projectId}/databases/(default)`
+      : '',
+    backupCurrent: () => backupVerified,
 
     target: Object.freeze({
       project: activePolicy,
@@ -128,7 +138,11 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
 
     attachments: Object.freeze({
       current: (feature: AttachmentFeature) =>
-        feature === 'image' ? imageVerified && hasLocalLanguageModelApi() : P0_ATTACHMENT_FEATURES.has(feature),
+        feature === 'image'
+          ? imageVerified && hasLocalLanguageModelApi()
+          : feature === 'office'
+            ? officeVerified
+            : P0_ATTACHMENT_FEATURES.has(feature),
     }),
 
     markdownEditor: Object.freeze({
@@ -152,7 +166,7 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
               project: activePolicy.projectId,
               models,
               current: () => onlineVerified,
-              providerTerms: () => env.VITE_VAULTLENS_PROVIDER_TERMS_VERIFIED === '1',
+              providerTerms: () => isEnvEnabled(env.VITE_VAULTLENS_PROVIDER_TERMS_VERIFIED),
               fallbackVerified: (mode: Payload['config']['mode']) =>
                 mode === 'ONLY_IN_CLOUD' || (hybridFallbackVerified && hasLocalLanguageModelApi()),
               ...(hybridFallbackVerified ? { hybridSetupDestination: setupDestination } : {}),
