@@ -19,10 +19,19 @@ import kotlinx.coroutines.launch
 class VaultLockCoordinator(
     private val vaultSession: VaultSession,
     private val scope: CoroutineScope,
-    private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
+    idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
     private val nowElapsedMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
     private val onEpochBump: suspend () -> Long = { 0L },
 ) : LifecycleEventObserver {
+
+    @Volatile
+    private var idleTimeoutMs: Long = idleTimeoutMs
+
+    fun setIdleTimeoutMs(timeoutMs: Long) {
+        if (timeoutMs > 0L) {
+            idleTimeoutMs = timeoutMs
+        }
+    }
 
     private val secretRevealed = MutableStateFlow(false)
     private var lastActivityElapsedMs: Long = nowElapsedMs()

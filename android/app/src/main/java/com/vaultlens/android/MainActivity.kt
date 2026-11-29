@@ -261,6 +261,30 @@ private fun VaultLensRootContent(
                                 },
                                 onDismissModeExplanation = viewModel::dismissModeExplanation,
                                 modifier = Modifier.weight(1f),
+                                onQuickActionAskLocal = viewModel::onQuickActionAskLocal,
+                                onQuickActionImportCsv = {
+                                    pickDocumentLauncher.launch(arrayOf("text/csv", "text/comma-separated-values"))
+                                },
+                                onQuickActionNewNote = viewModel::onOpenNewNoteEditor,
+                                onExternalLinkConfirmed = { url ->
+                                    if (viewModel.onExternalLinkConfirmed(url)) {
+                                        runCatching {
+                                            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                                            context.startActivity(intent)
+                                        }
+                                    }
+                                },
+                                onCopyTurnOrCode = { text ->
+                                    if (viewModel.onCopyChatContent(text)) {
+                                        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("VaultLens", text))
+                                    }
+                                },
+                                evaluateUrlPolicy = { rawUrl, confirmed -> viewModel.evaluateSafeUrl(rawUrl, confirmed) },
+                                evaluateClipboardPolicy = { viewModel.evaluateSafeClipboardCopy() },
+                                onNewChat = viewModel::onNewChatThread,
+                                onRemoveAttachment = viewModel::onRemovePendingAttachment,
+                                onRemoveScopedContext = viewModel::onClearScopedContext,
                             )
                         }
                     }
@@ -313,6 +337,8 @@ private fun VaultLensRootContent(
                                 pickDocumentLauncher.launch(arrayOf("application/json", "application/octet-stream"))
                             },
                             modifier = Modifier.fillMaxSize(),
+                            onRevealSecret = viewModel::onRevealVaultSecret,
+                            onHideSecret = viewModel::onHideVaultSecret,
                         )
                     }
                     TopLevelDestination.SETTINGS -> {

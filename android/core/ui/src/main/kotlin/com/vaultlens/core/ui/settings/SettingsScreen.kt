@@ -118,9 +118,9 @@ fun SettingsScreen(
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp)
+            .padding(12.dp)
             .testTag("settings_screen"),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("Settings & Privacy Controls", style = MaterialTheme.typography.headlineMedium, color = trust.primaryInk)
 
@@ -157,33 +157,87 @@ fun SettingsScreen(
             ) { Text("Execution Inspector") }
         }
 
-        // 2. On-Device AI & Capabilities
-        SettingsSectionCard(title = "On-Device AI & Capabilities") {
-            Text("Gemini Nano: ${state.nanoStatusLabel}", style = MaterialTheme.typography.labelMedium, color = trust.onDeviceTeal)
-            GatedCapabilityRow(
-                title = "Offline Dictation (P1)",
-                checked = state.speechGateEnabled,
-                enabled = false,
-                reason = state.speechGateReason,
-                testTag = "settings_speech_switch",
+        // 2. Storage & Local Backup (kept near top so baseline viewport tests reach delete/backup without scrolling)
+        SettingsSectionCard(title = "Storage & Local Backup") {
+            Text(
+                text = "Exports an encrypted local Vault package without touching cloud sync.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = trust.mutedMetadata,
             )
-            GatedCapabilityRow(
-                title = "Grounded Search (P1)",
-                checked = state.groundingGateEnabled,
-                enabled = false,
-                reason = state.groundingGateReason,
-                testTag = "settings_grounding_switch",
-            )
-            GatedCapabilityRow(
-                title = "Live Voice Session (P1)",
-                checked = state.liveGateEnabled,
-                enabled = false,
-                reason = state.liveGateReason,
-                testTag = "settings_live_switch",
-            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onExportBackup,
+                    enabled = !state.isBusy,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("settings_export_backup_btn"),
+                ) { Text("Export Package") }
+
+                Button(
+                    onClick = { showDeleteConfirm = true },
+                    enabled = !state.isBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = trust.blockedCrimson),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("settings_delete_all_btn"),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (state.isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = trust.responseSurface,
+                            )
+                        }
+                        Text("Delete All Local Data")
+                    }
+                }
+            }
         }
 
-        // 3. Appearance & Motion
+        // 3. Encrypted Cloud Sync (P1)
+        SettingsSectionCard(title = "Encrypted Cloud Sync (P1)") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Enable Ciphertext Sync", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                    Text(
+                        text = when {
+                            !state.isSyncAvailable -> state.syncGateReason
+                            state.isDeviceOnly -> "Paused while Device Only Shield is active."
+                            else -> "Available after device verification"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = trust.mutedMetadata,
+                    )
+                }
+                Switch(
+                    checked = state.isSyncEnabled,
+                    enabled = state.isSyncAvailable && !state.isDeviceOnly && !state.isStrictPending && !state.isBusy,
+                    onCheckedChange = onToggleSync,
+                    modifier = Modifier.testTag("settings_sync_switch"),
+                )
+            }
+            if (onOpenSyncHub != null) {
+                OutlinedButton(
+                    onClick = onOpenSyncHub,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("settings_open_sync_hub_btn"),
+                ) { Text("Open Sync Hub (P1)") }
+            }
+        }
+
+        // 4. Appearance & Motion
         SettingsSectionCard(title = "Appearance & Motion") {
             val modes = listOf(
                 Triple(AppearanceMode.SYSTEM, "System", "settings_appearance_system"),
@@ -229,7 +283,7 @@ fun SettingsScreen(
             }
         }
 
-        // 4. Vault Auto-Lock
+        // 5. Vault Auto-Lock
         SettingsSectionCard(title = "Vault Auto-Lock") {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -255,80 +309,30 @@ fun SettingsScreen(
             )
         }
 
-        // 5. Storage & Local Backup
-        SettingsSectionCard(title = "Storage & Local Backup") {
-            Text(
-                text = "Exports an encrypted local Vault package without touching cloud sync.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = trust.mutedMetadata,
+        // 6. On-Device AI & Capabilities
+        SettingsSectionCard(title = "On-Device AI & Capabilities") {
+            Text("Gemini Nano: ${state.nanoStatusLabel}", style = MaterialTheme.typography.labelMedium, color = trust.onDeviceTeal)
+            GatedCapabilityRow(
+                title = "Offline Dictation (P1)",
+                checked = state.speechGateEnabled,
+                enabled = false,
+                reason = state.speechGateReason,
+                testTag = "settings_speech_switch",
             )
-            OutlinedButton(
-                onClick = onExportBackup,
-                enabled = !state.isBusy,
-                modifier = Modifier
-                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                    .testTag("settings_export_backup_btn"),
-            ) { Text("Export Package") }
-
-            Button(
-                onClick = { showDeleteConfirm = true },
-                enabled = !state.isBusy,
-                colors = ButtonDefaults.buttonColors(containerColor = trust.blockedCrimson),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                    .testTag("settings_delete_all_btn"),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (state.isBusy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = trust.responseSurface,
-                        )
-                    }
-                    Text("Delete All Local Data")
-                }
-            }
-        }
-
-        // 6. Encrypted Cloud Sync (P1)
-        SettingsSectionCard(title = "Encrypted Cloud Sync (P1)") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Enable Ciphertext Sync", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
-                    Text(
-                        text = when {
-                            !state.isSyncAvailable -> state.syncGateReason
-                            state.isDeviceOnly -> "Paused while Device Only Shield is active."
-                            else -> "Available after device verification"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = trust.mutedMetadata,
-                    )
-                }
-                Switch(
-                    checked = state.isSyncEnabled,
-                    enabled = state.isSyncAvailable && !state.isDeviceOnly && !state.isStrictPending && !state.isBusy,
-                    onCheckedChange = onToggleSync,
-                    modifier = Modifier.testTag("settings_sync_switch"),
-                )
-            }
-            if (onOpenSyncHub != null) {
-                OutlinedButton(
-                    onClick = onOpenSyncHub,
-                    modifier = Modifier
-                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .testTag("settings_open_sync_hub_btn"),
-                ) { Text("Open Sync Hub (P1)") }
-            }
+            GatedCapabilityRow(
+                title = "Grounded Search (P1)",
+                checked = state.groundingGateEnabled,
+                enabled = false,
+                reason = state.groundingGateReason,
+                testTag = "settings_grounding_switch",
+            )
+            GatedCapabilityRow(
+                title = "Live Voice Session (P1)",
+                checked = state.liveGateEnabled,
+                enabled = false,
+                reason = state.liveGateReason,
+                testTag = "settings_live_switch",
+            )
         }
 
         state.recentActionStatus?.takeIf { it.isNotBlank() }?.let { status ->
@@ -357,8 +361,8 @@ private fun SettingsSectionCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(title, style = MaterialTheme.typography.titleLarge, color = trust.primaryInk)
             content()

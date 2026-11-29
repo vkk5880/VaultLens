@@ -315,16 +315,15 @@ fun ChatComposerCard(
                 }
             }
 
-            // Row 2: Route Mode Pill + Tool Icons + Morphing Send/Stop CTA
-            Row(
+            // Row 2: Route Mode Pill + Tool Icons + Morphing Send/Stop CTA (FlowRow prevents 2.0x fontScale clipping)
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Surface(
                         onClick = { showModeSheet = true },

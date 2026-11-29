@@ -61,6 +61,7 @@ import com.vaultlens.core.ui.chat.ChatTurnUi
 import com.vaultlens.core.ui.chat.ChatUiState
 import com.vaultlens.core.ui.chat.CitationChipUi
 import com.vaultlens.core.ui.chat.ComposerModeOptionUi
+import com.vaultlens.core.ui.chat.PendingAttachmentChipUi
 import com.vaultlens.core.ui.chat.SafeClipboardPolicyDecision
 import com.vaultlens.core.ui.chat.SafeLinkPolicyDecision
 import com.vaultlens.core.ui.consent.NanoSetupUiState
@@ -221,6 +222,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 Triple(appearance, reducedMotion, timeoutMinutes)
             }
             val cur = _state.value
+            container.vaultLockCoordinator.setIdleTimeoutMs(loadedPrefs.third * 60_000L)
             _state.value = cur.copy(
                 vault = cur.vault.copy(timeoutLabel = "Auto-lock in ${loadedPrefs.third}m"),
                 settings = cur.settings.copy(
@@ -313,15 +315,30 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 } else {
                     cur.chat.pendingAttachments
                 }
-                val nextDraft = if (!unlocked && cur.currentDestination == TopLevelDestination.VAULT) {
-                    ""
-                } else {
-                    cur.chat.draftText
+                val clearVaultDraft = !unlocked && (draftTaintedByVault || cur.currentDestination == TopLevelDestination.VAULT)
+                if (!unlocked) {
+                    draftTaintedByVault = false
                 }
-                val nextScoped = if (!unlocked && cur.currentDestination == TopLevelDestination.VAULT) {
-                    null
+                val nextDraft = if (clearVaultDraft) "" else cur.chat.draftText
+                val nextScoped = if (!unlocked) null else cur.chat.scopedContext
+                val vaultIds = allKnowledgeSources.filter { it.isVault }.map { it.sourceId }.toSet()
+                val nextTurns = if (!unlocked && vaultIds.isNotEmpty()) {
+                    cur.chat.turns.map { turn ->
+                        turn.copy(
+                            citations = turn.citations.map { cit ->
+                                if (cit.handle in vaultIds) cit.copy(isStaleOrRestricted = true) else cit
+                            }
+                        )
+                    }
                 } else {
-                    cur.chat.scopedContext
+                    cur.chat.turns
+                }
+                val nextActiveChatId = if (!unlocked &&
+                    cur.chat.threads.firstOrNull { it.chatId == cur.chat.activeChatId }?.isVault == true
+                ) {
+                    cur.chat.threads.firstOrNull { !it.isVault }?.chatId ?: UUID.randomUUID().toString()
+                } else {
+                    cur.chat.activeChatId
                 }
                 val nextKnowledgeSources = if (!unlocked) {
                     cur.knowledge.sources.filterNot { it.isVault }
@@ -332,8 +349,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     hasVaultRichArtifacts(prunedBlocks, nextWorkspace)
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
+                        activeChatId = nextActiveChatId,
                         isVaultUnlocked = unlocked,
                         draftText = nextDraft,
+                        turns = nextTurns,
                         pendingAttachments = nextPendingAttachments,
                         scopedContext = nextScoped,
                         composerModes = buildComposerModes(cur.chat.isDeviceOnly, unlocked),
@@ -394,9 +413,59 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
     }
 
+    private var draftTaintedByVault: Boolean = false
+
     fun onChatDraftChanged(text: String) {
         recordUserActivity()
+        if (_state.value.vault.isUnlocked && text.isNotBlank()) {
+            draftTaintedByVault = true
+        } else if (text.isEmpty()) {
+            draftTaintedByVault = false
+        }
         _state.value = _state.value.copy(chat = _state.value.chat.copy(draftText = text))
+    }
+
+    fun onNewChatThread() {
+        recordUserActivity()
+        draftTaintedByVault = false
+        val newChatId = UUID.randomUUID().toString()
+        val cur = _state.value
+        val newThread = ChatThreadSummaryUi(
+            chatId = newChatId,
+            title = "New Field Chat",
+            isVault = cur.vault.isUnlocked && cur.currentDestination == TopLevelDestination.VAULT,
+            updatedLabel = "Now",
+            dateBucket = "Today",
+        )
+        _state.value = cur.copy(
+            chat = cur.chat.copy(
+                activeChatId = newChatId,
+                threads = listOf(newThread) + cur.chat.threads,
+                turns = emptyList(),
+                draftText = "",
+                pendingAttachments = emptyList(),
+                scopedContext = null,
+            ),
+            artifactWorkspace = ArtifactWorkspaceUiState(),
+        )
+    }
+
+    fun onRemovePendingAttachment(attachmentId: String) {
+        recordUserActivity()
+        pendingImageInput = null
+        val cur = _state.value
+        _state.value = cur.copy(
+            pendingImageName = null,
+            chat = cur.chat.copy(
+                pendingAttachments = cur.chat.pendingAttachments.filterNot { it.attachmentId == attachmentId },
+            ),
+        )
+    }
+
+    fun onClearScopedContext() {
+        recordUserActivity()
+        val cur = _state.value
+        _state.value = cur.copy(chat = cur.chat.copy(scopedContext = null))
     }
 
     fun onSelectChatThread(chatId: String) {
@@ -496,6 +565,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             imageInput = pendingImageInput,
         )
         pendingImageInput = null
+        draftTaintedByVault = false
         lastTurnRequest = req
         pendingCloudOriginalPrompt = prompt
         pendingCloudMode = mode
@@ -505,6 +575,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             chat = currentChat.copy(
                 activeChatId = chatId,
                 draftText = "",
+                pendingAttachments = emptyList(),
                 turns = currentChat.turns + userTurn,
                 isGenerating = true,
                 statusAnnouncement = "Running local route & retrieval...",
@@ -624,11 +695,11 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         }
     }
 
-    fun evaluateSafeUrl(rawUrl: String): SafeLinkPolicyDecision {
+    fun evaluateSafeUrl(rawUrl: String, hostConfirmed: Boolean = true): SafeLinkPolicyDecision {
         val evaluated = SafeContentPolicy.evaluateUrl(
             rawUrl = rawUrl,
             strictState = container.deviceOnlyStore.state.value,
-            hostConfirmed = true,
+            hostConfirmed = hostConfirmed,
         )
         return SafeLinkPolicyDecision(
             displayText = evaluated.displayText,
@@ -672,9 +743,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
     }
 
-    fun onCopyChatContent(text: String) {
+    fun onCopyChatContent(text: String): Boolean {
         val decision = evaluateSafeClipboardCopy()
-        val announcement = if (decision.allowed && text.isNotEmpty()) {
+        val allowed = decision.allowed && text.isNotEmpty()
+        val announcement = if (allowed) {
             if (decision.osClipboardRetentionWarning) {
                 "Copied to clipboard (OS clipboard retains copied text)."
             } else {
@@ -686,11 +758,13 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         _state.value = _state.value.copy(
             chat = _state.value.chat.copy(statusAnnouncement = announcement),
         )
+        return allowed
     }
 
-    fun onExternalLinkConfirmed(url: String) {
+    fun onExternalLinkConfirmed(url: String): Boolean {
         val decision = evaluateSafeUrl(url)
-        val announcement = if (decision.isClickable && !decision.isInternalSource && decision.resolvedHref != null) {
+        val allowed = decision.isClickable && !decision.isInternalSource && decision.resolvedHref != null
+        val announcement = if (allowed) {
             "External link approved: ${decision.resolvedHref}"
         } else {
             "External link blocked (${decision.blockedReason ?: "POLICY_DENIED"})."
@@ -698,6 +772,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         _state.value = _state.value.copy(
             chat = _state.value.chat.copy(statusAnnouncement = announcement),
         )
+        return allowed
     }
 
     fun onQuickActionAskLocal() {
@@ -790,9 +865,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             return
         }
         pendingImageInput = img
+        val tierLabel = if (_state.value.vault.isUnlocked) "VAULT" else "NORMAL"
+        val chip = PendingAttachmentChipUi(
+            attachmentId = "img_${UUID.randomUUID()}",
+            displayName = filename,
+            sizeLabel = "${bytes.size} B",
+            tierLabel = tierLabel,
+            isImage = true,
+        )
         _state.value = _state.value.copy(
             pendingImageName = filename,
-            chat = _state.value.chat.copy(statusAnnouncement = "Attached image: $filename"),
+            chat = _state.value.chat.copy(
+                pendingAttachments = listOf(chip),
+                statusAnnouncement = "Attached image: $filename",
+            ),
         )
     }
 
@@ -1200,6 +1286,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onSelectVaultTimeout(minutes: Int) {
         if (minutes !in VALID_VAULT_TIMEOUTS) return
         recordUserActivity()
+        container.vaultLockCoordinator.setIdleTimeoutMs(minutes * 60_000L)
         val cur = _state.value
         _state.value = cur.copy(
             vault = cur.vault.copy(timeoutLabel = "Auto-lock in ${minutes}m"),

@@ -185,6 +185,13 @@ fun DeterministicChartCard(
             boundedBars
         }
     }
+    val allActiveScalePoints = remember(activePoints, activeGroups, effectiveKind) {
+        if (effectiveKind == DeterministicChartKind.GROUPED_BAR && activeGroups.isNotEmpty()) {
+            activeGroups.flatMap { it.points }
+        } else {
+            activePoints
+        }
+    }
 
     val seriesPalette = listOf(
         trust.onDeviceTeal,
@@ -307,12 +314,13 @@ fun DeterministicChartCard(
                         chartId = state.chartId,
                         metricLabel = state.metricLabel,
                         points = activePoints,
+                        groups = if (effectiveKind == DeterministicChartKind.GROUPED_BAR) activeGroups else emptyList(),
                     )
                 } else {
                     val accessibilitySummary = buildString {
                         append(state.title)
                         append(": ")
-                        activePoints.forEach { bar ->
+                        allActiveScalePoints.forEach { bar ->
                             append("${bar.label} = ${bar.formattedValue} ${state.metricLabel}; ")
                         }
                     }
@@ -390,11 +398,25 @@ fun DeterministicChartCard(
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
                                         Text(point.label, style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                                        if (effectiveKind == DeterministicChartKind.GROUPED_BAR && activeGroups.size > 1) {
+                                            activeGroups.forEach { grp ->
+                                                grp.points.getOrNull(idx)?.let { gp ->
+                                                    Text(
+                                                        text = "${grp.seriesLabel}: ${gp.formattedValue} ${state.metricLabel}".trim(),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = trust.mutedMetadata,
+                                                    )
+                                                }
+                                            }
+                                        }
                                         point.count?.let { c ->
                                             Text("Count: $c", style = MaterialTheme.typography.labelSmall, color = trust.mutedMetadata)
                                         }
@@ -446,9 +468,15 @@ fun DeterministicChartCard(
                         activePoints.forEach { bar ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(bar.label, style = MaterialTheme.typography.labelMedium, color = trust.primaryInk)
+                                Text(
+                                    text = bar.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = trust.primaryInk,
+                                    modifier = Modifier.weight(1f),
+                                )
                                 Text(
                                     text = "${bar.formattedValue} ${state.metricLabel}".trim(),
                                     style = MaterialTheme.typography.labelMedium,
@@ -489,6 +517,7 @@ private fun ChartTableFallbackView(
     chartId: String,
     metricLabel: String,
     points: List<ChartSeriesBarUi>,
+    groups: List<ChartSeriesGroupUi> = emptyList(),
 ) {
     val trust = LocalTrustColors.current
     Surface(
@@ -507,7 +536,13 @@ private fun ChartTableFallbackView(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Text("Category", style = MaterialTheme.typography.labelLarge, color = trust.primaryInk)
-                Text("Exact Value", style = MaterialTheme.typography.labelLarge, color = trust.primaryInk)
+                if (groups.size >= 2) {
+                    groups.forEach { grp ->
+                        Text(grp.seriesLabel, style = MaterialTheme.typography.labelLarge, color = trust.primaryInk)
+                    }
+                } else {
+                    Text("Exact Value", style = MaterialTheme.typography.labelLarge, color = trust.primaryInk)
+                }
             }
             points.forEachIndexed { idx, point ->
                 Row(
@@ -515,11 +550,22 @@ private fun ChartTableFallbackView(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     Text(point.label, style = MaterialTheme.typography.bodyMedium, color = trust.primaryInk)
-                    Text(
-                        text = "${point.formattedValue} $metricLabel".trim(),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (point.signedRatio < 0f) trust.blockedCrimson else trust.onDeviceTeal,
-                    )
+                    if (groups.size >= 2) {
+                        groups.forEach { grp ->
+                            val gp = grp.points.getOrNull(idx)
+                            Text(
+                                text = gp?.let { "${it.formattedValue} $metricLabel".trim() } ?: "NULL",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if ((gp?.signedRatio ?: 0f) < 0f) trust.blockedCrimson else trust.onDeviceTeal,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "${point.formattedValue} $metricLabel".trim(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (point.signedRatio < 0f) trust.blockedCrimson else trust.onDeviceTeal,
+                        )
+                    }
                 }
                 if (idx < points.lastIndex) {
                     HorizontalDivider(color = trust.outlineSubtle, thickness = 1.dp)
@@ -549,6 +595,16 @@ private fun resolvePointIndexFromOffset(
     }
 }
 
+private fun computeSignedSpanExtentPx(
+    signedRatio: Float,
+    isZero: Boolean,
+    totalAxisSpanPx: Float,
+    totalRatioSpan: Float,
+): Float {
+    if (isZero || signedRatio == 0f || totalAxisSpanPx <= 0f || totalRatioSpan <= 0f) return 0f
+    return (totalAxisSpanPx * (abs(signedRatio) / totalRatioSpan)).coerceIn(0f, totalAxisSpanPx)
+}
+
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChartGeometry(
     kind: DeterministicChartKind,
     points: List<ChartSeriesBarUi>,
@@ -560,8 +616,16 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChar
     crosshairColor: Color,
     seriesPalette: List<Color>,
 ) {
-    if (points.isEmpty()) return
-    val zeroFraction = computeSignedZeroAxisFraction(points)
+    val scalePoints = if (kind == DeterministicChartKind.GROUPED_BAR && groups.isNotEmpty()) {
+        groups.flatMap { it.points }
+    } else {
+        points
+    }
+    if (scalePoints.isEmpty()) return
+    val minR = scalePoints.minOf { if (it.isZero) 0f else it.signedRatio }.coerceAtMost(0f)
+    val maxR = scalePoints.maxOf { if (it.isZero) 0f else it.signedRatio }.coerceAtLeast(0f)
+    val totalRatioSpan = (maxR - minR).takeIf { it > 0f } ?: 1f
+    val zeroFraction = computeSignedZeroAxisFraction(scalePoints)
 
     when (kind) {
         DeterministicChartKind.HORIZONTAL_BAR -> {
@@ -580,8 +644,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChar
                         strokeWidth = 2.dp.toPx(),
                     )
                 } else if (bar.signedRatio >= 0f) {
-                    val rangePx = (size.width - zeroX).coerceAtLeast(0f)
-                    val w = computeBarExtentPx(bar.signedRatio, isZero = false, positiveRangePx = rangePx)
+                    val w = computeSignedSpanExtentPx(bar.signedRatio, isZero = false, size.width, totalRatioSpan)
                     drawRoundRect(
                         color = positiveColor,
                         topLeft = Offset(zeroX, top),
@@ -589,13 +652,19 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChar
                         cornerRadius = CornerRadius(6f, 6f),
                     )
                 } else {
-                    val rangePx = zeroX.coerceAtLeast(0f)
-                    val w = computeBarExtentPx(bar.signedRatio, isZero = false, positiveRangePx = rangePx)
+                    val w = computeSignedSpanExtentPx(bar.signedRatio, isZero = false, size.width, totalRatioSpan)
+                    drawRoundRect(
+                        color = negativeColor.copy(alpha = 0.28f),
+                        topLeft = Offset(zeroX - w, top),
+                        size = Size(w, barHeight),
+                        cornerRadius = CornerRadius(6f, 6f),
+                    )
                     drawRoundRect(
                         color = negativeColor,
                         topLeft = Offset(zeroX - w, top),
                         size = Size(w, barHeight),
                         cornerRadius = CornerRadius(6f, 6f),
+                        style = Stroke(width = 1.dp.toPx()),
                     )
                 }
                 if (selectedIndex == index) {
@@ -619,7 +688,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChar
                 if (isZero) {
                     drawLine(axisColor, Offset(left, zeroY), Offset(left + barW, zeroY), strokeWidth = 2.dp.toPx())
                 } else if (bar.signedRatio >= 0f) {
-                    val h = computeBarExtentPx(bar.signedRatio, isZero = false, positiveRangePx = zeroY)
+                    val h = computeSignedSpanExtentPx(bar.signedRatio, isZero = false, size.height, totalRatioSpan)
                     drawRoundRect(
                         color = positiveColor,
                         topLeft = Offset(left, zeroY - h),
@@ -627,12 +696,19 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChar
                         cornerRadius = CornerRadius(6f, 6f),
                     )
                 } else {
-                    val h = computeBarExtentPx(bar.signedRatio, isZero = false, positiveRangePx = size.height - zeroY)
+                    val h = computeSignedSpanExtentPx(bar.signedRatio, isZero = false, size.height, totalRatioSpan)
+                    drawRoundRect(
+                        color = negativeColor.copy(alpha = 0.28f),
+                        topLeft = Offset(left, zeroY),
+                        size = Size(barW, h),
+                        cornerRadius = CornerRadius(6f, 6f),
+                    )
                     drawRoundRect(
                         color = negativeColor,
                         topLeft = Offset(left, zeroY),
                         size = Size(barW, h),
                         cornerRadius = CornerRadius(6f, 6f),
+                        style = Stroke(width = 1.dp.toPx()),
                     )
                 }
                 if (selectedIndex == index) {
@@ -655,18 +731,24 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChar
                     val left = catStart + sIdx * subW
                     val isZero = pt.isZero || pt.signedRatio == 0f
                     if (!isZero) {
-                        val h = computeBarExtentPx(
-                            pt.signedRatio,
-                            isZero = false,
-                            positiveRangePx = if (pt.signedRatio >= 0f) zeroY else (size.height - zeroY),
-                        )
+                        val h = computeSignedSpanExtentPx(pt.signedRatio, isZero = false, size.height, totalRatioSpan)
                         val top = if (pt.signedRatio >= 0f) zeroY - h else zeroY
+                        val color = if (pt.signedRatio < 0f) negativeColor else seriesPalette[sIdx % seriesPalette.size]
                         drawRoundRect(
-                            color = seriesPalette[sIdx % seriesPalette.size],
+                            color = if (pt.signedRatio < 0f) color.copy(alpha = 0.28f) else color,
                             topLeft = Offset(left, top),
                             size = Size(subW - 2f, h),
                             cornerRadius = CornerRadius(4f, 4f),
                         )
+                        if (pt.signedRatio < 0f) {
+                            drawRoundRect(
+                                color = negativeColor,
+                                topLeft = Offset(left, top),
+                                size = Size(subW - 2f, h),
+                                cornerRadius = CornerRadius(4f, 4f),
+                                style = Stroke(width = 1.dp.toPx()),
+                            )
+                        }
                     }
                 }
                 if (selectedIndex == c) {
@@ -683,9 +765,9 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChar
                 val y = if (pt.isZero || pt.signedRatio == 0f) {
                     zeroY
                 } else if (pt.signedRatio >= 0f) {
-                    zeroY - computeBarExtentPx(pt.signedRatio, isZero = false, positiveRangePx = zeroY)
+                    zeroY - computeSignedSpanExtentPx(pt.signedRatio, isZero = false, size.height, totalRatioSpan)
                 } else {
-                    zeroY + computeBarExtentPx(pt.signedRatio, isZero = false, positiveRangePx = size.height - zeroY)
+                    zeroY + computeSignedSpanExtentPx(pt.signedRatio, isZero = false, size.height, totalRatioSpan)
                 }
                 Offset(x, y)
             }
@@ -715,9 +797,9 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChar
                 val xFrac = pt.xProportion ?: if (points.size == 1) 0.5f else idx.toFloat() / (points.size - 1)
                 val x = (xFrac.coerceIn(0f, 1f)) * size.width
                 val y = if (pt.signedRatio >= 0f) {
-                    zeroY - computeBarExtentPx(pt.signedRatio, pt.isZero, zeroY)
+                    zeroY - computeSignedSpanExtentPx(pt.signedRatio, pt.isZero, size.height, totalRatioSpan)
                 } else {
-                    zeroY + computeBarExtentPx(pt.signedRatio, pt.isZero, size.height - zeroY)
+                    zeroY + computeSignedSpanExtentPx(pt.signedRatio, pt.isZero, size.height, totalRatioSpan)
                 }
                 drawCircle(
                     color = if (pt.signedRatio < 0f) negativeColor else positiveColor,

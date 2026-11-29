@@ -103,6 +103,7 @@ fun SyncHubScreen(
                     if (state.signedInAccountEmail == null) {
                         Button(
                             onClick = onSignInGoogle,
+                            enabled = state.syncGateReady && !state.isDeviceOnly,
                             modifier = Modifier
                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("sync_signin_btn"),

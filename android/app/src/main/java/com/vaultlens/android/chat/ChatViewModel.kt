@@ -239,15 +239,16 @@ class ChatViewModel(
         fun buildComposerModes(isDeviceOnly: Boolean, isVaultUnlocked: Boolean): List<ComposerModeOptionUi> {
             val cloudLockedReason = when {
                 isDeviceOnly -> "Locked while Device Only shield is active."
-                isVaultUnlocked -> "Cloud modes are disabled inside Vault views."
+                isVaultUnlocked -> "Cloud modes are disabled while Vault is unlocked."
                 else -> null
             }
+            val cloudLocked = cloudLockedReason != null
             return listOf(
                 ComposerModeOptionUi("AUTO", "Auto", false, false, null),
-                ComposerModeOptionUi("PREFER_DEVICE", "Prefer Device", true, cloudLockedReason != null, cloudLockedReason),
-                ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Cloud", true, isDeviceOnly, if (isDeviceOnly) cloudLockedReason else null),
-                ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", true, cloudLockedReason != null, cloudLockedReason),
-                ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", true, cloudLockedReason != null, cloudLockedReason),
+                ComposerModeOptionUi("PREFER_DEVICE", "Prefer Device", false, false, null),
+                ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Cloud", true, cloudLocked, cloudLockedReason),
+                ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", true, cloudLocked, cloudLockedReason),
+                ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", true, cloudLocked, cloudLockedReason),
             )
         }
 
