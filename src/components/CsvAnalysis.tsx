@@ -4,6 +4,7 @@ import type { AnalyticsQuery } from '../core/tools/analytics-query';
 import type { AnalyticsResult } from '../core/tools/analytics-result';
 import { AnalyticsChart } from './AnalyticsChart';
 import type { ChartKind } from './AnalyticsChart';
+import './ui-controls.css';
 import './analytics.css';
 
 export interface CsvAnalysisProps {

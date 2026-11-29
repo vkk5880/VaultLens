@@ -55,9 +55,16 @@ function groundingMeta(grounding: ResponseGrounding): {
 function filterVerifiedSources(
   blockSources: readonly Source[],
   turnEvidence?: readonly Source[],
+  requireEvidence = false,
 ): Source[] {
-  if (!turnEvidence) return [...blockSources];
+  if (!turnEvidence) return requireEvidence ? [] : [...blockSources];
   return blockSources.filter(ref => turnEvidence.some(ev => matchesSource(ref, ev)));
+}
+
+function sourceReactKey(src: Source, idx: number, lockEpoch = 0): string {
+  const pagePart = src.page ?? 'na';
+  const offsetPart = src.offsets ? `${src.offsets.start}-${src.offsets.end}` : 'all';
+  return `${src.id}:${src.revision}:${pagePart}:${offsetPart}:${idx}:${lockEpoch}`;
 }
 
 function FactsSourceCards({
@@ -82,7 +89,7 @@ function FactsSourceCards({
       {sources.map((src, idx) =>
         workspace && threadId && revision !== undefined && turnId ? (
           <SourceViewer
-            key={`${src.id}:${src.revision}:${lockEpoch}`}
+            key={sourceReactKey(src, idx, lockEpoch)}
             workspace={workspace}
             thread={threadId}
             revision={revision}
@@ -93,7 +100,7 @@ function FactsSourceCards({
           />
         ) : (
           <UiStatusPill
-            key={`${src.id}:${src.revision}`}
+            key={sourceReactKey(src, idx)}
             tone="neutral"
             icon="document"
             label={`Source ${idx + 1} · rev ${src.revision}${src.page !== undefined ? ` · p.${src.page}` : ''}`}
@@ -113,7 +120,11 @@ export function ResponseFacts({
   turnEvidence,
   lockEpoch = 0,
 }: ResponseFactsProps) {
-  const verifiedSources = filterVerifiedSources(block.sources, turnEvidence);
+  const verifiedSources = filterVerifiedSources(
+    block.sources,
+    turnEvidence,
+    Boolean(workspace && threadId && revision !== undefined && turnId),
+  );
   const grounding = groundingMeta(block.grounding);
 
   if (block.kind === 'metric-strip') {

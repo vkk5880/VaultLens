@@ -171,7 +171,7 @@ export function SaveNote({
   }
 
   return (
-    <div className="vl-save-note-wrap">
+    <div className={open ? 'vl-save-note-wrap vl-save-note-wrap--open' : 'vl-save-note-wrap'}>
       {!open ? (
         <UiButton
           ref={trigger}

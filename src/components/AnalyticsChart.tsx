@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { AnalyticsResult } from '../core/tools/analytics-result';
 import { prepareAnalyticsCsv, resultHeaders } from '../core/tools/analytics-export';
+import './ui-controls.css';
 import './analytics.css';
 
 export type ChartKind = 'bar' | 'line' | 'scatter' | 'table';

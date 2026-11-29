@@ -485,6 +485,47 @@
 .vl-diagram__svg {
   display: block;
   max-width: none;
+  color: var(--color-text);
+  font-family: var(--font-sans);
+}
+
+.vl-diagram__svg .node rect,
+.vl-diagram__svg .node circle,
+.vl-diagram__svg .node ellipse,
+.vl-diagram__svg .node polygon,
+.vl-diagram__svg .node path,
+.vl-diagram__svg rect.actor,
+.vl-diagram__svg .statediagram-state rect {
+  fill: var(--color-surface-muted);
+  stroke: var(--color-border-strong);
+  stroke-width: 1.5px;
+}
+
+.vl-diagram__svg .cluster rect {
+  fill: var(--color-surface);
+  stroke: var(--color-border);
+  stroke-width: 1px;
+}
+
+.vl-diagram__svg .flowchart-link,
+.vl-diagram__svg .edgePaths path,
+.vl-diagram__svg path.transition,
+.vl-diagram__svg .messageLine0,
+.vl-diagram__svg .messageLine1 {
+  fill: none;
+  stroke: var(--color-border-strong);
+  stroke-width: 1.5px;
+}
+
+.vl-diagram__svg marker path,
+.vl-diagram__svg .arrowheadPath {
+  fill: var(--color-border-strong);
+  stroke: var(--color-border-strong);
+}
+
+.vl-diagram__svg text,
+.vl-diagram__svg tspan {
+  fill: var(--color-text);
 }
 
 .vl-diagram__outline {

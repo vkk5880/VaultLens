@@ -16,6 +16,7 @@ import { OfflineSetup } from './OfflineSetup';
 import { KnowledgeCapture } from './KnowledgeCapture';
 import { LocalRecordEditor } from './LocalRecordEditor';
 import { AttachmentPanel } from './AttachmentPanel';
+import { CsvAttachmentPanel } from './CsvAttachmentPanel';
 import { LocalChat } from './LocalChat';
 import { LocalRecordPolicy } from './LocalRecordPolicy';
 import {
@@ -564,6 +565,15 @@ export function LocalKnowledge({
         )}
         {activeRecord.metadata.kind === 'document' && (
           <AttachmentPanel workspace={workspace} record={activeRecord} onChanged={refresh} />
+        )}
+        {activeRecord.metadata.kind === 'dataset' && (
+          <CsvAttachmentPanel
+            workspace={workspace}
+            id={activeRecord.metadata.id}
+            revision={activeRecord.metadata.revision}
+            kind="dataset"
+            mime={activeRecord.payload.mime}
+          />
         )}
         <LocalRecordPolicy
           workspace={workspace}

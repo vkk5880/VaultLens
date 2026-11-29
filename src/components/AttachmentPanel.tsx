@@ -298,12 +298,26 @@ export function AttachmentPanel({
     }
   }
 
+  const isSpreadsheetAttachment =
+    mime === 'text/csv' || (mime?.endsWith('spreadsheetml.sheet') ?? false);
+
   if (!workspace.attachmentAvailable('original')) {
     return (
-      <UiBanner
-        tone="warning"
-        message="Attachment processing requires verified local runtime readiness."
-      />
+      <>
+        <UiBanner
+          tone="warning"
+          message="Attachment processing requires verified local runtime readiness."
+        />
+        {isSpreadsheetAttachment && workspace.attachmentAvailable('analytics') ? (
+          <CsvAttachmentPanel
+            workspace={workspace}
+            id={id}
+            revision={revision}
+            kind="document"
+            mime={mime}
+          />
+        ) : null}
+      </>
     );
   }
 
@@ -784,8 +798,14 @@ export function AttachmentPanel({
         </div>
       )}
 
-      {mime === 'text/csv' && (
-        <CsvAttachmentPanel workspace={workspace} id={id} revision={revision} />
+      {isSpreadsheetAttachment && (
+        <CsvAttachmentPanel
+          workspace={workspace}
+          id={id}
+          revision={revision}
+          kind="document"
+          mime={mime}
+        />
       )}
 
       {(mime === 'image/png' || mime === 'image/jpeg') && (

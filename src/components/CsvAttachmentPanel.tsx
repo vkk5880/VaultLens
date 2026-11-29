@@ -18,6 +18,8 @@ export interface CsvAttachmentPanelProps {
   workspace: LocalWorkspace;
   id: string;
   revision: number;
+  kind?: 'document' | 'dataset' | string | undefined;
+  mime?: string | null | undefined;
 }
 
 const COLUMN_TYPES: ReadonlyArray<Choice['type']> = [
@@ -55,6 +57,8 @@ export function CsvAttachmentPanel({
   workspace,
   id,
   revision,
+  kind = 'document',
+  mime = 'text/csv',
 }: CsvAttachmentPanelProps) {
   const [delimiter, setDelimiter] = useState<DatasetOptions['delimiter']>(',');
   const [header, setHeader] = useState<CsvHeader | null>(null);
@@ -144,9 +148,18 @@ export function CsvAttachmentPanel({
       (!Number.isInteger(col.scale) || col.scale < 0 || col.scale > 18),
   );
 
+  const canInspectCsvDirectly = kind === 'document' && mime === 'text/csv';
+
   return (
     <section aria-label="CSV import and analysis" className="vl-analytics-panel">
-      {!manifest && (
+      {!manifest && !canInspectCsvDirectly && (
+        <UiBanner
+          tone="info"
+          title="No confirmed dataset available yet"
+          message="Inspect and confirm the worksheet or CSV schema in Knowledge before running deterministic analytics."
+        />
+      )}
+      {!manifest && canInspectCsvDirectly && (
         <div className="vl-card vl-analytics-card">
           <ol className="vl-analytics-steps" aria-label="CSV import steps">
             <li>

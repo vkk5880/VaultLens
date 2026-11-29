@@ -115,7 +115,10 @@ function isDiagramSafe(source: string): boolean {
   return (
     isSafeMermaidSource(source) &&
     !/\bcall\s+\S/i.test(source) &&
-    !/(?:mailto|tel|urn|vaultlens):/i.test(source)
+    !/(?:https?|ftp|ws|wss|javascript|vbscript|data|file|blob|mailto|tel|urn|vaultlens):/i.test(
+      source,
+    ) &&
+    !/url\s*\(\s*['"]?\s*(?!#[A-Za-z0-9_.-]+['"]?\s*\))/i.test(source)
   );
 }
 
@@ -257,6 +260,8 @@ function InertOutlineSvg({
   outline: DiagramOutline;
   zoom: number;
 }) {
+  const rawMarkerId = useId();
+  const markerId = `vl-diagram-arrow-${rawMarkerId.replace(/[^A-Za-z0-9_-]/g, '')}`;
   const nodes = outline.nodes;
   const boxWidth = 148;
   const boxHeight = 48;
@@ -286,7 +291,7 @@ function InertOutlineSvg({
     >
       <defs>
         <marker
-          id="vl-diagram-arrow"
+          id={markerId}
           markerWidth="8"
           markerHeight="8"
           refX="7"
@@ -314,7 +319,7 @@ function InertOutlineSvg({
               y2={y2}
               stroke="var(--color-border-strong)"
               strokeWidth="1.5"
-              markerEnd="url(#vl-diagram-arrow)"
+              markerEnd={`url(#${markerId})`}
             />
             {edge.label ? (
               <text
@@ -377,7 +382,14 @@ function sanitizeSvgElement(
     }
     const reactName = SAFE_SVG_ATTRS[lower];
     if (!reactName) continue;
-    if (/javascript:|data:|https?:|vbscript:/i.test(attr.value)) continue;
+    if (
+      /(?:https?|ftp|ws|wss|javascript|vbscript|data|file|blob|mailto|tel|urn|vaultlens):/i.test(
+        attr.value,
+      ) ||
+      /url\s*\(\s*['"]?\s*(?!#[A-Za-z0-9_.-]+['"]?\s*\))/i.test(attr.value)
+    ) {
+      continue;
+    }
     props[reactName] = attr.value;
   }
 
@@ -599,6 +611,21 @@ export function ResponseDiagram({
     }
   }
 
+  function handleFitToView() {
+    const el = viewportRef.current;
+    const svg = el?.querySelector('svg');
+    const viewBoxWidth = svg?.getAttribute('viewBox')?.split(/\s+/)[2];
+    const naturalWidth = viewBoxWidth ? Number(viewBoxWidth) : 0;
+    if (el && el.clientWidth > 32 && Number.isFinite(naturalWidth) && naturalWidth > 0) {
+      const ratio = Math.round(((el.clientWidth - 24) / naturalWidth) * 100);
+      setZoom(clampZoom(ratio));
+      el.scrollLeft = 0;
+      el.scrollTop = 0;
+      return;
+    }
+    handleReset();
+  }
+
   function handlePointerDown(event: PointerEvent<HTMLDivElement>) {
     const el = viewportRef.current;
     if (!el || event.button !== 0) return;
@@ -669,6 +696,7 @@ export function ResponseDiagram({
   }
 
   const outlineView = <DiagramOutlineView source={block.source} outline={outline} />;
+  const effectiveTab: 'visual' | 'outline' = renderFailed ? 'outline' : activeTab;
 
   return (
     <div className="vl-diagram" data-mode={mode}>
@@ -682,8 +710,15 @@ export function ResponseDiagram({
           <UiTabs
             label="Diagram view"
             variant="segmented"
-            activeId={activeTab}
-            onSelect={id => setActiveTab(id === 'outline' ? 'outline' : 'visual')}
+            activeId={effectiveTab}
+            onSelect={id => {
+              if (id === 'outline') {
+                setActiveTab('outline');
+              } else {
+                setRenderFailed(false);
+                setActiveTab('visual');
+              }
+            }}
             tabs={[
               { id: 'visual', label: 'Visual', icon: 'expand' },
               { id: 'outline', label: 'Outline', icon: 'note' },
@@ -691,7 +726,7 @@ export function ResponseDiagram({
           />
         </div>
 
-        {activeTab === 'visual' && (
+        {effectiveTab === 'visual' && (
           <div className="vl-diagram__controls" role="group" aria-label="Diagram zoom controls">
             <UiButton
               variant="outline"
@@ -710,7 +745,7 @@ export function ResponseDiagram({
             >
               Zoom in (+)
             </UiButton>
-            <UiButton variant="outline" onClick={handleReset}>
+            <UiButton variant="outline" onClick={handleFitToView}>
               Fit to view
             </UiButton>
             <UiButton variant="ghost" onClick={handleReset}>
@@ -720,7 +755,7 @@ export function ResponseDiagram({
         )}
       </div>
 
-      {activeTab === 'outline' || renderFailed ? (
+      {effectiveTab === 'outline' ? (
         outlineView
       ) : (
         <DiagramRenderBoundary resetKey={`${block.blockId}:${block.source}`} fallback={outlineView}>
@@ -741,7 +776,10 @@ export function ResponseDiagram({
               title={block.title}
               outline={outline}
               zoom={zoom}
-              onRenderError={() => setRenderFailed(true)}
+              onRenderError={() => {
+                setRenderFailed(true);
+                setActiveTab('outline');
+              }}
             />
           </div>
         </DiagramRenderBoundary>
