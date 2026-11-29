@@ -60,7 +60,6 @@ import com.vaultlens.core.ui.sync.SyncHubScreen
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultLensTheme
 import com.vaultlens.core.ui.vault.VaultScreen
-import com.vaultlens.core.ui.voice.VoiceInputBar
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -158,7 +157,10 @@ private fun VaultLensRootContent(
         }
     }
 
-    VaultLensTheme(darkTheme = true, reducedMotion = false) {
+    VaultLensTheme(
+        reducedMotion = state.settings.reducedMotion,
+        appearanceMode = state.settings.appearanceMode,
+    ) {
         VaultLensAdaptiveShell(
             currentDestination = state.currentDestination,
             onSelectDestination = viewModel::selectDestination,
@@ -198,17 +200,17 @@ private fun VaultLensRootContent(
                         ) { Text("Back to Settings") }
                         SyncHubScreen(
                             state = state.syncHub,
-                            onSignInGoogle = {},
-                            onSignOutGoogle = {},
-                            onToggleSync = {},
-                            onReconcilePending = {},
-                            onOpenRecoveryTransfer = {},
+                            onSignInGoogle = viewModel::onSyncSignInGoogle,
+                            onSignOutGoogle = viewModel::onSyncSignOutGoogle,
+                            onToggleSync = viewModel::onToggleSyncHubOptIn,
+                            onReconcilePending = viewModel::onReconcileSyncPending,
+                            onOpenRecoveryTransfer = viewModel::onOpenRecoveryTransfer,
                             onRevokeSync = viewModel::onRevokeSync,
                             onResolveConflict = viewModel::onResolveSyncConflict,
-                            onUpdateRecoveryEnvelopeInput = {},
-                            onUpdateRecoverySecretInput = {},
-                            onImportRecoveryKey = {},
-                            onDismissRecoverySheet = {},
+                            onUpdateRecoveryEnvelopeInput = viewModel::onUpdateRecoveryEnvelopeInput,
+                            onUpdateRecoverySecretInput = viewModel::onUpdateRecoverySecretInput,
+                            onImportRecoveryKey = viewModel::onImportRecoveryKey,
+                            onDismissRecoverySheet = viewModel::onDismissRecoverySheet,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -260,15 +262,6 @@ private fun VaultLensRootContent(
                                 onDismissModeExplanation = viewModel::dismissModeExplanation,
                                 modifier = Modifier.weight(1f),
                             )
-                            VoiceInputBar(
-                                speechGateEnabled = state.settings.speechGateEnabled,
-                                offlineSupported = false,
-                                isListening = false,
-                                partialTranscript = "",
-                                disabledReason = "Offline dictation disabled pending device verification",
-                                onStartDictation = {},
-                                onStopDictation = {},
-                            )
                         }
                     }
                     TopLevelDestination.KNOWLEDGE -> {
@@ -313,7 +306,7 @@ private fun VaultLensRootContent(
                         VaultScreen(
                             state = state.vault,
                             onUnlockWithPassphrase = viewModel::onUnlockVaultWithPassphrase,
-                            onUnlockWithBiometric = {},
+                            onUnlockWithBiometric = viewModel::onUnlockWithBiometric,
                             onLockNow = viewModel::onLockVaultNow,
                             onExportPackage = viewModel::onExportVaultPackage,
                             onImportPackage = {
@@ -329,25 +322,18 @@ private fun VaultLensRootContent(
                                 onDownload = viewModel::onDownloadNanoModel,
                                 onRetry = viewModel::onRefreshNanoStatus,
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp),
-                                horizontalArrangement = Arrangement.End,
-                            ) {
-                                OutlinedButton(onClick = { viewModel.onToggleShowSyncHub(true) }) {
-                                    Text("Open Sync Hub (P1)")
-                                }
-                            }
                             SettingsScreen(
                                 state = state.settings,
                                 onToggleDeviceOnly = viewModel::onToggleDeviceOnly,
-                                onSelectVaultTimeout = {},
-                                onToggleSync = { viewModel.onToggleShowSyncHub(true) },
+                                onSelectVaultTimeout = viewModel::onSelectVaultTimeout,
+                                onToggleSync = viewModel::onToggleSyncSetting,
                                 onOpenInspector = { viewModel.onToggleShowInspector(true) },
-                                onExportBackup = { viewModel.onToggleShowSyncHub(true) },
+                                onExportBackup = viewModel::onExportLocalBackup,
                                 onConfirmDeleteAll = viewModel::onDeleteAllLocalData,
                                 modifier = Modifier.weight(1f),
+                                onSelectAppearanceMode = viewModel::onSelectAppearanceMode,
+                                onToggleReducedMotion = viewModel::onToggleReducedMotion,
+                                onOpenSyncHub = { viewModel.onToggleShowSyncHub(true) },
                             )
                         }
                     }

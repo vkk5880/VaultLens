@@ -1,0 +1,648 @@
+package com.vaultlens.core.ui.chat
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import com.vaultlens.core.ui.theme.LocalTrustColors
+import com.vaultlens.core.ui.theme.LocalVaultMotion
+import com.vaultlens.core.ui.theme.VaultIcons
+
+@Immutable
+data class PendingAttachmentChipUi(
+    val attachmentId: String,
+    val displayName: String,
+    val sizeLabel: String,
+    val tierLabel: String,
+    val isImage: Boolean = false,
+)
+
+@Immutable
+data class ScopedContextChipUi(
+    val scopeId: String,
+    val label: String,
+)
+
+/**
+ * Two-row IME-choreographed chat composer card with conditional attachment/scoped-context chips,
+ * near-cap character budget counter, and an accessible 5-Mode Route ModalBottomSheet.
+ */
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+fun ChatComposerCard(
+    draftText: String,
+    isDeviceOnly: Boolean,
+    isVaultUnlocked: Boolean,
+    isGenerating: Boolean,
+    selectedModeId: String,
+    composerModes: List<ComposerModeOptionUi>,
+    onDraftChange: (String) -> Unit,
+    onSelectMode: (String) -> Unit,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+    onPickPhoto: () -> Unit,
+    onPickDocument: () -> Unit,
+    modifier: Modifier = Modifier,
+    pendingAttachments: List<PendingAttachmentChipUi> = emptyList(),
+    scopedContext: ScopedContextChipUi? = null,
+    speechGateEnabled: Boolean = false,
+    speechDisabledReason: String = "Offline dictation disabled pending A08.01 device verification.",
+    onRemoveAttachment: (String) -> Unit = {},
+    onRemoveScopedContext: () -> Unit = {},
+    onStartDictation: () -> Unit = {},
+) {
+    val trust = LocalTrustColors.current
+    val motion = LocalVaultMotion.current
+    val haptics = LocalHapticFeedback.current
+    var isFocused by remember { mutableStateOf(false) }
+    var showModeSheet by remember { mutableStateOf(false) }
+    var showSpeechNotice by remember { mutableStateOf(false) }
+
+    val selectedMode = composerModes.firstOrNull { it.id == selectedModeId }
+        ?: composerModes.firstOrNull()
+        ?: ComposerModeOptionUi("AUTO", "Auto", isCloudCapable = false, isLocked = false, lockReason = null)
+
+    val borderColor by animateColorAsState(
+        targetValue = if (isFocused) trust.outlineStrong else trust.outlineSubtle,
+        animationSpec = motion.statusSpec(),
+        label = "composerBorder",
+    )
+
+    val ctaContainer by animateColorAsState(
+        targetValue = when {
+            isGenerating -> trust.blockedCrimson
+            draftText.isBlank() -> trust.surfaceContainerHighest
+            selectedMode.isCloudCapable && !isDeviceOnly && !isVaultUnlocked -> trust.approvedCloudSky
+            else -> trust.onDeviceTeal
+        },
+        animationSpec = motion.statusSpec(),
+        label = "composerCtaColor",
+    )
+
+    if (showModeSheet) {
+        RouteModeBottomSheet(
+            modes = composerModes,
+            selectedModeId = selectedModeId,
+            isDeviceOnly = isDeviceOnly,
+            isVaultUnlocked = isVaultUnlocked,
+            onSelectMode = { modeId ->
+                val option = composerModes.firstOrNull { it.id == modeId }
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onSelectMode(modeId)
+                if (option?.isLocked != true) {
+                    showModeSheet = false
+                }
+            },
+            onDismiss = { showModeSheet = false },
+        )
+    }
+
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = trust.surfaceContainerHigh,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("chat_composer_card"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (pendingAttachments.isNotEmpty() || scopedContext != null) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    pendingAttachments.forEach { att ->
+                        InputChip(
+                            selected = false,
+                            onClick = { onRemoveAttachment(att.attachmentId) },
+                            label = {
+                                Text(
+                                    text = "${att.displayName} · ${att.sizeLabel} · ${att.tierLabel}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (att.isImage) ComposerIcons.Photo else VaultIcons.Document,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { onRemoveAttachment(att.attachmentId) },
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("remove_attachment_${att.attachmentId}"),
+                                ) {
+                                    Icon(
+                                        imageVector = VaultIcons.Close,
+                                        contentDescription = "Remove ${att.displayName}",
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            },
+                            modifier = Modifier.sizeIn(minHeight = 48.dp),
+                        )
+                    }
+
+                    scopedContext?.let { scoped ->
+                        InputChip(
+                            selected = true,
+                            onClick = onRemoveScopedContext,
+                            label = {
+                                Text(
+                                    text = "Scoped: ${scoped.label}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = VaultIcons.Dataset,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = onRemoveScopedContext,
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("remove_scoped_context"),
+                                ) {
+                                    Icon(
+                                        imageVector = VaultIcons.Close,
+                                        contentDescription = "Clear scoped context",
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            },
+                            modifier = Modifier.sizeIn(minHeight = 48.dp),
+                        )
+                    }
+                }
+            }
+
+            // Row 1: Auto-growing prompt input + near-cap counter
+            Column(modifier = Modifier.fillMaxWidth()) {
+                TextField(
+                    value = draftText,
+                    onValueChange = onDraftChange,
+                    placeholder = {
+                        Text(
+                            text = if (isDeviceOnly) "Ask VaultLens privately..." else "Ask VaultLens...",
+                            color = trust.mutedMetadata,
+                        )
+                    },
+                    minLines = 1,
+                    maxLines = 6,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            if (draftText.isNotBlank() && !isGenerating) {
+                                onSend()
+                            }
+                        }
+                    ),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        focusedTextColor = trust.primaryInk,
+                        unfocusedTextColor = trust.primaryInk,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { isFocused = it.isFocused }
+                        .testTag("chat_composer_input"),
+                )
+
+                if (draftText.length >= 3500) {
+                    Text(
+                        text = "${draftText.length} / 4000",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (draftText.length >= 4000) trust.blockedCrimson else trust.deviceOnlyAmber,
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .padding(end = 4.dp)
+                            .testTag("composer_char_counter"),
+                    )
+                }
+            }
+
+            if (composerModes.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    composerModes.forEach { mode ->
+                        FilterChip(
+                            selected = mode.id == selectedModeId,
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelectMode(mode.id)
+                            },
+                            label = {
+                                Text(if (mode.isLocked) "Locked · ${mode.label}" else mode.label)
+                            },
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("mode_chip_${mode.id}"),
+                        )
+                    }
+                }
+            }
+
+            // Row 2: Route Mode Pill + Tool Icons + Morphing Send/Stop CTA
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Surface(
+                        onClick = { showModeSheet = true },
+                        shape = CircleShape,
+                        color = if (isDeviceOnly) trust.deviceOnlyContainer else trust.approvedCloudContainer,
+                        border = BorderStroke(1.dp, if (isDeviceOnly) trust.deviceOnlyBorder else trust.approvedCloudBorder),
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("composer_mode_pill"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isDeviceOnly || isVaultUnlocked) VaultIcons.Shield else VaultIcons.Cloud,
+                                contentDescription = null,
+                                tint = if (isDeviceOnly) trust.deviceOnlyAmber else trust.approvedCloudSky,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = selectedMode.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = trust.primaryInk,
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onPickPhoto,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("composer_attach_photo_btn"),
+                    ) {
+                        Icon(
+                            imageVector = ComposerIcons.Photo,
+                            contentDescription = "Attach photo",
+                            tint = trust.primaryInk,
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onPickDocument,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("composer_attach_doc_btn"),
+                    ) {
+                        Icon(
+                            imageVector = VaultIcons.Document,
+                            contentDescription = "Attach document",
+                            tint = trust.primaryInk,
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            if (speechGateEnabled) {
+                                onStartDictation()
+                            } else {
+                                showSpeechNotice = !showSpeechNotice
+                            }
+                        },
+                        enabled = speechGateEnabled,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .semantics {
+                                contentDescription = if (speechGateEnabled) {
+                                    "Offline dictation"
+                                } else {
+                                    "Offline dictation disabled: $speechDisabledReason"
+                                }
+                            }
+                            .testTag("composer_mic_btn"),
+                    ) {
+                        Icon(
+                            imageVector = ComposerIcons.Mic,
+                            contentDescription = null,
+                            tint = if (speechGateEnabled) trust.primaryInk else trust.mutedMetadata.copy(alpha = 0.5f),
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = {
+                        if (isGenerating) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onStop()
+                        } else if (draftText.isNotBlank()) {
+                            onSend()
+                        }
+                    },
+                    enabled = isGenerating || draftText.isNotBlank(),
+                    shape = CircleShape,
+                    color = ctaContainer,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag(if (isGenerating) "stop_generation_btn" else "send_generation_btn"),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isGenerating) ComposerIcons.Stop else ComposerIcons.Send,
+                            contentDescription = if (isGenerating) "Stop generation" else "Send prompt",
+                            tint = if (isGenerating || draftText.isNotBlank()) trust.canvasBackground else trust.mutedMetadata,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+
+            if (showSpeechNotice && !speechGateEnabled) {
+                Text(
+                    text = speechDisabledReason,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = trust.mutedMetadata,
+                    modifier = Modifier.testTag("composer_speech_disabled_notice"),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RouteModeBottomSheet(
+    modes: List<ComposerModeOptionUi>,
+    selectedModeId: String,
+    isDeviceOnly: Boolean,
+    isVaultUnlocked: Boolean,
+    onSelectMode: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val trust = LocalTrustColors.current
+    val resolvedModes = if (modes.isNotEmpty()) {
+        modes
+    } else {
+        listOf(
+            ComposerModeOptionUi("AUTO", "Auto", false, false, null),
+            ComposerModeOptionUi("PREFER_DEVICE", "Prefer Device", false, false, null),
+            ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Cloud", true, isDeviceOnly || isVaultUnlocked, "Locked by active privacy posture."),
+            ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", true, isDeviceOnly || isVaultUnlocked, "Locked by active privacy posture."),
+            ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", true, isDeviceOnly || isVaultUnlocked, "Locked by active privacy posture."),
+        )
+    }
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .testTag("route_mode_sheet"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Select Route Mode", style = MaterialTheme.typography.headlineSmall, color = trust.primaryInk)
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) { Text("Close") }
+            }
+
+            resolvedModes.forEach { mode ->
+                val isSelected = mode.id == selectedModeId
+                Surface(
+                    onClick = { onSelectMode(mode.id) },
+                    shape = MaterialTheme.shapes.small,
+                    color = if (isSelected) trust.onDeviceContainer else trust.surfaceContainer,
+                    border = BorderStroke(1.dp, if (isSelected) trust.onDeviceBorder else trust.outlineSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .sizeIn(minHeight = 56.dp)
+                        .testTag("mode_sheet_option_${mode.id}"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = null,
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(mode.label, style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                                if (mode.isLocked) {
+                                    Icon(
+                                        imageVector = VaultIcons.VaultLocked,
+                                        contentDescription = "Locked mode",
+                                        tint = trust.deviceOnlyAmber,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = modePrivacyDescription(mode.id),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = trust.mutedMetadata,
+                            )
+                            mode.lockReason?.takeIf { mode.isLocked }?.let { reason ->
+                                Text(
+                                    text = reason,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = trust.deviceOnlyAmber,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+}
+
+private fun modePrivacyDescription(modeId: String): String = when (modeId) {
+    "AUTO" -> "Prefers on-device Gemini Nano & local FTS5; cloud requires explicit approval."
+    "PREFER_DEVICE" -> "Runs locally first; cloud fallback remains fenced unless verified."
+    "SANITIZE_CLOUD" -> "Rewrites and strips private identifiers on-device before cloud review."
+    "PREFER_CLOUD" -> "Uses approved cloud reasoning when online and public-eligible."
+    "CLOUD_ONLY" -> "Requires online mode and per-turn human consent before egress."
+    else -> "Follows active VaultLens privacy boundary."
+}
+
+private object ComposerIcons {
+    private val strokeInk = SolidColor(Color.Black)
+
+    private inline fun vector(
+        name: String,
+        crossinline draw: androidx.compose.ui.graphics.vector.PathBuilder.() -> Unit,
+    ): ImageVector = ImageVector.Builder(
+        name = name,
+        defaultWidth = 20.dp,
+        defaultHeight = 20.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(
+            fill = null,
+            fillAlpha = 1f,
+            stroke = strokeInk,
+            strokeAlpha = 1f,
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+            strokeLineMiter = 4f,
+            pathFillType = PathFillType.NonZero,
+            pathBuilder = draw,
+        )
+    }.build()
+
+    val Photo: ImageVector by lazy {
+        vector("ComposerPhoto") {
+            moveTo(4f, 5f)
+            lineTo(20f, 5f)
+            lineTo(20f, 19f)
+            lineTo(4f, 19f)
+            close()
+            moveTo(7f, 16f)
+            lineTo(11f, 11.5f)
+            lineTo(14.5f, 15f)
+            lineTo(17f, 12.5f)
+            lineTo(20f, 16f)
+            moveTo(8.5f, 9f)
+            lineTo(9.5f, 9f)
+        }
+    }
+
+    val Mic: ImageVector by lazy {
+        vector("ComposerMic") {
+            moveTo(12f, 4f)
+            curveTo(13.7f, 4f, 15f, 5.3f, 15f, 7f)
+            lineTo(15f, 11f)
+            curveTo(15f, 12.7f, 13.7f, 14f, 12f, 14f)
+            curveTo(10.3f, 14f, 9f, 12.7f, 9f, 11f)
+            lineTo(9f, 7f)
+            curveTo(9f, 5.3f, 10.3f, 4f, 12f, 4f)
+            close()
+            moveTo(6f, 11f)
+            curveTo(6f, 14.3f, 8.7f, 17f, 12f, 17f)
+            curveTo(15.3f, 17f, 18f, 14.3f, 18f, 11f)
+            moveTo(12f, 17f)
+            lineTo(12f, 20.5f)
+        }
+    }
+
+    val Send: ImageVector by lazy {
+        vector("ComposerSend") {
+            moveTo(12f, 19f)
+            lineTo(12f, 5f)
+            moveTo(6.5f, 10.5f)
+            lineTo(12f, 5f)
+            lineTo(17.5f, 10.5f)
+        }
+    }
+
+    val Stop: ImageVector by lazy {
+        vector("ComposerStop") {
+            moveTo(7f, 7f)
+            lineTo(17f, 7f)
+            lineTo(17f, 17f)
+            lineTo(7f, 17f)
+            close()
+        }
+    }
+}
