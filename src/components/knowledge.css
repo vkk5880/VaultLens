@@ -247,10 +247,83 @@
   overflow-wrap: anywhere;
 }
 
+.vl-capture-card {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-capture-card__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-capture-card__title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-capture-form {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-capture-grid {
+  display: grid;
+  grid-template-columns: minmax(11rem, 15rem) minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+  min-width: 0;
+}
+
+.vl-capture-extras {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: var(--space-3);
+  align-items: start;
+  min-width: 0;
+}
+
+.vl-capture-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-capture-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-capture-status {
+  min-height: 18px;
+}
+
+@media (max-width: 640px) {
+  .vl-capture-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 767px), (pointer: coarse) {
   .vl-knowledge-browser__actions .vl-btn,
   .vl-knowledge-toolbar .vl-btn,
-  .vl-knowledge-section-header .vl-btn {
+  .vl-knowledge-section-header .vl-btn,
+  .vl-capture-actions .vl-btn,
+  .vl-capture-card__header .vl-btn {
     min-height: var(--touch-target-min);
   }
 }
