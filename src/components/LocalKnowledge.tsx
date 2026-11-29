@@ -10,11 +10,18 @@ import {
 import { RecordActions } from './RecordActions';
 import { VaultPanel } from './VaultPanel';
 import { Settings } from './Settings';
-import { KnowledgeBrowser, browserQuery, defaultBrowserFilters } from './KnowledgeBrowser';
-import type { BrowserFilters } from './KnowledgeBrowser';
+import {
+  KnowledgeBrowser,
+  browserQuery,
+  defaultBrowserFilters,
+  getBrowserDateRangeError,
+  hasActiveBrowserFilters,
+  parseBrowserTags,
+  type BrowserFilters,
+} from './KnowledgeBrowser';
 import { ChatSidebar } from './ChatSidebar';
 import { KnowledgeCapture } from './KnowledgeCapture';
-import { LocalRecordEditor } from './LocalRecordEditor';
+import { LocalRecordEditor, type RecordEditorDraft } from './LocalRecordEditor';
 import { AttachmentPanel } from './AttachmentPanel';
 import { CsvAttachmentPanel } from './CsvAttachmentPanel';
 import { LocalChat } from './LocalChat';
@@ -25,20 +32,24 @@ import {
   matchesSearchRevision,
 } from './LocalSearchResults';
 import type { LocalSearchView, LocalSearchHit } from './LocalSearchResults';
+import { SourceNavigationContext, closeAllSourceViewers } from './SourceViewer';
 import { UiButton } from './UiButton';
 import { UiBanner, UiEmptyState } from './UiFeedback';
 import { UiDialog } from './UiOverlay';
-import { UiStatusPill } from './UiStatus';
+import { UiChip, UiStatusPill } from './UiStatus';
 import { WorkspaceFrame, type WorkspaceSection } from './WorkspaceFrame';
 import { WorkspaceWelcome } from './WorkspaceWelcome';
 import './analytics.css';
+import './knowledge.css';
 
 type VaultSnapshot = ReturnType<VaultWorkspace['snapshot']>;
 
 type PendingNavigation =
   | { kind: 'section'; section: WorkspaceSection }
   | { kind: 'record'; id: string; record?: NormalRecord | undefined }
-  | { kind: 'new-chat' };
+  | { kind: 'new-chat' }
+  | { kind: 'new-note' }
+  | { kind: 'context-chat'; records: readonly NormalRecord[] };
 
 interface ArtifactStudioTarget {
   threadId: string;
@@ -47,19 +58,27 @@ interface ArtifactStudioTarget {
   blockId: string;
 }
 
+const MAX_CHAT_CONTEXT_RECORDS = 8;
+const MAX_CONTEXT_RECORD_EXCERPT_CHARS = 1200;
+const MAX_CHAT_CONTEXT_SEED_CHARS = 8000;
+
 function isSpreadsheetMime(mime: string | null): boolean {
   return mime === 'text/csv' || (mime?.endsWith('spreadsheetml.sheet') ?? false);
 }
 
-function recordExcerpt(record: NormalRecord): string {
+function recordBodyText(record: NormalRecord): string {
   const fields = record.payload.fields as { text?: unknown; value?: unknown };
   if (typeof fields.text === 'string' && fields.text.trim()) {
-    return fields.text.trim().slice(0, 240);
+    return fields.text.trim();
   }
   if (typeof fields.value === 'string' && fields.value.trim()) {
-    return fields.value.trim().slice(0, 240);
+    return fields.value.trim();
   }
   return '';
+}
+
+function recordExcerpt(record: NormalRecord): string {
+  return recordBodyText(record).slice(0, 240);
 }
 
 function sectionForRecord(record: NormalRecord, currentSection: WorkspaceSection): WorkspaceSection {
@@ -74,6 +93,84 @@ function sectionForRecord(record: NormalRecord, currentSection: WorkspaceSection
     return 'analytics';
   }
   return 'knowledge';
+}
+
+function matchesLiveBrowserFilters(
+  record: NormalRecord,
+  query: string,
+  filters: BrowserFilters,
+): boolean {
+  if (filters.kind === 'all') {
+    if (record.metadata.kind === 'chat') return false;
+  } else if (record.metadata.kind !== filters.kind) {
+    return false;
+  }
+
+  if (filters.egress !== 'all' && record.metadata.policy.egress !== filters.egress) {
+    return false;
+  }
+
+  const requiredTags = parseBrowserTags(filters.tag);
+  if (requiredTags.length > 0) {
+    const normalizedRecordTags = record.payload.tags.map(tag => tag.toLocaleLowerCase());
+    if (
+      !requiredTags.every(tag => normalizedRecordTags.includes(tag.toLocaleLowerCase()))
+    ) {
+      return false;
+    }
+  }
+
+  const dateError = getBrowserDateRangeError(filters.from, filters.before);
+  if (!dateError) {
+    const updatedMs = Date.parse(record.metadata.updatedAt);
+    if (filters.from) {
+      const fromMs = Date.parse(`${filters.from}T00:00:00.000Z`);
+      if (!Number.isFinite(updatedMs) || updatedMs < fromMs) return false;
+    }
+    if (filters.before) {
+      const beforeMs = Date.parse(`${filters.before}T00:00:00.000Z`);
+      if (!Number.isFinite(updatedMs) || updatedMs >= beforeMs) return false;
+    }
+  }
+
+  const trimmedQuery = query.trim().toLocaleLowerCase();
+  if (trimmedQuery) {
+    const terms = trimmedQuery.split(/\s+/).filter(Boolean);
+    const haystack = [
+      record.payload.title,
+      record.metadata.kind,
+      ...record.payload.tags,
+      recordBodyText(record),
+    ]
+      .join('\n')
+      .toLocaleLowerCase();
+    if (!terms.every(term => haystack.includes(term))) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function buildContextChatDraft(selectedRecords: readonly NormalRecord[]): string {
+  const sections = selectedRecords.map((record, index) => {
+    const title = record.payload.title.trim() || `Untitled ${record.metadata.kind}`;
+    const body = recordBodyText(record).slice(0, MAX_CONTEXT_RECORD_EXCERPT_CHARS);
+    const tagsLine =
+      record.payload.tags.length > 0
+        ? `Tags: ${record.payload.tags.map(t => `#${t}`).join(' ')}`
+        : '';
+    return [
+      `[${index + 1}] ${title} (${record.metadata.kind}, rev ${record.metadata.revision})`,
+      tagsLine,
+      body,
+    ]
+      .filter(Boolean)
+      .join('\n');
+  });
+
+  const combined = `Selected local context:\n\n${sections.join('\n\n---\n\n')}\n\nQuestion: `;
+  return combined.slice(0, MAX_CHAT_CONTEXT_SEED_CHARS);
 }
 
 export function LocalKnowledge({
@@ -97,7 +194,6 @@ export function LocalKnowledge({
   const [query, setQuery] = useState('');
   const [searchView, setSearchView] = useState<LocalSearchView | null>(null);
   const [listPartial, setListPartial] = useState(false);
-  const [noteCaptureOpen, setNoteCaptureOpen] = useState(false);
   const [vaultLockEpoch, setVaultLockEpoch] = useState(0);
   const [recoveryAttention, setRecoveryAttention] = useState(false);
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
@@ -105,6 +201,9 @@ export function LocalKnowledge({
   const [artifactTarget, setArtifactTarget] = useState<ArtifactStudioTarget | null>(null);
   const [followUpContext, setFollowUpContext] = useState<ArtifactFollowUpContext | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [contextIds, setContextIds] = useState<string[]>([]);
+  const [unsavedDrafts, setUnsavedDrafts] = useState<Record<string, RecordEditorDraft>>({});
+  const [creatingNote, setCreatingNote] = useState(false);
   const artifactTriggerRef = useRef<HTMLElement | null>(null);
 
   const lastLockStateRef = useRef<string | null>(null);
@@ -122,6 +221,7 @@ export function LocalKnowledge({
   const [moving, setMoving] = useState(false);
 
   const applySelection = useCallback((id: string | null, explicitRecord?: NormalRecord) => {
+    closeAllSourceViewers();
     selectedRef.current = id;
     setSelected(id);
     setArtifactTarget(null);
@@ -156,9 +256,9 @@ export function LocalKnowledge({
 
   const commitSectionSwitch = useCallback(
     (nextSection: WorkspaceSection) => {
+      closeAllSourceViewers();
       searchGeneration.current++;
       setSearchView(null);
-      setNoteCaptureOpen(false);
       setArtifactTarget(null);
       setFollowUpContext(null);
       artifactTriggerRef.current = null;
@@ -213,7 +313,25 @@ export function LocalKnowledge({
       setRecords(next);
       setListPartial(result.partial);
       setStorageError(null);
-      if (selectedRef.current && !next.some(row => row.metadata.id === selectedRef.current)) {
+
+      // Prune context selections and stale drafts for removed or externally updated records.
+      const byId = new Map(next.map(row => [row.metadata.id, row]));
+      setContextIds(prev => prev.filter(id => byId.has(id)));
+      setUnsavedDrafts(prev => {
+        let changed = false;
+        const filtered: Record<string, RecordEditorDraft> = {};
+        for (const [id, draft] of Object.entries(prev)) {
+          const match = byId.get(id);
+          if (match && match.metadata.revision === draft.baseRevision) {
+            filtered[id] = draft;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? filtered : prev;
+      });
+
+      if (selectedRef.current && !byId.has(selectedRef.current)) {
         applySelection(null);
       }
       setStatus(
@@ -224,6 +342,8 @@ export function LocalKnowledge({
         recordsRef.current = [];
         setRecords([]);
         setListPartial(false);
+        setContextIds([]);
+        setUnsavedDrafts({});
         applySelection(null);
         const message = 'Storage unavailable or changed. Reload to retry.';
         setStorageError(message);
@@ -243,6 +363,8 @@ export function LocalKnowledge({
     lastLockStateRef.current = null;
     recordsRef.current = [];
     setRecords([]);
+    setContextIds([]);
+    setUnsavedDrafts({});
     applySelection(null);
     setSearchView(null);
     setPendingNav(null);
@@ -251,11 +373,13 @@ export function LocalKnowledge({
     void LocalWorkspace.open(
       () => {
         if (!disposed) {
+          closeAllSourceViewers();
           searchGeneration.current++;
           setSearchView(null);
           setArtifactTarget(null);
           setFollowUpContext(null);
           artifactTriggerRef.current = null;
+          setUnsavedDrafts({});
           recordsRef.current = [];
           setRecords([]);
           applySelection(null);
@@ -385,6 +509,120 @@ export function LocalKnowledge({
     void createNewChat();
   }, [createNewChat, hasActiveOperation]);
 
+  const createNewNote = useCallback(async () => {
+    const w = current.current;
+    if (!w || creatingNote) return;
+    setCreatingNote(true);
+    try {
+      const result = await w.capture({
+        kind: 'note',
+        title: 'Untitled note',
+        tags: [],
+        fields: { text: '' },
+      });
+      await refresh();
+      if (current.current === w) {
+        let created = recordsRef.current.find(r => r.metadata.id === result.receipt.id);
+        if (!created && typeof w.read === 'function') {
+          created = (await w.read(result.receipt.id)) ?? undefined;
+          if (created && !recordsRef.current.some(r => r.metadata.id === created!.metadata.id)) {
+            const next = [...recordsRef.current, created];
+            recordsRef.current = next;
+            setRecords(next);
+          }
+        }
+        applySelection(result.receipt.id, created);
+        setStatus(
+          result.index !== 'READY'
+            ? 'New note created locally. Indexing pending.'
+            : 'New note created locally.',
+        );
+      }
+    } catch {
+      setStatus('Unable to create note.');
+    } finally {
+      setCreatingNote(false);
+    }
+  }, [applySelection, creatingNote, refresh]);
+
+  const requestNewNote = useCallback(() => {
+    if (!current.current || creatingNote) return;
+    if (hasActiveOperation()) {
+      setPendingNav({ kind: 'new-note' });
+      return;
+    }
+    void createNewNote();
+  }, [createNewNote, creatingNote, hasActiveOperation]);
+
+  const startChatWithContext = useCallback(
+    async (selectedRecords: readonly NormalRecord[]) => {
+      const w = current.current;
+      if (!w || selectedRecords.length === 0) return;
+      try {
+        const firstTitle = selectedRecords[0]?.payload.title.trim();
+        const chatTitle =
+          selectedRecords.length === 1 && firstTitle
+            ? `About: ${firstTitle.slice(0, 80)}`
+            : `Context chat (${selectedRecords.length} records)`;
+        const receipt = await w.newChat(chatTitle);
+        const seedDraft = buildContextChatDraft(selectedRecords);
+        if (typeof w.draft === 'function') {
+          await w.draft(receipt.id, receipt.revision, seedDraft).catch(() => {});
+        }
+        setContextIds([]);
+        await refresh();
+        if (current.current === w) {
+          const created = recordsRef.current.find(r => r.metadata.id === receipt.id);
+          applySelection(receipt.id, created);
+          setStatus('Chat started with selected local context.');
+        }
+      } catch {
+        setStatus('Unable to start chat with selected context.');
+      }
+    },
+    [applySelection, refresh],
+  );
+
+  const requestChatWithContext = useCallback(
+    (selectedRecords: readonly NormalRecord[]) => {
+      if (!current.current || selectedRecords.length === 0) return;
+      if (hasActiveOperation()) {
+        setPendingNav({ kind: 'context-chat', records: selectedRecords });
+        return;
+      }
+      void startChatWithContext(selectedRecords);
+    },
+    [hasActiveOperation, startChatWithContext],
+  );
+
+  const openSourceRecordById = useCallback(
+    async (recordId: string) => {
+      const w = current.current;
+      if (!w) return;
+      const existing = recordsRef.current.find(r => r.metadata.id === recordId);
+      if (existing) {
+        selectRecord(existing.metadata.id, existing);
+        return;
+      }
+      try {
+        const loaded = await w.read(recordId);
+        if (current.current !== w || !loaded) {
+          setStatus('Referenced record is unavailable.');
+          return;
+        }
+        setRecords(previous => {
+          const next = [...previous.filter(r => r.metadata.id !== loaded.metadata.id), loaded];
+          recordsRef.current = next;
+          return next;
+        });
+        selectRecord(loaded.metadata.id, loaded);
+      } catch {
+        setStatus('Referenced record is unavailable.');
+      }
+    },
+    [selectRecord],
+  );
+
   async function confirmCancelAndNavigate() {
     if (!pendingNav || moveLease.current || cancellingNav) return;
     const target = pendingNav;
@@ -405,6 +643,10 @@ export function LocalKnowledge({
         applySelection(target.id, target.record);
       } else if (target.kind === 'new-chat') {
         await createNewChat();
+      } else if (target.kind === 'new-note') {
+        await createNewNote();
+      } else if (target.kind === 'context-chat') {
+        await startChatWithContext(target.records);
       }
     } finally {
       setCancellingNav(false);
@@ -424,9 +666,17 @@ export function LocalKnowledge({
 
   useEffect(() => {
     setPrivacy(null);
-    if (!workspace || !itemId || itemRevision === undefined) return;
+    if (
+      !workspace ||
+      !itemId ||
+      itemRevision === undefined ||
+      typeof workspace.recordPrivacyStatus !== 'function'
+    ) {
+      return;
+    }
     let active = true;
     let reading = false;
+    let staleRefreshed = false;
     const inspect = async () => {
       if (reading) return;
       reading = true;
@@ -436,7 +686,10 @@ export function LocalKnowledge({
       } catch {
         if (active) {
           setPrivacy(null);
-          void refresh();
+          if (!staleRefreshed) {
+            staleRefreshed = true;
+            void refresh();
+          }
         }
       } finally {
         reading = false;
@@ -448,18 +701,22 @@ export function LocalKnowledge({
       active = false;
       window.clearInterval(timer);
     };
-  }, [workspace, itemId, itemRevision, refresh]);
+  }, [workspace, itemId, itemRevision, vaultLockEpoch, vaultSnap?.unlocked, refresh]);
 
   const selectedPrivacy =
     privacy?.id === itemId && privacy?.revision === itemRevision ? privacy : null;
 
-  async function search() {
+  async function search(
+    nextQuery = query,
+    nextFilters = filters,
+  ) {
     if (!workspace || current.current !== workspace) return;
+    if (getBrowserDateRangeError(nextFilters.from, nextFilters.before)) return;
     const ticket = ++searchGeneration.current;
     setSearchView(null);
     applySelection(null);
     try {
-      const result = await workspace.search(browserQuery(query, filters));
+      const result = await workspace.search(browserQuery(nextQuery, nextFilters));
       if (ticket !== searchGeneration.current || current.current !== workspace) return;
       setSearchView(result);
       setStatus(
@@ -502,16 +759,57 @@ export function LocalKnowledge({
     }
   }
 
+  const toggleContextRecord = useCallback((id: string) => {
+    setContextIds(prev => {
+      if (prev.includes(id)) {
+        return prev.filter(item => item !== id);
+      }
+      if (prev.length >= MAX_CHAT_CONTEXT_RECORDS) {
+        setStatus(`Select up to ${MAX_CHAT_CONTEXT_RECORDS} records for chat context.`);
+        return prev;
+      }
+      return [...prev, id];
+    });
+  }, []);
+
+  const updateRecordDraft = useCallback(
+    (id: string, draft: RecordEditorDraft | null) => {
+      setUnsavedDrafts(prev => {
+        const existing = prev[id];
+        if (draft === null) {
+          if (!existing) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        }
+        if (
+          existing &&
+          existing.baseRevision === draft.baseRevision &&
+          existing.title === draft.title &&
+          existing.text === draft.text &&
+          existing.tags === draft.tags
+        ) {
+          return prev;
+        }
+        return { ...prev, [id]: draft };
+      });
+    },
+    [],
+  );
+
   const activeItem =
     item && sectionForRecord(item, section) === section ? item : undefined;
 
   const renderSelectedDetails = (activeRecord: NormalRecord) => {
     if (!workspace) return null;
+    const savedDraft = unsavedDrafts[activeRecord.metadata.id];
+    const matchingDraft =
+      savedDraft && savedDraft.baseRevision === activeRecord.metadata.revision
+        ? savedDraft
+        : undefined;
+
     return (
-      <div
-        key={activeRecord.metadata.id}
-        className="vl-section"
-      >
+      <div key={activeRecord.metadata.id} className="vl-section">
         <RecordActions
           record={activeRecord}
           selectedPrivacy={selectedPrivacy}
@@ -532,6 +830,11 @@ export function LocalKnowledge({
                     throw new Error('RENAME_FAILED');
                   }
                 }
+              : undefined
+          }
+          onAskInChat={
+            activeRecord.metadata.kind !== 'chat'
+              ? () => requestChatWithContext([activeRecord])
               : undefined
           }
           onMoveToVault={async () => {
@@ -555,6 +858,8 @@ export function LocalKnowledge({
                 true,
               );
               setRecords(old => old.filter(row => row.metadata.id !== activeRecord.metadata.id));
+              setContextIds(old => old.filter(id => id !== activeRecord.metadata.id));
+              updateRecordDraft(activeRecord.metadata.id, null);
               if (selectedRef.current === activeRecord.metadata.id) applySelection(null);
               await refresh();
               setStatus(
@@ -581,6 +886,8 @@ export function LocalKnowledge({
                 activeRecord.metadata.revision,
               );
               setRecords(old => old.filter(row => row.metadata.id !== activeRecord.metadata.id));
+              setContextIds(old => old.filter(id => id !== activeRecord.metadata.id));
+              updateRecordDraft(activeRecord.metadata.id, null);
               if (selectedRef.current === activeRecord.metadata.id) applySelection(null);
               await refresh();
               setStatus(
@@ -624,6 +931,8 @@ export function LocalKnowledge({
             record={activeRecord}
             onChanged={refresh}
             lockEpoch={vaultLockEpoch}
+            savedDraft={matchingDraft}
+            onDraftChange={draft => updateRecordDraft(activeRecord.metadata.id, draft)}
           />
         )}
         {activeRecord.metadata.kind === 'document' && (
@@ -648,13 +957,48 @@ export function LocalKnowledge({
     );
   };
 
-  const noteRecords = records.filter(r => r.metadata.kind === 'note');
-  const analyticsRecords = records.filter(
-    r =>
-      r.metadata.kind === 'dataset' ||
-      (r.metadata.kind === 'document' && isSpreadsheetMime(r.payload.mime)),
+  const noteRecords = useMemo(
+    () => records.filter(r => r.metadata.kind === 'note'),
+    [records],
   );
-  const knowledgeRecords = records.filter(r => r.metadata.kind !== 'chat');
+  const analyticsRecords = useMemo(
+    () =>
+      records.filter(
+        r =>
+          r.metadata.kind === 'dataset' ||
+          (r.metadata.kind === 'document' && isSpreadsheetMime(r.payload.mime)),
+      ),
+    [records],
+  );
+  const knowledgeRecords = useMemo(
+    () => records.filter(r => r.metadata.kind !== 'chat'),
+    [records],
+  );
+  const filteredKnowledgeRecords = useMemo(
+    () => records.filter(r => matchesLiveBrowserFilters(r, query, filters)),
+    [records, query, filters],
+  );
+  const availableTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of knowledgeRecords) {
+      for (const rawTag of r.payload.tags) {
+        const tag = rawTag.trim();
+        if (tag) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tag]) => tag);
+  }, [knowledgeRecords]);
+
+  const selectedContextSet = useMemo(() => new Set(contextIds), [contextIds]);
+  const selectedContextRecords = useMemo(
+    () => records.filter(r => selectedContextSet.has(r.metadata.id) && r.metadata.kind !== 'chat'),
+    [records, selectedContextSet],
+  );
+  const unsavedIds = useMemo(() => new Set(Object.keys(unsavedDrafts)), [unsavedDrafts]);
+  const hasLiveQueryOrFilters = query.trim().length > 0 || hasActiveBrowserFilters(filters);
+
   const vaultUnlocked = Boolean(vaultSnap?.unlocked && !vaultSnap?.pending);
   const inspectorTarget =
     section === 'chats' && activeItem?.metadata.kind === 'chat'
@@ -666,14 +1010,18 @@ export function LocalKnowledge({
       : null;
 
   useEffect(() => {
+    closeAllSourceViewers();
     setArtifactTarget(null);
     setFollowUpContext(null);
+    setContextIds([]);
+    setUnsavedDrafts({});
     artifactTriggerRef.current = null;
   }, [vaultLockEpoch]);
 
   useEffect(() => {
     if (typeof BroadcastChannel !== 'function') return;
     const invalidate = () => {
+      closeAllSourceViewers();
       setArtifactTarget(null);
       setFollowUpContext(null);
       setInspectorOpen(false);
@@ -733,6 +1081,7 @@ export function LocalKnowledge({
     items: readonly NormalRecord[],
     listLabel: string,
     fallbackTitle: string,
+    allowContextSelection = false,
   ) => (
     <ul className="vl-record-list" aria-label={listLabel}>
       {items.map(r => (
@@ -747,337 +1096,421 @@ export function LocalKnowledge({
           excerpt={recordExcerpt(r)}
           updatedAt={r.metadata.updatedAt}
           selected={selected === r.metadata.id}
-          onSelect={() => selectRecord(r.metadata.id)}
+          hasUnsavedDraft={unsavedIds.has(r.metadata.id)}
+          contextSelected={allowContextSelection && selectedContextSet.has(r.metadata.id)}
+          onToggleContext={
+            allowContextSelection && r.metadata.kind !== 'chat'
+              ? () => toggleContextRecord(r.metadata.id)
+              : undefined
+          }
+          onSelect={() => selectRecord(r.metadata.id, r)}
         />
       ))}
     </ul>
   );
 
   return (
-    <WorkspaceFrame
-      workspace={workspace}
-      vault={vault}
-      activeSection={section}
-      onSelectSection={switchSection}
-      onNewChat={workspace ? requestNewChat : undefined}
-      newChatDisabled={!workspace || moving}
-      onSearch={() => switchSection('knowledge')}
-      vaultUnlocked={vaultUnlocked}
-      onLockVault={vault ? () => vault.lock() : undefined}
-      inspectorTarget={inspectorTarget}
-      inspectorOpen={inspectorOpen}
-      onInspectorOpenChange={handleInspectorOpenChange}
-      rightSlotResizable={Boolean(activeStudioTurn && artifactTarget)}
-      rightSlotLabel={activeStudioTurn && artifactTarget ? 'Artifact workspace' : undefined}
-      onCloseRightSlot={closeArtifactStudio}
-      rightSlot={
-        workspace && activeItem && activeStudioTurn && artifactTarget ? (
-          <ArtifactWorkspace
-            key={`${activeItem.metadata.id}:${activeItem.metadata.revision}:${activeStudioTurn.id}:${vaultLockEpoch}`}
-            workspace={workspace}
-            threadId={activeItem.metadata.id}
-            revision={activeItem.metadata.revision}
-            turn={activeStudioTurn}
-            activeBlockId={artifactTarget.blockId}
-            onSelectBlock={blockId =>
-              setArtifactTarget(prev => (prev ? { ...prev, blockId } : null))
-            }
-            onClose={closeArtifactStudio}
-            onChanged={refresh}
-            lockEpoch={vaultLockEpoch}
-            storagePolicy={activeItem.metadata.policy.storage}
-            returnFocusRef={artifactTriggerRef}
-            onAskFollowUp={setFollowUpContext}
+    <SourceNavigationContext.Provider value={id => void openSourceRecordById(id)}>
+      <WorkspaceFrame
+        workspace={workspace}
+        vault={vault}
+        activeSection={section}
+        onSelectSection={switchSection}
+        onNewChat={workspace ? requestNewChat : undefined}
+        newChatDisabled={!workspace || moving}
+        onSearch={() => switchSection('knowledge')}
+        vaultUnlocked={vaultUnlocked}
+        onLockVault={vault ? () => vault.lock() : undefined}
+        inspectorTarget={inspectorTarget}
+        inspectorOpen={inspectorOpen}
+        onInspectorOpenChange={handleInspectorOpenChange}
+        rightSlotResizable={Boolean(activeStudioTurn && artifactTarget)}
+        rightSlotLabel={activeStudioTurn && artifactTarget ? 'Artifact workspace' : undefined}
+        onCloseRightSlot={closeArtifactStudio}
+        rightSlot={
+          workspace && activeItem && activeStudioTurn && artifactTarget ? (
+            <ArtifactWorkspace
+              key={`${activeItem.metadata.id}:${activeItem.metadata.revision}:${activeStudioTurn.id}:${vaultLockEpoch}`}
+              workspace={workspace}
+              threadId={activeItem.metadata.id}
+              revision={activeItem.metadata.revision}
+              turn={activeStudioTurn}
+              activeBlockId={artifactTarget.blockId}
+              onSelectBlock={blockId =>
+                setArtifactTarget(prev => (prev ? { ...prev, blockId } : null))
+              }
+              onClose={closeArtifactStudio}
+              onChanged={refresh}
+              lockEpoch={vaultLockEpoch}
+              storagePolicy={activeItem.metadata.policy.storage}
+              returnFocusRef={artifactTriggerRef}
+              onAskFollowUp={setFollowUpContext}
+            />
+          ) : undefined
+        }
+        sidebarBody={
+          <ChatSidebar
+            records={records}
+            selected={selected}
+            onSelect={id => selectRecord(id)}
           />
-        ) : undefined
-      }
-      sidebarBody={
-        <ChatSidebar
-          records={records}
-          selected={selected}
-          onSelect={id => selectRecord(id)}
-        />
-      }
-    >
-      <section
-        aria-label="Local knowledge"
-        className="vl-section"
-        data-vault-lock-epoch={vaultLockEpoch}
+        }
       >
-        <p role="status">{status}</p>
-        {!workspace && section === 'chats' && (
-          <WorkspaceWelcome
-            loading={!storageError}
-            storageError={storageError}
-            onAskKnowledge={requestNewChat}
-            onExploreDocument={() => switchSection('knowledge')}
-            onAnalyzeSpreadsheet={() => switchSection('analytics')}
-            onCaptureKnowledge={() => switchSection('knowledge')}
-          />
-        )}
-        {workspace && (
-          <>
-            {section === 'chats' && (
-              <section id="workspace-chats" aria-label="Chats workspace" className="vl-section">
-                {activeItem ? (
-                  renderSelectedDetails(activeItem)
-                ) : (
-                  <WorkspaceWelcome
-                    workspace={workspace}
-                    storageError={storageError}
-                    busy={moving}
-                    onAskKnowledge={requestNewChat}
-                    onExploreDocument={() => switchSection('knowledge')}
-                    onAnalyzeSpreadsheet={() => switchSection('analytics')}
-                    onCaptureKnowledge={() => switchSection('knowledge')}
-                  />
-                )}
-              </section>
-            )}
+        <section
+          aria-label="Local knowledge"
+          className="vl-section"
+          data-vault-lock-epoch={vaultLockEpoch}
+        >
+          <p role="status">{status}</p>
+          {!workspace && section === 'chats' && (
+            <WorkspaceWelcome
+              loading={!storageError}
+              storageError={storageError}
+              onAskKnowledge={requestNewChat}
+              onExploreDocument={() => switchSection('knowledge')}
+              onAnalyzeSpreadsheet={() => switchSection('analytics')}
+              onCaptureKnowledge={() => switchSection('knowledge')}
+            />
+          )}
+          {workspace && (
+            <>
+              {section === 'chats' && (
+                <section id="workspace-chats" aria-label="Chats workspace" className="vl-section">
+                  {activeItem ? (
+                    renderSelectedDetails(activeItem)
+                  ) : (
+                    <WorkspaceWelcome
+                      workspace={workspace}
+                      storageError={storageError}
+                      busy={moving}
+                      onAskKnowledge={requestNewChat}
+                      onExploreDocument={() => switchSection('knowledge')}
+                      onAnalyzeSpreadsheet={() => switchSection('analytics')}
+                      onCaptureKnowledge={() => switchSection('knowledge')}
+                    />
+                  )}
+                </section>
+              )}
 
-            {section === 'knowledge' && (
-              <section
-                id="workspace-knowledge"
-                aria-label="Knowledge workspace"
-                className="vl-section"
-              >
-                <h2>Knowledge</h2>
-                <KnowledgeCapture
-                  onCapture={async input => {
-                    const result = await workspace.capture(input);
-                    await refresh();
-                    if (result.index !== 'READY') setStatus('Saved locally. Indexing pending.');
-                  }}
-                />
-                <KnowledgeBrowser
-                  query={query}
-                  filters={filters}
-                  onQuery={value => {
-                    searchGeneration.current++;
-                    setSearchView(null);
-                    setQuery(value);
-                  }}
-                  onFilters={value => {
-                    searchGeneration.current++;
-                    setSearchView(null);
-                    applySelection(null);
-                    setFilters(value);
-                  }}
-                  onSearch={() => void search()}
-                  onReset={() => {
-                    setQuery('');
-                    setFilters(defaultBrowserFilters);
-                    void refresh();
-                  }}
-                />
-                {recoveryAttention ? (
-                  <UiBanner
-                    tone="warning"
-                    message="Local cleanup or index recovery has pending work."
-                    action={
-                      <UiButton variant="outline" onClick={() => switchSection('settings')}>
-                        Open Storage &amp; maintenance
-                      </UiButton>
-                    }
-                  />
-                ) : null}
-                {listPartial && !searchView ? (
-                  <UiBanner
-                    tone="info"
-                    message="Showing a bounded subset of saved records on this device."
-                  />
-                ) : null}
-                {searchView ? (
-                  <LocalSearchResults
-                    view={searchView}
-                    selectedId={selected}
-                    records={records}
-                    onOpen={hit => void openSearchHit(hit)}
-                  />
-                ) : knowledgeRecords.length === 0 ? (
-                  <UiEmptyState
-                    icon="document"
-                    title="No saved knowledge yet"
-                    description="Capture a note, fact, receipt, event, or document locally on this device."
-                  />
-                ) : (
-                  renderRecordList(knowledgeRecords, 'Knowledge records', 'Untitled')
-                )}
-                {activeItem && renderSelectedDetails(activeItem)}
-              </section>
-            )}
-
-            {section === 'vault' && (
-              <section id="workspace-vault" aria-label="Vault workspace" className="vl-section">
-                <VaultPanel
-                  workspace={workspace}
-                  onChanged={refresh}
-                  onLock={() => {
-                    const snap = vault?.snapshot();
-                    if (snap && !snap.unlocked) {
-                      const lockKey = `${snap.generation}:${snap.unlocked}`;
-                      if (lastLockStateRef.current !== lockKey) {
-                        lastLockStateRef.current = lockKey;
-                        onVaultLock();
-                      }
-                    }
-                  }}
-                />
-              </section>
-            )}
-
-            {section === 'notes' && (
-              <section id="workspace-notes" aria-label="Notes workspace" className="vl-section">
-                <div className="vl-knowledge-section-header">
-                  <h2>Notes</h2>
-                  <UiButton
-                    variant="primary"
-                    icon={noteCaptureOpen ? 'close' : 'plus'}
-                    onClick={() => setNoteCaptureOpen(open => !open)}
-                  >
-                    {noteCaptureOpen ? 'Close note capture' : 'New note'}
-                  </UiButton>
-                </div>
-                {noteCaptureOpen ? (
+              {section === 'knowledge' && (
+                <section
+                  id="workspace-knowledge"
+                  aria-label="Knowledge workspace"
+                  className="vl-section"
+                >
+                  <h2>Knowledge</h2>
                   <KnowledgeCapture
+                    lockEpoch={vaultLockEpoch}
                     onCapture={async input => {
                       const result = await workspace.capture(input);
                       await refresh();
-                      setNoteCaptureOpen(false);
-                      if (result.index !== 'READY') setStatus('Saved locally. Indexing pending.');
+                      setStatus(
+                        result.index !== 'READY'
+                          ? 'Saved locally. Indexing pending.'
+                          : 'Saved locally.',
+                      );
                     }}
                   />
-                ) : null}
-                {listPartial ? (
-                  <UiBanner
-                    tone="info"
-                    message="Showing a bounded subset of saved records on this device."
+                  <KnowledgeBrowser
+                    query={query}
+                    filters={filters}
+                    availableTags={availableTags}
+                    onQuery={value => {
+                      searchGeneration.current++;
+                      setSearchView(null);
+                      setQuery(value);
+                    }}
+                    onFilters={value => {
+                      searchGeneration.current++;
+                      setSearchView(null);
+                      applySelection(null);
+                      setFilters(value);
+                    }}
+                    onSearch={() => void search(query, filters)}
+                    onReset={() => {
+                      searchGeneration.current++;
+                      setSearchView(null);
+                      setQuery('');
+                      setFilters(defaultBrowserFilters);
+                      applySelection(null);
+                      void refresh();
+                    }}
                   />
-                ) : null}
-                {noteRecords.length === 0 ? (
-                  <UiEmptyState
-                    icon="note"
-                    title="No saved notes."
-                    description="Create a Markdown note locally or save an assistant response as a note."
-                    primaryAction={
-                      !noteCaptureOpen ? (
+                  {recoveryAttention ? (
+                    <UiBanner
+                      tone="warning"
+                      message="Local cleanup or index recovery has pending work."
+                      action={
+                        <UiButton variant="outline" onClick={() => switchSection('settings')}>
+                          Open Storage &amp; maintenance
+                        </UiButton>
+                      }
+                    />
+                  ) : null}
+                  {listPartial && !searchView ? (
+                    <UiBanner
+                      tone="info"
+                      message="Showing a bounded subset of saved records on this device."
+                    />
+                  ) : null}
+                  {selectedContextRecords.length > 0 ? (
+                    <section
+                      aria-label="Selected chat context"
+                      className="vl-card vl-knowledge-context-bar"
+                    >
+                      <div className="vl-knowledge-context-bar__meta">
+                        <UiStatusPill
+                          tone="privacy"
+                          icon="chat"
+                          label={`${selectedContextRecords.length} selected for chat context`}
+                        />
+                        <div className="vl-knowledge-context-bar__chips">
+                          {selectedContextRecords.map(rec => (
+                            <UiChip
+                              key={rec.metadata.id}
+                              label={rec.payload.title || `Untitled ${rec.metadata.kind}`}
+                              selected
+                              removeLabel={`Remove ${rec.payload.title || 'record'} from chat context`}
+                              onRemove={() => toggleContextRecord(rec.metadata.id)}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                      <div className="vl-knowledge-context-bar__actions">
+                        <UiButton
+                          variant="primary"
+                          icon="chat"
+                          disabled={moving}
+                          onClick={() => requestChatWithContext(selectedContextRecords)}
+                        >
+                          Start chat with selected
+                        </UiButton>
+                        <UiButton
+                          variant="ghost"
+                          onClick={() => setContextIds([])}
+                        >
+                          Clear selection
+                        </UiButton>
+                      </div>
+                    </section>
+                  ) : null}
+                  {searchView ? (
+                    <LocalSearchResults
+                      view={searchView}
+                      selectedId={selected}
+                      records={records}
+                      selectedContextIds={selectedContextSet}
+                      onToggleContext={toggleContextRecord}
+                      unsavedIds={unsavedIds}
+                      onOpen={hit => void openSearchHit(hit)}
+                    />
+                  ) : filteredKnowledgeRecords.length === 0 ? (
+                    hasLiveQueryOrFilters && knowledgeRecords.length > 0 ? (
+                      <UiEmptyState
+                        icon="search"
+                        title="No matching records"
+                        description="Try adjusting your search query or clearing active kind, tag, date, or policy filters."
+                        primaryAction={
+                          <UiButton
+                            variant="outline"
+                            onClick={() => {
+                              searchGeneration.current++;
+                              setSearchView(null);
+                              setQuery('');
+                              setFilters(defaultBrowserFilters);
+                            }}
+                          >
+                            Reset filters
+                          </UiButton>
+                        }
+                      />
+                    ) : (
+                      <UiEmptyState
+                        icon="document"
+                        title="No saved knowledge yet"
+                        description="Capture a note, fact, receipt, event, or document locally on this device."
+                      />
+                    )
+                  ) : (
+                    renderRecordList(
+                      filteredKnowledgeRecords,
+                      'Knowledge records',
+                      'Untitled',
+                      true,
+                    )
+                  )}
+                  {activeItem && renderSelectedDetails(activeItem)}
+                </section>
+              )}
+
+              {section === 'vault' && (
+                <section id="workspace-vault" aria-label="Vault workspace" className="vl-section">
+                  <VaultPanel
+                    workspace={workspace}
+                    onChanged={refresh}
+                    onLock={() => {
+                      const snap = vault?.snapshot();
+                      if (snap && !snap.unlocked) {
+                        const lockKey = `${snap.generation}:${snap.unlocked}`;
+                        if (lastLockStateRef.current !== lockKey) {
+                          lastLockStateRef.current = lockKey;
+                          onVaultLock();
+                        }
+                      }
+                    }}
+                  />
+                </section>
+              )}
+
+              {section === 'notes' && (
+                <section id="workspace-notes" aria-label="Notes workspace" className="vl-section">
+                  <div className="vl-knowledge-section-header">
+                    <h2>Notes</h2>
+                    <UiButton
+                      variant="primary"
+                      icon="plus"
+                      busy={creatingNote}
+                      disabled={creatingNote || moving}
+                      onClick={requestNewNote}
+                    >
+                      New note
+                    </UiButton>
+                  </div>
+                  {listPartial ? (
+                    <UiBanner
+                      tone="info"
+                      message="Showing a bounded subset of saved records on this device."
+                    />
+                  ) : null}
+                  {noteRecords.length === 0 ? (
+                    <UiEmptyState
+                      icon="note"
+                      title="No saved notes."
+                      description="Create a Markdown note locally or save an assistant response as a note."
+                      primaryAction={
                         <UiButton
                           variant="primary"
                           icon="plus"
-                          onClick={() => setNoteCaptureOpen(true)}
+                          busy={creatingNote}
+                          disabled={creatingNote || moving}
+                          onClick={requestNewNote}
                         >
                           New note
                         </UiButton>
-                      ) : undefined
-                    }
-                  />
-                ) : (
-                  renderRecordList(noteRecords, 'Saved notes', 'Untitled note')
-                )}
-                {activeItem && renderSelectedDetails(activeItem)}
-              </section>
-            )}
+                      }
+                    />
+                  ) : (
+                    renderRecordList(noteRecords, 'Saved notes', 'Untitled note')
+                  )}
+                  {activeItem && renderSelectedDetails(activeItem)}
+                </section>
+              )}
 
-            {section === 'analytics' && (
-              <section
-                id="workspace-analytics"
-                aria-label="Analytics workspace"
-                className="vl-section"
-              >
-                <div className="vl-analytics-header">
-                  <h2>Analytics</h2>
-                  <UiStatusPill
-                    tone={workspace.attachmentAvailable('analytics') ? 'privacy' : 'warning'}
-                    icon={workspace.attachmentAvailable('analytics') ? 'shield' : 'warning'}
-                    label={
-                      workspace.attachmentAvailable('analytics')
-                        ? 'Local analytics ready'
-                        : 'Analytics engine unverified'
-                    }
-                  />
-                </div>
-                {listPartial ? (
-                  <UiBanner
-                    tone="info"
-                    message="Showing a bounded subset of saved records on this device."
-                  />
-                ) : null}
-                {analyticsRecords.length === 0 ? (
-                  <UiEmptyState
-                    icon="chart"
-                    title="No spreadsheets or datasets available yet."
-                    description="Import a CSV or Excel workbook in Knowledge to analyze it deterministically."
-                    primaryAction={
-                      <UiButton
-                        variant="primary"
-                        icon="plus"
-                        onClick={() => switchSection('knowledge')}
-                      >
-                        Import CSV or workbook
-                      </UiButton>
-                    }
-                  />
-                ) : (
-                  renderRecordList(analyticsRecords, 'Analytics datasets', 'Untitled dataset')
-                )}
-                {activeItem && renderSelectedDetails(activeItem)}
-              </section>
-            )}
-
-            {section === 'settings' && (
-              <section id="workspace-settings" aria-label="Settings workspace" className="vl-section">
-                <Settings
-                  workspace={workspace}
-                  selected={item ?? null}
-                  lockEpoch={vaultLockEpoch}
-                  onChanged={refresh}
-                />
-              </section>
-            )}
-          </>
-        )}
-
-        <UiDialog
-          open={pendingNav !== null}
-          onClose={() => {
-            if (!cancellingNav) setPendingNav(null);
-          }}
-          title={moveLease.current ? 'Vault move in progress' : 'Cancel active operation?'}
-          description={
-            moveLease.current
-              ? 'Wait for the current encrypted Vault move to settle before leaving this view.'
-              : 'An active local AI response, cloud review, or model setup is still running.'
-          }
-          closeDisabled={cancellingNav}
-          footer={
-            <>
-              <UiButton
-                variant="outline"
-                disabled={cancellingNav}
-                onClick={() => setPendingNav(null)}
-              >
-                Stay here
-              </UiButton>
-              {!moveLease.current ? (
-                <UiButton
-                  variant="destructive"
-                  destructiveTone="solid"
-                  busy={cancellingNav}
-                  onClick={() => void confirmCancelAndNavigate()}
+              {section === 'analytics' && (
+                <section
+                  id="workspace-analytics"
+                  aria-label="Analytics workspace"
+                  className="vl-section"
                 >
-                  Cancel operation and switch
-                </UiButton>
-              ) : null}
+                  <div className="vl-analytics-header">
+                    <h2>Analytics</h2>
+                    <UiStatusPill
+                      tone={workspace.attachmentAvailable('analytics') ? 'privacy' : 'warning'}
+                      icon={workspace.attachmentAvailable('analytics') ? 'shield' : 'warning'}
+                      label={
+                        workspace.attachmentAvailable('analytics')
+                          ? 'Local analytics ready'
+                          : 'Analytics engine unverified'
+                      }
+                    />
+                  </div>
+                  {listPartial ? (
+                    <UiBanner
+                      tone="info"
+                      message="Showing a bounded subset of saved records on this device."
+                    />
+                  ) : null}
+                  {analyticsRecords.length === 0 ? (
+                    <UiEmptyState
+                      icon="chart"
+                      title="No spreadsheets or datasets available yet."
+                      description="Import a CSV or Excel workbook in Knowledge to analyze it deterministically."
+                      primaryAction={
+                        <UiButton
+                          variant="primary"
+                          icon="plus"
+                          onClick={() => switchSection('knowledge')}
+                        >
+                          Import CSV or workbook
+                        </UiButton>
+                      }
+                    />
+                  ) : (
+                    renderRecordList(analyticsRecords, 'Analytics datasets', 'Untitled dataset')
+                  )}
+                  {activeItem && renderSelectedDetails(activeItem)}
+                </section>
+              )}
+
+              {section === 'settings' && (
+                <section
+                  id="workspace-settings"
+                  aria-label="Settings workspace"
+                  className="vl-section"
+                >
+                  <Settings
+                    workspace={workspace}
+                    selected={item ?? null}
+                    lockEpoch={vaultLockEpoch}
+                    onChanged={refresh}
+                  />
+                </section>
+              )}
             </>
-          }
-        >
-          <p>
-            {moveLease.current
-              ? 'Leaving mid-transition is paused until the local transition finishes.'
-              : 'Switching views will cancel the active local or cloud session and return to Device Only before unmounting.'}
-          </p>
-        </UiDialog>
-      </section>
-    </WorkspaceFrame>
+          )}
+
+          <UiDialog
+            open={pendingNav !== null}
+            onClose={() => {
+              if (!cancellingNav) setPendingNav(null);
+            }}
+            title={moveLease.current ? 'Vault move in progress' : 'Cancel active operation?'}
+            description={
+              moveLease.current
+                ? 'Wait for the current encrypted Vault move to settle before leaving this view.'
+                : 'An active local AI response, cloud review, or model setup is still running.'
+            }
+            closeDisabled={cancellingNav}
+            footer={
+              <>
+                <UiButton
+                  variant="outline"
+                  disabled={cancellingNav}
+                  onClick={() => setPendingNav(null)}
+                >
+                  Stay here
+                </UiButton>
+                {!moveLease.current ? (
+                  <UiButton
+                    variant="destructive"
+                    destructiveTone="solid"
+                    busy={cancellingNav}
+                    onClick={() => void confirmCancelAndNavigate()}
+                  >
+                    Cancel operation and switch
+                  </UiButton>
+                ) : null}
+              </>
+            }
+          >
+            <p>
+              {moveLease.current
+                ? 'Leaving mid-transition is paused until the local transition finishes.'
+                : 'Switching views will cancel the active local or cloud session and return to Device Only before unmounting.'}
+            </p>
+          </UiDialog>
+        </section>
+      </WorkspaceFrame>
+    </SourceNavigationContext.Provider>
   );
 }

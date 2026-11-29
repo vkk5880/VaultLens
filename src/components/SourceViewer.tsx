@@ -1,9 +1,25 @@
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useId, useRef, useState } from 'react';
 import type { Source } from '../core/contracts/domain';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { UiButton, UiIcon } from './UiButton';
 import { UiStatusPill } from './UiStatus';
 import './knowledge.css';
+
+export const SourceNavigationContext = createContext<((sourceId: string) => void) | null>(null);
+
+const sourceViewerListeners = new Set<(activeInstanceId: string | null) => void>();
+
+export function closeAllSourceViewers(): void {
+  for (const listener of sourceViewerListeners) {
+    listener(null);
+  }
+}
+
+function notifySourceViewerOpened(instanceId: string): void {
+  for (const listener of sourceViewerListeners) {
+    listener(instanceId);
+  }
+}
 
 export interface SourceViewerProps {
   workspace: LocalWorkspace;
@@ -24,6 +40,8 @@ export function SourceViewer({
   label,
   lockEpoch = 0,
 }: SourceViewerProps) {
+  const instanceId = useId();
+  const openSourceRecord = useContext(SourceNavigationContext);
   const controller = useRef<AbortController | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const [value, setValue] =
@@ -40,6 +58,21 @@ export function SourceViewer({
     [workspace, thread, revision, turn, reference.id, reference.revision, lockEpoch],
   );
 
+  useEffect(() => {
+    const onActiveChange = (activeInstanceId: string | null) => {
+      if (activeInstanceId !== instanceId) {
+        controller.current?.abort();
+        controller.current = null;
+        setValue(null);
+        setState('closed');
+      }
+    };
+    sourceViewerListeners.add(onActiveChange);
+    return () => {
+      sourceViewerListeners.delete(onActiveChange);
+    };
+  }, [instanceId]);
+
   function close(restoreFocus = false) {
     controller.current?.abort();
     controller.current = null;
@@ -52,6 +85,7 @@ export function SourceViewer({
 
   async function open() {
     close();
+    notifySourceViewerOpened(instanceId);
     const lease = new AbortController();
     controller.current = lease;
     setState('loading');
@@ -134,6 +168,18 @@ export function SourceViewer({
           <p className="vl-source-card__excerpt">{value.text}</p>
 
           <div className="vl-source-card__actions">
+            {openSourceRecord ? (
+              <UiButton
+                variant="ghost"
+                icon="document"
+                onClick={() => {
+                  close(false);
+                  openSourceRecord(reference.id);
+                }}
+              >
+                Open record
+              </UiButton>
+            ) : null}
             <UiButton variant="outline" icon="close" onClick={() => close(true)}>
               Close source
             </UiButton>

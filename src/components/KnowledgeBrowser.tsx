@@ -1,4 +1,4 @@
-import { useEffect, useRef, type FormEvent } from 'react';
+import { useEffect, useId, useRef, type FormEvent } from 'react';
 import { kind } from '../core/contracts/domain';
 import type { SearchIntent } from '../core/knowledge/search-filters';
 import type { NormalRecord } from '../core/storage/schema';
@@ -13,6 +13,7 @@ export type BrowserFilters = {
   from: string;
   before: string;
   egress: 'all' | NormalRecord['metadata']['policy']['egress'];
+  tag?: string | undefined;
 };
 
 export const defaultBrowserFilters: BrowserFilters = {
@@ -22,14 +23,48 @@ export const defaultBrowserFilters: BrowserFilters = {
   egress: 'all',
 };
 
+export function parseBrowserTags(raw?: string): string[] {
+  if (!raw) return [];
+  return Array.from(
+    new Set(
+      raw
+        .split(',')
+        .map(tag => tag.replace(/^#+/, '').trim())
+        .filter(tag => tag.length > 0 && tag.length <= 64),
+    ),
+  ).slice(0, 32);
+}
+
+function withUpdatedTag(filters: BrowserFilters, nextTag: string): BrowserFilters {
+  const base: BrowserFilters = {
+    kind: filters.kind,
+    from: filters.from,
+    before: filters.before,
+    egress: filters.egress,
+  };
+  return nextTag ? { ...base, tag: nextTag } : base;
+}
+
+export function hasActiveBrowserFilters(filters: BrowserFilters): boolean {
+  return (
+    filters.kind !== 'all' ||
+    filters.from !== '' ||
+    filters.before !== '' ||
+    filters.egress !== 'all' ||
+    parseBrowserTags(filters.tag).length > 0
+  );
+}
+
 export function browserQuery(text: string, filters: BrowserFilters): Partial<SearchIntent> {
   const date = (value: string) =>
     value ? new Date(value + 'T00:00:00.000Z').toISOString() : undefined;
   const from = date(filters.from);
   const before = date(filters.before);
+  const tags = parseBrowserTags(filters.tag);
   return {
     text,
     kinds: filters.kind === 'all' ? [] : [filters.kind],
+    ...(tags.length > 0 ? { tags } : {}),
     ...(from ? { updatedFrom: from } : {}),
     ...(before ? { updatedBefore: before } : {}),
     expandLinked: true,
@@ -44,11 +79,15 @@ const EGRESS_LABELS: Record<NormalRecord['metadata']['policy']['egress'], string
   APPROVED_CLOUD: 'Reviewed cloud eligibility',
 };
 
+function formatKindLabel(value: string): string {
+  return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
+}
+
 const KIND_OPTIONS = [
   { value: 'all', label: 'All kinds' },
   ...kind.options
     .filter((k): k is Exclude<NormalRecord['metadata']['kind'], 'secret'> => k !== 'secret')
-    .map(k => ({ value: k, label: k })),
+    .map(k => ({ value: k, label: formatKindLabel(k) })),
 ];
 
 const EGRESS_OPTIONS = [
@@ -64,7 +103,7 @@ function isEditableElement(node: EventTarget | Element | null): boolean {
   return node.closest('input, textarea, select, [contenteditable="true"], .cm-editor') !== null;
 }
 
-function getDateRangeError(from: string, before: string): string | undefined {
+export function getBrowserDateRangeError(from: string, before: string): string | undefined {
   if (!from || !before) return undefined;
   const fromTime = Date.parse(`${from}T00:00:00.000Z`);
   const beforeTime = Date.parse(`${before}T00:00:00.000Z`);
@@ -87,6 +126,7 @@ export interface KnowledgeBrowserProps {
   onFilters: (value: BrowserFilters) => void;
   onSearch: () => void;
   onReset: () => void;
+  availableTags?: readonly string[] | undefined;
 }
 
 export function KnowledgeBrowser({
@@ -96,9 +136,13 @@ export function KnowledgeBrowser({
   onFilters,
   onSearch,
   onReset,
+  availableTags,
 }: KnowledgeBrowserProps) {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const dateRangeError = getDateRangeError(filters.from, filters.before);
+  const tagDatalistId = useId();
+  const dateRangeError = getBrowserDateRangeError(filters.from, filters.before);
+  const activeTags = parseBrowserTags(filters.tag);
+  const hasTagSuggestions = Boolean(availableTags && availableTags.length > 0);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
@@ -122,11 +166,7 @@ export function KnowledgeBrowser({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const hasActiveFilters =
-    filters.kind !== 'all' ||
-    filters.from !== '' ||
-    filters.before !== '' ||
-    filters.egress !== 'all';
+  const hasActiveFilters = hasActiveBrowserFilters(filters);
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -164,6 +204,22 @@ export function KnowledgeBrowser({
         />
 
         <UiTextInput
+          label="Tag"
+          value={filters.tag ?? ''}
+          maxLength={256}
+          placeholder="Filter by tag"
+          list={hasTagSuggestions ? tagDatalistId : undefined}
+          onChange={event => onFilters(withUpdatedTag(filters, event.target.value))}
+        />
+        {hasTagSuggestions ? (
+          <datalist id={tagDatalistId}>
+            {availableTags!.slice(0, 24).map(tag => (
+              <option key={tag} value={tag} />
+            ))}
+          </datalist>
+        ) : null}
+
+        <UiTextInput
           type="date"
           label="Updated on or after (UTC)"
           value={filters.from}
@@ -189,6 +245,31 @@ export function KnowledgeBrowser({
         />
       </div>
 
+      {hasTagSuggestions ? (
+        <div className="vl-knowledge-browser__tag-suggestions" aria-label="Saved tags">
+          <span className="vl-knowledge-browser__active-label">Tags:</span>
+          {availableTags!.slice(0, 10).map(tag => {
+            const isSelected = activeTags.includes(tag);
+            return (
+              <button
+                key={tag}
+                type="button"
+                className={isSelected ? 'vl-chip vl-tag-filter vl-selected' : 'vl-chip vl-tag-filter'}
+                aria-pressed={isSelected}
+                onClick={() => {
+                  const next = isSelected
+                    ? activeTags.filter(item => item !== tag)
+                    : [...activeTags, tag];
+                  onFilters(withUpdatedTag(filters, next.join(', ')));
+                }}
+              >
+                #{tag}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
       {dateRangeError ? (
         <UiBanner tone="warning" title="Invalid UTC date range" message={dateRangeError} />
       ) : null}
@@ -201,6 +282,13 @@ export function KnowledgeBrowser({
               label={`Kind: ${filters.kind}`}
               onRemove={() => onFilters({ ...filters, kind: 'all' })}
               removeLabel="Remove kind filter"
+            />
+          ) : null}
+          {activeTags.length > 0 ? (
+            <UiChip
+              label={`Tag: ${activeTags.map(tag => `#${tag}`).join(', ')}`}
+              onRemove={() => onFilters(withUpdatedTag(filters, ''))}
+              removeLabel="Remove tag filter"
             />
           ) : null}
           {filters.from ? (
