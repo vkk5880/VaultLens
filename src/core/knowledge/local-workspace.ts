@@ -6,7 +6,9 @@ import type {AttachmentFeature} from './attachment-workspace';
 import type {TextMime} from './text-import';
 import type {PdfPreview} from './pdf-import';
 import type {DatasetManifest} from './dataset';
-import type {DatasetOptions} from './analytics-client';
+import type {DatasetOptions,DatasetPage,WorkbookSheetPage} from './analytics-client';
+import {validateSheetPageBounds} from './analytics-client';
+export type {DatasetPage,WorkbookSheetPage,WorkbookSheetPageRow} from './analytics-client';
 import {pendingWorkspaceWrites,storageActivity} from '../storage/storage-management';
 import {LocalAudit} from '../telemetry/audit';
 import {withWriter} from '../storage/writer-lock';
@@ -436,6 +438,28 @@ export class LocalWorkspace {
  previewAttachmentCsv(id:string,rev:number,opts:DatasetOptions,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvPreview(c,id,rev,opts),signal);}
  confirmAttachmentCsv(m:DatasetManifest,partial:boolean,signal:AbortSignal){return this.run('mutate',c=>this.attachments.csvConfirm(c,m,true,partial),signal);}
  loadAttachmentDataset(id:string,rev:number,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvLoad(c,id,rev),signal);}
+ async readAttachmentDatasetPage(id:string,revision:number,offset:number,limit:number,signal:AbortSignal):Promise<DatasetPage|null>{
+  if(signal.aborted)throw new Error('CANCELLED');
+  if(!this.attachmentAvailable('analytics'))throw new Error('MODEL_UNAVAILABLE');
+  validateSheetPageBounds(offset,limit);
+  return this.run('retrieve',async ctx=>{
+   const page=await this.attachments.datasetPage(ctx,id,revision,offset,limit);
+   if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
+   await this.repo.assertEpoch(ctx);
+   return page;
+  },signal);
+ }
+ async readAttachmentWorkbookSheetPage(id:string,revision:number,sheetName:string|undefined,offset:number,limit:number,signal:AbortSignal):Promise<WorkbookSheetPage>{
+  if(signal.aborted)throw new Error('CANCELLED');
+  if(!this.attachmentAvailable('office')||!this.attachmentAvailable('analytics'))throw new Error('MODEL_UNAVAILABLE');
+  validateSheetPageBounds(offset,limit);
+  return this.run('retrieve',async ctx=>{
+   const page=await this.attachments.workbookSheetPage(ctx,id,revision,sheetName,offset,limit);
+   if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
+   await this.repo.assertEpoch(ctx);
+   return page;
+  },signal);
+ }
  get attachmentPlannerAvailable(){return this.attachmentAvailable('analytics')&&!this.onlineAllowed&&!this.online.busy&&!this.inferenceBusy&&!this.preparingOffline&&this.inference?.analyticsPlannerAvailable===true;}
  private async withLocalAILease<T>(signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
   if(signal.aborted||!this.chatAIIdle)throw new Error('BUSY');

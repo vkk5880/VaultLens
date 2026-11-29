@@ -1,16 +1,124 @@
+import {isCurrent} from '../contracts/runtime';
 import type {OperationContext,OperationSnapshot} from '../contracts/runtime';
+import type {Source} from '../contracts/domain';
+import {MAX_SHEET_PAGE_ROWS} from '../contracts/response-blocks';
+import type {ResponseColumn} from '../contracts/response-blocks';
 import type {KnowledgeRepository} from './repository';
 import type {NormalBlobStore} from '../storage/blob-store';
 import type {DatasetStore} from '../storage/dataset-store';
 import {attachmentSource} from './attachment-source';
-import type {DatasetColumn,DatasetManifest,DatasetPreview} from './dataset';
+import type {DatasetColumn,DatasetManifest,DatasetPreview,TypedRow} from './dataset';
 import {validateDataset} from './dataset-batches';
 import {compileAnalytics} from '../tools/analytics-query';
 import {resultSchema} from '../tools/analytics-result';
 import {packLocal,decodeResult,runLocalProcessing} from './local-processing';
+import type {SheetCell} from './office-sheet';
+import type {OfficePreview} from './optional-attachment';
 
 export type DatasetOptions={columns:readonly Omit<DatasetColumn,'id'|'label'>[];timezone:string;delimiter:','|';'|'\t';confirmPartial:boolean};
 export type WorkbookOptions=Omit<DatasetOptions,'delimiter'|'timezone'>&{sheet:string;dateSystem:'1900'|'1904';dateSystemConfirmed:true;acceptFormulaCache:boolean};
+export interface DatasetPage{
+ readonly manifest:DatasetManifest;
+ readonly totalRows:number;
+ readonly offset:number;
+ readonly limit:number;
+ readonly rows:readonly TypedRow[];
+}
+export interface WorkbookSheetPageRow{
+ readonly rowNumber:number;
+ readonly cells:readonly (string|null)[];
+ readonly cellKinds:readonly SheetCell['kind'][];
+ readonly formulaCached:readonly boolean[];
+}
+export interface WorkbookSheetPage{
+ readonly source:Source;
+ readonly sheetNames:readonly string[];
+ readonly sheetName:string;
+ readonly dateSystem:'1900'|'1904';
+ readonly cachedFormulas:boolean;
+ readonly cachedFormulasNotice:string|null;
+ readonly columns:readonly ResponseColumn[];
+ readonly totalRows:number;
+ readonly offset:number;
+ readonly limit:number;
+ readonly rows:readonly WorkbookSheetPageRow[];
+}
+export function validateSheetPageBounds(offset:number,limit:number):void{
+ if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>MAX_SHEET_PAGE_ROWS){
+  throw new Error('INVALID_INPUT');
+ }
+}
+function columnCoordinate(index:number):string{
+ let value=index,label='';
+ while(value>0){
+  const rem=(value-1)%26;
+  label=String.fromCharCode(65+rem)+label;
+  value=Math.floor((value-1)/26);
+ }
+ return label;
+}
+export function sliceWorkbookSheetPage(
+ preview:Extract<OfficePreview,{kind:'xlsx'}>,
+ source:Source,
+ sheetName:string|undefined,
+ offset:number,
+ limit:number,
+):WorkbookSheetPage{
+ validateSheetPageBounds(offset,limit);
+ const sheetNames=Object.freeze(preview.sheets.map(s=>s.name));
+ const sheet=sheetName===undefined?preview.sheets[0]:preview.sheets.find(s=>s.name===sheetName);
+ if(!sheet)throw new Error('INVALID_INPUT');
+ const byRow=new Map<number,Map<number,SheetCell>>();
+ let width=0,cachedFormulas=false;
+ for(const cell of sheet.cells){
+  if(cell.kind==='formula-cache'||cell.kind==='formula-missing')cachedFormulas=true;
+  let rowMap=byRow.get(cell.row);
+  if(!rowMap){rowMap=new Map();byRow.set(cell.row,rowMap);}
+  rowMap.set(cell.column,cell);
+  width=Math.max(width,cell.column);
+ }
+ if(width>256)throw new Error('QUOTA');
+ const rowNumbers=[...byRow.keys()].sort((a,b)=>a-b);
+ const columns:ResponseColumn[]=Array.from({length:width},(_,i)=>Object.freeze({
+  id:`c${i+1}`,
+  label:columnCoordinate(i+1),
+  type:'string' as const,
+  scale:0,
+  unit:null,
+  currency:null,
+ }));
+ const rows:WorkbookSheetPageRow[]=rowNumbers.slice(offset,offset+limit).map(rowNumber=>{
+  const rowMap=byRow.get(rowNumber);
+  const cells:(string|null)[]=[];
+  const cellKinds:SheetCell['kind'][]=[];
+  const formulaCached:boolean[]=[];
+  for(let col=1;col<=width;col++){
+   const cell=rowMap?.get(col);
+   cells.push(cell?.kind==='formula-missing'?null:(cell?.value??null));
+   cellKinds.push(cell?.kind??'string');
+   formulaCached.push(cell?.kind==='formula-cache');
+  }
+  return Object.freeze({
+   rowNumber,
+   cells:Object.freeze(cells),
+   cellKinds:Object.freeze(cellKinds),
+   formulaCached:Object.freeze(formulaCached),
+  });
+ });
+ return Object.freeze({
+  source:Object.freeze({...source}),
+  sheetNames,
+  sheetName:sheet.name,
+  dateSystem:preview.dateSystem,
+  cachedFormulas,
+  cachedFormulasNotice:cachedFormulas?'Cached formula values are shown as stored; workbook formulas are not executed.':null,
+  columns:Object.freeze(columns),
+  totalRows:rowNumbers.length,
+  offset,
+  limit,
+  rows:Object.freeze(rows),
+ });
+}
 const XLSX='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const canonical=(v:unknown):unknown=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?
  Object.fromEntries(Object.entries(v).sort(([a],[b])=>a.localeCompare(b)).map(([k,val])=>[k,canonical(val)])):v;
@@ -60,6 +168,23 @@ export class AnalyticsClient{
  async load(ctx:OperationContext,id:string,revision:number){
   await this.original(ctx,id,revision);
   return (await this.store.read(ctx,id,revision))?.manifest??null;
+ }
+ async readPage(ctx:OperationContext,id:string,revision:number,offset:number,limit:number):Promise<DatasetPage|null>{
+  validateSheetPageBounds(offset,limit);
+  const original=await this.original(ctx,id,revision);
+  const dataset=await this.store.read(ctx,id,revision);
+  if(!dataset)return null;
+  if(!same(dataset.manifest.source,original.source)||dataset.manifest.hash!==original.hash)throw new Error('STALE_OPERATION');
+  if(!isCurrent(ctx,this.current(ctx))||!this.verified())throw new Error('STALE_OPERATION');
+  await this.repo.assertEpoch(ctx);
+  const rows=dataset.rows.slice(offset,offset+limit);
+  return Object.freeze({
+   manifest:structuredClone(dataset.manifest),
+   totalRows:dataset.manifest.rowCount,
+   offset,
+   limit,
+   rows:Object.freeze(rows.map(row=>Object.freeze({row:row.row,cells:Object.freeze([...row.cells])}))),
+  });
  }
  async query(ctx:OperationContext,preview:DatasetManifest,request:unknown){
   const {id,revision}=preview.source;
