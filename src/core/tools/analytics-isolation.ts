@@ -2,7 +2,22 @@ import type { AsyncDuckDBConnection } from '@duckdb/duckdb-wasm';
 import type { DatasetColumn } from '../knowledge/dataset';
 import { normalizeCell } from '../knowledge/dataset';
 import type { DatasetPreview } from '../knowledge/dataset';
-import { Table,Utf8,vectorFromArray } from 'apache-arrow';
+import { Table,Utf8,makeData,makeVector } from 'apache-arrow';
+
+function utf8Vector(values:readonly (string|null)[],encoder:TextEncoder){
+ const n=values.length,chunks:(Uint8Array|null)[]=new Array(n),offsets=new Int32Array(n+1);
+ const bitmap=new Uint8Array(Math.ceil(n/8));
+ let total=0,nullCount=0;
+ for(let i=0;i<n;i++){
+  const v=values[i];
+  if(v===null||v===undefined){nullCount++;chunks[i]=null;}
+  else{bitmap[i>>3]!|=1<<(i&7);const b=encoder.encode(v);chunks[i]=b;total+=b.byteLength;}
+  offsets[i+1]=total;
+ }
+ const data=new Uint8Array(total);
+ for(let i=0,pos=0;i<n;i++){const b=chunks[i];if(b){data.set(b,pos);pos+=b.byteLength;}}
+ return makeVector(makeData({type:new Utf8(),offset:0,length:n,nullCount,nullBitmap:nullCount>0?bitmap:undefined,valueOffsets:offsets,data}));
+}
 
 export const sqlType=(c:DatasetColumn)=>c.type==='integer'||c.type==='decimal'?'DECIMAL(38,'+c.scale+')':
  c.type==='boolean'?'BOOLEAN':c.type==='date'?'DATE':c.type==='timestamp'?'TIMESTAMP':'VARCHAR';
@@ -39,8 +54,8 @@ export async function insertDataset(connection:AsyncDuckDBConnection,dataset:Dat
    if(end>start&&used+size>1024*1024)break;
    used+=size;end++;
   }
-  const vectors=Object.fromEntries(cols.map((c,i)=>[c.id,vectorFromArray(rows.slice(start,end).map(r=>
-   r.cells[i]===null?null:String(r.cells[i])),new Utf8())]));
+  const vectors=Object.fromEntries(cols.map((c,i)=>[c.id,utf8Vector(rows.slice(start,end).map(r=>
+   r.cells[i]===null?null:String(r.cells[i])),encoder)]));
   const table=new Table(vectors);
   await connection.insertArrowTable(table,{name:'staging',create:true});
   const typed=cols.map((c,i)=>'CAST('+names[i]+' AS '+sqlType(c)+') AS '+names[i]);

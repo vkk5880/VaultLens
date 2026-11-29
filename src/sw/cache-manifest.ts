@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const STRICT_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; connect-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'";
+export const STRICT_CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self' data:; manifest-src 'self'; connect-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'";
 export const SHELL_PATH='/strict-shell.html';
 export const READY_PATH='/.vaultlens-offline-ready';
 const MAX_ASSET=64*1024*1024, MAX_TOTAL=256*1024*1024;

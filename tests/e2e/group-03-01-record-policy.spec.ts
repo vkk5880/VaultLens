@@ -10,11 +10,14 @@ async function openKnowledge(page: Page) {
 test('explicit Normal policy changes stay local and propagate across tabs', async ({
   page,
   context,
+  baseURL,
 }) => {
+  const allowedOrigin = baseURL ? new URL(baseURL).origin : null;
   const external: string[] = [];
   context.on('request', request => {
     const target = new URL(request.url());
     if (
+      target.origin !== allowedOrigin &&
       target.protocol === 'https:' &&
       !target.hostname.includes('localhost') &&
       target.hostname !== '127.0.0.1'

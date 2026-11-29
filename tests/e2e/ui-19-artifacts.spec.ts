@@ -1155,7 +1155,9 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
         await expect(zoomPage.locator('section.vl-artifact-studio')).toHaveCount(0);
 
         await zoomPage.setViewportSize({ width: 1440, height: 900 });
-        await zoomPage.addStyleTag({ content: 'html { font-size: 200% !important; }' });
+        await zoomPage.evaluate(() => {
+          document.documentElement.style.setProperty('font-size', '200%', 'important');
+        });
         await assertNoHorizontalOverflow(zoomPage, 'TextZoom200 1440');
         expect(zoomErrors).toEqual([]);
       } finally {

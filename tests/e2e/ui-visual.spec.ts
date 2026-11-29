@@ -992,7 +992,9 @@ test.describe('UI-16.02 responsive visual & geometry regression suite', () => {
 
       // Also verify 200% text-scale resize (html { font-size: 200% }) on 1440x900 desktop
       await page.setViewportSize({ width: 1440, height: 900 });
-      await page.addStyleTag({ content: 'html { font-size: 200% !important; }' });
+      await page.evaluate(() => {
+        document.documentElement.style.setProperty('font-size', '200%', 'important');
+      });
       await assertNoRootOverflow(page, 'TextZoom200 Settings 1440');
       await navigateSection(page, 'Chats', 1440);
       await assertNoRootOverflow(page, 'TextZoom200 Welcome 1440');
