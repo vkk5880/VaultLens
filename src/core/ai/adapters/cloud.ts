@@ -1,11 +1,11 @@
-import {getAI,GoogleAIBackend,getGenerativeModel,InferenceMode} from 'firebase/ai';
+import {getGenerativeModel,InferenceMode} from 'firebase/ai';
 import type {AI} from 'firebase/ai';
 import type {TransportAdapter} from '../../policy/egress';
 import type {Payload} from '../../policy/payload';
 import type {FirebaseOnlineController} from '../../../firebase/online-controller';
 import type {ServiceRegistry} from '../../../firebase/service-registry';
 import {deviceConstraints} from './device';
-import {generate,normalizeResponse,checkSignal,responseSource} from './hybrid';
+import {createFirebaseAI,DEFAULT_CLOUD_MODEL,generate,checkSignal,mapAIError,streamFromModel} from './hybrid';
 import type {TransportEvent} from '../../policy/stream';
 import {abortable} from '../../policy/stream';
 
@@ -14,7 +14,7 @@ export interface PreparedCloudTransport extends TransportAdapter{
  prepared():boolean;
 }
 export interface CloudAdapterOptions{
- destination:string;backend:string;project:string;model:string;
+ destination:string;backend:string;project:string;model?:string;
  mode:Payload['config']['mode'];maxBytes:number;temperature:number;maxOutputTokens:number;
  verified:()=>boolean;fallbackVerified:()=>boolean;
  onFailure?:(status:number)=>void;
@@ -24,7 +24,8 @@ export interface CloudAdapterOptions{
 }
 /** Ordinary reviewed text only. Grounding, media and tool follow-up have separate gates. */
 export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAdapterOptions):PreparedCloudTransport{
- const config=Object.freeze({...options});
+ const resolvedModel=options.model===undefined?DEFAULT_CLOUD_MODEL:options.model;
+ const config=Object.freeze({...options,model:resolvedModel});
  if(!config.verified()||registry.signal.aborted||!config.model||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified()))
   throw new Error('POLICY_DENIED');
  const model=getGenerativeModel(ai,{mode:InferenceMode[config.mode],inCloudParams:{model:config.model,
@@ -38,13 +39,7 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
   if(!Number.isFinite(value)||value<1)throw new Error('TIMEOUT');
   return Math.floor(Math.min(45000,value));
  };
- const failed=(error:unknown):never=>{
-  if(error instanceof Error&&['CANCELLED','TIMEOUT','POLICY_DENIED','QUOTA','INVALID_INPUT'].includes(error.message))throw error;
-  const raw=error&&typeof error==='object'?error as {status?:unknown;httpStatus?:unknown}:{};
-  const status=typeof raw.status==='number'?raw.status:typeof raw.httpStatus==='number'?raw.httpStatus:0;
-  config.onFailure?.(status);
-  throw new Error(status===429?'QUOTA':[401,403].includes(status)?'POLICY_DENIED':status===400?'INVALID_INPUT':status===408?'TIMEOUT':'MODEL_UNAVAILABLE');
- };
+ const failed=(error:unknown):never=>mapAIError(error,config.onFailure);
  registry.add('group04-ai-'+config.mode+'-'+config.model,()=>{ready=false;});
  function prompt(payload:Payload,signal:AbortSignal){
   checkSignal(signal);
@@ -75,41 +70,9 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
    return generate(model,config.mode,text,AbortSignal.any([signal,registry.signal]),stepTimeout()).catch(failed);
   },
   beginStream(payload:Payload,signal:AbortSignal):AsyncIterable<TransportEvent>{
-   const text=prompt(payload,signal),timeout=stepTimeout(),timer=AbortSignal.timeout(timeout);
-   const combined=AbortSignal.any([signal,registry.signal,timer]),started=performance.now();
+   const text=prompt(payload,signal),timeout=stepTimeout();
    if(config.outputConstraint)throw new Error('POLICY_DENIED'); // structured responses are complete-only
-   // Start SDK handoff synchronously while the existing broker holds admission.
-   const pending=model.generateContentStream(text,{signal:combined,timeout});
-   void pending.catch(()=>{});
-   return (async function*(){
-    let iterator:ReturnType<Awaited<ReturnType<typeof model.generateContentStream>>['stream'][typeof Symbol.asyncIterator]>|undefined;
-    try{
-     const stream=await abortable(pending,combined);void stream.response.catch(()=>{});
-     iterator=stream.stream[Symbol.asyncIterator]();let sequence=0,bytes=0;
-     let observed:ReturnType<typeof responseSource>='UNKNOWN',visible=true;
-     for(;;){
-      const next=await abortable(iterator.next(),combined);if(next.done)break;
-      checkSignal(combined);
-      const source=responseSource(next.value,config.mode);
-      if(source!=='UNKNOWN'){
-       if(observed!=='UNKNOWN'&&observed!==source)throw new Error('POLICY_DENIED');
-       observed=source;
-      }
-      const value=next.value.text();bytes+=new TextEncoder().encode(value).length;
-      if(bytes>49152)throw new Error('QUOTA');
-      if(source==='UNKNOWN')visible=false;
-      if(value&&visible)yield {sequence:sequence++,kind:'chunk',data:value};
-     }
-     const response=await abortable(stream.response,combined);checkSignal(combined);
-     const result=normalizeResponse(response,config.mode,started);
-     if(observed!=='UNKNOWN'&&observed!==result.observed)throw new Error('POLICY_DENIED');
-     yield {sequence,kind:'complete',data:result};
-    }catch(error){
-     if(signal.aborted||registry.signal.aborted)throw new Error('CANCELLED');
-     if(timer.aborted)throw new Error('TIMEOUT');
-     failed(error);
-    }finally{try{void Promise.resolve(iterator?.return?.(undefined)).catch(()=>{});}catch{/* settled */}}
-   })();
+   return streamFromModel(model,config.mode,text,signal,registry.signal,timeout,config.onFailure);
   },
  });
 }
@@ -117,7 +80,8 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
 /** Register this inert facade with the existing broker. Firebase handles and SDK
  * model construction are acquired only during admitted synchronous handoff. */
 export function onlineCloudAdapter(controller:FirebaseOnlineController,options:CloudAdapterOptions):PreparedCloudTransport{
- const config=Object.freeze({...options});
+ const resolvedModel=options.model===undefined?DEFAULT_CLOUD_MODEL:options.model;
+ const config=Object.freeze({...options,model:resolvedModel});
  const sessions=new WeakMap<ServiceRegistry,PreparedCloudTransport>();
  let preparedAdapter:PreparedCloudTransport|undefined;
  const use=<T>(signal:AbortSignal,work:(adapter:PreparedCloudTransport)=>T):T=>{
@@ -126,7 +90,7 @@ export function onlineCloudAdapter(controller:FirebaseOnlineController,options:C
    if(app.options.projectId!==config.project)throw new Error('POLICY_DENIED');
    let adapter=sessions.get(registry);
    if(!adapter){
-    adapter=cloudTextAdapter(getAI(app,{backend:new GoogleAIBackend()}),registry,config);
+    adapter=cloudTextAdapter(createFirebaseAI(app),registry,config);
     sessions.set(registry,adapter);
    }
    preparedAdapter=adapter;return work(adapter);
