@@ -1,0 +1,540 @@
+/* Scoped UI-19 interactive AI response cards — consumes /src/app/styles.css tokens */
+
+.vl-rich-response {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.vl-rich-blocks {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-rich-card {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.vl-rich-card--fallback {
+  background-color: var(--color-surface-muted);
+}
+
+.vl-rich-card__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  min-height: 44px;
+  min-width: 0;
+}
+
+.vl-rich-card__title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-rich-card__title {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.vl-rich-card__badges,
+.vl-rich-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-rich-card__body {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-rich-card__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 32px;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+  min-width: 0;
+}
+
+.vl-rich-card__footer-meta,
+.vl-rich-card__footer-flags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-rich-card__pre {
+  margin: 0;
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+
+.vl-rich-card__excerpt {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  color: var(--color-text);
+}
+
+.vl-rich-card__summary-list {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-rich-card__actions button {
+    min-height: var(--touch-target-min);
+  }
+}
+
+/* UI-19.09 Exact data table */
+
+.vl-response-table {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-response-table__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-response-table__filter {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.vl-response-table__filter-status {
+  display: flex;
+  align-items: center;
+}
+
+.vl-response-table__scroll {
+  max-width: 100%;
+  max-height: 28rem;
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+  min-width: 0;
+}
+
+.vl-response-table[data-mode="workspace"] .vl-response-table__scroll {
+  max-height: none;
+}
+
+.vl-response-table__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  font-variant-numeric: tabular-nums;
+}
+
+.vl-response-table__th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background-color: var(--color-surface-muted);
+  border-bottom: 1px solid var(--color-border-strong);
+  padding: 0;
+  text-align: left;
+  vertical-align: bottom;
+}
+
+.vl-response-table__th--numeric {
+  text-align: right;
+}
+
+.vl-table-sort-btn {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: 40px;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--color-text);
+  font-size: var(--font-size-button);
+  font-weight: var(--font-weight-card);
+  text-align: inherit;
+  cursor: pointer;
+}
+
+.vl-table-sort-btn:hover {
+  background-color: var(--color-button-bg-hover);
+}
+
+.vl-table-sort-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.vl-table-sort-btn__main {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.vl-response-table__th--numeric .vl-table-sort-btn__main {
+  justify-content: flex-end;
+}
+
+.vl-table-sort-btn__sub {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-regular);
+  color: var(--color-muted);
+}
+
+.vl-response-table__td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-table-cell--numeric {
+  text-align: right;
+  font-family: var(--font-mono);
+}
+
+.vl-cell-null {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-nav);
+}
+
+.vl-response-table__empty {
+  padding: var(--space-4);
+  text-align: center;
+  color: var(--color-muted);
+}
+
+.vl-response-table__footer,
+.vl-response-table__pager,
+.vl-response-table__pager-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.vl-response-table__page-size {
+  min-width: 140px;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-table-sort-btn {
+    min-height: var(--touch-target-min);
+  }
+}
+
+/* UI-19.12 KPI metric strip, comparison callout and source cards */
+
+.vl-facts {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-metric-strip {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  min-width: 0;
+}
+
+.vl-metric-tile {
+  display: grid;
+  gap: var(--space-1);
+  align-content: start;
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-metric-tile__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+}
+
+.vl-metric-tile__label {
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.vl-metric-tile__value-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.vl-metric-tile__value {
+  font-size: 1.375rem;
+  font-weight: 650;
+  line-height: 1.25;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-metric-tile__unit {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-muted);
+}
+
+.vl-metric-tile__caption {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.vl-callout--summary {
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  border-left: 3px solid var(--color-primary);
+  background-color: var(--color-surface-muted);
+}
+
+.vl-callout__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-callout__list {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: grid;
+  gap: var(--space-1);
+}
+
+.vl-callout__item {
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-callout__table-wrap {
+  max-width: 100%;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+}
+
+.vl-callout__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+.vl-callout__table th,
+.vl-callout__table td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.vl-callout__table th {
+  background-color: var(--color-surface-muted);
+  font-size: var(--font-size-button);
+  font-weight: var(--font-weight-card);
+}
+
+.vl-facts-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* UI-19.13 Safe interactive diagram viewer */
+
+.vl-diagram {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-diagram__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-diagram__meta,
+.vl-diagram__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-diagram__zoom-readout {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 52px;
+  padding: 4px var(--space-2);
+  border-radius: 9999px;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+}
+
+.vl-diagram__viewport {
+  max-width: 100%;
+  max-height: 280px;
+  overflow: auto;
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  cursor: grab;
+  min-width: 0;
+}
+
+.vl-diagram[data-mode="workspace"] .vl-diagram__viewport {
+  max-height: none;
+  min-height: 320px;
+}
+
+.vl-diagram__viewport:active {
+  cursor: grabbing;
+}
+
+.vl-diagram__viewport:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.vl-diagram__svg {
+  display: block;
+  max-width: none;
+}
+
+.vl-diagram__outline {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-diagram__outline-group {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.vl-diagram__outline-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: var(--space-1);
+}
+
+.vl-diagram__outline-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  font-size: var(--font-size-body);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-diagram__outline-item:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.vl-diagram__outline-id {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-primary);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-diagram__controls button {
+    min-height: var(--touch-target-min);
+    min-width: var(--touch-target-min);
+  }
+}
