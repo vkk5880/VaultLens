@@ -166,7 +166,11 @@ export function ResponseTable({
     return sourceRows.length;
   }, [explicitTotalRows, block, result, sourceRows.length]);
 
-  const sourceIdentity = block?.blockId ?? result?.manifest.source.id ?? 'table';
+  const sourceIdentity =
+    block?.blockId ??
+    (result
+      ? `${result.manifest.source.id}:${result.manifest.source.revision}:${result.filteredRows}`
+      : 'table');
   useEffect(() => {
     setPage(1);
     setSortState(null);

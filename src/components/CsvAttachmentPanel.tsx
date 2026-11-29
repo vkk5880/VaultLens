@@ -87,11 +87,13 @@ export function CsvAttachmentPanel({
     exportReviewRef.current?.(false);
     exportReviewRef.current = null;
     setExportReview(null);
+    setDelimiter(',');
     setHeader(null);
     setColumns([]);
     setPreview(null);
     setManifest(null);
     setResult(undefined);
+    setQuestion('');
     setPlanned(null);
     setStatus('');
     setBusy(false);
@@ -162,8 +164,19 @@ export function CsvAttachmentPanel({
       col.type === 'decimal' &&
       (!Number.isInteger(col.scale) || col.scale < 0 || col.scale > 18),
   );
+  const hasInvalidCurrency = columns.some(
+    col =>
+      (col.type === 'integer' || col.type === 'decimal') &&
+      col.currency !== null &&
+      !/^[A-Z]{3}$/.test(col.currency),
+  );
 
   const canInspectCsvDirectly = kind === 'document' && mime === 'text/csv';
+  const isWorkbookMime = mime?.endsWith('spreadsheetml.sheet') ?? false;
+  const exportDeniedHint =
+    workspace.strictState === 'STRICT_READY'
+      ? "Device Only is active; authorize an online session and set the record's Allowed transfer to APPROVED_CLOUD to permit CSV export."
+      : "Ensure the record's Allowed transfer (and any ancestor policy) is set to APPROVED_CLOUD to permit CSV export.";
 
   return (
     <section aria-label="CSV import and analysis" className="vl-analytics-panel">
@@ -171,7 +184,11 @@ export function CsvAttachmentPanel({
         <UiBanner
           tone="info"
           title="No confirmed dataset available yet"
-          message="Inspect and confirm the worksheet or CSV schema in Knowledge before running deterministic analytics."
+          message={
+            isWorkbookMime
+              ? "Use 'Inspect Office document' below to choose a worksheet and confirm its column schema before running deterministic analytics."
+              : 'Inspect and confirm the worksheet or CSV schema in Knowledge before running deterministic analytics.'
+          }
         />
       )}
       {!manifest && canInspectCsvDirectly && (
@@ -269,6 +286,10 @@ export function CsvAttachmentPanel({
                       (!Number.isInteger(col.scale) ||
                         col.scale < 0 ||
                         col.scale > 18);
+                    const invalidCurrency =
+                      (col.type === 'integer' || col.type === 'decimal') &&
+                      col.currency !== null &&
+                      !/^[A-Z]{3}$/.test(col.currency);
                     return (
                       <fieldset
                         key={index}
@@ -289,7 +310,14 @@ export function CsvAttachmentPanel({
                           value={col.type}
                           onChange={event => {
                             const type = event.target.value as Choice['type'];
-                            updateColumn(index, { ...defaultColumn(), type });
+                            updateColumn(index, {
+                              ...defaultColumn(),
+                              type,
+                              currency:
+                                type === 'integer' || type === 'decimal'
+                                  ? col.currency
+                                  : null,
+                            });
                           }}
                         >
                           {COLUMN_TYPES.map(typeName => (
@@ -327,6 +355,11 @@ export function CsvAttachmentPanel({
                             label="Currency (optional ISO code)"
                             maxLength={3}
                             helperText="Optional 3-letter ISO code (e.g. USD)."
+                            error={
+                              invalidCurrency
+                                ? 'Currency must be empty or a 3-letter uppercase ISO code (e.g. USD).'
+                                : undefined
+                            }
                             value={col.currency ?? ''}
                             onChange={event =>
                               updateColumn(index, {
@@ -344,7 +377,7 @@ export function CsvAttachmentPanel({
                   <UiButton
                     variant="secondary"
                     icon="check"
-                    disabled={busy || hasInvalidScale}
+                    disabled={busy || hasInvalidScale || hasInvalidCurrency}
                     busy={busy && !preview}
                     onClick={() =>
                       void run(async signal => {
@@ -600,6 +633,7 @@ export function CsvAttachmentPanel({
           manifest={manifest}
           {...(result ? { result } : {})}
           busy={busy}
+          exportDeniedHint={exportDeniedHint}
           onQuery={query =>
             void run(async signal => {
               setResult(undefined);

@@ -46,8 +46,10 @@ function validateImageCandidate(
 
   if (
     !expectedMime ||
-    (file.type !== 'image/jpeg' && file.type !== 'image/png') ||
-    file.type !== expectedMime
+    (file.type !== '' &&
+      file.type !== 'image/jpeg' &&
+      file.type !== 'image/png') ||
+    (file.type !== '' && file.type !== expectedMime)
   ) {
     return {
       ok: false,
@@ -103,12 +105,21 @@ export function AttachmentPicker({
   function handleDragOver(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = disabled ? 'none' : 'copy';
+    }
     if (!disabled) setDragOver(true);
   }
 
   function handleDragLeave(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     event.stopPropagation();
+    if (
+      event.relatedTarget instanceof Node &&
+      event.currentTarget.contains(event.relatedTarget)
+    ) {
+      return;
+    }
     setDragOver(false);
   }
 
@@ -144,6 +155,17 @@ export function AttachmentPicker({
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
+        onClick={event => {
+          if (disabled) return;
+          const target = event.target;
+          if (
+            target instanceof HTMLElement &&
+            (target.closest('label') || target.closest('input') || target.closest('button'))
+          ) {
+            return;
+          }
+          inputRef.current?.click();
+        }}
       >
         <div className="vl-attach-dropzone__header">
           <span className="vl-attach-dropzone__icon" aria-hidden="true">
@@ -154,13 +176,18 @@ export function AttachmentPicker({
               Import local file — stays on this device
             </p>
             <p className="vl-attach-dropzone__formats vl-tabular">
-              Accepted formats: .jpg, .jpeg, .png · up to {formatAttachmentBytes(IMAGE_LIMITS.bytes)}
+              Drag &amp; drop or choose a file · Accepted formats: .jpg, .jpeg, .png · up to{' '}
+              {formatAttachmentBytes(IMAGE_LIMITS.bytes)}
             </p>
           </div>
         </div>
         <div className="vl-attach-dropzone__control">
-          <label htmlFor={inputId} className="vl-attach-dropzone__label">
-            Local image
+          <label
+            htmlFor={inputId}
+            className="vl-btn vl-btn--secondary vl-attach-dropzone__label"
+          >
+            <UiIcon name="plus" size={16} />
+            <span>Local image</span>
           </label>
           <input
             ref={inputRef}

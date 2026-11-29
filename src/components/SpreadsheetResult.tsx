@@ -394,6 +394,8 @@ export function SpreadsheetResult({
   const draggingRef = useRef(false);
   const cellMapRef = useRef<Map<string, HTMLTableCellElement>>(new Map());
   const activeFetchRef = useRef<AbortController | null>(null);
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  onSelectionChangeRef.current = onSelectionChange;
 
   useEffect(() => {
     setPage(1);
@@ -619,8 +621,8 @@ export function SpreadsheetResult({
   );
 
   useEffect(() => {
-    onSelectionChange?.(selectionSummary);
-  }, [selectionSummary, onSelectionChange]);
+    onSelectionChangeRef.current?.(selectionSummary);
+  }, [selectionSummary]);
 
   if (unavailableError) {
     return <UiBanner tone="warning" message={unavailableError} />;
@@ -680,6 +682,15 @@ export function SpreadsheetResult({
         }
         return;
       default:
+        if (
+          (event.ctrlKey || event.metaKey) &&
+          event.key.toLowerCase() === 'c' &&
+          selectionSummary &&
+          onCopySelection
+        ) {
+          event.preventDefault();
+          void onCopySelection(selectionSummary);
+        }
         return;
     }
 
@@ -837,7 +848,7 @@ export function SpreadsheetResult({
                           });
                         }}
                         onPointerDown={event => {
-                          if (event.button !== 0) return;
+                          if (event.button !== 0 || draggingRef.current) return;
                           draggingRef.current = true;
                           setSelection({
                             anchorRow: rowIdx,

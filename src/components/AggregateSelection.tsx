@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { DatasetManifest } from '../core/knowledge/dataset';
 import type { AggregateSelection as Selection } from '../core/ai/cloud-aggregate-session';
@@ -35,6 +35,8 @@ export function AggregateSelection({
   const [alias, setAlias] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState('');
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
   useEffect(() => {
     let live = true;
@@ -118,7 +120,7 @@ export function AggregateSelection({
 
   useEffect(() => {
     if (ready && manifest && numericSpec) {
-      onChange({
+      onChangeRef.current({
         id: manifest.source.id,
         revision: manifest.source.revision,
         columns: [
@@ -134,17 +136,8 @@ export function AggregateSelection({
       });
       return;
     }
-    onChange(null);
-  }, [
-    ready,
-    manifest,
-    numericSpec,
-    alias,
-    column,
-    contributor,
-    confirmed,
-    onChange,
-  ]);
+    onChangeRef.current(null);
+  }, [ready, manifest, numericSpec, alias, column, contributor, confirmed]);
 
   const numericColumns =
     manifest?.columns.filter(

@@ -7,9 +7,11 @@ import type {
 import type { OfficePreview } from '../core/knowledge/optional-attachment';
 import type { AnalyticsResult } from '../core/tools/analytics-result';
 import { CsvAnalysis } from './CsvAnalysis';
+import type { AnalyticsExportOutcome } from './AnalyticsChart';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiSelect, UiTextInput } from './UiField';
+import { UiDialog } from './UiOverlay';
 import { UiStatusPill } from './UiStatus';
 import './attachments.css';
 
@@ -56,10 +58,30 @@ export function WorkbookDatasetPanel({
   const [result, setResult] = useState<AnalyticsResult | undefined>();
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
+  const [exportReview, setExportReview] = useState<{
+    filename: string;
+    csv: string;
+    bytes: number;
+    revision: number;
+    resolve: (accepted: boolean) => void;
+  } | null>(null);
   const active = useRef<AbortController | null>(null);
+  const exportReviewRef = useRef<((accepted: boolean) => void) | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
+    exportReviewRef.current?.(false);
+    exportReviewRef.current = null;
+    setExportReview(null);
+    setSheet('');
+    setColumns([]);
+    setDateConfirmed(false);
+    setCache(false);
+    setPreview(null);
+    setManifest(null);
+    setResult(undefined);
+    setStatus('');
+    setBusy(false);
     if (workspace.attachmentAvailable('analytics')) {
       void workspace
         .loadAttachmentDataset(id, revision, controller.signal)
@@ -72,6 +94,8 @@ export function WorkbookDatasetPanel({
       controller.abort();
       active.current?.abort();
       active.current = null;
+      exportReviewRef.current?.(false);
+      exportReviewRef.current = null;
     };
   }, [workspace, id, revision]);
 
@@ -116,6 +140,16 @@ export function WorkbookDatasetPanel({
       col.type === 'decimal' &&
       (!Number.isInteger(col.scale) || col.scale < 0 || col.scale > 18),
   );
+  const hasInvalidCurrency = columns.some(
+    col =>
+      (col.type === 'integer' || col.type === 'decimal') &&
+      col.currency !== null &&
+      !/^[A-Z]{3}$/.test(col.currency),
+  );
+  const exportDeniedHint =
+    workspace.strictState === 'STRICT_READY'
+      ? "Device Only is active; authorize an online session and set the record's Allowed transfer to APPROVED_CLOUD to permit CSV export."
+      : "Ensure the record's Allowed transfer (and any ancestor policy) is set to APPROVED_CLOUD to permit CSV export.";
 
   return (
     <section
@@ -210,6 +244,11 @@ export function WorkbookDatasetPanel({
                                 ? {
                                     ...defaultColumnChoice(),
                                     type: nextType,
+                                    currency:
+                                      nextType === 'integer' ||
+                                      nextType === 'decimal'
+                                        ? item.currency
+                                        : null,
                                   }
                                 : item,
                             ),
@@ -252,7 +291,33 @@ export function WorkbookDatasetPanel({
                           }}
                         />
                       ) : null}
-                    </div>
+                        {(col.type === 'integer' || col.type === 'decimal') && (
+                          <UiTextInput
+                            label="Currency (optional ISO code)"
+                            maxLength={3}
+                            helperText="Optional 3-letter ISO code (e.g. USD)."
+                            error={
+                              col.currency !== null &&
+                              !/^[A-Z]{3}$/.test(col.currency)
+                                ? 'Currency must be empty or a 3-letter uppercase ISO code (e.g. USD).'
+                                : undefined
+                            }
+                            value={col.currency ?? ''}
+                            onChange={event => {
+                              const nextCurrency =
+                                event.target.value.toUpperCase() || null;
+                              setPreview(null);
+                              setColumns(prev =>
+                                prev.map((item, pos) =>
+                                  pos === idx
+                                    ? { ...item, currency: nextCurrency }
+                                    : item,
+                                ),
+                              );
+                            }}
+                          />
+                        )}
+                      </div>
                   );
                 })}
               </div>
@@ -296,7 +361,8 @@ export function WorkbookDatasetPanel({
                     busy ||
                     !dateConfirmed ||
                     columns.length === 0 ||
-                    hasInvalidScale
+                    hasInvalidScale ||
+                    hasInvalidCurrency
                   }
                   busy={busy && !preview}
                   onClick={() =>
@@ -401,6 +467,7 @@ export function WorkbookDatasetPanel({
             manifest={manifest}
             {...(result ? { result } : {})}
             busy={busy}
+            exportDeniedHint={exportDeniedHint}
             onQuery={query =>
               void run('', async signal => {
                 setResult(undefined);
@@ -412,8 +479,82 @@ export function WorkbookDatasetPanel({
                 if (!signal.aborted) setResult(answer);
               })
             }
+            onExport={
+              typeof workspace.exportAttachmentCsv === 'function'
+                ? async (targetResult, exportSignal): Promise<AnalyticsExportOutcome> => {
+                    const outcome = await workspace.exportAttachmentCsv(
+                      targetResult,
+                      review =>
+                        new Promise<boolean>(resolve => {
+                          if (exportSignal.aborted) {
+                            resolve(false);
+                            return;
+                          }
+                          const onAbort = () => {
+                            if (exportReviewRef.current === finish) {
+                              exportReviewRef.current = null;
+                            }
+                            setExportReview(prev =>
+                              prev?.resolve === finish ? null : prev,
+                            );
+                            resolve(false);
+                          };
+                          const finish = (accepted: boolean) => {
+                            exportSignal.removeEventListener('abort', onAbort);
+                            if (exportReviewRef.current === finish) {
+                              exportReviewRef.current = null;
+                            }
+                            setExportReview(null);
+                            resolve(accepted);
+                          };
+                          exportSignal.addEventListener('abort', onAbort, {
+                            once: true,
+                          });
+                          exportReviewRef.current = finish;
+                          setExportReview({
+                            filename: review.filename,
+                            csv: review.csv,
+                            bytes: review.bytes,
+                            revision: review.source.revision,
+                            resolve: finish,
+                          });
+                        }),
+                      exportSignal,
+                    );
+                    return outcome.status;
+                  }
+                : undefined
+            }
           />
         </div>
+      )}
+
+      {exportReview && (
+        <UiDialog
+          open
+          title="Confirm authorized CSV export"
+          description={`Review exact formula-neutral CSV (${exportReview.filename}, ${exportReview.bytes} bytes, rev ${exportReview.revision}) before local export.`}
+          onClose={() => exportReview.resolve(false)}
+          footer={
+            <>
+              <UiButton
+                variant="outline"
+                onClick={() => exportReview.resolve(false)}
+              >
+                Cancel
+              </UiButton>
+              <UiButton
+                variant="primary"
+                icon="check"
+                onClick={() => exportReview.resolve(true)}
+              >
+                Export reviewed CSV
+              </UiButton>
+            </>
+          }
+        >
+          <pre className="vl-analytics-pre">{exportReview.csv}</pre>
+        </UiDialog>
       )}
 
       {busy && (
