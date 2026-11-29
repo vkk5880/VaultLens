@@ -40,6 +40,10 @@ export function WorkspaceStorage({
   const [showBackup, setShowBackup] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
+  const [internalMaintenanceBusy, setInternalMaintenanceBusy] = useState(false);
+  const [internalMaintenanceStatus, setInternalMaintenanceStatus] = useState('');
+  const [internalMaintenanceWarning, setInternalMaintenanceWarning] = useState(false);
+  const maintenanceFlightRef = useRef(false);
   const [removeConfirm, setRemoveConfirm] = useState<RemoveConfirmState | null>(null);
   const pendingConfirmRef = useRef<RemoveConfirmState | null>(null);
   pendingConfirmRef.current = removeConfirm;
@@ -84,6 +88,65 @@ export function WorkspaceStorage({
     setRemoveConfirm(null);
     currentConfirm?.resolve(approved);
   };
+
+  const handleRecoverCleanup = async () => {
+    if (onRecoverCleanup) {
+      await onRecoverCleanup();
+      return;
+    }
+    if (maintenanceFlightRef.current || maintenanceBusy || busy) return;
+    maintenanceFlightRef.current = true;
+    setInternalMaintenanceBusy(true);
+    setInternalMaintenanceStatus('');
+    setInternalMaintenanceWarning(false);
+    try {
+      const result = await workspace.recoverCleanup();
+      await onChanged();
+      if (result.pending > 0) {
+        setInternalMaintenanceStatus(`Local cleanup still pending (${result.pending}).`);
+        setInternalMaintenanceWarning(true);
+      } else {
+        setInternalMaintenanceStatus('Local cleanup recovered.');
+      }
+    } catch {
+      setInternalMaintenanceStatus('Cleanup unavailable.');
+      setInternalMaintenanceWarning(true);
+    } finally {
+      maintenanceFlightRef.current = false;
+      setInternalMaintenanceBusy(false);
+    }
+  };
+
+  const handleRepairIndex = async () => {
+    if (onRepairIndex) {
+      await onRepairIndex();
+      return;
+    }
+    if (maintenanceFlightRef.current || maintenanceBusy || busy) return;
+    maintenanceFlightRef.current = true;
+    setInternalMaintenanceBusy(true);
+    setInternalMaintenanceStatus('');
+    setInternalMaintenanceWarning(false);
+    try {
+      const result = await workspace.repairIndex();
+      if (result.partial) {
+        setInternalMaintenanceStatus('Index recovery incomplete; some results may be missing.');
+        setInternalMaintenanceWarning(true);
+      } else {
+        setInternalMaintenanceStatus('Local index recovery completed.');
+      }
+    } catch {
+      setInternalMaintenanceStatus('Index recovery unavailable.');
+      setInternalMaintenanceWarning(true);
+    } finally {
+      maintenanceFlightRef.current = false;
+      setInternalMaintenanceBusy(false);
+    }
+  };
+
+  const effectiveMaintenanceBusy = maintenanceBusy || internalMaintenanceBusy || busy;
+  const effectiveMaintenanceStatus = maintenanceStatus ?? internalMaintenanceStatus;
+  const effectiveMaintenanceWarning = maintenanceWarning || internalMaintenanceWarning;
 
   const removeDisabledReason = workspace.onlineAllowed
     ? 'Disabled while an online session is permitted. Return to Device Only first.'
@@ -149,11 +212,11 @@ export function WorkspaceStorage({
                 }
               },
             })}
-        onRecoverCleanup={onRecoverCleanup}
-        onRepairIndex={onRepairIndex}
-        maintenanceBusy={maintenanceBusy || busy}
-        maintenanceStatus={maintenanceStatus}
-        maintenanceWarning={maintenanceWarning}
+        onRecoverCleanup={handleRecoverCleanup}
+        onRepairIndex={handleRepairIndex}
+        maintenanceBusy={effectiveMaintenanceBusy}
+        maintenanceStatus={effectiveMaintenanceStatus}
+        maintenanceWarning={effectiveMaintenanceWarning}
         onBackup={async () => {
           setShowBackup(true);
           setStatus('');

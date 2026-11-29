@@ -88,6 +88,7 @@ export function LocalKnowledge({
   const [listPartial, setListPartial] = useState(false);
   const [noteCaptureOpen, setNoteCaptureOpen] = useState(false);
   const [vaultLockEpoch, setVaultLockEpoch] = useState(0);
+  const [recoveryAttention, setRecoveryAttention] = useState(false);
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
   const [cancellingNav, setCancellingNav] = useState(false);
 
@@ -215,6 +216,7 @@ export function LocalKnowledge({
     setVault(null);
     setVaultSnap(null);
     setStorageError(null);
+    setRecoveryAttention(false);
     lastLockStateRef.current = null;
     recordsRef.current = [];
     setRecords([]);
@@ -272,13 +274,22 @@ export function LocalKnowledge({
           .then(async result => {
             if (!disposed) {
               await refresh();
-              if (!disposed && (result.cleanupPending || result.blobPending || result.indexPartial)) {
-                setStatus('Local recovery has pending work.');
+              const hasPending = Boolean(
+                result.cleanupPending || result.blobPending || result.indexPartial,
+              );
+              if (!disposed) {
+                setRecoveryAttention(hasPending);
+                if (hasPending) {
+                  setStatus('Local recovery has pending work.');
+                }
               }
             }
           })
           .catch(() => {
-            if (!disposed) setStatus('Some local recovery work is pending.');
+            if (!disposed) {
+              setRecoveryAttention(true);
+              setStatus('Some local recovery work is pending.');
+            }
           });
       })
       .catch(() => {
@@ -713,45 +724,17 @@ export function LocalKnowledge({
                     void refresh();
                   }}
                 />
-                <div className="vl-knowledge-toolbar">
-                  <UiButton
-                    variant="outline"
-                    icon="refresh"
-                    onClick={() =>
-                      void workspace
-                        .recoverCleanup()
-                        .then(async result => {
-                          await refresh();
-                          setStatus(
-                            result.pending
-                              ? 'Local cleanup still pending (' + result.pending + ').'
-                              : 'Local cleanup recovered.',
-                          );
-                        })
-                        .catch(() => setStatus('Cleanup unavailable.'))
+                {recoveryAttention ? (
+                  <UiBanner
+                    tone="warning"
+                    message="Local cleanup or index recovery has pending work."
+                    action={
+                      <UiButton variant="outline" onClick={() => switchSection('settings')}>
+                        Open Storage &amp; maintenance
+                      </UiButton>
                     }
-                  >
-                    Resume local cleanup
-                  </UiButton>
-                  <UiButton
-                    variant="outline"
-                    icon="refresh"
-                    onClick={() =>
-                      void workspace
-                        .repairIndex()
-                        .then(result =>
-                          setStatus(
-                            result.partial
-                              ? 'Index recovery incomplete; some results may be missing.'
-                              : 'Local index recovery completed.',
-                          ),
-                        )
-                        .catch(() => setStatus('Index recovery unavailable.'))
-                    }
-                  >
-                    Repair local index
-                  </UiButton>
-                </div>
+                  />
+                ) : null}
                 {listPartial && !searchView ? (
                   <UiBanner
                     tone="info"
