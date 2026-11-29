@@ -155,6 +155,11 @@ export function LocalChat({
 
   const last = turns[turns.length - 1];
   const tips = threadBranchTips(turns);
+  const activeBranchTipId = branchTip ?? last?.id ?? '';
+  const activeBranchIndex = Math.max(
+    0,
+    tips.findIndex(turn => turn.id === activeBranchTipId),
+  );
   const visible = [] as typeof turns;
   let cursor: (typeof turns)[number] | undefined =
     turns.find(turn => turn.id === branchTip) ?? last;
@@ -278,6 +283,24 @@ export function LocalChat({
     });
   };
 
+  const handleCopyResponse = async (text: string) => {
+    if (record.metadata.policy.storage !== 'NORMAL') return;
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.clipboard ||
+      typeof navigator.clipboard.writeText !== 'function'
+    ) {
+      setStatus('Clipboard unavailable.');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      setStatus('Response copied locally.');
+    } catch {
+      setStatus('Clipboard unavailable.');
+    }
+  };
+
   const handleSaveMessage = () => {
     const parentId = fork ? fork.parentId : selectedParent;
     const parent = turns.find(t => t.id === parentId);
@@ -362,23 +385,51 @@ export function LocalChat({
               : 'on — pending host verification; cloud blocked'}
         </p>
         {tips.length > 1 && (
-          <label>
-            Conversation branch
-            <select
-              value={branchTip ?? last?.id ?? ''}
-              disabled={blocked}
-              onChange={e => {
-                setBranchTip(e.target.value === last?.id ? null : e.target.value);
+          <div className="vl-branch-bar" role="group" aria-label="Conversation branches">
+            <UiButton
+              variant="ghost"
+              disabled={blocked || activeBranchIndex <= 0}
+              onClick={() => {
+                const prev = tips[activeBranchIndex - 1];
+                if (!prev) return;
+                setBranchTip(prev.id === last?.id ? null : prev.id);
                 setFork(null);
               }}
             >
-              {tips.map((turn, i) => (
-                <option key={turn.id} value={turn.id}>
-                  Branch {i + 1}
-                </option>
-              ))}
-            </select>
-          </label>
+              Previous
+            </UiButton>
+            <label className="vl-branch-bar__label">
+              <span className="vl-sr-only">Conversation branch</span>
+              <select
+                aria-label="Conversation branch"
+                className="vl-branch-bar__select"
+                value={activeBranchTipId}
+                disabled={blocked}
+                onChange={e => {
+                  setBranchTip(e.target.value === last?.id ? null : e.target.value);
+                  setFork(null);
+                }}
+              >
+                {tips.map((turn, i) => (
+                  <option key={turn.id} value={turn.id}>
+                    Branch {i + 1} of {tips.length}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <UiButton
+              variant="ghost"
+              disabled={blocked || activeBranchIndex >= tips.length - 1}
+              onClick={() => {
+                const next = tips[activeBranchIndex + 1];
+                if (!next) return;
+                setBranchTip(next.id === last?.id ? null : next.id);
+                setFork(null);
+              }}
+            >
+              Next
+            </UiButton>
+          </div>
         )}
       </div>
 
@@ -403,8 +454,10 @@ export function LocalChat({
                     <p className="vl-chat-bubble__text">{turn.text}</p>
                   </div>
                   <div className="vl-chat-turn__actions">
-                    <button
-                      type="button"
+                    <UiButton
+                      variant="ghost"
+                      icon="refresh"
+                      iconSize={16}
                       disabled={blocked || !ready}
                       onClick={() => {
                         setDraft(turn.text);
@@ -412,7 +465,7 @@ export function LocalChat({
                       }}
                     >
                       Edit and resend
-                    </button>
+                    </UiButton>
                   </div>
                 </article>
               );
@@ -453,17 +506,10 @@ export function LocalChat({
                   </div>
                 )}
                 <div className="vl-chat-turn__actions">
-                  <SaveNote
-                    workspace={workspace}
-                    thread={id}
-                    revision={revision}
-                    turn={turn}
-                    onSaved={onChanged}
-                    disabled={busy || cloudActive || setup || !!proposal}
-                    lockEpoch={lockEpoch}
-                  />
-                  <button
-                    type="button"
+                  <UiButton
+                    variant="ghost"
+                    icon="refresh"
+                    iconSize={16}
                     disabled={
                       blocked ||
                       !ready ||
@@ -489,7 +535,27 @@ export function LocalChat({
                     }}
                   >
                     Regenerate
-                  </button>
+                  </UiButton>
+                  <SaveNote
+                    workspace={workspace}
+                    thread={id}
+                    revision={revision}
+                    turn={turn}
+                    onSaved={onChanged}
+                    disabled={busy || cloudActive || setup || !!proposal}
+                    lockEpoch={lockEpoch}
+                  />
+                  {turn.status === 'complete' && record.metadata.policy.storage === 'NORMAL' && (
+                    <UiButton
+                      variant="ghost"
+                      icon="copy"
+                      iconSize={16}
+                      disabled={blocked}
+                      onClick={() => void handleCopyResponse(turn.text)}
+                    >
+                      Copy response
+                    </UiButton>
+                  )}
                 </div>
               </article>
             );
