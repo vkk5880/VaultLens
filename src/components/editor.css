@@ -256,6 +256,20 @@
   min-width: 0;
 }
 
+.vl-save-note__trigger-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-save-note__saved {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
 .vl-save-note-wrap--open {
   flex: 1 1 100%;
   width: 100%;

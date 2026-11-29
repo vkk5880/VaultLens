@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useContext, useEffect, useRef, useState, type FormEvent } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { Turn } from '../core/storage/schema';
 import { LocalDraftActions } from './LocalDraftActions';
 import { MarkdownEditor } from './MarkdownEditor';
+import { SourceNavigationContext } from './SourceViewer';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiTextInput } from './UiField';
@@ -38,6 +39,7 @@ export function SaveNote({
   disabled,
   lockEpoch = 0,
 }: SaveNoteProps) {
+  const openSourceRecord = useContext(SourceNavigationContext);
   const [open, setOpen] = useState(false);
   const [title, setTitle] = useState('');
   const [text, setText] = useState('');
@@ -46,6 +48,8 @@ export function SaveNote({
   const [busy, setBusy] = useState(false);
   const [confirmMode, setConfirmMode] = useState<'save' | 'export' | null>(null);
   const [sessionKey, setSessionKey] = useState(0);
+  const [savedNoteId, setSavedNoteId] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState(false);
 
   const active = useRef<AbortController | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
@@ -63,6 +67,8 @@ export function SaveNote({
       setError('');
       setStatus('');
       setBusy(false);
+      setSavedNoteId(null);
+      setSavedNotice(false);
       setSessionKey(current => current + 1);
     },
     [workspace, thread, revision, turn.id, lockEpoch],
@@ -94,6 +100,8 @@ export function SaveNote({
     setText(turn.text);
     setError('');
     setStatus('');
+    setSavedNotice(false);
+    setSavedNoteId(null);
     setConfirmMode(null);
     setSessionKey(current => current + 1);
     setOpen(true);
@@ -117,7 +125,7 @@ export function SaveNote({
     setError('');
     setStatus('');
     try {
-      await workspace.saveCompletedNote(
+      const saved = await workspace.saveCompletedNote(
         thread,
         revision,
         turn.id,
@@ -127,7 +135,13 @@ export function SaveNote({
         lease.signal,
       );
       if (!lease.signal.aborted) {
+        const createdId =
+          (saved as { receipt?: { id?: string }; id?: string } | undefined)?.receipt?.id ??
+          (saved as { id?: string } | undefined)?.id ??
+          null;
         close(true);
+        setSavedNoteId(createdId);
+        setSavedNotice(true);
         await onSaved();
       }
     } catch {
@@ -173,16 +187,33 @@ export function SaveNote({
   return (
     <div className={open ? 'vl-save-note-wrap vl-save-note-wrap--open' : 'vl-save-note-wrap'}>
       {!open ? (
-        <UiButton
-          ref={trigger}
-          variant="ghost"
-          icon="note"
-          iconSize={16}
-          disabled={disabled}
-          onClick={handleOpen}
-        >
-          Edit and save as note
-        </UiButton>
+        <div className="vl-save-note__trigger-row">
+          <UiButton
+            ref={trigger}
+            variant="ghost"
+            icon="note"
+            iconSize={16}
+            disabled={disabled}
+            onClick={handleOpen}
+          >
+            Edit and save as note
+          </UiButton>
+          {savedNotice ? (
+            <span role="status" aria-live="polite" className="vl-save-note__saved">
+              <UiStatusPill tone="privacy" icon="check" label="Saved to Notes" />
+              {openSourceRecord && savedNoteId ? (
+                <UiButton
+                  variant="ghost"
+                  icon="document"
+                  iconSize={16}
+                  onClick={() => openSourceRecord(savedNoteId)}
+                >
+                  Open note
+                </UiButton>
+              ) : null}
+            </span>
+          ) : null}
+        </div>
       ) : (
         <form
           className="vl-dialog vl-save-note"

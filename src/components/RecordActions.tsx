@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import { ChatPrivacyAction } from './ChatPrivacyAction';
 import { UiButton, type UiIconName } from './UiButton';
@@ -7,6 +7,7 @@ import { UiTextInput } from './UiField';
 import { UiDialog } from './UiOverlay';
 import { UiStatusPill, type UiStatusTone } from './UiStatus';
 import './vault.css';
+import './knowledge.css';
 
 export interface RecordPrivacySnapshot {
   id: string;
@@ -22,6 +23,7 @@ export interface RecordActionsProps {
   vaultMovesEnabled: boolean;
   moving: boolean;
   onRename?: ((title: string) => Promise<void>) | undefined;
+  onAskInChat?: (() => void | Promise<void>) | undefined;
   onMoveToVault: () => Promise<void>;
   onDelete: () => Promise<void>;
 }
@@ -46,6 +48,7 @@ export function RecordActions({
   vaultMovesEnabled,
   moving,
   onRename,
+  onAskInChat,
   onMoveToVault,
   onDelete,
 }: RecordActionsProps) {
@@ -56,7 +59,12 @@ export function RecordActions({
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteError, setDeleteError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [actionStatus, setActionStatus] = useState('');
   const moveFlightRef = useRef(false);
+
+  useEffect(() => {
+    setActionStatus('');
+  }, [record.metadata.id]);
 
   const privacyValid =
     selectedPrivacy !== null &&
@@ -69,6 +77,7 @@ export function RecordActions({
   function openRename() {
     setRenameValue(record.payload.title);
     setRenameError('');
+    setActionStatus('');
     setRenameOpen(true);
   }
 
@@ -95,6 +104,7 @@ export function RecordActions({
     try {
       await onRename(trimmed);
       setRenameOpen(false);
+      setActionStatus('Chat title saved locally.');
     } catch {
       setRenameError('Unable to rename chat.');
     } finally {
@@ -136,53 +146,67 @@ export function RecordActions({
   }
 
   return (
-    <section className="vl-card vl-section" aria-label="Selected record actions">
-      <div className="vl-section">
-        <h3 className="vl-heading-card">{record.payload.title || 'Untitled'}</h3>
-        <div className="vl-nav">
-          <UiStatusPill
-            label={policyBadge.label}
-            tone={policyBadge.tone}
-            icon={policyBadge.icon}
-          />
-          <span className="vl-text-meta">{originLabel}</span>
+    <section className="vl-card vl-record-actions" aria-label="Selected record actions">
+      <div className="vl-record-actions__top">
+        <div className="vl-record-actions__identity">
+          <h3 className="vl-heading-card">{record.payload.title || 'Untitled'}</h3>
+          <div className="vl-record-actions__pills">
+            <UiStatusPill
+              label={policyBadge.label}
+              tone={policyBadge.tone}
+              icon={policyBadge.icon}
+            />
+            <span className="vl-text-meta">{originLabel}</span>
+          </div>
+          <details className="vl-record-actions__details">
+            <summary className="vl-text-meta vl-record-details__summary">
+              Technical record details
+            </summary>
+            <p className="vl-text-meta">
+              Revision {record.metadata.revision} · {record.metadata.policy.storage} ·{' '}
+              {record.metadata.policy.egress} · {record.metadata.policy.sync} ·{' '}
+              {record.metadata.origin}
+            </p>
+          </details>
         </div>
-        <details>
-          <summary className="vl-text-meta vl-record-details__summary">
-            Technical record details
-          </summary>
-          <p className="vl-text-meta">
-            Revision {record.metadata.revision} · {record.metadata.policy.storage} ·{' '}
-            {record.metadata.policy.egress} · {record.metadata.policy.sync} ·{' '}
-            {record.metadata.origin}
-          </p>
-        </details>
-      </div>
 
-      <div className="vl-nav">
-        {record.metadata.kind === 'chat' && onRename ? (
+        <div className="vl-record-actions__buttons">
+          {record.metadata.kind !== 'chat' && onAskInChat ? (
+            <UiButton
+              variant="outline"
+              icon="chat"
+              disabled={moving || submitting}
+              onClick={() => void onAskInChat()}
+            >
+              Ask in chat
+            </UiButton>
+          ) : null}
+
+          {record.metadata.kind === 'chat' && onRename ? (
+            <UiButton
+              variant="outline"
+              icon="note"
+              disabled={moving || submitting}
+              onClick={openRename}
+            >
+              Rename chat
+            </UiButton>
+          ) : null}
+
           <UiButton
-            variant="outline"
-            icon="note"
-            disabled={moving || submitting}
-            onClick={openRename}
+            variant="destructive"
+            destructiveTone="subtle"
+            icon="trash"
+            disabled={deleteDisabled}
+            onClick={() => {
+              setDeleteError('');
+              setActionStatus('');
+              setDeleteOpen(true);
+            }}
           >
-            Rename chat
+            Delete selected record
           </UiButton>
-        ) : null}
-
-        <UiButton
-          variant="destructive"
-          destructiveTone="subtle"
-          icon="trash"
-          disabled={deleteDisabled}
-          onClick={() => {
-            setDeleteError('');
-            setDeleteOpen(true);
-          }}
-        >
-          Delete selected record
-        </UiButton>
+        </div>
       </div>
 
       <ChatPrivacyAction
@@ -196,9 +220,17 @@ export function RecordActions({
       <p
         role="status"
         aria-live="polite"
-        className={!privacyValid ? 'vl-vault-privacy-refresh' : 'vl-vault-status--empty'}
+        className={
+          !privacyValid
+            ? 'vl-vault-privacy-refresh'
+            : actionStatus
+              ? 'vl-text-meta vl-record-actions__status'
+              : 'vl-vault-status--empty'
+        }
       >
-        {!privacyValid ? 'Privacy state unavailable or refreshing; move disabled.' : ''}
+        {!privacyValid
+          ? 'Privacy state unavailable or refreshing; move disabled.'
+          : actionStatus}
       </p>
 
       <UiDialog

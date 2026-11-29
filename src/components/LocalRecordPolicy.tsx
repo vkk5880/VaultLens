@@ -61,7 +61,14 @@ export function LocalRecordPolicy({
     setSyncConfirmed(false);
     setConfirmOpen(false);
     setError('');
-  }, [record.metadata.id, record.metadata.revision, policy.version, policy.egress, policy.sync, lockEpoch]);
+  }, [
+    record.metadata.id,
+    record.metadata.revision,
+    policy.version,
+    policy.egress,
+    policy.sync,
+    lockEpoch,
+  ]);
 
   useEffect(() => {
     setStatus('');
@@ -75,6 +82,16 @@ export function LocalRecordPolicy({
     (!publicChange || publicConfirmed) &&
     (!syncChange || syncConfirmed) &&
     !busy;
+
+  function resetDraftPolicy() {
+    if (busy) return;
+    setEgress(policy.egress);
+    setSync(policy.sync);
+    setPublicConfirmed(false);
+    setSyncConfirmed(false);
+    setError('');
+    setStatus('');
+  }
 
   async function applyPolicyChange() {
     if (!canApply) return;
@@ -118,7 +135,7 @@ export function LocalRecordPolicy({
                   ? 'vault'
                   : 'cloud'
             }
-            label={`Policy v${policy.version}`}
+            label={`Revision ${record.metadata.revision} · Policy v${policy.version}`}
           />
         </div>
 
@@ -140,6 +157,7 @@ export function LocalRecordPolicy({
               setPublicConfirmed(false);
               setSyncConfirmed(false);
               setError('');
+              setStatus('');
               if (value === 'NEVER') {
                 setSync('NEVER');
               }
@@ -162,6 +180,7 @@ export function LocalRecordPolicy({
                 setSync(value);
                 setSyncConfirmed(false);
                 setError('');
+                setStatus('');
               }
             }}
           />
@@ -213,6 +232,16 @@ export function LocalRecordPolicy({
           >
             Apply reviewed permission
           </UiButton>
+          {changed && !busy ? (
+            <UiButton
+              type="button"
+              variant="ghost"
+              icon="close"
+              onClick={resetDraftPolicy}
+            >
+              Reset selection
+            </UiButton>
+          ) : null}
           <p role="status" aria-live="polite" className="vl-text-meta">
             {status}
           </p>
@@ -255,7 +284,8 @@ export function LocalRecordPolicy({
             <strong>Encrypted sync permission:</strong> {SYNC_LABELS[sync]}
           </p>
           <p className="vl-text-meta">
-            This updates local record metadata only. No data is transmitted or uploaded.
+            This updates local record metadata and advances Revision {record.metadata.revision} to{' '}
+            {record.metadata.revision + 1}. No data is transmitted or uploaded.
           </p>
         </div>
       </UiDialog>

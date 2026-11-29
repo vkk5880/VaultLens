@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { CaptureInput } from '../core/knowledge/capture';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
@@ -27,12 +27,24 @@ const MANUAL_KINDS: readonly ManualKnowledgeKind[] = [
   'document',
 ];
 
-const KIND_OPTIONS = MANUAL_KINDS.map(k => ({ value: k, label: k }));
+const KIND_LABELS: Record<ManualKnowledgeKind, string> = {
+  note: 'Note',
+  fact: 'Fact',
+  contact: 'Contact',
+  event: 'Event',
+  task: 'Task',
+  receipt: 'Receipt',
+  project: 'Project',
+  document: 'Document',
+};
+
+const KIND_OPTIONS = MANUAL_KINDS.map(k => ({ value: k, label: KIND_LABELS[k] }));
 
 type FieldErrors = Partial<
   Record<
     | 'title'
     | 'text'
+    | 'tags'
     | 'subject'
     | 'predicate'
     | 'value'
@@ -50,12 +62,14 @@ export interface KnowledgeCaptureProps {
   onCapture: (input: CaptureInput) => Promise<void>;
   defaultKind?: ManualKnowledgeKind | undefined;
   defaultExpanded?: boolean | undefined;
+  lockEpoch?: number | undefined;
 }
 
 export function KnowledgeCapture({
   onCapture,
   defaultKind = 'note',
   defaultExpanded = true,
+  lockEpoch = 0,
 }: KnowledgeCaptureProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [kind, setKind] = useState<ManualKnowledgeKind>(defaultKind);
@@ -66,6 +80,18 @@ export function KnowledgeCapture({
   const [errors, setErrors] = useState<FieldErrors>({});
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
+  const prevLockEpochRef = useRef(lockEpoch);
+
+  useEffect(() => {
+    if (prevLockEpochRef.current === lockEpoch) return;
+    prevLockEpochRef.current = lockEpoch;
+    setTitle('');
+    setText('');
+    setTags('');
+    setExtras({});
+    setErrors({});
+    setStatus('');
+  }, [lockEpoch]);
 
   const resolvedTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 
@@ -81,6 +107,7 @@ export function KnowledgeCapture({
   function updateExtra(name: keyof FieldErrors & string, value: string) {
     setExtras(old => ({ ...old, [name]: value }));
     clearError(name);
+    if (status) setStatus('');
   }
 
   function resetDraft(collapse: boolean) {
@@ -95,7 +122,12 @@ export function KnowledgeCapture({
     }
   }
 
-  function validate(): { valid: boolean; nextErrors: FieldErrors; fields: unknown } {
+  function validate(): {
+    valid: boolean;
+    nextErrors: FieldErrors;
+    fields: unknown;
+    parsedTags: string[];
+  } {
     const nextErrors: FieldErrors = {};
 
     if (!title.trim()) {
@@ -103,6 +135,20 @@ export function KnowledgeCapture({
     }
     if (!text.trim()) {
       nextErrors.text = `${kind === 'note' ? 'Note' : 'Content'} is required.`;
+    }
+
+    const parsedTags = Array.from(
+      new Set(
+        tags
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean),
+      ),
+    );
+    if (parsedTags.length > 32) {
+      nextErrors.tags = 'Use 32 tags or fewer per record.';
+    } else if (parsedTags.some(tag => tag.length > 64)) {
+      nextErrors.tags = 'Each tag must be 64 characters or fewer.';
     }
 
     let fields: unknown = { text };
@@ -153,6 +199,7 @@ export function KnowledgeCapture({
       valid: Object.keys(nextErrors).length === 0,
       nextErrors,
       fields,
+      parsedTags,
     };
   }
 
@@ -174,10 +221,7 @@ export function KnowledgeCapture({
       await onCapture({
         kind,
         title,
-        tags: tags
-          .split(',')
-          .map(s => s.trim())
-          .filter(Boolean),
+        tags: check.parsedTags,
         fields: check.fields,
       });
       setTitle('');
@@ -216,7 +260,7 @@ export function KnowledgeCapture({
           aria-label="Capture knowledge"
           className="vl-capture-form"
           noValidate
-          onSubmit={submit}
+          onSubmit={event => void submit(event)}
         >
           <UiBanner
             tone="privacy"
@@ -247,6 +291,7 @@ export function KnowledgeCapture({
               onChange={event => {
                 setTitle(event.target.value);
                 clearError('title');
+                if (status) setStatus('');
               }}
             />
           </div>
@@ -262,6 +307,7 @@ export function KnowledgeCapture({
             onChange={event => {
               setText(event.target.value);
               clearError('text');
+              if (status) setStatus('');
             }}
           />
 
@@ -399,8 +445,13 @@ export function KnowledgeCapture({
             label="Tags (comma separated)"
             maxLength={2048}
             value={tags}
+            error={errors.tags}
             disabled={busy}
-            onChange={event => setTags(event.target.value)}
+            onChange={event => {
+              setTags(event.target.value);
+              clearError('tags');
+              if (status) setStatus('');
+            }}
           />
 
           <div className="vl-capture-actions">

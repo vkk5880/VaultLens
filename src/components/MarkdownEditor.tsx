@@ -2,12 +2,13 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MutableRefObject,
 } from 'react';
-import { EditorState, Compartment } from '@codemirror/state';
+import { EditorState, Compartment, type Extension } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { markdown } from '@codemirror/lang-markdown';
 import { SafeMarkdown } from './SafeMarkdown';
@@ -43,15 +44,49 @@ export interface MarkdownEditorProps {
 const TOOLBAR_ITEMS: ReadonlyArray<{
   readonly action: MarkdownFormatAction;
   readonly label: string;
+  readonly shortcut?: string | undefined;
 }> = [
   { action: 'heading', label: 'Heading' },
-  { action: 'bold', label: 'Bold' },
-  { action: 'italic', label: 'Italic' },
-  { action: 'inline-code', label: 'Inline code' },
+  { action: 'bold', label: 'Bold', shortcut: 'Ctrl/Cmd+B' },
+  { action: 'italic', label: 'Italic', shortcut: 'Ctrl/Cmd+I' },
+  { action: 'inline-code', label: 'Inline code', shortcut: 'Ctrl/Cmd+E' },
   { action: 'code-block', label: 'Code block' },
   { action: 'bullet-list', label: 'Bullet list' },
   { action: 'numbered-list', label: 'Numbered list' },
 ];
+
+const NONCE_PATTERN = /^[A-Za-z0-9+/=_-]{8,128}$/;
+
+function resolveCodeMirrorConfig(styleNonce: string | null | undefined): {
+  mountCodeMirror: boolean;
+  cspNonce: string | null;
+} {
+  // Explicit null requests the accessible <textarea> fallback.
+  if (styleNonce === null) {
+    return { mountCodeMirror: false, cspNonce: null };
+  }
+  if (typeof styleNonce === 'string') {
+    const trimmed = styleNonce.trim();
+    return trimmed
+      ? { mountCodeMirror: true, cspNonce: trimmed }
+      : { mountCodeMirror: false, cspNonce: null };
+  }
+  // When styleNonce is omitted (undefined), prefer a valid <meta name="csp-nonce"> if present.
+  if (typeof document !== 'undefined') {
+    const meta = document.querySelector('meta[name="csp-nonce"]');
+    const content = meta?.getAttribute('content')?.trim();
+    if (content && NONCE_PATTERN.test(content)) {
+      return { mountCodeMirror: true, cspNonce: content };
+    }
+  }
+  // In real browsers without a CSP nonce meta tag, mount CodeMirror directly without cspNonce.
+  const isJsdom =
+    typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
+  if (!isJsdom && typeof window !== 'undefined') {
+    return { mountCodeMirror: true, cspNonce: null };
+  }
+  return { mountCodeMirror: false, cspNonce: null };
+}
 
 export function applyMarkdownFormat(
   doc: string,
@@ -171,18 +206,17 @@ export function applyMarkdownFormat(
   return { value: nextValue, selectionStart, selectionEnd };
 }
 
-/** The enhanced editor is only mounted with host-verified local assets and a CSP style nonce. */
 function CodeMirrorDraft({
   value,
   onChange,
   disabled = false,
-  styleNonce,
+  cspNonce,
   sessionKey = 0,
   label = 'Markdown draft',
   viewRef,
   onUnavailable,
-}: MarkdownEditorProps & {
-  styleNonce: string;
+}: Omit<MarkdownEditorProps, 'styleNonce'> & {
+  cspNonce: string | null;
   viewRef: MutableRefObject<EditorView | null>;
   onUnavailable: () => void;
 }) {
@@ -199,37 +233,39 @@ function CodeMirrorDraft({
     if (!host.current) return;
     let editor: EditorView | undefined;
     try {
+      const extensions: Extension[] = [
+        markdown(),
+        EditorView.lineWrapping,
+        ...(cspNonce ? [EditorView.cspNonce.of(cspNonce)] : []),
+        contentAttrs.current.of(
+          EditorView.contentAttributes.of({
+            'aria-label': latest.current.label,
+            'aria-multiline': 'true',
+          }),
+        ),
+        editable.current.of([
+          EditorView.editable.of(!latest.current.disabled),
+          EditorState.readOnly.of(latest.current.disabled),
+        ]),
+        EditorState.changeFilter.of(
+          transaction =>
+            !transaction.docChanged || transaction.newDoc.length <= MARKDOWN_EDITOR_LIMIT,
+        ),
+        EditorView.updateListener.of(update => {
+          if (update.docChanged && !latest.current.disabled) {
+            const text = update.state.doc.toString();
+            if (text !== latest.current.value) {
+              latest.current.onChange(text);
+            }
+          }
+        }),
+      ];
+
       editor = new EditorView({
         parent: host.current,
         state: EditorState.create({
           doc: latest.current.value,
-          extensions: [
-            markdown(),
-            EditorView.lineWrapping,
-            EditorView.cspNonce.of(styleNonce),
-            contentAttrs.current.of(
-              EditorView.contentAttributes.of({
-                'aria-label': latest.current.label,
-                'aria-multiline': 'true',
-              }),
-            ),
-            editable.current.of([
-              EditorView.editable.of(!latest.current.disabled),
-              EditorState.readOnly.of(latest.current.disabled),
-            ]),
-            EditorState.changeFilter.of(
-              transaction =>
-                !transaction.docChanged || transaction.newDoc.length <= MARKDOWN_EDITOR_LIMIT,
-            ),
-            EditorView.updateListener.of(update => {
-              if (update.docChanged && !latest.current.disabled) {
-                const text = update.state.doc.toString();
-                if (text !== latest.current.value) {
-                  latest.current.onChange(text);
-                }
-              }
-            }),
-          ],
+          extensions,
         }),
       });
       viewRef.current = editor;
@@ -243,7 +279,7 @@ function CodeMirrorDraft({
         viewRef.current = null;
       }
     };
-  }, [styleNonce, sessionKey, viewRef]);
+  }, [cspNonce, sessionKey, viewRef]);
 
   useEffect(() => {
     const editor = viewRef.current;
@@ -307,7 +343,8 @@ export function MarkdownEditor({
     }
   }, [value]);
 
-  const useCodeMirror = Boolean(styleNonce) && !editorFailed;
+  const cmConfig = useMemo(() => resolveCodeMirrorConfig(styleNonce), [styleNonce]);
+  const useCodeMirror = cmConfig.mountCodeMirror && !editorFailed;
   const writeHidden = preview && previewOnly;
 
   function handleFormat(action: MarkdownFormatAction) {
@@ -338,6 +375,22 @@ export function MarkdownEditor({
     };
     onChange(result.value);
     textarea?.focus();
+  }
+
+  function handleWritePaneKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (disabled || writeHidden) return;
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+    const key = event.key.toLowerCase();
+    if (key === 'b') {
+      event.preventDefault();
+      handleFormat('bold');
+    } else if (key === 'i') {
+      event.preventDefault();
+      handleFormat('italic');
+    } else if (key === 'e') {
+      event.preventDefault();
+      handleFormat('inline-code');
+    }
   }
 
   function handleToolbarKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
@@ -394,6 +447,7 @@ export function MarkdownEditor({
               type="button"
               className="vl-md-toolbar__btn"
               aria-label={item.label}
+              title={item.shortcut ? `${item.label} (${item.shortcut})` : item.label}
               disabled={disabled || writeHidden}
               onMouseDown={event => event.preventDefault()}
               onClick={() => handleFormat(item.action)}
@@ -434,16 +488,21 @@ export function MarkdownEditor({
 
       <div className={panesClassName}>
         {!writeHidden ? (
-          <div className="vl-md-editor__write-pane">
-            {useCodeMirror && styleNonce ? (
+          <div className="vl-md-editor__write-pane" onKeyDownCapture={handleWritePaneKeyDown}>
+            {useCodeMirror ? (
               <>
-                <span className="vl-md-editor__label">{label}</span>
+                <span
+                  className="vl-md-editor__label"
+                  onClick={() => cmViewRef.current?.focus()}
+                >
+                  {label}
+                </span>
                 <div className="vl-md-editor__surface">
                   <CodeMirrorDraft
                     value={value}
                     onChange={onChange}
                     disabled={disabled}
-                    styleNonce={styleNonce}
+                    cspNonce={cmConfig.cspNonce}
                     sessionKey={sessionKey}
                     label={label}
                     viewRef={cmViewRef}

@@ -66,6 +66,9 @@ export interface KnowledgeRecordCardProps {
   excerpt?: string | undefined;
   updatedAt?: string | undefined;
   selected?: boolean | undefined;
+  hasUnsavedDraft?: boolean | undefined;
+  contextSelected?: boolean | undefined;
+  onToggleContext?: (() => void) | undefined;
   onSelect: () => void;
 }
 
@@ -79,6 +82,9 @@ export function KnowledgeRecordCard({
   excerpt,
   updatedAt,
   selected = false,
+  hasUnsavedDraft = false,
+  contextSelected = false,
+  onToggleContext,
   onSelect,
 }: KnowledgeRecordCardProps) {
   const displayTitle = title.trim() ? title : fallbackTitle;
@@ -89,54 +95,75 @@ export function KnowledgeRecordCard({
   return (
     <li
       className={
-        selected ? 'vl-card vl-record-card vl-selected' : 'vl-card vl-record-card'
+        selected
+          ? 'vl-card vl-record-card vl-selected'
+          : contextSelected
+            ? 'vl-card vl-record-card vl-record-card--context'
+            : 'vl-card vl-record-card'
       }
     >
-      <button
-        type="button"
-        className="vl-record-card__btn"
-        aria-current={selected ? 'true' : undefined}
-        onClick={onSelect}
-      >
-        <span className="vl-record-card__top">
-          <span className="vl-record-card__title-wrap">
-            <span className="vl-record-card__icon" aria-hidden="true">
-              <UiIcon name={recordKindIcon(kind)} size={18} />
+      <div className="vl-record-card__shell">
+        <button
+          type="button"
+          className="vl-record-card__btn"
+          aria-current={selected ? 'true' : undefined}
+          onClick={onSelect}
+        >
+          <span className="vl-record-card__top">
+            <span className="vl-record-card__title-wrap">
+              <span className="vl-record-card__icon" aria-hidden="true">
+                <UiIcon name={recordKindIcon(kind)} size={18} />
+              </span>
+              <span className="vl-record-card__title vl-heading-card">{displayTitle}</span>
             </span>
-            <span className="vl-record-card__title vl-heading-card">{displayTitle}</span>
+            <span className="vl-record-card__badges">
+              {hasUnsavedDraft ? (
+                <UiStatusPill tone="warning" icon="warning" label="Unsaved draft" />
+              ) : null}
+              {kind ? <span className="vl-record-card__kind">{kind}</span> : null}
+              {egressBadge ? (
+                <UiStatusPill
+                  tone={egressBadge.tone}
+                  icon={egressBadge.icon}
+                  label={egressBadge.label}
+                />
+              ) : null}
+            </span>
           </span>
-          <span className="vl-record-card__badges">
-            {kind ? <span className="vl-record-card__kind">{kind}</span> : null}
-            {egressBadge ? (
-              <UiStatusPill
-                tone={egressBadge.tone}
-                icon={egressBadge.icon}
-                label={egressBadge.label}
-              />
+
+          {trimmedExcerpt ? (
+            <span className="vl-record-card__excerpt">{trimmedExcerpt}</span>
+          ) : null}
+
+          <span className="vl-record-card__footer">
+            <span className="vl-record-card__meta vl-text-meta vl-tabular">
+              Revision {revision}
+              {dateLabel ? ` · ${dateLabel}` : ''}
+            </span>
+            {tags && tags.length > 0 ? (
+              <span className="vl-record-card__tags">
+                {tags.slice(0, 6).map((tag, index) => (
+                  <span key={`${tag}-${index}`} className="vl-record-card__tag">
+                    #{tag}
+                  </span>
+                ))}
+              </span>
             ) : null}
           </span>
-        </span>
+        </button>
 
-        {trimmedExcerpt ? (
-          <span className="vl-record-card__excerpt">{trimmedExcerpt}</span>
+        {onToggleContext ? (
+          <label className="vl-record-card__context-toggle">
+            <input
+              type="checkbox"
+              checked={contextSelected}
+              aria-label={`Include ${displayTitle} in chat context`}
+              onChange={onToggleContext}
+            />
+            <span className="vl-record-card__context-label">Chat context</span>
+          </label>
         ) : null}
-
-        <span className="vl-record-card__footer">
-          <span className="vl-record-card__meta vl-text-meta vl-tabular">
-            Revision {revision}
-            {dateLabel ? ` · ${dateLabel}` : ''}
-          </span>
-          {tags && tags.length > 0 ? (
-            <span className="vl-record-card__tags">
-              {tags.slice(0, 6).map((tag, index) => (
-                <span key={`${tag}-${index}`} className="vl-record-card__tag">
-                  #{tag}
-                </span>
-              ))}
-            </span>
-          ) : null}
-        </span>
-      </button>
+      </div>
     </li>
   );
 }
@@ -146,6 +173,9 @@ export interface LocalSearchResultsProps {
   onOpen: (hit: LocalSearchHit) => void;
   selectedId?: string | null | undefined;
   records?: readonly NormalRecord[] | undefined;
+  selectedContextIds?: ReadonlySet<string> | undefined;
+  onToggleContext?: ((id: string) => void) | undefined;
+  unsavedIds?: ReadonlySet<string> | undefined;
 }
 
 export function LocalSearchResults({
@@ -153,6 +183,9 @@ export function LocalSearchResults({
   onOpen,
   selectedId = null,
   records,
+  selectedContextIds,
+  onToggleContext,
+  unsavedIds,
 }: LocalSearchResultsProps) {
   const engineLabel =
     view.engine === 'sqlite-fts5' ? 'SQLite full-text search' : 'Local lexical search';
@@ -196,18 +229,28 @@ export function LocalSearchResults({
         <ul className="vl-record-list" aria-label="Matching local records">
           {view.results.map(hit => {
             const matched = records?.find(record => matchesSearchRevision(hit, record));
+            const effectiveKind = hit.kind ?? matched?.metadata.kind;
+            const canSelectContext =
+              Boolean(onToggleContext && matched && effectiveKind !== 'chat');
             return (
               <KnowledgeRecordCard
                 key={hit.id}
                 title={hit.title}
                 fallbackTitle="Untitled"
-                kind={hit.kind ?? matched?.metadata.kind}
+                kind={effectiveKind}
                 revision={hit.revision}
                 egress={matched?.metadata.policy.egress}
                 tags={matched?.payload.tags}
                 excerpt={hit.text}
                 updatedAt={matched?.metadata.updatedAt}
                 selected={selectedId === hit.id}
+                hasUnsavedDraft={unsavedIds?.has(hit.id) ?? false}
+                contextSelected={selectedContextIds?.has(hit.id) ?? false}
+                onToggleContext={
+                  canSelectContext && onToggleContext
+                    ? () => onToggleContext(hit.id)
+                    : undefined
+                }
                 onSelect={() => onOpen(hit)}
               />
             );
