@@ -61,6 +61,12 @@
   color: var(--color-warning-text);
 }
 
+.vl-sync-status--info {
+  background-color: var(--color-cloud-surface);
+  border-color: var(--color-cloud);
+  color: var(--color-cloud-text);
+}
+
 .vl-sync-status--empty {
   position: absolute;
   width: 1px;
@@ -72,6 +78,80 @@
   overflow: hidden;
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
+}
+
+/* Operational Sync & Recovery Panels (UI-13.06) */
+
+.vl-sync-stack,
+.vl-sync-ops {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.vl-sync-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.vl-sync-panel__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-sync-form {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-sync-mono-field {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  overflow-wrap: anywhere;
+}
+
+.vl-sync-queue-list,
+.vl-sync-action-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-sync-queue-card,
+.vl-sync-action-row {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-sync-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.vl-sync-queue-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-button);
+  font-weight: var(--font-weight-nav);
 }
 
 @media (max-width: 767px), (pointer: coarse) {
