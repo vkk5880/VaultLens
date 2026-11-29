@@ -151,4 +151,86 @@ class TierTransitionFaultTest {
             assertTrue(opened.value.text.contains(canary))
         }
     }
+
+    @Test
+    fun `repeated Normal-Vault-Normal round-trips reconcile Vault byte quota and recover deleted FENCED records`() = runTest {
+        vaultRamIndex = VaultRamSearchIndex(vaultSession, backgroundScope)
+        engine = TierTransitionEngine(db, writerLock, ftsIndex, vaultRamIndex, vaultSession)
+        val env = KeyEnvelopeService.createKeyEnvelope("vault-pass", namespace)
+        val epoch = AtomicLong(1L)
+        val recordId = "55555555-5555-4555-8555-555555555555"
+
+        seedNormalWithCanary(recordId)
+        db.blobManifestDao().upsert(
+            BlobManifestEntity(profileId, "bm-1", recordId, 1L, "files", 64L, "a".repeat(64), "READY", "NORMAL")
+        )
+        db.proposalDao().upsert(
+            ProposalEntity(profileId, "prop-1", recordId, 1L, 1L, """{"summary":"edit"}""")
+        )
+
+        // Round 1: Normal -> Vault
+        var access = vaultSession.unlock(profileId, "vault-pass", env, epoch.get(), nowMs = 1_000L)
+        engine.moveNormalToVault(
+            profileId = profileId,
+            recordId = recordId,
+            access = access,
+            cipher = cipher,
+            onEpochBump = { epoch.incrementAndGet() },
+        )
+        assertTrue(db.blobManifestDao().listForRecord(profileId, recordId).isEmpty())
+        val round1Envelope = db.vaultEnvelopeDao().getById(profileId, recordId)!!
+        assertEquals(
+            round1Envelope.ciphertext.size.toLong(),
+            db.settingDao().get("profile:$profileId:vaultCipherBytes")?.longValue,
+        )
+
+        // Downgrade Vault -> Normal: quota must return to 0L and revision must advance monotonically
+        access = vaultSession.unlock(profileId, "vault-pass", env, epoch.get(), nowMs = 2_000L)
+        engine.moveVaultToNormal(
+            profileId = profileId,
+            recordId = recordId,
+            access = access,
+            explicitUserConfirmation = true,
+            onEpochBump = { epoch.incrementAndGet() },
+        )
+        assertEquals(0L, db.settingDao().get("profile:$profileId:vaultCipherBytes")?.longValue)
+        val restoredNormal = db.normalRecordDao().getById(profileId, recordId)!!
+        assertEquals(2L, restoredNormal.revision)
+
+        // Edit Normal record and move back to Vault (Round 2): quota equals single envelope size, no leak
+        val editedBody = "Updated report v3 $canary"
+        db.normalRecordDao().upsert(restoredNormal.copy(revision = 3L, recordJson = editedBody, payloadBytes = editedBody.length.toLong()))
+        ftsIndex.indexNormalRecord(profileId, recordId, restoredNormal.title, editedBody, "NORMAL", "NEVER")
+
+        access = vaultSession.unlock(profileId, "vault-pass", env, epoch.get(), nowMs = 3_000L)
+        engine.moveNormalToVault(
+            profileId = profileId,
+            recordId = recordId,
+            access = access,
+            cipher = cipher,
+            onEpochBump = { epoch.incrementAndGet() },
+        )
+        val round2Envelope = db.vaultEnvelopeDao().getById(profileId, recordId)!!
+        assertEquals(3L, round2Envelope.revision)
+        assertEquals(
+            round2Envelope.ciphertext.size.toLong(),
+            db.settingDao().get("profile:$profileId:vaultCipherBytes")?.longValue,
+        )
+
+        // Deleted source record while journal is at FENCED must clean up journal instead of looping forever
+        val deletedRecordId = "66666666-6666-4666-8666-666666666666"
+        db.journalDao().upsert(
+            JournalEntity(
+                profileId = profileId,
+                operationId = "op-deleted-fenced",
+                recordId = deletedRecordId,
+                state = TransitionStage.FENCED.name,
+                kind = "transition",
+                revision = 1L,
+            )
+        )
+        val cleanedDeleted = engine.recoverPendingTransitions(profileId)
+        assertEquals(1, cleanedDeleted)
+        assertTrue(db.journalDao().listIncomplete(profileId).isEmpty())
+    }
 }

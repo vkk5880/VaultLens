@@ -29,8 +29,9 @@ enum class TransitionStage {
 
 /**
  * Crash-recoverable staged privacy-tier transition engine (`FENCED -> STAGED -> COMMITTED -> CLEANED`).
- * Guarantees zero plaintext copies or FTS rows remain once `CLEANED` finishes, and blocks
- * partially transitioned records from Normal search immediately at `FENCED`.
+ * Guarantees zero plaintext copies or FTS rows remain once `CLEANED` finishes, blocks
+ * partially transitioned records from Normal search immediately at `FENCED`, and keeps
+ * Vault byte quota accounting exact across repeated edits, deletions, and round-trip transitions.
  */
 class TierTransitionEngine(
     private val db: VaultLensDatabase,
@@ -76,11 +77,11 @@ class TierTransitionEngine(
         }
         onStagePersisted(TransitionStage.FENCED)
 
-        // 2. STAGED (outside Room transaction): build & seal VaultPackage, reserve Vault byte quota
+        // 2. STAGED (outside Room transaction): build & seal VaultPackage, reserve exact Vault byte quota
         val pkg = buildVaultPackage(profileId, normalRow)
         val sealedBytes = VaultPackageCodec.sealPackage(cipher, access, pkg)
         writerLock.withProfileTransaction(db, profileId) {
-            reserveVaultBytesLocked(profileId, sealedBytes.size.toLong())
+            reserveVaultBytesLocked(profileId, recordId, sealedBytes.size.toLong())
             db.journalDao().upsert(
                 JournalEntity(
                     profileId = profileId,
@@ -114,6 +115,7 @@ class TierTransitionEngine(
                     ciphertext = sealedBytes,
                 )
             )
+            reconcileVaultBytesLocked(profileId)
             db.journalDao().upsert(
                 JournalEntity(
                     profileId = profileId,
@@ -128,7 +130,7 @@ class TierTransitionEngine(
         }
         onStagePersisted(TransitionStage.COMMITTED)
 
-        // 4. CLEANED: purge all Normal plaintext rows, revisions, chunks, drafts, and unapproved outbox
+        // 4. CLEANED: purge all Normal plaintext rows, revisions, chunks, drafts, proposals, manifests, and unapproved outbox
         purgePlaintextAndCompleteLocked(profileId, recordId, operationId, wasPreviouslySynced)
         onStagePersisted(TransitionStage.CLEANED)
     }
@@ -136,9 +138,9 @@ class TierTransitionEngine(
     /**
      * Crash-recovery entry point invoked on startup.
      * - Any journal entry at `COMMITTED` completes physical plaintext purge (`CLEANED`) even while Vault is locked.
-     * - Any entry at `FENCED` or `STAGED` keeps FTS scrubbed and completes transition once Vault access is available
-     *   (or rolls back cleanly to FTS-restored Normal ONLY if no `VaultEnvelopeEntity` was committed and Vault is locked?
-     *   Wait: fail-closed means keep it fenced out of Normal search until resumed with `access`!).
+     * - Any entry at `FENCED` or `STAGED` keeps FTS scrubbed; if the source Normal record was already deleted,
+     *   finalizes plaintext cleanup (`CLEANED`) so orphaned journal entries never loop forever; otherwise completes
+     *   the Vault transition once current Vault access is available.
      */
     suspend fun recoverPendingTransitions(
         profileId: String,
@@ -162,20 +164,26 @@ class TierTransitionEngine(
                     recovered++
                 }
                 TransitionStage.FENCED.name, TransitionStage.STAGED.name -> {
-                    if (access != null && cipher != null && vaultSession.isCurrent(access, access.policyEpoch)) {
-                        val existingNormal = db.normalRecordDao().getById(profileId, entry.recordId)
-                        if (existingNormal != null) {
-                            moveNormalToVault(
-                                profileId = profileId,
-                                recordId = entry.recordId,
-                                operationId = entry.operationId,
-                                access = access,
-                                cipher = cipher,
-                                wasPreviouslySynced = entry.backupTier == "NORMAL",
-                                onEpochBump = onEpochBump,
-                            )
-                            recovered++
-                        }
+                    val existingNormal = db.normalRecordDao().getById(profileId, entry.recordId)
+                    if (existingNormal == null) {
+                        purgePlaintextAndCompleteLocked(
+                            profileId = profileId,
+                            recordId = entry.recordId,
+                            operationId = entry.operationId,
+                            wasPreviouslySynced = entry.backupTier == "NORMAL",
+                        )
+                        recovered++
+                    } else if (access != null && cipher != null && vaultSession.isCurrent(access, access.policyEpoch)) {
+                        moveNormalToVault(
+                            profileId = profileId,
+                            recordId = entry.recordId,
+                            operationId = entry.operationId,
+                            access = access,
+                            cipher = cipher,
+                            wasPreviouslySynced = entry.backupTier == "NORMAL",
+                            onEpochBump = onEpochBump,
+                        )
+                        recovered++
                     }
                 }
             }
@@ -197,7 +205,9 @@ class TierTransitionEngine(
             ?: throw CryptoPolicyException("INVALID_INPUT")
         val pkg = VaultPackageCodec.openPackage(access, recordId, envelope.revision, envelope.ciphertext)
         val entry = pkg.value
+        val nextRevision = maxOf(entry.metadata.revision, envelope.revision) + 1L
         val downgradedMeta = entry.metadata.copy(
+            revision = nextRevision,
             policy = RecordPolicy(
                 storage = StorageTier.NORMAL,
                 egress = EgressPolicy.NEVER,
@@ -231,8 +241,10 @@ class TierTransitionEngine(
                 body = entry.text,
                 storageTier = StorageTier.NORMAL.name,
                 egressPolicy = EgressPolicy.NEVER.name,
+                kind = downgradedMeta.kind.name.lowercase(),
             )
             db.vaultEnvelopeDao().deleteById(profileId, recordId)
+            reconcileVaultBytesLocked(profileId)
         }
         vaultRamIndex.clear()
     }
@@ -249,6 +261,8 @@ class TierTransitionEngine(
             db.revisionDao().deleteByRecord(profileId, recordId)
             db.dirtyDao().deleteById(profileId, recordId)
             db.chunkDao().deleteForRecord(profileId, recordId)
+            db.blobManifestDao().deleteForRecord(profileId, recordId)
+            db.proposalDao().deleteForRecord(profileId, recordId)
             db.draftDao().clearProfile(profileId)
             val outboxRows = db.outboxDao().listByProfile(profileId)
             for (row in outboxRows) {
@@ -265,6 +279,7 @@ class TierTransitionEngine(
                     )
                 )
             }
+            reconcileVaultBytesLocked(profileId)
             val currentJournal = db.journalDao().get(profileId, operationId)
             if (currentJournal != null) {
                 db.journalDao().upsert(currentJournal.copy(state = TransitionStage.CLEANED.name))
@@ -308,14 +323,33 @@ class TierTransitionEngine(
         return VaultPackage(version = 1, value = entry)
     }
 
-    private suspend fun reserveVaultBytesLocked(profileId: String, bytes: Long) {
-        val key = "profile:$profileId:vaultCipherBytes"
-        val current = db.settingDao().get(key)?.longValue ?: 0L
-        if (current + bytes > VaultPackageCodec.MAX_VAULT_BYTES_PER_PROFILE) {
+    private suspend fun reserveVaultBytesLocked(profileId: String, recordId: String, incomingBytes: Long) {
+        val otherCommittedBytes = db.vaultEnvelopeDao().listByProfile(profileId)
+            .asSequence()
+            .filter { it.id != recordId }
+            .sumOf { it.ciphertext.size.toLong() }
+        val projected = otherCommittedBytes + incomingBytes
+        if (projected > VaultPackageCodec.MAX_VAULT_BYTES_PER_PROFILE) {
             throw StorageQuotaException("QUOTA")
         }
+        val key = vaultBytesSettingKey(profileId)
         db.settingDao().upsert(
-            SettingEntity(key = key, valueType = "long", longValue = current + bytes)
+            SettingEntity(key = key, valueType = "long", longValue = projected)
         )
     }
+
+    private suspend fun reconcileVaultBytesLocked(profileId: String) {
+        val actualCommitted = db.vaultEnvelopeDao().listByProfile(profileId)
+            .sumOf { it.ciphertext.size.toLong() }
+        db.settingDao().upsert(
+            SettingEntity(
+                key = vaultBytesSettingKey(profileId),
+                valueType = "long",
+                longValue = actualCommitted,
+            )
+        )
+    }
+
+    private fun vaultBytesSettingKey(profileId: String): String =
+        "profile:$profileId:vaultCipherBytes"
 }

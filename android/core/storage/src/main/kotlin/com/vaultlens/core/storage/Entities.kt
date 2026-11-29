@@ -1,6 +1,10 @@
 package com.vaultlens.core.storage
 
 import androidx.room.Entity
+import androidx.room.Index
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 @Entity(tableName = "normal_records", primaryKeys = ["profileId", "id"])
 data class NormalRecordEntity(
@@ -174,3 +178,74 @@ data class KeyUsageEntity(
     val usedCount: Long,
     val capLimit: Long,
 )
+
+/**
+ * Persistent metadata for NORMAL (non-Vault) chat threads.
+ * Vault-scoped conversations must NEVER be written to this table so the Vault
+ * zero-plaintext-on-disk invariant holds 100%.
+ */
+@Entity(tableName = "chat_threads", primaryKeys = ["profileId", "chatId"])
+data class ChatThreadEntity(
+    val profileId: String,
+    val chatId: String,
+    val title: String,
+    val createdAt: String,
+    val updatedAt: String,
+    val selectedModeId: String = "AUTO",
+)
+
+/**
+ * Persistent conversation turn for NORMAL (non-Vault) chat threads.
+ * Strictly excluded for Vault-active chats so zero plaintext Vault prompts, responses,
+ * or citations are ever persisted in SQLite.
+ */
+@Entity(
+    tableName = "chat_turns",
+    primaryKeys = ["profileId", "turnId"],
+    indices = [
+        Index(
+            name = "index_chat_turns_profileId_chatId_sequenceIndex",
+            value = ["profileId", "chatId", "sequenceIndex"],
+        ),
+    ],
+)
+data class ChatTurnEntity(
+    val profileId: String,
+    val turnId: String,
+    val chatId: String,
+    val sequenceIndex: Int,
+    val isUser: Boolean,
+    val markdownBody: String,
+    val observedSource: String = "UNKNOWN",
+    val durationLabel: String? = null,
+    val requestedModeLabel: String? = null,
+    val routeFallbackReason: String? = null,
+    val attachedImageLabel: String? = null,
+    val citationsJson: String = "[]",
+    val createdAt: String = "",
+)
+
+@Serializable
+data class PersistedChatCitation(
+    val handle: String,
+    val label: String,
+    val isStaleOrRestricted: Boolean = false,
+)
+
+object ChatCitationCodec {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    fun encode(citations: List<PersistedChatCitation>): String =
+        if (citations.isEmpty()) "[]" else json.encodeToString(citations)
+
+    fun decode(rawJson: String?): List<PersistedChatCitation> {
+        val trimmed = rawJson?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed == "[]") return emptyList()
+        return runCatching {
+            json.decodeFromString<List<PersistedChatCitation>>(trimmed)
+        }.getOrDefault(emptyList())
+    }
+}
