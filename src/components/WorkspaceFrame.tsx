@@ -79,7 +79,33 @@ interface WorkspaceFrameHostApi {
   updateConfig: (config: WorkspaceFrameConfig | null) => void;
 }
 
+export interface WorkspaceSidebarContextValue {
+  readonly workspace: LocalWorkspace | null;
+  readonly disabled: boolean;
+}
+
 const WorkspaceFrameHostContext = createContext<WorkspaceFrameHostApi | null>(null);
+export const WorkspaceSidebarContext = createContext<WorkspaceSidebarContextValue | null>(null);
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest('[contenteditable="true"], .cm-editor'));
+}
+
+function focusWorkspaceSearchInput() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  window.requestAnimationFrame(() => {
+    const searchInput = document.querySelector<HTMLInputElement>(
+      '#workspace-main input[type="search"]',
+    );
+    if (searchInput && !searchInput.disabled) {
+      searchInput.focus();
+    }
+  });
+}
 
 function sectionTitle(section?: WorkspaceSection): string {
   const match = WORKSPACE_SECTIONS.find(item => item.id === section);
@@ -208,6 +234,37 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   const activeInspectorTarget = active.inspectorTarget ?? null;
   const activeLockEpoch = activeInspectorTarget?.lockEpoch ?? 0;
   const prevLockEpochRef = useRef(activeLockEpoch);
+  const onSearchRef = useRef(active.onSearch);
+  onSearchRef.current = active.onSearch;
+
+  useEffect(() => {
+    if (host || typeof document === 'undefined') return;
+    function handleGlobalSearchShortcut(event: KeyboardEvent) {
+      const triggerSearch = onSearchRef.current;
+      if (!triggerSearch || event.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+
+      const isSlash =
+        event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey;
+      const isCommandK =
+        (event.key === 'k' || event.key === 'K') &&
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey;
+
+      if (!isSlash && !isCommandK) return;
+      if (isSlash && (isEditableTarget(document.activeElement) || isEditableTarget(event.target))) {
+        return;
+      }
+
+      event.preventDefault();
+      triggerSearch();
+      focusWorkspaceSearchInput();
+    }
+
+    document.addEventListener('keydown', handleGlobalSearchShortcut);
+    return () => document.removeEventListener('keydown', handleGlobalSearchShortcut);
+  }, [host]);
 
   // Close internal inspector when an exclusive rightSlot (e.g. ArtifactWorkspace) opens or Vault locks.
   useEffect(() => {
@@ -298,10 +355,12 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
             )}
             <UiButton
               variant="icon"
-              icon={isCollapsed ? 'expand' : 'chevron'}
+              icon="chevron"
+              iconDirection={isCollapsed ? 'right' : 'left'}
               aria-label={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
               aria-expanded={!isCollapsed}
               tooltip={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              tooltipPlacement="bottom"
               className="vl-shell__collapse-toggle"
               onClick={() => setCollapsed(!collapsed)}
             />
@@ -337,6 +396,12 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                     ? 'unlock'
                     : 'lock'
                   : section.icon;
+              const accessibleLabel =
+                section.id === 'vault'
+                  ? effectiveVaultUnlocked
+                    ? 'Vault (unlocked)'
+                    : 'Vault (locked)'
+                  : section.label;
               return (
                 <button
                   key={section.id}
@@ -347,13 +412,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                       : 'vl-nav-item vl-text-nav'
                   }
                   aria-current={isCurrent ? 'page' : undefined}
-                  aria-label={
-                    section.id === 'vault'
-                      ? effectiveVaultUnlocked
-                        ? 'Vault (unlocked)'
-                        : 'Vault (locked)'
-                      : section.label
-                  }
+                  aria-label={accessibleLabel}
                   data-vault-unlocked={
                     section.id === 'vault'
                       ? effectiveVaultUnlocked
@@ -361,7 +420,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                         : 'false'
                       : undefined
                   }
-                  title={section.label}
+                  title={accessibleLabel}
                   onClick={() => {
                     active.onSelectSection?.(section.id);
                     setMobileOpen(false);
@@ -383,6 +442,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 onClick={() => {
                   active.onSearch?.();
                   setMobileOpen(false);
+                  focusWorkspaceSearchInput();
                 }}
               >
                 <UiIcon name="search" size={18} />
@@ -403,12 +463,15 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
           <div
             className="vl-shell__sidebar-scroll"
             onClick={event => {
-              if (
-                inDrawer &&
-                event.target instanceof HTMLElement &&
-                event.target.closest('button')
-              ) {
-                setMobileOpen(false);
+              if (inDrawer && event.target instanceof Element) {
+                const clickedButton = event.target.closest('button');
+                if (
+                  clickedButton &&
+                  !clickedButton.hasAttribute('aria-haspopup') &&
+                  clickedButton.getAttribute('role') !== 'menuitem'
+                ) {
+                  setMobileOpen(false);
+                }
               }
             }}
           >
@@ -449,42 +512,52 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     [],
   );
 
+  const sidebarContextValue = useMemo<WorkspaceSidebarContextValue>(
+    () => ({
+      workspace: active.workspace ?? null,
+      disabled: Boolean(active.newChatDisabled),
+    }),
+    [active.workspace, active.newChatDisabled],
+  );
+
   return (
     <WorkspaceFrameHostContext.Provider value={hostApi}>
-      <div
-        className="vl-shell"
-        data-has-studio={hasStudio ? 'true' : 'false'}
-        data-studio-layout={useSplitStudio ? 'split' : useOverlayStudio ? 'overlay' : undefined}
-        data-sidebar-collapsed={collapsed ? 'true' : 'false'}
-        data-mobile-nav-open={resolvedMobileOpen ? 'true' : 'false'}
-      >
-        <aside className="vl-shell__sidebar" aria-label="Workspace navigation">
-          {active.sidebar ?? renderSidebarContent(false)}
-        </aside>
-
-        <UiDrawer
-          open={resolvedMobileOpen}
-          onClose={() => setMobileOpen(false)}
-          title="VaultLens"
-          mode="overlay"
-          width={300}
-          closeLabel="Close navigation drawer"
-          className="vl-shell__nav-drawer"
+      <WorkspaceSidebarContext.Provider value={sidebarContextValue}>
+        <div
+          className="vl-shell"
+          data-has-studio={hasStudio ? 'true' : 'false'}
+          data-studio-layout={useSplitStudio ? 'split' : useOverlayStudio ? 'overlay' : undefined}
+          data-sidebar-collapsed={collapsed ? 'true' : 'false'}
+          data-mobile-nav-open={resolvedMobileOpen ? 'true' : 'false'}
         >
-          {active.sidebar ?? renderSidebarContent(true)}
-        </UiDrawer>
+          <aside className="vl-shell__sidebar" aria-label="Workspace navigation">
+            {active.sidebar ?? renderSidebarContent(false)}
+          </aside>
 
-        <div className="vl-shell__center">
-          <header className="vl-shell__topbar">
-            <div className="vl-shell__topbar-left">
-              <UiButton
-                variant="icon"
-                icon="more"
-                aria-label={resolvedMobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
-                aria-expanded={resolvedMobileOpen}
-                className="vl-shell__mobile-toggle"
-                onClick={() => setMobileOpen(!resolvedMobileOpen)}
-              />
+          <UiDrawer
+            open={resolvedMobileOpen}
+            onClose={() => setMobileOpen(false)}
+            title="VaultLens"
+            mode="overlay"
+            width={300}
+            closeLabel="Close navigation drawer"
+            className="vl-shell__nav-drawer"
+          >
+            {active.sidebar ?? renderSidebarContent(true)}
+          </UiDrawer>
+
+          <div className="vl-shell__center">
+            <header className="vl-shell__topbar">
+              <div className="vl-shell__topbar-left">
+                <UiButton
+                  variant="icon"
+                  icon="menu"
+                  tooltipPlacement="bottom"
+                  aria-label={resolvedMobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
+                  aria-expanded={resolvedMobileOpen}
+                  className="vl-shell__mobile-toggle"
+                  onClick={() => setMobileOpen(!resolvedMobileOpen)}
+                />
               {active.topbar ? null : (
                 <span className="vl-shell__topbar-title">{displayTitle}</span>
               )}
@@ -596,7 +669,8 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
             </aside>
           </UiDrawer>
         ) : null}
-      </div>
+        </div>
+      </WorkspaceSidebarContext.Provider>
     </WorkspaceFrameHostContext.Provider>
   );
 }

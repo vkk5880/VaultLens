@@ -68,6 +68,14 @@
   gap: var(--space-3);
 }
 
+.vl-overlay-header .vl-tooltip {
+  bottom: auto;
+  top: calc(100% + var(--space-1));
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
 .vl-overlay-header__text {
   display: grid;
   gap: var(--space-1);

@@ -173,6 +173,12 @@ export function ExecutionInspector({
 
   const cardsContent = (
     <div className="vl-inspector-cards">
+      {trace === null ? (
+        <p className="vl-inspector-empty vl-text-meta">
+          No AI turn has run in this chat during the current session yet. Run a local or
+          reviewed cloud reply to inspect route and timing metadata.
+        </p>
+      ) : null}
       <section className="vl-card vl-inspector-card" aria-label="Route and engine">
         <h3 className="vl-heading-card vl-inspector-card__title">Route &amp; Engine</h3>
         <dl className="vl-inspector-dl">

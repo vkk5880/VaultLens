@@ -47,20 +47,20 @@ function statusMessage(readiness: DeviceReadiness): string {
   switch (readiness.state) {
     case 'unavailable':
       if (readiness.reason === 'unsupported') {
-        return 'Device model unavailable (unsupported): this browser or hardware does not expose on-device Gemini Nano.';
+        return 'On-device AI is unavailable in this browser or on this hardware.';
       }
       if (readiness.reason === 'not-configured') {
-        return 'Device model unavailable (not-configured): on-device AI is not configured in this session.';
+        return 'On-device AI is unavailable because no local model is configured in this session.';
       }
-      return 'Device model unavailable (blocked): current policy or session blocks on-device model access.';
+      return 'On-device AI is unavailable while current session settings restrict model access.';
     case 'downloadable':
-      return 'Device model needs preparation before private on-device AI replies can run.';
+      return 'On-device model needs a one-time local download before private AI replies can run.';
     case 'downloading':
-      return 'Preparing device model locally…';
+      return 'Preparing on-device model locally…';
     case 'ready':
-      return 'Device model ready for private on-device inference.';
+      return 'On-device model is ready for private local inference.';
     case 'error':
-      return 'Device model preparation failed. Existing local data is unchanged.';
+      return 'On-device model preparation did not complete. Your saved local data is unchanged.';
   }
 }
 
@@ -71,10 +71,9 @@ export function DeviceStatus({
   compact = false,
   className,
 }: DeviceStatusProps) {
-  const canPrepare =
-    !deviceOnly &&
-    Boolean(onPrepare) &&
-    (readiness.state === 'downloadable' || readiness.state === 'error');
+  const isActionableSetup =
+    readiness.state === 'downloadable' || readiness.state === 'error';
+  const canPrepare = !deviceOnly && Boolean(onPrepare) && isActionableSetup;
   const progress =
     readiness.state === 'downloading' &&
     typeof readiness.progress === 'number' &&
@@ -85,7 +84,15 @@ export function DeviceStatus({
       : undefined;
 
   const pill = pillConfig(readiness);
-  const classes = ['vl-card', 'vl-section', className ?? ''].filter(Boolean).join(' ');
+  const classes = [
+    'vl-card',
+    'vl-section',
+    'vl-status-card',
+    compact ? 'vl-status-card--compact' : '',
+    className ?? '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   return (
     <section
@@ -94,15 +101,7 @@ export function DeviceStatus({
       data-readiness-state={readiness.state}
       data-compact={compact ? 'true' : undefined}
     >
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: 'var(--space-2)',
-        }}
-      >
+      <div className="vl-status-card__header">
         <h3 className="vl-heading-card">On-device model readiness</h3>
         <UiStatusPill
           label={pill.label}
@@ -129,18 +128,21 @@ export function DeviceStatus({
         </p>
       ) : null}
 
-      {readiness.state === 'downloadable' || readiness.state === 'error' ? (
-        <UiButton
-          variant={readiness.state === 'error' ? 'outline' : 'secondary'}
-          disabled={!canPrepare}
-          onClick={canPrepare ? onPrepare : undefined}
-        >
-          {readiness.state === 'error' ? 'Retry preparation' : 'Prepare model'}
-        </UiButton>
-      ) : null}
-
-      {deviceOnly && readiness.state !== 'ready' ? (
-        <p className="vl-text-meta">Preparation requires authorized online setup.</p>
+      {isActionableSetup ? (
+        <div className="vl-status-card__actions">
+          <UiButton
+            variant={readiness.state === 'error' ? 'outline' : 'secondary'}
+            disabled={!canPrepare}
+            onClick={canPrepare ? onPrepare : undefined}
+          >
+            {readiness.state === 'error' ? 'Retry preparation' : 'Prepare model'}
+          </UiButton>
+          {deviceOnly ? (
+            <span className="vl-text-meta">
+              Enable an authorized online setup session to download the model.
+            </span>
+          ) : null}
+        </div>
       ) : null}
     </section>
   );

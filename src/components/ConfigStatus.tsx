@@ -20,6 +20,13 @@ function sourceTone(source: string): UiStatusTone {
   return 'neutral';
 }
 
+function sourcePillLabel(source: string): string {
+  if (source === 'defaults' || source === 'default') return 'Local defaults';
+  if (source === 'fresh' || source === 'remote') return 'Verified remote';
+  if (source === 'stale') return 'Cached snapshot';
+  return `Source: ${source}`;
+}
+
 export function ConfigStatus({
   status,
   canRefresh = false,
@@ -32,29 +39,23 @@ export function ConfigStatus({
   const fetchedIso =
     status.fetchedAt === null ? null : new Date(status.fetchedAt).toISOString();
 
-  const p1Gates: readonly { key: 'search' | 'urlContext' | 'live' | 'sync'; active: boolean }[] = [
+  const optionalGates: readonly { key: 'search' | 'urlContext' | 'live' | 'sync'; active: boolean }[] = [
     { key: 'search', active: Boolean(status.search) },
     { key: 'urlContext', active: Boolean(status.urlContext) },
     { key: 'live', active: Boolean(status.live) },
     { key: 'sync', active: Boolean(status.sync) },
   ];
 
-  const classes = ['vl-card', 'vl-section', className ?? ''].filter(Boolean).join(' ');
+  const classes = ['vl-card', 'vl-section', 'vl-status-card', className ?? '']
+    .filter(Boolean)
+    .join(' ');
 
   return (
     <section aria-label="Routing configuration" className={classes}>
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: 'var(--space-2)',
-        }}
-      >
+      <div className="vl-status-card__header">
         <h3 className="vl-heading-card">Routing configuration</h3>
         <UiStatusPill
-          label={`Source: ${status.source}`}
+          label={sourcePillLabel(status.source)}
           tone={sourceTone(status.source)}
           icon="info"
         />
@@ -70,12 +71,12 @@ export function ConfigStatus({
 
       <dl className="vl-inspector-dl">
         <div className="vl-inspector-row">
-          <dt>Configuration</dt>
+          <dt>Configuration source</dt>
           <dd>{status.source}</dd>
         </div>
 
         <div className="vl-inspector-row">
-          <dt>Cloud</dt>
+          <dt>Cloud routing</dt>
           <dd>
             <UiStatusPill
               label={status.cloud ? 'eligible for review' : 'disabled'}
@@ -86,7 +87,7 @@ export function ConfigStatus({
         </div>
 
         <div className="vl-inspector-row">
-          <dt>Emergency local kill-switch</dt>
+          <dt>Local-only safety lock</dt>
           <dd>
             <UiStatusPill
               label={emergencyActive ? 'active' : 'inactive'}
@@ -97,16 +98,9 @@ export function ConfigStatus({
         </div>
 
         <div className="vl-inspector-row">
-          <dt>P1 capability gates</dt>
-          <dd
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              justifyContent: 'flex-end',
-              gap: 'var(--space-1)',
-            }}
-          >
-            {p1Gates.map(gate => (
+          <dt>Optional capability gates</dt>
+          <dd className="vl-status-card__pills">
+            {optionalGates.map(gate => (
               <UiStatusPill
                 key={gate.key}
                 label={`${gate.key}: ${gate.active ? 'enabled' : 'off'}`}
@@ -130,7 +124,7 @@ export function ConfigStatus({
       </dl>
 
       {canRefresh && onRefresh ? (
-        <div>
+        <div className="vl-status-card__actions">
           <UiButton
             variant="outline"
             icon="refresh"

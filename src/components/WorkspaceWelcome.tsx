@@ -72,7 +72,17 @@ export function WorkspaceWelcome({
   const resolvedReadiness = resolveWelcomeDeviceReadiness(deviceReadiness, workspace);
   const resolvedDeviceOnly =
     deviceOnly ?? (workspace ? workspace.strictState !== 'ONLINE_ALLOWED' : true);
-  const showDeviceCard = resolvedReadiness !== null && resolvedReadiness.state !== 'ready';
+  const hasExplicitDeviceProp = deviceReadiness !== undefined;
+  const isActionableOrBlockedDevice =
+    resolvedReadiness !== null &&
+    (resolvedReadiness.state === 'downloadable' ||
+      resolvedReadiness.state === 'downloading' ||
+      resolvedReadiness.state === 'error' ||
+      (resolvedReadiness.state === 'unavailable' && resolvedReadiness.reason === 'blocked'));
+  const showDeviceCard =
+    resolvedReadiness !== null &&
+    resolvedReadiness.state !== 'ready' &&
+    (hasExplicitDeviceProp || isActionableOrBlockedDevice);
   const showOfflineCard = Boolean(workspace);
   const showReadinessRegion = showDeviceCard || (showOfflineCard && shellState !== 'ready');
 
@@ -164,7 +174,7 @@ export function WorkspaceWelcome({
 
           {showDeviceCard || showOfflineCard ? (
             <div
-              className="vl-section"
+              className="vl-welcome__readiness"
               aria-label={showReadinessRegion ? 'First-use readiness guidance' : undefined}
             >
               {showDeviceCard && resolvedReadiness ? (
