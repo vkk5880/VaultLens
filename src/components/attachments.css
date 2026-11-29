@@ -132,6 +132,174 @@
   gap: var(--space-2);
 }
 
+.vl-attach-lifecycle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background-color: var(--color-surface-muted);
+}
+
+.vl-attach-lifecycle__main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-attach-lifecycle__steps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+}
+
+.vl-attach-lifecycle__step {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.vl-attach-lifecycle__step[aria-current="step"] {
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+}
+
+.vl-attach-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.vl-attach-card__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.vl-attach-card__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-attach-card__meta {
+  margin: 0;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-attach-range-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-attach-viewer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-attach-viewer__meta {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.vl-attach-viewer__pre {
+  margin: 0;
+  padding: var(--space-3);
+  max-height: 22rem;
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.vl-attach-pages {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-attach-page {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+  min-width: 0;
+}
+
+.vl-attach-page__summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: var(--control-height-button);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--font-size-button);
+  font-weight: var(--font-weight-button);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.vl-attach-page__summary:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.vl-attach-page[open] .vl-attach-page__summary {
+  border-bottom: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+}
+
+.vl-attach-page .vl-attach-viewer__pre {
+  border: none;
+  border-radius: 0 0 var(--radius-control) var(--radius-control);
+}
+
+.vl-attach-answer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-privacy-surface);
+  min-width: 0;
+}
+
 .vl-attach-status {
   margin: 0;
   min-height: 1.25rem;
@@ -141,7 +309,8 @@
 }
 
 @media (max-width: 767px), (pointer: coarse) {
-  .vl-attach-dropzone__input {
+  .vl-attach-dropzone__input,
+  .vl-attach-page__summary {
     min-height: var(--touch-target-min);
   }
 }
