@@ -246,6 +246,23 @@ private fun VaultLensRootContent(
                             onInspectSource = viewModel::onCitationClick,
                             onMoveSourceToVault = viewModel::onMoveToVault,
                             onDeleteSource = viewModel::onDeleteNormalSource,
+                            onAskAboutView = { block, tab ->
+                                viewModel.onAskAboutArtifactView(block, tab)
+                            },
+                            onSaveAsNote = { block ->
+                                viewModel.onSaveArtifactAsNote(block)
+                            },
+                            onCopyArtifact = { block ->
+                                viewModel.onCopyArtifact(block) { outcome ->
+                                    if (outcome.allowed && outcome.payload != null) {
+                                        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("VaultLens", outcome.payload))
+                                    }
+                                }
+                            },
+                            onExportCsv = { block ->
+                                viewModel.onExportArtifactCsv(block)
+                            },
                             inspectorContent = {
                                 ExecutionInspectorSheet(
                                     traces = state.traces,

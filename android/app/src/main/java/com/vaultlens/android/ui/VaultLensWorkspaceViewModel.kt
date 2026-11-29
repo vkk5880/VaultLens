@@ -20,6 +20,7 @@ import com.vaultlens.core.contracts.RecordOrigin
 import com.vaultlens.core.contracts.RecordPolicy
 import com.vaultlens.core.contracts.RecordState
 import com.vaultlens.core.contracts.RichResponseEnvelopeProposal
+import com.vaultlens.core.contracts.SourceRef
 import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.SyncPolicy
 import com.vaultlens.core.contracts.EgressPolicy
@@ -64,6 +65,7 @@ import com.vaultlens.core.ui.chat.ComposerModeOptionUi
 import com.vaultlens.core.ui.chat.PendingAttachmentChipUi
 import com.vaultlens.core.ui.chat.SafeClipboardPolicyDecision
 import com.vaultlens.core.ui.chat.SafeLinkPolicyDecision
+import com.vaultlens.core.ui.chat.ScopedContextChipUi
 import com.vaultlens.core.ui.consent.NanoSetupUiState
 import com.vaultlens.core.ui.consent.NanoUiStatus
 import com.vaultlens.core.ui.consent.RedactionTokenUi
@@ -203,6 +205,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private var vaultTimeoutJob: Job? = null
     private var secretRevealJob: Job? = null
     private val decryptedVaultSecretsById = mutableMapOf<String, String>()
+    private var scopedContextSourceRecordId: String? = null
+    private var scopedContextEpoch: Long? = null
+    private var scopedContextIsVault: Boolean = false
+    private var lastObservedAccountGeneration: Long = container.accountScopeManager.state.value.accountGeneration
 
     init {
         viewModelScope.launch {
@@ -239,20 +245,45 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val cur = _state.value
                 val strict = strictState != StrictState.ONLINE_ALLOWED
                 val isPending = strictState == StrictState.STRICT_PENDING
+                val enteredStrict = strict && !cur.chat.isDeviceOnly
                 val nextModes = buildComposerModes(strict, cur.vault.isUnlocked)
                 val selectedStillValid = nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false
+                val nextWs = if (enteredStrict) ArtifactWorkspaceUiState() else cur.artifactWorkspace
+                val nextScoped = if (enteredStrict) {
+                    clearScopedMetadata()
+                    null
+                } else {
+                    cur.chat.scopedContext
+                }
+                if (enteredStrict) {
+                    activeChatRunKey = null
+                    stagedProposalsByTurnId.clear()
+                }
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         isDeviceOnly = strict,
                         composerModes = nextModes,
                         selectedModeId = if (selectedStillValid) cur.chat.selectedModeId else ComposerMode.AUTO.name,
+                        scopedContext = nextScoped,
                     ),
+                    artifactWorkspace = nextWs,
                     syncHub = cur.syncHub.copy(isDeviceOnly = strict),
                     settings = cur.settings.copy(
                         isDeviceOnly = strict,
                         isStrictPending = isPending,
                     ),
+                    requireSecureWindow = container.vaultLockCoordinator.requireSecureWindow.value ||
+                        hasVaultRichArtifacts(cur.richBlocksByTurnId, nextWs),
                 )
+            }
+        }
+
+        viewModelScope.launch {
+            container.accountScopeManager.state.collect { acctState ->
+                if (acctState.accountGeneration != lastObservedAccountGeneration) {
+                    lastObservedAccountGeneration = acctState.accountGeneration
+                    teardownAllRichArtifacts("Account switched — protected artifact workspace cleared.")
+                }
             }
         }
 
@@ -431,6 +462,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onNewChatThread() {
         recordUserActivity()
         draftTaintedByVault = false
+        clearScopedMetadata()
         val newChatId = UUID.randomUUID().toString()
         val cur = _state.value
         val newThread = ChatThreadSummaryUi(
@@ -467,19 +499,27 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     fun onClearScopedContext() {
         recordUserActivity()
+        clearScopedMetadata()
         val cur = _state.value
         _state.value = cur.copy(chat = cur.chat.copy(scopedContext = null))
     }
 
     fun onSelectChatThread(chatId: String) {
         val cur = _state.value
-        val nextWorkspace = if (cur.artifactWorkspace.selection?.chatId == chatId) {
+        val threadChanged = cur.chat.activeChatId != chatId
+        val nextWorkspace = if (!threadChanged && cur.artifactWorkspace.selection?.chatId == chatId) {
             cur.artifactWorkspace
         } else {
             ArtifactWorkspaceUiState()
         }
+        val nextScoped = if (threadChanged) {
+            clearScopedMetadata()
+            null
+        } else {
+            cur.chat.scopedContext
+        }
         _state.value = cur.copy(
-            chat = cur.chat.copy(activeChatId = chatId),
+            chat = cur.chat.copy(activeChatId = chatId, scopedContext = nextScoped),
             artifactWorkspace = nextWorkspace,
         )
     }
@@ -552,11 +592,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
         val chatId = currentChat.activeChatId.ifBlank { UUID.randomUUID().toString() }
         val vaultAccessFuture = _state.value.vault.isUnlocked
+        val scopedPrefix = currentChat.scopedContext?.let { listOf("[Scoped Artifact Context] ${it.label}") }.orEmpty()
         val req = ChatTurnRequest(
             profileId = container.profileId,
             chatId = chatId,
             prompt = prompt,
-            hostConversationHistory = currentChat.turns.takeLast(6).map { "${if (it.isUser) "User" else "Assistant"}: ${it.markdownBody}" },
+            hostConversationHistory = scopedPrefix + currentChat.turns.takeLast(6).map { "${if (it.isUser) "User" else "Assistant"}: ${it.markdownBody}" },
             mode = mode,
             strictDeviceOnly = currentChat.isDeviceOnly,
             chatLocalOnly = currentChat.isDeviceOnly,
@@ -569,6 +610,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
         pendingImageInput = null
         draftTaintedByVault = false
+        clearScopedMetadata()
         lastTurnRequest = req
         pendingCloudOriginalPrompt = prompt
         pendingCloudMode = mode
@@ -579,6 +621,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 activeChatId = chatId,
                 draftText = "",
                 pendingAttachments = emptyList(),
+                scopedContext = null,
                 turns = currentChat.turns + userTurn,
                 isGenerating = true,
                 statusAnnouncement = "Running local route & retrieval...",
@@ -656,9 +699,15 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     fun onRegenerateTurn() {
         val prev = lastTurnRequest ?: return
+        clearScopedMetadata()
         viewModelScope.launch {
             _state.value = _state.value.copy(
-                chat = _state.value.chat.copy(isGenerating = true, statusAnnouncement = "Regenerating response")
+                chat = _state.value.chat.copy(
+                    isGenerating = true,
+                    scopedContext = null,
+                    statusAnnouncement = "Regenerating response",
+                ),
+                artifactWorkspace = ArtifactWorkspaceUiState(),
             )
             withContext(Dispatchers.IO) {
                 container.orchestrator.regenerate(prev)
@@ -1713,6 +1762,277 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
     }
 
+    fun onAskAboutArtifactView(
+        block: RichArtifactBlockUi,
+        activeTab: ArtifactWorkspaceTabKind? = _state.value.artifactWorkspace.activeTab,
+        selectedDetailLabel: String? = null,
+    ) {
+        recordUserActivity()
+        val cur = _state.value
+        if (!cur.richResponsesEnabled) return
+        if (block.requiresSecureWindow && !cur.vault.isUnlocked) return
+        val turnId = cur.artifactWorkspace.selection?.turnId
+            ?: cur.richBlocksByTurnId.entries.firstOrNull { (_, blocks) -> blocks.any { it.blockId == block.blockId } }?.key
+            ?: "turn"
+        val label = richResponseBinder.buildScopedFollowUpLabel(block, activeTab, selectedDetailLabel)
+        scopedContextSourceRecordId = block.provenance.sourceRecordId
+        scopedContextEpoch = block.provenance.policyEpoch
+        scopedContextIsVault = block.requiresSecureWindow
+        _state.value = cur.copy(
+            chat = cur.chat.copy(
+                scopedContext = ScopedContextChipUi(
+                    scopeId = "$turnId:${block.blockId}",
+                    label = label,
+                ),
+                statusAnnouncement = "Scoped follow-up attached for ${block.title}; press Send when ready.",
+            ),
+        )
+    }
+
+    fun onSaveArtifactAsNote(
+        block: RichArtifactBlockUi,
+        onResult: (ArtifactActionOutcome) -> Unit = {},
+    ) {
+        recordUserActivity()
+        viewModelScope.launch {
+            val outcome = saveArtifactAsNote(block)
+            onResult(outcome)
+        }
+    }
+
+    suspend fun saveArtifactAsNote(block: RichArtifactBlockUi): ArtifactActionOutcome {
+        recordUserActivity()
+        val epoch = container.epochStore.epoch.value
+        val vaultAccess = container.vaultSession.currentAccess(epoch)
+        val matchingBinding = datasetBindingsByHandle.values.firstOrNull {
+            it.sourceRecordId == block.provenance.sourceRecordId
+        }
+        val (effectivePolicy, isSecret) = withContext(Dispatchers.IO) {
+            richResponseBinder.resolveAncestorPolicy(
+                profileId = container.profileId,
+                block = block,
+                currentEpoch = epoch,
+                vaultAccess = vaultAccess,
+                datasetBinding = matchingBinding,
+            )
+        }
+        if (isSecret) {
+            val denied = ArtifactActionOutcome(
+                allowed = false,
+                notice = "Saving Secret artifacts as notes is blocked by policy.",
+                deniedReason = "POLICY_DENIED",
+                effectivePolicy = effectivePolicy,
+            )
+            _state.value = _state.value.copy(chat = _state.value.chat.copy(statusAnnouncement = denied.notice))
+            return denied
+        }
+
+        val noteId = UUID.randomUUID().toString()
+        val markdown = richResponseBinder.formatArtifactNoteMarkdown(block)
+        val noteTitle = "Artifact: ${block.title}".take(80)
+
+        if (effectivePolicy.storage == StorageTier.VAULT) {
+            if (vaultAccess == null || !container.vaultSession.isCurrent(vaultAccess, epoch)) {
+                val denied = ArtifactActionOutcome(
+                    allowed = false,
+                    notice = "Unlock Vault before saving a Vault-scoped artifact note.",
+                    deniedReason = "VAULT_LOCKED",
+                    effectivePolicy = effectivePolicy,
+                )
+                _state.value = _state.value.copy(chat = _state.value.chat.copy(statusAnnouncement = denied.notice))
+                return denied
+            }
+            val now = Instant.now().toString()
+            val lineageRefs = block.provenance.sourceRecordId?.let { srcId ->
+                listOf(
+                    SourceRef(
+                        id = srcId,
+                        profileId = container.profileId,
+                        revision = (block.provenance.sourceRevision ?: 1L).coerceAtLeast(1L),
+                        policyVersion = effectivePolicy.version.coerceAtLeast(1L),
+                    )
+                )
+            }.orEmpty()
+            val pkg = VaultPackage(
+                value = VaultPackageEntry(
+                    metadata = RecordMetadata(
+                        id = noteId,
+                        profileId = container.profileId,
+                        revision = 1L,
+                        kind = RecordKind.NOTE,
+                        origin = if (lineageRefs.isNotEmpty()) RecordOrigin.DERIVED else RecordOrigin.CAPTURED,
+                        state = RecordState.ACTIVE,
+                        policy = effectivePolicy,
+                        lineage = lineageRefs,
+                        createdAt = now,
+                        updatedAt = now,
+                    ),
+                    title = noteTitle,
+                    capturedAt = now,
+                    text = markdown,
+                )
+            )
+            withContext(Dispatchers.IO) {
+                sealAndStoreVaultPackage(vaultAccess, pkg)
+            }
+            refreshKnowledgeAndVault()
+            val ok = ArtifactActionOutcome(
+                allowed = true,
+                notice = "Saved sealed Vault note preserving Vault policy.",
+                savedRecordId = noteId,
+                effectivePolicy = effectivePolicy,
+            )
+            _state.value = _state.value.copy(chat = _state.value.chat.copy(statusAnnouncement = ok.notice))
+            return ok
+        }
+
+        saveNormalNote(
+            noteId = noteId,
+            title = noteTitle,
+            body = markdown,
+            kind = "note",
+            egressPolicy = effectivePolicy.egress.name,
+            syncPolicy = effectivePolicy.sync.name,
+        )
+        val ok = ArtifactActionOutcome(
+            allowed = true,
+            notice = "Saved note to Knowledge (${effectivePolicy.egress.name}).",
+            savedRecordId = noteId,
+            effectivePolicy = effectivePolicy,
+        )
+        _state.value = _state.value.copy(chat = _state.value.chat.copy(statusAnnouncement = ok.notice))
+        return ok
+    }
+
+    fun onCopyArtifact(
+        block: RichArtifactBlockUi,
+        onResult: (ArtifactActionOutcome) -> Unit = {},
+    ) {
+        recordUserActivity()
+        viewModelScope.launch {
+            val outcome = copyArtifactWithPolicy(block)
+            onResult(outcome)
+        }
+    }
+
+    suspend fun copyArtifactWithPolicy(block: RichArtifactBlockUi): ArtifactActionOutcome {
+        recordUserActivity()
+        val cur = _state.value
+        val epoch = container.epochStore.epoch.value
+        val vaultAccess = container.vaultSession.currentAccess(epoch)
+        val matchingBinding = datasetBindingsByHandle.values.firstOrNull {
+            it.sourceRecordId == block.provenance.sourceRecordId
+        }
+        val (policy, isSecret) = withContext(Dispatchers.IO) {
+            richResponseBinder.resolveAncestorPolicy(
+                profileId = container.profileId,
+                block = block,
+                currentEpoch = epoch,
+                vaultAccess = vaultAccess,
+                datasetBinding = matchingBinding,
+            )
+        }
+        val scope = PolicyScope(
+            strict = container.deviceOnlyStore.state.value,
+            vaultUnlocked = cur.vault.isUnlocked,
+            chatLocalOnly = cur.chat.isDeviceOnly,
+            humanConfirmed = true,
+            publicReviewed = true,
+            capabilityVerified = true,
+            ciphertextVerified = false,
+            ciphertextOptIn = false,
+        )
+        val decision = SafeContentPolicy.evaluateClipboardCopy(
+            policy = policy,
+            isSecret = isSecret,
+            scope = scope,
+            explicitSecretRevealConfirmed = false,
+        )
+        if (!decision.allowed) {
+            val denied = ArtifactActionOutcome(
+                allowed = false,
+                notice = "Clipboard copy blocked by policy (${decision.deniedReason ?: "POLICY_DENIED"}).",
+                deniedReason = decision.deniedReason ?: "POLICY_DENIED",
+                effectivePolicy = policy,
+            )
+            _state.value = _state.value.copy(chat = _state.value.chat.copy(statusAnnouncement = denied.notice))
+            return denied
+        }
+        val payload = richResponseBinder.formatArtifactCopyText(block)
+        val notice = if (decision.osClipboardRetentionWarning) {
+            "Copied artifact to clipboard (OS clipboard retains copied text)."
+        } else {
+            "Copied artifact to clipboard."
+        }
+        _state.value = _state.value.copy(chat = _state.value.chat.copy(statusAnnouncement = notice))
+        return ArtifactActionOutcome(
+            allowed = true,
+            payload = payload,
+            notice = notice,
+            effectivePolicy = policy,
+        )
+    }
+
+    fun onExportArtifactCsv(
+        block: RichArtifactBlockUi,
+        onResult: (ArtifactActionOutcome) -> Unit = {},
+    ) {
+        recordUserActivity()
+        viewModelScope.launch {
+            val outcome = exportArtifactCsvWithPolicy(block)
+            onResult(outcome)
+        }
+    }
+
+    suspend fun exportArtifactCsvWithPolicy(block: RichArtifactBlockUi): ArtifactActionOutcome {
+        recordUserActivity()
+        val cur = _state.value
+        val epoch = container.epochStore.epoch.value
+        val vaultAccess = container.vaultSession.currentAccess(epoch)
+        val matchingBinding = datasetBindingsByHandle.values.firstOrNull {
+            it.sourceRecordId == block.provenance.sourceRecordId
+        }
+        val (policy, isSecret) = withContext(Dispatchers.IO) {
+            richResponseBinder.resolveAncestorPolicy(
+                profileId = container.profileId,
+                block = block,
+                currentEpoch = epoch,
+                vaultAccess = vaultAccess,
+                datasetBinding = matchingBinding,
+            )
+        }
+        val scope = PolicyScope(
+            strict = container.deviceOnlyStore.state.value,
+            vaultUnlocked = cur.vault.isUnlocked,
+            chatLocalOnly = cur.chat.isDeviceOnly,
+            humanConfirmed = true,
+            publicReviewed = true,
+            capabilityVerified = true,
+            ciphertextVerified = false,
+            ciphertextOptIn = false,
+        )
+        val allowed = SafeContentPolicy.evaluateExport(policy = policy, isSecret = isSecret, scope = scope)
+        if (!allowed) {
+            val denied = ArtifactActionOutcome(
+                allowed = false,
+                notice = "CSV export blocked by policy (POLICY_DENIED).",
+                deniedReason = "POLICY_DENIED",
+                effectivePolicy = policy,
+            )
+            _state.value = _state.value.copy(chat = _state.value.chat.copy(statusAnnouncement = denied.notice))
+            return denied
+        }
+        val csv = richResponseBinder.formatSafeCsvExport(block)
+        val ok = ArtifactActionOutcome(
+            allowed = true,
+            payload = csv,
+            notice = "Prepared sanitized CSV export (formula prefixes escaped).",
+            effectivePolicy = policy,
+        )
+        _state.value = _state.value.copy(chat = _state.value.chat.copy(statusAnnouncement = ok.notice))
+        return ok
+    }
+
     fun onResolveSyncConflict(choice: ConflictResolutionChoice) {
         viewModelScope.launch {
             container.syncOutbox.transitionState(container.profileId, choice.conflictId, DurableSyncOutbox.STATE_RESOLVED)
@@ -1765,7 +2085,14 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         }
     }
 
-    private suspend fun saveNormalNote(noteId: String, title: String, body: String, kind: String = "note") {
+    private suspend fun saveNormalNote(
+        noteId: String,
+        title: String,
+        body: String,
+        kind: String = "note",
+        egressPolicy: String = "NEVER",
+        syncPolicy: String = "NEVER",
+    ) {
         val now = Instant.now().toString()
         val epoch = container.epochStore.epoch.value
         withContext(Dispatchers.IO) {
@@ -1778,8 +2105,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         kind = kind,
                         title = title,
                         storageTier = "NORMAL",
-                        egressPolicy = "NEVER",
-                        syncPolicy = "NEVER",
+                        egressPolicy = egressPolicy,
+                        syncPolicy = syncPolicy,
                         policyVersion = 1L,
                         policyEpoch = epoch,
                         recordJson = body,
@@ -1794,7 +2121,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 title = title,
                 body = body,
                 storageTier = "NORMAL",
-                egressPolicy = "NEVER",
+                egressPolicy = egressPolicy,
             )
         }
         refreshKnowledgeAndVault()
@@ -2137,6 +2464,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 } else {
                     cur.artifactWorkspace
                 }
+                val clearScoped = cur.chat.scopedContext?.scopeId?.startsWith("${event.key.turnId}:") == true
+                if (clearScoped) {
+                    clearScopedMetadata()
+                }
                 val cleanPartial = RichResponseBinder.stripRichProposalFence(event.partialText)
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
@@ -2149,6 +2480,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                             durationLabel = null,
                             citations = emptyList(),
                         ),
+                        scopedContext = if (clearScoped) null else cur.chat.scopedContext,
                         isGenerating = false,
                         statusAnnouncement = "Generation stopped",
                     ),
@@ -2232,11 +2564,21 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         } else {
             cur.artifactWorkspace
         }
-        if (prunedBlocks != cur.richBlocksByTurnId || nextWs != cur.artifactWorkspace) {
+        val clearScoped = scopedContextEpoch != null && scopedContextEpoch != activeEpoch
+        val nextScoped = if (clearScoped) {
+            clearScopedMetadata()
+            null
+        } else {
+            cur.chat.scopedContext
+        }
+        if (prunedBlocks != cur.richBlocksByTurnId || nextWs != cur.artifactWorkspace || clearScoped) {
             val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
                 hasVaultRichArtifacts(prunedBlocks, nextWs)
             _state.value = cur.copy(
-                chat = cur.chat.copy(turns = syncTurnRichBlocks(cur.chat.turns, prunedBlocks)),
+                chat = cur.chat.copy(
+                    turns = syncTurnRichBlocks(cur.chat.turns, prunedBlocks),
+                    scopedContext = nextScoped,
+                ),
                 richBlocksByTurnId = prunedBlocks,
                 artifactWorkspace = nextWs,
                 requireSecureWindow = secure,
@@ -2257,14 +2599,49 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         } else {
             cur.artifactWorkspace
         }
+        val clearScoped = scopedContextSourceRecordId == recordId
+        val nextScoped = if (clearScoped) {
+            clearScopedMetadata()
+            null
+        } else {
+            cur.chat.scopedContext
+        }
         val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
             hasVaultRichArtifacts(prunedBlocks, nextWs)
         _state.value = cur.copy(
-            chat = cur.chat.copy(turns = syncTurnRichBlocks(cur.chat.turns, prunedBlocks)),
+            chat = cur.chat.copy(
+                turns = syncTurnRichBlocks(cur.chat.turns, prunedBlocks),
+                scopedContext = nextScoped,
+            ),
             richBlocksByTurnId = prunedBlocks,
             artifactWorkspace = nextWs,
             requireSecureWindow = secure,
         )
+    }
+
+    private fun teardownAllRichArtifacts(statusReason: String) {
+        datasetBindingsByHandle.clear()
+        stagedProposalsByTurnId.clear()
+        completedAttemptIdByTurnId.clear()
+        activeChatRunKey = null
+        clearScopedMetadata()
+        val cur = _state.value
+        _state.value = cur.copy(
+            chat = cur.chat.copy(
+                turns = syncTurnRichBlocks(cur.chat.turns, emptyMap()),
+                scopedContext = null,
+                statusAnnouncement = statusReason,
+            ),
+            richBlocksByTurnId = emptyMap(),
+            artifactWorkspace = ArtifactWorkspaceUiState(),
+            requireSecureWindow = container.vaultLockCoordinator.requireSecureWindow.value,
+        )
+    }
+
+    private fun clearScopedMetadata() {
+        scopedContextSourceRecordId = null
+        scopedContextEpoch = null
+        scopedContextIsVault = false
     }
 
     private fun syncTurnRichBlocks(
