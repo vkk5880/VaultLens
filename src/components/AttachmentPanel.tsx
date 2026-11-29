@@ -240,10 +240,14 @@ export function AttachmentPanel({
     };
   }, [workspace, id, revision]);
 
+  type WorkOutcome =
+    | 'completed'
+    | { readonly kind: 'declined'; readonly message: string };
+
   async function work(
     activeStage: 'extracting' | 'confirming',
     doneStage: 'preview' | 'complete',
-    task: (signal: AbortSignal) => Promise<void>,
+    task: (signal: AbortSignal) => Promise<WorkOutcome>,
   ) {
     if (active.current) return;
     const ctrl = new AbortController();
@@ -252,14 +256,19 @@ export function AttachmentPanel({
     setStage(activeStage);
     setStatus('');
     try {
-      await task(ctrl.signal);
+      const outcome = await task(ctrl.signal);
       if (!ctrl.signal.aborted) {
-        setStage(doneStage);
-        setStatus(
-          doneStage === 'preview'
-            ? 'Local preview ready.'
-            : 'Local operation complete.',
-        );
+        if (outcome !== 'completed') {
+          setStage('cancelled');
+          setStatus(outcome.message);
+        } else {
+          setStage(doneStage);
+          setStatus(
+            doneStage === 'preview'
+              ? 'Local preview ready.'
+              : 'Local operation complete.',
+          );
+        }
       }
     } catch {
       if (!ctrl.signal.aborted) {
@@ -500,23 +509,27 @@ export function AttachmentPanel({
               icon="shield"
               disabled={busy || !selectedFile}
               busy={busy && stage === 'confirming'}
-              onClick={() =>
+              onClick={() => {
+                if (!selectedFile || busy || active.current) return;
+                if (!window.confirm('Store this original on this device?')) {
+                  setStage('cancelled');
+                  setStatus(
+                    'Attachment cancelled — original file was not stored.',
+                  );
+                  return;
+                }
+                const fileToAttach = selectedFile.file;
                 void work('confirming', 'complete', async signal => {
-                  if (
-                    !selectedFile ||
-                    !window.confirm('Store this original on this device?')
-                  ) {
-                    return;
-                  }
                   await workspace.attachOriginal(
                     id,
                     revision,
-                    selectedFile.file,
+                    fileToAttach,
                     signal,
                   );
                   if (!signal.aborted) await onChanged();
-                })
-              }
+                  return 'completed';
+                });
+              }}
             >
               Attach original
             </UiButton>
@@ -558,6 +571,7 @@ export function AttachmentPanel({
                     signal,
                   );
                   if (!signal.aborted) setText(preview);
+                  return 'completed';
                 })
               }
             >
@@ -590,6 +604,7 @@ export function AttachmentPanel({
                         setText(null);
                         await onChanged();
                       }
+                      return 'completed';
                     })
                   }
                 >
@@ -678,6 +693,7 @@ export function AttachmentPanel({
                     signal,
                   );
                   if (!signal.aborted) setPdf(preview);
+                  return 'completed';
                 });
               }}
             >
@@ -729,17 +745,20 @@ export function AttachmentPanel({
                   disabled={busy || pdf.status === 'no-text'}
                   busy={busy && stage === 'confirming'}
                   onClick={() => {
-                    if (pdf.partial) {
-                      const accepted = window.confirm(
+                    if (busy || active.current || pdf.status === 'no-text') {
+                      return;
+                    }
+                    if (
+                      pdf.partial &&
+                      !window.confirm(
                         'Accept the partial selection and missing pages?',
+                      )
+                    ) {
+                      setStage('cancelled');
+                      setStatus(
+                        'Partial PDF import cancelled — pages were not imported.',
                       );
-                      if (!accepted) {
-                        setStage('preview');
-                        setStatus(
-                          'Partial PDF import was not confirmed.',
-                        );
-                        return;
-                      }
+                      return;
                     }
                     void work('confirming', 'complete', async signal => {
                       await workspace.confirmAttachmentPdf(
@@ -753,6 +772,7 @@ export function AttachmentPanel({
                         setPdf(null);
                         await onChanged();
                       }
+                      return 'completed';
                     });
                   }}
                 >
@@ -820,6 +840,7 @@ export function AttachmentPanel({
                     signal,
                   );
                   if (!signal.aborted) setAnswer(result.text);
+                  return 'completed';
                 })
               }
             >
