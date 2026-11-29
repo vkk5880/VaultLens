@@ -1,0 +1,629 @@
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import type { Source } from '../core/contracts/domain';
+import {
+  MAX_CHART_POINTS,
+  MAX_RESPONSE_BLOCKS,
+  type BoundChartSeries,
+  type BoundResponseBlock,
+  type ObservedEngine,
+  type ResponseBlockKind,
+  type ResponseColumn,
+  type ResponseGrounding,
+} from '../core/contracts/response-blocks';
+import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import type { Turn } from '../core/storage/schema';
+import type { AnalyticsResult } from '../core/tools/analytics-result';
+import { AnalyticsChart } from './AnalyticsChart';
+import { parseDiagramOutline, ResponseDiagram } from './ResponseDiagram';
+import { ResponseFacts } from './ResponseFacts';
+import { ResponsePreview } from './ResponsePreview';
+import { ResponseTable, type ResponseTableCell } from './ResponseTable';
+import { SourceViewer } from './SourceViewer';
+import { UiButton, type UiIconName } from './UiButton';
+import { UiStatusPill, UiTabs, type UiStatusTone, type UiTabItem } from './UiStatus';
+
+export type ArtifactWorkspaceTabId =
+  | 'chart'
+  | 'table'
+  | 'sheet'
+  | 'diagram'
+  | 'outline'
+  | 'source'
+  | 'preview';
+
+export interface ArtifactWorkspaceProps {
+  workspace?: LocalWorkspace | undefined;
+  threadId: string;
+  revision: number;
+  turn: Turn;
+  activeBlockId: string;
+  onSelectBlock: (blockId: string) => void;
+  onClose: () => void;
+  onChanged?: (() => Promise<void>) | undefined;
+  lockEpoch?: number | undefined;
+  returnFocusRef?: RefObject<HTMLElement | null> | undefined;
+  analyticsResults?: ReadonlyMap<string, AnalyticsResult> | undefined;
+}
+
+const ALLOWED_KINDS: ReadonlySet<ResponseBlockKind> = new Set([
+  'metric-strip',
+  'chart',
+  'table',
+  'sheet',
+  'diagram',
+  'callout',
+  'reference-preview',
+]);
+
+function observedMeta(observed: ObservedEngine): {
+  tone: UiStatusTone;
+  icon: UiIconName;
+  label: string;
+} {
+  switch (observed) {
+    case 'ON_DEVICE':
+      return { tone: 'privacy', icon: 'shield', label: 'ON_DEVICE' };
+    case 'IN_CLOUD':
+      return { tone: 'cloud', icon: 'cloud', label: 'IN_CLOUD' };
+    case 'UNKNOWN':
+      return { tone: 'neutral', icon: 'info', label: 'UNKNOWN' };
+  }
+}
+
+function groundingMeta(grounding: ResponseGrounding): {
+  tone: UiStatusTone;
+  icon: UiIconName;
+  label: string;
+} {
+  switch (grounding) {
+    case 'exact-computed':
+      return { tone: 'privacy', icon: 'check', label: 'Exact Computed' };
+    case 'cited-source':
+      return { tone: 'neutral', icon: 'document', label: 'Cited Source' };
+    case 'illustrative':
+      return { tone: 'warning', icon: 'warning', label: 'Illustrative' };
+  }
+}
+
+function isTablePlottable(block: Extract<BoundResponseBlock, { kind: 'table' }>): boolean {
+  const rows = block.rows ?? block.previewRows;
+  if (rows.length === 0 || rows.length > MAX_CHART_POINTS) return false;
+  return block.columns.some(col => col.type === 'integer' || col.type === 'decimal');
+}
+
+function buildChartSeriesFromTable(
+  block: Extract<BoundResponseBlock, { kind: 'table' }>,
+): BoundChartSeries[] {
+  const rows = block.rows ?? block.previewRows;
+  const numericCols = block.columns
+    .map((col, idx) => ({ col, idx }))
+    .filter(item => item.col.type === 'integer' || item.col.type === 'decimal')
+    .slice(0, 5);
+  return numericCols.map(({ col, idx }) => ({
+    label: col.label,
+    scale: col.scale,
+    unit: col.unit,
+    currency: col.currency,
+    points: rows.slice(0, MAX_CHART_POINTS).map((row, rIdx) => ({
+      label: row[0] !== null && row[0] !== undefined ? String(row[0]) : `Row ${rIdx + 1}`,
+      value:
+        typeof row[idx] === 'string'
+          ? row[idx]
+          : null,
+    })),
+  }));
+}
+
+function buildTableFromChart(block: Extract<BoundResponseBlock, { kind: 'chart' }>): {
+  columns: ResponseColumn[];
+  rows: ResponseTableCell[][];
+  totalRows: number;
+} {
+  const pointLen = block.series[0]?.points.length ?? 0;
+  const categoryCol: ResponseColumn = {
+    id: 'category',
+    label: 'Category',
+    type: 'string',
+    scale: 0,
+    unit: null,
+    currency: null,
+  };
+  const seriesCols: ResponseColumn[] = block.series.map((s, idx) => ({
+    id: `s${idx + 1}`,
+    label: s.label,
+    type: s.scale > 0 ? 'decimal' : 'integer',
+    scale: s.scale,
+    unit: s.unit,
+    currency: s.currency,
+  }));
+  const rows: ResponseTableCell[][] = Array.from({ length: pointLen }, (_, rowIdx) => [
+    block.series[0]?.points[rowIdx]?.label ?? null,
+    ...block.series.map(s => s.points[rowIdx]?.value ?? null),
+  ]);
+  const declaredCount = block.meta ? Number(block.meta.groupCount) || pointLen : pointLen;
+  return {
+    columns: [categoryCol, ...seriesCols],
+    rows,
+    totalRows: Math.max(rows.length, declaredCount),
+  };
+}
+
+function buildTableFromMetricStrip(
+  block: Extract<BoundResponseBlock, { kind: 'metric-strip' }>,
+): {
+  columns: ResponseColumn[];
+  rows: ResponseTableCell[][];
+} {
+  const columns: ResponseColumn[] = [
+    { id: 'metric', label: 'Metric', type: 'string', scale: 0, unit: null, currency: null },
+    { id: 'value', label: 'Value', type: 'string', scale: 0, unit: null, currency: null },
+    { id: 'unit', label: 'Unit / Currency', type: 'string', scale: 0, unit: null, currency: null },
+    { id: 'notes', label: 'Details', type: 'string', scale: 0, unit: null, currency: null },
+  ];
+  const rows: ResponseTableCell[][] = block.items.map(item => [
+    item.label,
+    item.value,
+    item.currency ?? item.unit ?? null,
+    [
+      item.denominator ? `n = ${item.denominator}` : '',
+      item.caption ?? '',
+      item.rounded ? 'Rounded' : '',
+    ]
+      .filter(Boolean)
+      .join(' · ') || null,
+  ]);
+  return { columns, rows };
+}
+
+function buildTableFromSheet(block: Extract<BoundResponseBlock, { kind: 'sheet' }>): {
+  columns: ResponseColumn[];
+  rows: ResponseTableCell[][];
+  totalRows: number;
+} {
+  return {
+    columns: [...block.columns],
+    rows: block.rows.map(row => [...row.cells]),
+    totalRows: block.totalRows,
+  };
+}
+
+function getApplicableTabs(block: BoundResponseBlock): UiTabItem[] {
+  const hasSourceTab =
+    block.kind === 'reference-preview'
+      ? true
+      : block.sources.length > 0 || ('meta' in block && block.meta !== undefined);
+
+  switch (block.kind) {
+    case 'chart': {
+      const tabs: UiTabItem[] = [
+        { id: 'chart', label: 'Chart', icon: 'chart' },
+        { id: 'table', label: 'Table', icon: 'table' },
+      ];
+      if (block.meta?.datasetId || block.sources.length > 0) {
+        tabs.push({ id: 'sheet', label: 'Sheet', icon: 'table' });
+      }
+      if (hasSourceTab) tabs.push({ id: 'source', label: 'Source', icon: 'document' });
+      return tabs;
+    }
+    case 'table': {
+      const tabs: UiTabItem[] = [{ id: 'table', label: 'Table', icon: 'table' }];
+      if (isTablePlottable(block)) {
+        tabs.push({ id: 'chart', label: 'Chart', icon: 'chart' });
+      }
+      if (block.meta?.datasetId || block.sources.length > 0) {
+        tabs.push({ id: 'sheet', label: 'Sheet', icon: 'table' });
+      }
+      if (hasSourceTab) tabs.push({ id: 'source', label: 'Source', icon: 'document' });
+      return tabs;
+    }
+    case 'sheet': {
+      const tabs: UiTabItem[] = [{ id: 'sheet', label: 'Sheet', icon: 'table' }];
+      if (block.rows.length > 0) {
+        tabs.push({ id: 'table', label: 'Table', icon: 'table' });
+      }
+      if (hasSourceTab) tabs.push({ id: 'source', label: 'Source', icon: 'document' });
+      return tabs;
+    }
+    case 'diagram': {
+      const tabs: UiTabItem[] = [
+        { id: 'diagram', label: 'Diagram', icon: 'expand' },
+        { id: 'outline', label: 'Outline', icon: 'note' },
+      ];
+      if (hasSourceTab) tabs.push({ id: 'source', label: 'Source', icon: 'document' });
+      return tabs;
+    }
+    case 'metric-strip': {
+      const tabs: UiTabItem[] = [{ id: 'table', label: 'Table', icon: 'table' }];
+      if (hasSourceTab) tabs.push({ id: 'source', label: 'Source', icon: 'document' });
+      return tabs;
+    }
+    case 'callout': {
+      const tabs: UiTabItem[] = [{ id: 'preview', label: 'Preview', icon: 'note' }];
+      if (hasSourceTab) tabs.push({ id: 'source', label: 'Source', icon: 'document' });
+      return tabs;
+    }
+    case 'reference-preview': {
+      return [
+        { id: 'preview', label: 'Preview', icon: 'document' },
+        { id: 'source', label: 'Source', icon: 'info' },
+      ];
+    }
+  }
+}
+
+function blockSources(block: BoundResponseBlock): readonly Source[] {
+  return block.kind === 'reference-preview' ? [block.source] : block.sources;
+}
+
+export function ArtifactWorkspace({
+  workspace,
+  threadId,
+  revision,
+  turn,
+  activeBlockId,
+  onSelectBlock,
+  onClose,
+  onChanged,
+  lockEpoch = 0,
+  returnFocusRef,
+  analyticsResults,
+}: ArtifactWorkspaceProps) {
+  const rootRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const returnFocusPropRef = useRef(returnFocusRef);
+  returnFocusPropRef.current = returnFocusRef;
+
+  const turnBlocks = useMemo(
+    () =>
+      (turn.blocks ?? [])
+        .filter(block => ALLOWED_KINDS.has(block.kind))
+        .slice(0, MAX_RESPONSE_BLOCKS),
+    [turn.blocks],
+  );
+
+  const activeIndex = useMemo(() => {
+    const idx = turnBlocks.findIndex(block => block.blockId === activeBlockId);
+    return idx >= 0 ? idx : 0;
+  }, [turnBlocks, activeBlockId]);
+
+  const activeBlock = turnBlocks[activeIndex] ?? null;
+
+  const applicableTabs = useMemo(
+    () => (activeBlock ? getApplicableTabs(activeBlock) : []),
+    [activeBlock],
+  );
+
+  const [activeTab, setActiveTab] = useState<string>(applicableTabs[0]?.id ?? 'preview');
+
+  useEffect(() => {
+    setActiveTab(applicableTabs[0]?.id ?? 'preview');
+  }, [activeBlock?.blockId, applicableTabs]);
+
+  // Docked keyboard Escape dismissal and focus restoration when outside UiDrawer modal
+  useEffect(() => {
+    const inModalPortal = Boolean(rootRef.current?.closest('.vl-overlay-portal'));
+    if (inModalPortal) return;
+
+    const capturedTrigger =
+      returnFocusPropRef.current?.current ??
+      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+
+    function handleWindowKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.repeat || event.key !== 'Escape') return;
+      if (document.querySelector('.vl-overlay-dialog')) return;
+      event.preventDefault();
+      onCloseRef.current();
+    }
+
+    window.addEventListener('keydown', handleWindowKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown);
+      const restoreTarget = returnFocusPropRef.current?.current ?? capturedTrigger;
+      if (restoreTarget && restoreTarget.isConnected) {
+        restoreTarget.focus();
+      }
+    };
+  }, []);
+
+  if (!activeBlock) {
+    return null;
+  }
+
+  const obs = observedMeta(activeBlock.observed);
+  const ground = groundingMeta(activeBlock.grounding);
+  const resolvedTab = applicableTabs.some(t => t.id === activeTab)
+    ? activeTab
+    : (applicableTabs[0]?.id ?? 'preview');
+  const sources = blockSources(activeBlock);
+  const coverageMeta = 'meta' in activeBlock ? activeBlock.meta : undefined;
+  const boundAnalyticsResult = analyticsResults?.get(activeBlock.blockId);
+
+  function renderActiveTabBody() {
+    if (!activeBlock) return null;
+
+    if (resolvedTab === 'source') {
+      return (
+        <div className="vl-studio-sources">
+          {coverageMeta && (
+            <dl className="vl-studio-meta-dl">
+              <div className="vl-studio-meta-row">
+                <dt>Revision</dt>
+                <dd className="vl-tabular">rev {coverageMeta.revision}</dd>
+              </div>
+              <div className="vl-studio-meta-row">
+                <dt>Matching rows</dt>
+                <dd className="vl-tabular">{coverageMeta.filteredRows}</dd>
+              </div>
+              <div className="vl-studio-meta-row">
+                <dt>Groups</dt>
+                <dd className="vl-tabular">{coverageMeta.groupCount}</dd>
+              </div>
+              {coverageMeta.worksheet && (
+                <div className="vl-studio-meta-row">
+                  <dt>Worksheet</dt>
+                  <dd>{coverageMeta.worksheet}</dd>
+                </div>
+              )}
+            </dl>
+          )}
+          {sources.length > 0 ? (
+            <div className="vl-facts-sources" aria-label="Verified sources">
+              {sources.map((src, idx) =>
+                workspace ? (
+                  <SourceViewer
+                    key={`${src.id}:${src.revision}:${src.page ?? 'na'}:${idx}:${lockEpoch}`}
+                    workspace={workspace}
+                    thread={threadId}
+                    revision={revision}
+                    turn={turn.id}
+                    reference={src}
+                    label={`Source ${idx + 1}`}
+                    lockEpoch={lockEpoch}
+                  />
+                ) : (
+                  <UiStatusPill
+                    key={`${src.id}:${src.revision}:${idx}`}
+                    tone="neutral"
+                    icon="document"
+                    label={`Source ${idx + 1} · rev ${src.revision}${src.page !== undefined ? ` · p.${src.page}` : ''}`}
+                  />
+                ),
+              )}
+            </div>
+          ) : (
+            <p className="vl-text-meta">No individual record citations attached to this block.</p>
+          )}
+        </div>
+      );
+    }
+
+    switch (activeBlock.kind) {
+      case 'chart': {
+        if (resolvedTab === 'table') {
+          const tableData = buildTableFromChart(activeBlock);
+          return (
+            <ResponseTable
+              columns={tableData.columns}
+              rows={tableData.rows}
+              totalRows={tableData.totalRows}
+              mode="workspace"
+            />
+          );
+        }
+        if (resolvedTab === 'sheet') {
+          const tableData = buildTableFromChart(activeBlock);
+          return (
+            <ResponseTable
+              columns={tableData.columns}
+              rows={tableData.rows}
+              totalRows={tableData.totalRows}
+              mode="workspace"
+            />
+          );
+        }
+        return <AnalyticsChart block={activeBlock} result={boundAnalyticsResult} />;
+      }
+      case 'table': {
+        if (resolvedTab === 'chart') {
+          const series = buildChartSeriesFromTable(activeBlock);
+          return (
+            <AnalyticsChart
+              series={series}
+              orderedDomain={false}
+              kind="bar"
+            />
+          );
+        }
+        if (resolvedTab === 'sheet') {
+          return <ResponseTable block={activeBlock} mode="workspace" />;
+        }
+        return <ResponseTable block={activeBlock} result={boundAnalyticsResult} mode="workspace" />;
+      }
+      case 'sheet': {
+        const sheetTable = buildTableFromSheet(activeBlock);
+        return (
+          <ResponseTable
+            columns={sheetTable.columns}
+            rows={sheetTable.rows}
+            totalRows={sheetTable.totalRows}
+            mode="workspace"
+          />
+        );
+      }
+      case 'diagram': {
+        if (resolvedTab === 'outline') {
+          const outline = parseDiagramOutline(activeBlock.source, activeBlock.archetype);
+          return (
+            <div className="vl-diagram__outline" aria-label={`${activeBlock.title} outline`}>
+              <div className="vl-diagram__outline-group">
+                <strong className="vl-text-meta">Nodes ({outline.nodes.length})</strong>
+                {outline.nodes.length === 0 ? (
+                  <p className="vl-text-meta">No structured nodes parsed.</p>
+                ) : (
+                  <ul className="vl-diagram__outline-list">
+                    {outline.nodes.map(node => (
+                      <li key={node.id} className="vl-diagram__outline-item" tabIndex={0}>
+                        <span className="vl-diagram__outline-id">{node.id}</span>
+                        <span>{node.label}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <div className="vl-diagram__outline-group">
+                <strong className="vl-text-meta">Relationships ({outline.edges.length})</strong>
+                {outline.edges.length === 0 ? (
+                  <p className="vl-text-meta">No directed relationships parsed.</p>
+                ) : (
+                  <ul className="vl-diagram__outline-list">
+                    {outline.edges.map((edge, idx) => (
+                      <li
+                        key={`${edge.from}-${edge.to}-${idx}`}
+                        className="vl-diagram__outline-item"
+                        tabIndex={0}
+                      >
+                        <span className="vl-diagram__outline-id">{edge.from}</span>
+                        <span>→</span>
+                        <span className="vl-diagram__outline-id">{edge.to}</span>
+                        {edge.label ? <span>({edge.label})</span> : null}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <pre className="vl-rich-card__pre">
+                <code>{activeBlock.source}</code>
+              </pre>
+            </div>
+          );
+        }
+        return <ResponseDiagram block={activeBlock} mode="workspace" />;
+      }
+      case 'metric-strip': {
+        const tableData = buildTableFromMetricStrip(activeBlock);
+        return (
+          <ResponseTable
+            columns={tableData.columns}
+            rows={tableData.rows}
+            totalRows={tableData.rows.length}
+            mode="workspace"
+          />
+        );
+      }
+      case 'callout':
+        return (
+          <ResponseFacts
+            block={activeBlock}
+            workspace={workspace}
+            threadId={threadId}
+            revision={revision}
+            turnId={turn.id}
+            turnEvidence={turn.evidence}
+            lockEpoch={lockEpoch}
+          />
+        );
+      case 'reference-preview':
+        return (
+          <ResponsePreview
+            block={activeBlock}
+            workspace={workspace}
+            threadId={threadId}
+            revision={revision}
+            turnId={turn.id}
+            turnEvidence={turn.evidence}
+            lockEpoch={lockEpoch}
+            mode="workspace"
+            onChanged={onChanged}
+          />
+        );
+    }
+  }
+
+  return (
+    <section
+      ref={rootRef}
+      className="vl-artifact-studio"
+      aria-label={`Artifact studio: ${activeBlock.title}`}
+    >
+      <header className="vl-artifact-studio__header">
+        <div className="vl-artifact-studio__title-row">
+          <div className="vl-artifact-studio__title-group">
+            <h2 className="vl-heading-section vl-artifact-studio__title">{activeBlock.title}</h2>
+            <div className="vl-artifact-studio__badges">
+              <UiStatusPill tone={obs.tone} icon={obs.icon} label={obs.label} />
+              <UiStatusPill tone={ground.tone} icon={ground.icon} label={ground.label} />
+            </div>
+          </div>
+          <UiButton
+            variant="icon"
+            icon="close"
+            aria-label="Close artifact workspace"
+            tooltip="Close artifact workspace"
+            onClick={onClose}
+          />
+        </div>
+
+        {turnBlocks.length > 1 && (
+          <nav
+            aria-label="Artifacts in this response"
+            className="vl-artifact-studio__switcher"
+          >
+            <UiButton
+              variant="ghost"
+              icon="chevron"
+              disabled={activeIndex <= 0}
+              onClick={() => {
+                const prev = turnBlocks[activeIndex - 1];
+                if (prev) onSelectBlock(prev.blockId);
+              }}
+            >
+              Previous
+            </UiButton>
+            <div className="vl-artifact-studio__pills">
+              {turnBlocks.map((item, idx) => {
+                const selected = item.blockId === activeBlock.blockId;
+                return (
+                  <button
+                    key={item.blockId}
+                    type="button"
+                    aria-pressed={selected}
+                    className={selected ? 'vl-chip vl-selected' : 'vl-chip'}
+                    onClick={() => onSelectBlock(item.blockId)}
+                  >
+                    <span className="vl-chip__index">
+                      [{idx + 1}/{turnBlocks.length}]
+                    </span>
+                    <span className="vl-chip__label">{item.title}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <UiButton
+              variant="ghost"
+              icon="chevron"
+              iconPosition="end"
+              disabled={activeIndex >= turnBlocks.length - 1}
+              onClick={() => {
+                const next = turnBlocks[activeIndex + 1];
+                if (next) onSelectBlock(next.blockId);
+              }}
+            >
+              Next
+            </UiButton>
+          </nav>
+        )}
+
+        <UiTabs
+          variant="underline"
+          label="Artifact view"
+          tabs={applicableTabs}
+          activeId={resolvedTab}
+          onSelect={setActiveTab}
+        />
+      </header>
+
+      <div className="vl-artifact-studio__body">{renderActiveTabBody()}</div>
+    </section>
+  );
+}
