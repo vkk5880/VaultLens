@@ -416,3 +416,71 @@
   gap: var(--space-3);
   min-width: 0;
 }
+
+/* Public aggregate source selector (UI-11.04) */
+
+.vl-analytics-aggregate {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0;
+  min-width: 0;
+}
+
+.vl-analytics-aggregate__lead {
+  margin: 0;
+  max-width: 56ch;
+}
+
+.vl-analytics-aggregate__fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-analytics-aggregate__contributor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-analytics-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: var(--control-height-input);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.vl-analytics-check input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  accent-color: var(--color-primary);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-analytics-check {
+    min-height: var(--touch-target-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-analytics-panel *,
+  .vl-analytics-aggregate * {
+    transition: none;
+  }
+}
