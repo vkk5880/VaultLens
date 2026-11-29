@@ -11,6 +11,7 @@ serveWorker(endpoint,localBinaryCodec,async(packet,context)=>{
  const original=inspectImage(bytes,mime,filename);
  const check=()=>{if(context.signal.aborted||performance.now()>=context.deadline)throw new Error('CANCELLED');};
  check();
+ if(typeof createImageBitmap!=='function'||typeof OffscreenCanvas!=='function')throw new Error('MODEL_UNAVAILABLE');
  const bitmap=await createImageBitmap(new Blob([new Uint8Array(bytes)],{type:mime}),{imageOrientation:'from-image'});
  try{
   check();

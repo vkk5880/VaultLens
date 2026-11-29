@@ -49,7 +49,8 @@ export class AttachmentWorkspace{
   if(!record||record.metadata.kind!=='document'||record.metadata.revision!==revision||record.payload.hash!==null)throw new Error('CONFLICT');
   const ext=file.name.split('.').at(-1)?.toLowerCase()??'',mime=types[ext];
   if(!mime||file.size<1||file.size>IMPORT_BYTES||file.name.length>256||
-   (file.type&&file.type!==mime&&!(mime==='text/csv'&&file.type==='application/vnd.ms-excel')&&!(mime==='text/markdown'&&file.type==='text/plain')))throw new Error('INVALID_INPUT');
+   (file.type&&file.type!==mime&&!(mime==='text/csv'&&file.type==='application/vnd.ms-excel')&&
+    !(mime==='text/markdown'&&(file.type==='text/plain'||file.type==='text/x-markdown'))))throw new Error('INVALID_INPUT');
   if(mime===DOCX||mime===XLSX)await this.check(ctx,'office');
   if(mime==='video/mp4')await this.check(ctx,'video');
   const bytes=new Uint8Array(await file.arrayBuffer());

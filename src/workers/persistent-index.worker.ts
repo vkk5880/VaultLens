@@ -8,10 +8,8 @@ serveWorker(endpoint,generationCodec,async(input,context)=>{
  const check=()=>{if(context.signal.aborted||performance.now()>=context.deadline)throw new Error('CANCELLED');};
  check();
  const file='vaultlens-index-'+input.generation+'.sqlite3';
- const sqlite=await sqlite3InitModule({print:()=>{},printErr:()=>{}});
- check();
- if(!sqlite.oo1.OpfsDb)throw new Error('INDEX_UNAVAILABLE');
  if(input.action==='remove'){
+  if(typeof navigator==='undefined'||!navigator.storage?.getDirectory)throw new Error('INDEX_UNAVAILABLE');
   const directory=await navigator.storage.getDirectory();
   for(const suffix of ['', '-journal','-wal','-shm']){
    check();
@@ -21,6 +19,9 @@ serveWorker(endpoint,generationCodec,async(input,context)=>{
   }
   return {action:'remove' as const,removed:true as const};
  }
+ const sqlite=await sqlite3InitModule({print:()=>{},printErr:()=>{}});
+ check();
+ if(!sqlite.oo1.OpfsDb)throw new Error('INDEX_UNAVAILABLE');
  const db=new sqlite.oo1.OpfsDb('/'+file,input.action==='build'?'c':'r');
  try{
   if(input.action==='build'){
