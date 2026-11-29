@@ -1,7 +1,6 @@
 import { Component, Fragment, createElement } from 'react';
 import type { ReactNode } from 'react';
 import {
-  MAX_INLINE_TABLE_ROWS,
   MAX_RESPONSE_BLOCKS,
   type BoundResponseBlock,
   type ObservedEngine,
@@ -11,6 +10,7 @@ import {
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { safeInline } from '../core/policy/safe-content';
 import type { Turn } from '../core/storage/schema';
+import { ResponseTable } from './ResponseTable';
 import { SafeMarkdown } from './SafeMarkdown';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
 import { UiBanner } from './UiFeedback';
@@ -246,7 +246,11 @@ function renderCardFooter(block: BoundResponseBlock): ReactNode {
   );
 }
 
-function renderDefaultBlockBody(block: BoundResponseBlock): ReactNode {
+function renderDefaultBlockBody(
+  block: BoundResponseBlock,
+  turnId: string,
+  onOpenWorkspace?: RichResponseOpenHandler | undefined,
+): ReactNode {
   switch (block.kind) {
     case 'metric-strip':
       return (
@@ -271,30 +275,15 @@ function renderDefaultBlockBody(block: BoundResponseBlock): ReactNode {
       );
     case 'table':
       return (
-        <div className="vl-markdown__table-wrap" style={{ overflowX: 'auto' }}>
-          <table className="vl-markdown__table">
-            <thead>
-              <tr>
-                {block.columns.map(col => (
-                  <th key={col.id} scope="col">
-                    {col.label}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {block.previewRows.slice(0, MAX_INLINE_TABLE_ROWS).map((row, rIdx) => (
-                <tr key={rIdx}>
-                  {row.map((cell, cIdx) => (
-                    <td key={cIdx} className="vl-tabular">
-                      {cell === null ? '—' : String(cell)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ResponseTable
+          block={block}
+          mode="inline"
+          onExpand={
+            onOpenWorkspace
+              ? triggerEl => onOpenWorkspace(turnId, block.blockId, triggerEl)
+              : undefined
+          }
+        />
       );
     case 'sheet':
       return (
@@ -398,7 +387,9 @@ function RichBlockCard({
         )}
       </header>
       <div className="vl-rich-card__body">
-        {renderBlockBody ? renderBlockBody(block) : renderDefaultBlockBody(block)}
+        {renderBlockBody
+          ? renderBlockBody(block)
+          : renderDefaultBlockBody(block, turnId, onOpenWorkspace)}
       </div>
       {renderCardFooter(block)}
     </section>

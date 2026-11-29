@@ -205,9 +205,9 @@ describe('UI-19.08 response rendering shell', () => {
       expect(secondCard.textContent).toContain('Illustrative');
 
       // Expandable Open in Workspace button passes exact turnId, blockId, trigger element
-      const openButtons = Array.from(host.querySelectorAll('button')).filter(btn =>
-        btn.textContent?.includes('Open in Workspace'),
-      ) as HTMLButtonElement[];
+      const openButtons = Array.from(
+        host.querySelectorAll('.vl-rich-card__actions button'),
+      ).filter(btn => btn.textContent?.includes('Open in Workspace')) as HTMLButtonElement[];
       expect(openButtons).toHaveLength(2);
       openButtons[0]!.focus();
       expect(document.activeElement).toBe(openButtons[0]);
