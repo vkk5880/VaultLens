@@ -57,7 +57,7 @@ class VaultZeroLeakUiTest {
                         errorMessage = null,
                         packages = listOf(VaultPackageSummaryUi("leaked-id", "Secret Tax Ledger", "VAULT", 9, 3)),
                         biometricAvailable = false,
-                        biometricGateReason = "Biometric unlock disabled until hardware enrollment is verified in A09.02.",
+                        biometricGateReason = "Biometric unlock disabled until device biometrics are enrolled.",
                     ),
                     onUnlockWithPassphrase = { submittedPassphrase = it },
                     onUnlockWithBiometric = {},

@@ -12,6 +12,7 @@ import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -135,7 +136,8 @@ class AppearanceAndActionHonestyTest {
     }
 
     @Test
-    fun `gated P1 sync speech and biometric controls render disabled with visible explanation text`() {
+    fun `gated sync speech and biometric controls render disabled with clean explanation text and no internal codes`() {
+        var openSyncHubClicked = false
         composeRule.setContent {
             VaultLensTheme {
                 SettingsScreen(
@@ -157,25 +159,71 @@ class AppearanceAndActionHonestyTest {
                     onOpenInspector = {},
                     onExportBackup = {},
                     onConfirmDeleteAll = {},
+                    onOpenSyncHub = { openSyncHubClicked = true },
                 )
             }
         }
 
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_sync_switch").performScrollTo().assertIsNotEnabled()
-        composeRule.onNodeWithText("Disabled until A09.03 rules & cross-device proof pass", substring = true)
+        composeRule.onNodeWithText("Sync unavailable until Firebase is configured", substring = true)
             .performScrollTo()
             .assertIsDisplayed()
 
+        composeRule.onNodeWithTag("settings_open_sync_hub_btn").performScrollTo().performClick()
+        assertTrue(openSyncHubClicked)
+        composeRule.onNodeWithText("Open Sync Hub").assertIsDisplayed()
+
         composeRule.onNodeWithTag("settings_speech_switch").performScrollTo().assertIsNotEnabled()
-        composeRule.onNodeWithText("Offline dictation disabled", substring = true)
+        composeRule.onNodeWithText("Offline voice dictation unavailable", substring = true)
             .performScrollTo()
             .assertIsDisplayed()
 
         composeRule.onNodeWithTag("settings_biometric_switch").performScrollTo().assertIsNotEnabled()
-        composeRule.onNodeWithText("Biometric unlock", substring = true)
+        composeRule.onNodeWithText("Requires enrolled device biometrics", substring = true)
             .performScrollTo()
             .assertIsDisplayed()
+
+        listOf("A09.02", "A09.03", "A08.01", "A08.02", "(P1)").forEach { jargon ->
+            assertEquals(0, composeRule.onAllNodesWithText(jargon, substring = true).fetchSemanticsNodes().size)
+        }
+    }
+
+    @Test
+    fun `enrolled biometric switch toggles when biometricAvailable is true`() {
+        var biometricEnabled by mutableStateOf(false)
+        composeRule.setContent {
+            VaultLensTheme {
+                SettingsScreen(
+                    state = SettingsUiState(
+                        isDeviceOnly = true,
+                        nanoStatusLabel = "Ready Offline",
+                        vaultTimeoutMinutes = 5,
+                        isSyncAvailable = false,
+                        isSyncEnabled = false,
+                        speechGateEnabled = false,
+                        groundingGateEnabled = false,
+                        liveGateEnabled = false,
+                        privacyAuditSummary = "Zero cloud egress",
+                        biometricAvailable = true,
+                        isBiometricEnabled = biometricEnabled,
+                    ),
+                    onToggleDeviceOnly = {},
+                    onSelectVaultTimeout = {},
+                    onToggleSync = {},
+                    onOpenInspector = {},
+                    onExportBackup = {},
+                    onConfirmDeleteAll = {},
+                    onToggleBiometric = { biometricEnabled = it },
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_biometric_switch").performScrollTo().assertIsEnabled().assertIsOff().performClick()
+        composeRule.waitForIdle()
+        assertTrue(biometricEnabled)
+        composeRule.onNodeWithTag("settings_biometric_switch").assertIsOn()
     }
 
     @Test
@@ -213,7 +261,7 @@ class AppearanceAndActionHonestyTest {
             "Appearance & Motion",
             "Vault Auto-Lock",
             "Storage & Local Backup",
-            "Encrypted Cloud Sync (P1)",
+            "Encrypted Cloud Sync",
             "System",
             "Light",
             "Dark",

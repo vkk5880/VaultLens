@@ -60,15 +60,16 @@ data class SettingsUiState(
     val isStrictPending: Boolean = false,
     val isBusy: Boolean = false,
     val biometricAvailable: Boolean = false,
-    val biometricGateReason: String = "Biometric unlock disabled until hardware enrollment is verified in A09.02.",
-    val speechGateReason: String = "Offline dictation disabled pending A08.01 device verification.",
-    val groundingGateReason: String = "Grounded search disabled pending A08.02 / A09.02 verification.",
-    val liveGateReason: String = "Live voice session disabled pending A08.02 / A09.02 verification.",
-    val syncGateReason: String = "Disabled until A09.03 rules & cross-device proof pass.",
+    val biometricGateReason: String = "Requires enrolled device biometrics",
+    val speechGateReason: String = "Offline voice dictation unavailable",
+    val groundingGateReason: String = "Grounded search unavailable",
+    val liveGateReason: String = "Live voice session unavailable",
+    val syncGateReason: String = "Sync unavailable until Firebase is configured",
+    val isBiometricEnabled: Boolean = false,
 )
 
 /**
- * Privacy, AI capability disclosures, appearance & motion, Vault timeout, backup, and P1 Sync controls.
+ * Privacy, AI capability disclosures, appearance & motion, Vault timeout, backup, and encrypted sync controls.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -84,6 +85,7 @@ fun SettingsScreen(
     onSelectAppearanceMode: (AppearanceMode) -> Unit = {},
     onToggleReducedMotion: (Boolean) -> Unit = {},
     onOpenSyncHub: (() -> Unit)? = null,
+    onToggleBiometric: ((Boolean) -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -123,6 +125,25 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("Settings & Privacy Controls", style = MaterialTheme.typography.headlineMedium, color = trust.primaryInk)
+
+        state.recentActionStatus?.takeIf { it.isNotBlank() }?.let { status ->
+            Card(
+                shape = MaterialTheme.shapes.small,
+                colors = CardDefaults.cardColors(containerColor = trust.onDeviceContainer),
+                border = BorderStroke(1.dp, trust.onDeviceBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = status,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = trust.onDeviceTeal,
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite }
+                        .testTag("settings_action_status"),
+                )
+            }
+        }
 
         // 1. Privacy & Security
         SettingsSectionCard(title = "Privacy & Security") {
@@ -201,8 +222,8 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Encrypted Cloud Sync (P1)
-        SettingsSectionCard(title = "Encrypted Cloud Sync (P1)") {
+        // 3. Encrypted Cloud Sync
+        SettingsSectionCard(title = "Encrypted Cloud Sync") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -214,7 +235,7 @@ fun SettingsScreen(
                         text = when {
                             !state.isSyncAvailable -> state.syncGateReason
                             state.isDeviceOnly -> "Paused while Device Only Shield is active."
-                            else -> "Available after device verification"
+                            else -> "Ready to sync encrypted changes"
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = trust.mutedMetadata,
@@ -233,7 +254,7 @@ fun SettingsScreen(
                     modifier = Modifier
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("settings_open_sync_hub_btn"),
-                ) { Text("Open Sync Hub (P1)") }
+                ) { Text("Open Sync Hub") }
             }
         }
 
@@ -302,10 +323,15 @@ fun SettingsScreen(
             }
             GatedCapabilityRow(
                 title = "Biometric Vault Unlock",
-                checked = false,
-                enabled = state.biometricAvailable,
-                reason = state.biometricGateReason,
+                checked = state.isBiometricEnabled,
+                enabled = state.biometricAvailable && !state.isBusy,
+                reason = if (state.biometricAvailable) {
+                    "Unlock your Sealed Vault using device biometrics"
+                } else {
+                    state.biometricGateReason
+                },
                 testTag = "settings_biometric_switch",
+                onCheckedChange = { onToggleBiometric?.invoke(it) },
             )
         }
 
@@ -313,36 +339,25 @@ fun SettingsScreen(
         SettingsSectionCard(title = "On-Device AI & Capabilities") {
             Text("Gemini Nano: ${state.nanoStatusLabel}", style = MaterialTheme.typography.labelMedium, color = trust.onDeviceTeal)
             GatedCapabilityRow(
-                title = "Offline Dictation (P1)",
+                title = "Offline Dictation",
                 checked = state.speechGateEnabled,
                 enabled = false,
                 reason = state.speechGateReason,
                 testTag = "settings_speech_switch",
             )
             GatedCapabilityRow(
-                title = "Grounded Search (P1)",
+                title = "Grounded Search",
                 checked = state.groundingGateEnabled,
                 enabled = false,
                 reason = state.groundingGateReason,
                 testTag = "settings_grounding_switch",
             )
             GatedCapabilityRow(
-                title = "Live Voice Session (P1)",
+                title = "Live Voice Session",
                 checked = state.liveGateEnabled,
                 enabled = false,
                 reason = state.liveGateReason,
                 testTag = "settings_live_switch",
-            )
-        }
-
-        state.recentActionStatus?.takeIf { it.isNotBlank() }?.let { status ->
-            Text(
-                text = status,
-                style = MaterialTheme.typography.labelMedium,
-                color = trust.onDeviceTeal,
-                modifier = Modifier
-                    .semantics { liveRegion = LiveRegionMode.Polite }
-                    .testTag("settings_action_status"),
             )
         }
     }
@@ -377,6 +392,7 @@ private fun GatedCapabilityRow(
     enabled: Boolean,
     reason: String,
     testTag: String,
+    onCheckedChange: (Boolean) -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     Row(
@@ -391,7 +407,7 @@ private fun GatedCapabilityRow(
         Switch(
             checked = checked,
             enabled = enabled,
-            onCheckedChange = {},
+            onCheckedChange = onCheckedChange,
             modifier = Modifier.testTag(testTag),
         )
     }
