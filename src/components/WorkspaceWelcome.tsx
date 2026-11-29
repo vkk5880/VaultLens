@@ -1,0 +1,122 @@
+import { useId } from 'react';
+import { UiIcon, type UiIconName } from './UiButton';
+import { UiBanner, UiProgress } from './UiFeedback';
+
+export interface WorkspaceWelcomeProps {
+  loading?: boolean | undefined;
+  storageError?: string | null | undefined;
+  busy?: boolean | undefined;
+  onAskKnowledge: () => void;
+  onExploreDocument: () => void;
+  onAnalyzeSpreadsheet: () => void;
+  onCaptureKnowledge: () => void;
+}
+
+interface WelcomeCardItem {
+  id: string;
+  title: string;
+  description: string;
+  icon: UiIconName;
+  onAction: () => void;
+}
+
+export function WorkspaceWelcome({
+  loading = false,
+  storageError,
+  busy = false,
+  onAskKnowledge,
+  onExploreDocument,
+  onAnalyzeSpreadsheet,
+  onCaptureKnowledge,
+}: WorkspaceWelcomeProps) {
+  const baseId = useId();
+  const trimmedError = storageError?.trim() ?? '';
+
+  const cards: readonly WelcomeCardItem[] = [
+    {
+      id: 'ask',
+      title: 'Ask your knowledge',
+      description: 'Start a private local chat grounded in your saved workspace.',
+      icon: 'chat',
+      onAction: onAskKnowledge,
+    },
+    {
+      id: 'document',
+      title: 'Explore a document',
+      description: 'Import a local PDF, text, or office file for on-device inspection.',
+      icon: 'document',
+      onAction: onExploreDocument,
+    },
+    {
+      id: 'spreadsheet',
+      title: 'Analyze a spreadsheet',
+      description: 'Open CSV or Excel datasets for exact local computation.',
+      icon: 'chart',
+      onAction: onAnalyzeSpreadsheet,
+    },
+    {
+      id: 'capture',
+      title: 'Capture knowledge',
+      description: 'Save structured notes, facts, contacts, tasks, or receipts locally.',
+      icon: 'plus',
+      onAction: onCaptureKnowledge,
+    },
+  ];
+
+  return (
+    <section className="vl-welcome" aria-label="Workspace welcome">
+      <div className="vl-welcome__hero">
+        <span className="vl-welcome__halo" aria-hidden="true">
+          <UiIcon name="shield" size={40} />
+        </span>
+        <h1 className="vl-heading-welcome">Your knowledge. Your control.</h1>
+        <p className="vl-welcome__subtitle">
+          Private local capture, deterministic spreadsheet math, and explicit consent
+          before a single byte leaves your device.
+        </p>
+      </div>
+
+      {trimmedError ? (
+        <UiBanner
+          tone="danger"
+          title="Local storage unavailable"
+          message={trimmedError}
+        />
+      ) : loading ? (
+        <div className="vl-card vl-welcome__status">
+          <UiProgress variant="spinner" label="Opening local storage…" />
+        </div>
+      ) : (
+        <div className="vl-welcome__grid">
+          {cards.map(card => {
+            const titleId = `${baseId}-${card.id}-title`;
+            const descId = `${baseId}-${card.id}-desc`;
+            return (
+              <button
+                key={card.id}
+                type="button"
+                className="vl-card vl-welcome__card"
+                aria-labelledby={titleId}
+                aria-describedby={descId}
+                disabled={busy}
+                onClick={card.onAction}
+              >
+                <span className="vl-welcome__card-icon" aria-hidden="true">
+                  <UiIcon name={card.icon} size={20} />
+                </span>
+                <span className="vl-welcome__card-copy">
+                  <span id={titleId} className="vl-heading-card">
+                    {card.title}
+                  </span>
+                  <span id={descId} className="vl-welcome__card-desc">
+                    {card.description}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}

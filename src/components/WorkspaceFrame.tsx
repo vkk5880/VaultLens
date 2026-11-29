@@ -1,0 +1,369 @@
+import {
+  createContext,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
+import { UiButton, UiIcon, type UiIconName } from './UiButton';
+import './workspace-frame.css';
+
+export type WorkspaceSection =
+  | 'chats'
+  | 'knowledge'
+  | 'vault'
+  | 'notes'
+  | 'analytics'
+  | 'settings';
+
+export const WORKSPACE_SECTIONS: readonly {
+  id: WorkspaceSection;
+  label: string;
+  icon: UiIconName;
+}[] = [
+  { id: 'chats', label: 'Chats', icon: 'chat' },
+  { id: 'knowledge', label: 'Knowledge', icon: 'document' },
+  { id: 'vault', label: 'Vault', icon: 'lock' },
+  { id: 'notes', label: 'Notes', icon: 'note' },
+  { id: 'analytics', label: 'Analytics', icon: 'chart' },
+  { id: 'settings', label: 'Settings', icon: 'info' },
+];
+
+const PRIMARY_NAV_SECTIONS = WORKSPACE_SECTIONS.filter(s => s.id !== 'settings');
+
+export interface WorkspaceFrameConfig {
+  sidebar?: ReactNode | undefined;
+  sidebarBody?: ReactNode | undefined;
+  topbar?: ReactNode | undefined;
+  title?: string | undefined;
+  activeSection?: WorkspaceSection | undefined;
+  onSelectSection?: ((section: WorkspaceSection) => void) | undefined;
+  onNewChat?: (() => void) | undefined;
+  newChatDisabled?: boolean | undefined;
+  onSearch?: (() => void) | undefined;
+  vaultUnlocked?: boolean | undefined;
+  rightSlot?: ReactNode | undefined;
+  rightSlotLabel?: string | undefined;
+  sidebarCollapsed?: boolean | undefined;
+  onSidebarCollapsedChange?: ((collapsed: boolean) => void) | undefined;
+  mobileNavOpen?: boolean | undefined;
+  onMobileNavOpenChange?: ((open: boolean) => void) | undefined;
+}
+
+export interface WorkspaceFrameProps extends WorkspaceFrameConfig {
+  children?: ReactNode | undefined;
+}
+
+interface WorkspaceFrameHostApi {
+  updateConfig: (config: WorkspaceFrameConfig | null) => void;
+}
+
+const WorkspaceFrameHostContext = createContext<WorkspaceFrameHostApi | null>(null);
+
+function sectionTitle(section?: WorkspaceSection): string {
+  const match = WORKSPACE_SECTIONS.find(item => item.id === section);
+  return match?.label ?? 'VaultLens';
+}
+
+export function WorkspaceFrame(props: WorkspaceFrameProps) {
+  const host = useContext(WorkspaceFrameHostContext);
+  const [overrideConfig, setOverrideConfig] = useState<WorkspaceFrameConfig | null>(null);
+  const [internalMobileOpen, setInternalMobileOpen] = useState(false);
+  const [internalCollapsed, setInternalCollapsed] = useState(false);
+
+  const {
+    sidebar,
+    sidebarBody,
+    topbar,
+    title,
+    activeSection,
+    onSelectSection,
+    onNewChat,
+    newChatDisabled,
+    onSearch,
+    vaultUnlocked,
+    rightSlot,
+    rightSlotLabel,
+    sidebarCollapsed,
+    onSidebarCollapsedChange,
+    mobileNavOpen,
+    onMobileNavOpenChange,
+    children,
+  } = props;
+
+  useLayoutEffect(() => {
+    if (!host) return;
+    host.updateConfig({
+      sidebar,
+      sidebarBody,
+      topbar,
+      title,
+      activeSection,
+      onSelectSection,
+      onNewChat,
+      newChatDisabled,
+      onSearch,
+      vaultUnlocked,
+      rightSlot,
+      rightSlotLabel,
+      sidebarCollapsed,
+      onSidebarCollapsedChange,
+      mobileNavOpen,
+      onMobileNavOpenChange,
+    });
+  }, [
+    host,
+    sidebar,
+    sidebarBody,
+    topbar,
+    title,
+    activeSection,
+    onSelectSection,
+    onNewChat,
+    newChatDisabled,
+    onSearch,
+    vaultUnlocked,
+    rightSlot,
+    rightSlotLabel,
+    sidebarCollapsed,
+    onSidebarCollapsedChange,
+    mobileNavOpen,
+    onMobileNavOpenChange,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!host) return;
+    return () => host.updateConfig(null);
+  }, [host]);
+
+  // If mounted inside an outer WorkspaceFrame (e.g. App -> LocalKnowledge), delegate chrome slots upward
+  // while preserving a single #workspace-main landmark and avoiding remounting LocalKnowledge.
+  if (host) {
+    return <>{children}</>;
+  }
+
+  const active = overrideConfig ?? props;
+  const resolvedMobileOpen = active.mobileNavOpen ?? internalMobileOpen;
+  const setMobileOpen = (next: boolean) => {
+    if (active.onMobileNavOpenChange) {
+      active.onMobileNavOpenChange(next);
+    } else {
+      setInternalMobileOpen(next);
+    }
+  };
+  const collapsed = active.sidebarCollapsed ?? internalCollapsed;
+  const setCollapsed = (next: boolean) => {
+    if (active.onSidebarCollapsedChange) {
+      active.onSidebarCollapsedChange(next);
+    } else {
+      setInternalCollapsed(next);
+    }
+  };
+  const hasStudio = Boolean(active.rightSlot);
+  const settingsActive = active.activeSection === 'settings';
+
+  const defaultSidebar = (
+    <div className="vl-shell__sidebar-inner">
+      <div className="vl-shell__sidebar-brand">
+        {!collapsed ? (
+          <div className="vl-shell__brand">
+            <UiIcon name="shield" size={24} className="vl-shell__brand-icon" />
+            <span>VaultLens</span>
+          </div>
+        ) : null}
+        <UiButton
+          variant="icon"
+          icon={collapsed ? 'expand' : 'chevron'}
+          aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          aria-expanded={!collapsed}
+          tooltip={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          onClick={() => setCollapsed(!collapsed)}
+        />
+      </div>
+
+      {active.onNewChat ? (
+        <div className="vl-shell__sidebar-cta">
+          <UiButton
+            variant="primary"
+            icon="plus"
+            block={!collapsed}
+            disabled={active.newChatDisabled}
+            aria-label="New chat"
+            title="New chat"
+            onClick={() => {
+              active.onNewChat?.();
+              setMobileOpen(false);
+            }}
+          >
+            {collapsed ? null : 'New chat'}
+          </UiButton>
+        </div>
+      ) : null}
+
+      {active.onSelectSection ? (
+        <nav aria-label="Workspace sections" className="vl-shell__nav-list">
+          {PRIMARY_NAV_SECTIONS.map(section => {
+            const isCurrent = active.activeSection === section.id;
+            const iconName: UiIconName =
+              section.id === 'vault'
+                ? active.vaultUnlocked
+                  ? 'unlock'
+                  : 'lock'
+                : section.icon;
+            return (
+              <button
+                key={section.id}
+                type="button"
+                className={
+                  isCurrent
+                    ? 'vl-nav-item vl-text-nav vl-selected'
+                    : 'vl-nav-item vl-text-nav'
+                }
+                aria-current={isCurrent ? 'page' : undefined}
+                aria-label={
+                  section.id === 'vault'
+                    ? active.vaultUnlocked
+                      ? 'Vault (unlocked)'
+                      : 'Vault (locked)'
+                    : section.label
+                }
+                data-vault-unlocked={
+                  section.id === 'vault'
+                    ? active.vaultUnlocked
+                      ? 'true'
+                      : 'false'
+                    : undefined
+                }
+                title={section.label}
+                onClick={() => {
+                  active.onSelectSection?.(section.id);
+                  setMobileOpen(false);
+                }}
+              >
+                <UiIcon name={iconName} size={18} />
+                {collapsed ? null : <span className="vl-nav-item__label">{section.label}</span>}
+              </button>
+            );
+          })}
+          {active.onSearch ? (
+            <button
+              type="button"
+              className="vl-nav-item vl-text-nav"
+              aria-label="Search"
+              title="Search (/)"
+              onClick={() => {
+                active.onSearch?.();
+                setMobileOpen(false);
+              }}
+            >
+              <UiIcon name="search" size={18} />
+              {collapsed ? null : (
+                <>
+                  <span className="vl-nav-item__label">Search</span>
+                  <kbd className="vl-nav-item__shortcut" aria-hidden="true">
+                    /
+                  </kbd>
+                </>
+              )}
+            </button>
+          ) : null}
+        </nav>
+      ) : null}
+
+      {!collapsed && active.sidebarBody ? (
+        <div className="vl-shell__sidebar-scroll">{active.sidebarBody}</div>
+      ) : null}
+
+      {active.onSelectSection ? (
+        <div className="vl-shell__sidebar-footer">
+          <button
+            type="button"
+            className={
+              settingsActive
+                ? 'vl-nav-item vl-text-nav vl-selected'
+                : 'vl-nav-item vl-text-nav'
+            }
+            aria-current={settingsActive ? 'page' : undefined}
+            aria-label="Settings"
+            title="Settings"
+            onClick={() => {
+              active.onSelectSection?.('settings');
+              setMobileOpen(false);
+            }}
+          >
+            <UiIcon name="info" size={18} />
+            {collapsed ? null : <span className="vl-nav-item__label">Settings</span>}
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const hostApi = useMemo<WorkspaceFrameHostApi>(
+    () => ({ updateConfig: setOverrideConfig }),
+    [],
+  );
+
+  return (
+    <WorkspaceFrameHostContext.Provider value={hostApi}>
+      <div
+        className="vl-shell"
+        data-has-studio={hasStudio ? 'true' : 'false'}
+        data-sidebar-collapsed={collapsed ? 'true' : 'false'}
+        data-mobile-nav-open={resolvedMobileOpen ? 'true' : 'false'}
+      >
+        <aside className="vl-shell__sidebar" aria-label="Workspace navigation">
+          {active.sidebar ?? defaultSidebar}
+        </aside>
+
+        {resolvedMobileOpen ? (
+          <button
+            type="button"
+            className="vl-shell__backdrop"
+            aria-label="Close navigation drawer"
+            onClick={() => setMobileOpen(false)}
+          />
+        ) : null}
+
+        <div className="vl-shell__center">
+          <header className="vl-shell__topbar">
+            <div className="vl-shell__topbar-left">
+              <UiButton
+                variant="icon"
+                icon="more"
+                aria-label={resolvedMobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
+                aria-expanded={resolvedMobileOpen}
+                className="vl-shell__mobile-toggle"
+                onClick={() => setMobileOpen(!resolvedMobileOpen)}
+              />
+              {active.topbar ? null : (
+                <span className="vl-shell__topbar-title">
+                  {active.title ?? sectionTitle(active.activeSection)}
+                </span>
+              )}
+            </div>
+            {active.topbar ? (
+              <div className="vl-shell__topbar-slot">{active.topbar}</div>
+            ) : null}
+          </header>
+
+          <div className="vl-shell__scroll">
+            <main id="workspace-main" tabIndex={-1} aria-label="VaultLens workspace">
+              {children}
+            </main>
+          </div>
+        </div>
+
+        {hasStudio ? (
+          <aside
+            className="vl-shell__studio"
+            aria-label={active.rightSlotLabel ?? 'Detail panel'}
+          >
+            {active.rightSlot}
+          </aside>
+        ) : null}
+      </div>
+    </WorkspaceFrameHostContext.Provider>
+  );
+}
