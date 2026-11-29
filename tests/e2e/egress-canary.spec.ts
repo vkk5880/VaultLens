@@ -169,3 +169,91 @@ test('local network recorder detects deliberately transmitted synthetic canaries
     await launched.dispose();
   }
 });
+
+test('FIX-06: CSV analytics and denied export lifecycle leak zero synthetic canaries across main thread and workers', async ({ baseURL }, info) => {
+  test.skip(info.project.name !== 'chromium', 'Deterministic disposable local Chromium cohort');
+  if (!baseURL) throw new Error('Explicit local target required');
+  test.setTimeout(60_000);
+  const origin = new URL(baseURL).origin;
+  const launched = await launchCaptureBrowser();
+  try {
+    const recorder = await openNetworkRecorder(launched.endpoint, origin, containsPrivateCanary);
+    try {
+      const browser = await chromium.connectOverCDP(launched.endpoint);
+      try {
+        const context = browser.contexts()[0];
+        if (!context) throw new Error('Missing isolated context');
+        const page = await context.newPage();
+        let downloads = 0;
+        page.on('download', () => {
+          downloads += 1;
+        });
+
+        await page.goto(origin);
+        const knowledge = page.getByRole('region', { name: 'Local knowledge' });
+        await expect(knowledge.getByText('Local storage ready.')).toBeVisible();
+
+        await selectSection(page, 'Knowledge');
+        await knowledge.getByLabel('Record type').selectOption('document');
+        await knowledge.getByLabel('Title', { exact: true }).fill('Canary CSV Ledger');
+        await knowledge.getByLabel('Content', { exact: true }).fill('CDP CSV canary fixture');
+        await knowledge.getByRole('button', { name: 'Save document' }).click();
+        await knowledge.getByRole('button', { name: /Canary CSV Ledger/ }).click();
+
+        const attachments = knowledge.getByRole('region', { name: 'Document attachments' });
+        const csvPayload = [
+          'category,amount',
+          `"${privateCanaries[0]}",42.50`,
+          `"${privateCanaries[1]}",57.50`,
+        ].join('\n');
+        await attachments.getByLabel('Select local file').setInputFiles({
+          name: 'canary-ledger.csv',
+          mimeType: 'text/csv',
+          buffer: Buffer.from(csvPayload, 'utf8'),
+        });
+        page.once('dialog', dialog => void dialog.accept());
+        await attachments.getByRole('button', { name: 'Attach original' }).click();
+
+        const csvPanel = attachments.getByRole('region', { name: 'CSV import and analysis' });
+        await csvPanel.getByRole('button', { name: 'Inspect CSV' }).click();
+        const amountFieldset = csvPanel.locator('fieldset', { hasText: 'amount (c2)' });
+        await amountFieldset.getByLabel('Type').selectOption('decimal');
+        await amountFieldset.getByLabel('Decimal scale').fill('2');
+        await csvPanel.getByRole('button', { name: 'Validate typed rows' }).click();
+        await expect(csvPanel.getByText('2 accepted; 0 rejected.')).toBeVisible();
+        await csvPanel.getByRole('button', { name: 'Confirm immutable dataset' }).click();
+
+        const analysis = csvPanel.getByRole('region', { name: 'Local CSV analysis' });
+        await analysis.getByLabel('Operation').selectOption('sum');
+        await analysis.getByLabel('Column').selectOption('c2');
+        await analysis.getByLabel('Group by').selectOption('c1');
+        await analysis.getByRole('button', { name: 'Calculate locally' }).click();
+
+        const results = analysis.getByRole('region', { name: 'Analytics results' });
+        await expect(results).toBeVisible({ timeout: 20_000 });
+        await expect(results.getByText('42.50')).toBeVisible();
+        await expect(results.getByText('57.50')).toBeVisible();
+
+        await results.getByRole('button', { name: 'Export formula-neutral CSV' }).click();
+        await expect(results.getByText('CSV export denied by privacy policy or stale source.')).toBeVisible();
+        expect(downloads).toBe(0);
+
+        expect(recorder.coverage.has('page')).toBe(true);
+        expect(recorder.coverage.has('worker')).toBe(true);
+        expect(recorder.canaryHits).toBe(0);
+        expect(recorder.gaps).toBe(0);
+        expect(recorder.observations.filter(entry => entry.category === 'external')).toEqual([]);
+        const serializedObservations = JSON.stringify(recorder.observations);
+        for (const canary of privateCanaries) {
+          expect(serializedObservations).not.toContain(canary);
+        }
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      await recorder.dispose();
+    }
+  } finally {
+    await launched.dispose();
+  }
+});
