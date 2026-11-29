@@ -434,3 +434,120 @@
   line-height: var(--line-height-heading);
   color: var(--color-muted);
 }
+
+/* Protected Preview, Governance & Collapsible Password Cards (UI-08.04) */
+
+.vl-vault-preview-card {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-vault-preview-card__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-vault-preview-card__label {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-nav);
+  color: var(--color-muted);
+}
+
+.vl-vault-preview-card .vl-vault-preview-pre {
+  border: none;
+  padding: 0;
+  background-color: transparent;
+}
+
+.vl-vault-governance-card {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.vl-vault-governance-desc {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+  color: var(--color-muted);
+}
+
+.vl-vault-danger-zone {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-vault-password-card {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.vl-vault-collapse-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  justify-self: stretch;
+  min-height: var(--control-height-button);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  color: var(--color-text);
+  box-shadow: none;
+  font-size: var(--font-size-card);
+  font-weight: var(--font-weight-card);
+  text-align: left;
+}
+
+.vl-vault-collapse-btn:hover:not(:disabled) {
+  background-color: var(--color-button-bg-hover);
+  border-color: var(--color-button-border-hover);
+  box-shadow: none;
+}
+
+.vl-vault-collapse-btn__title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-vault-password-body {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-vault-collapse-btn {
+    min-height: var(--touch-target-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-vault-collapse-btn {
+    transition: none;
+  }
+}
