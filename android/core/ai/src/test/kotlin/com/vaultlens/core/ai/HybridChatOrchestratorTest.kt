@@ -39,6 +39,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -666,5 +667,138 @@ class HybridChatOrchestratorTest {
         externalJob.join()
         assertTrue(externalJob.isCancelled)
         assertTrue(orchestrator2.events.value is ChatRunEvent.Cancelled)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `eventStream delivers every intermediate and rapid terminal event without dropping`() = runTest {
+        val transport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.ON_DEVICE
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                emit(HybridStreamChunk("A", ObservedInferenceSource.ON_DEVICE, false))
+                emit(HybridStreamChunk("B", ObservedInferenceSource.ON_DEVICE, false))
+                emit(HybridStreamChunk("C", ObservedInferenceSource.ON_DEVICE, true))
+            }
+        }
+        val adapter = HybridInferenceAdapter(broker, nanoMgr, transport, { epochStore.epoch.value })
+        val ramIndex = VaultRamSearchIndex(VaultSession(), backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, VaultSession())
+        val registry = BoundedToolRegistry(db, writerLock, retrieval, { epochStore.epoch.value })
+        val orchestrator = HybridChatOrchestrator(db, writerLock, adapter, nanoMgr, registry, { epochStore.epoch.value })
+
+        val collected = mutableListOf<ChatRunEvent>()
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            orchestrator.eventStream.collect { collected.add(it) }
+        }
+
+        val terminal = orchestrator.runTurn(
+            ChatTurnRequest(
+                profileId = profileId,
+                chatId = "12121212-1212-4121-8121-121212121212",
+                prompt = "Stream all events",
+                mode = ComposerMode.PREFER_DEVICE,
+                strictDeviceOnly = true,
+                chatLocalOnly = true,
+                vaultActive = false,
+                publicEligible = false,
+                exactApproval = false,
+                fallbackVerified = false,
+                cloudReady = false,
+                richResponsesEnabled = false,
+            )
+        )
+        assertTrue(terminal is ChatRunEvent.Completed)
+        assertEquals(6, collected.size)
+        assertTrue(collected[0] is ChatRunEvent.Planning)
+        assertTrue(collected[1] is ChatRunEvent.Retrieving)
+        assertEquals("A", (collected[2] as ChatRunEvent.Generating).previewText)
+        assertEquals("AB", (collected[3] as ChatRunEvent.Generating).previewText)
+        assertEquals("ABC", (collected[4] as ChatRunEvent.Generating).previewText)
+        assertTrue(collected[5] is ChatRunEvent.Completed)
+        collectJob.cancel()
+    }
+
+    @Test
+    fun `singleTurnPublicNoTools sends zero history, executes zero tools, skips scoped record evidence, and records redactionApplied`() = runTest {
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+
+        val cloudNoteId = "abababab-abab-4aba-8aba-abababababab"
+        val cloudBody = "Project Helios architecture memo with APPROVED_CLOUD marker."
+        db.normalRecordDao().upsert(
+            NormalRecordEntity(
+                profileId = profileId,
+                id = cloudNoteId,
+                revision = 1L,
+                kind = "note",
+                title = "Helios Public Spec",
+                storageTier = "NORMAL",
+                egressPolicy = "APPROVED_CLOUD",
+                syncPolicy = "NEVER",
+                policyVersion = 1L,
+                policyEpoch = epochStore.epoch.value,
+                recordJson = cloudBody,
+                payloadBytes = cloudBody.length.toLong(),
+                updatedAt = "2026-11-29T12:00:00Z",
+            )
+        )
+        ftsIndex.indexNormalRecord(profileId, cloudNoteId, "Helios Public Spec", cloudBody, "NORMAL", "APPROVED_CLOUD")
+
+        val historyCanary = "UNREDACTED_PRIOR_USER_SECRET_HISTORY_987"
+        val capturedCloudPrompt = AtomicReference("")
+        val transport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.IN_CLOUD
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                capturedCloudPrompt.set(prompt)
+                emit(HybridStreamChunk("Sanitized public answer.", ObservedInferenceSource.IN_CLOUD, true))
+            }
+        }
+        val adapter = HybridInferenceAdapter(broker, nanoMgr, transport, { epochStore.epoch.value })
+        val ramIndex = VaultRamSearchIndex(VaultSession(), backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, VaultSession())
+        val registry = BoundedToolRegistry(db, writerLock, retrieval, { epochStore.epoch.value })
+        val orchestrator = HybridChatOrchestrator(db, writerLock, adapter, nanoMgr, registry, { epochStore.epoch.value })
+
+        val event = orchestrator.runTurn(
+            ChatTurnRequest(
+                profileId = profileId,
+                chatId = "34343434-3434-4343-8343-343434343434",
+                prompt = "Summarize Project Helios public question",
+                hostConversationHistory = listOf("User: $historyCanary", "Assistant: Prior reply"),
+                mode = ComposerMode.CLOUD_ONLY,
+                strictDeviceOnly = false,
+                chatLocalOnly = false,
+                vaultActive = false,
+                publicEligible = true,
+                exactApproval = true,
+                fallbackVerified = true,
+                cloudReady = true,
+                cloudGrant = EffectRequest.mint(
+                    "90909090-9090-4090-8090-909090909090",
+                    profileId,
+                    epochStore.epoch.value,
+                    0L,
+                    0L,
+                    EffectKind.CLOUD_AI,
+                    true,
+                ),
+                richResponsesEnabled = false,
+                scopedRecordId = cloudNoteId,
+                singleTurnPublicNoTools = true,
+            )
+        )
+
+        assertTrue(event is ChatRunEvent.Completed)
+        val completed = event as ChatRunEvent.Completed
+        assertEquals(0, completed.trace.toolCallCount)
+        assertTrue(completed.trace.redactionApplied)
+        assertTrue(completed.citations.isEmpty())
+        assertFalse(capturedCloudPrompt.get().contains(historyCanary))
+        assertFalse(capturedCloudPrompt.get().contains("Helios Public Spec"))
+        assertFalse(capturedCloudPrompt.get().contains("[Grounded Local Evidence]"))
+        assertEquals("Summarize Project Helios public question", capturedCloudPrompt.get())
     }
 }

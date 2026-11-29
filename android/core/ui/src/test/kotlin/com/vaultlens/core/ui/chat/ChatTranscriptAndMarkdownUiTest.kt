@@ -310,4 +310,36 @@ class ChatTranscriptAndMarkdownUiTest {
         composeRule.onNodeWithText("Summary with emphasized note.").assertIsDisplayed()
         composeRule.onNodeWithText("Done.").assertIsDisplayed()
     }
+
+    @Test
+    fun `inline model evidence citations render clickable Open link and invoke internal citation handler`() {
+        var clickedCitation: String? = null
+        val (renderedText, links) = parseSafeUiLinks(
+            line = "Travel totaled 55.00 USD [Source: Budget Note (ev_0_1)].",
+            isDeviceOnly = true,
+        )
+        assertEquals("Travel totaled 55.00 USD Budget Note [ev_0_1].", renderedText)
+        assertEquals(1, links.size)
+        assertEquals("vaultlens-source:ev_0_1", links.first().href)
+        assertTrue(links.first().isInternalSource)
+        assertTrue(links.first().isClickable)
+
+        composeRule.setContent {
+            VaultLensTheme {
+                SafeMarkdownBlock(
+                    markdown = "Travel totaled 55.00 USD [Source: Budget Note (ev_0_1)].",
+                    isDeviceOnly = true,
+                    onInternalCitationClick = { clickedCitation = it },
+                    onExternalLinkConfirmed = {},
+                    onCopyCodeBlock = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Budget Note [ev_0_1]", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("md_internal_link").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals("vaultlens-source:ev_0_1", clickedCitation)
+    }
 }

@@ -28,9 +28,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -155,6 +159,8 @@ data class ChatTurnRequest(
     val vaultAccess: VaultAccessScope? = null,
     val richResponsesEnabled: Boolean = true,
     val scopedRecordId: String? = null,
+    val singleTurnPublicNoTools: Boolean = false,
+    val redactionApplied: Boolean = false,
 )
 
 /**
@@ -175,6 +181,7 @@ class HybridChatOrchestrator(
         val job: Job,
         val composerMode: ComposerMode,
         val startMs: Long,
+        val redactionApplied: Boolean = false,
         @Volatile var preview: String = "",
         @Volatile var sdkMode: RequestedSdkMode? = null,
         @Volatile var observedSource: ObservedInferenceSource = ObservedInferenceSource.UNKNOWN,
@@ -189,10 +196,18 @@ class HybridChatOrchestrator(
     private val _events = MutableStateFlow<ChatRunEvent?>(null)
     val events: StateFlow<ChatRunEvent?> = _events.asStateFlow()
 
+    private val _eventStream = MutableSharedFlow<ChatRunEvent>(
+        replay = 0,
+        extraBufferCapacity = 128,
+        onBufferOverflow = BufferOverflow.SUSPEND,
+    )
+    val eventStream: SharedFlow<ChatRunEvent> = _eventStream.asSharedFlow()
+
     suspend fun runTurn(request: ChatTurnRequest): ChatRunEvent {
         val startMs = nowMs()
         val epoch = activeEpochProvider()
         val key = ChatRunKey(request.profileId, request.chatId, request.turnId, request.attemptId, epoch)
+        val effectiveRedactionApplied = request.redactionApplied || request.singleTurnPublicNoTools
         val callerJob = currentCoroutineContext()[Job]
         val runJob = Job(callerJob)
         val runState = ActiveRunState(
@@ -200,6 +215,7 @@ class HybridChatOrchestrator(
             job = runJob,
             composerMode = request.mode,
             startMs = startMs,
+            redactionApplied = effectiveRedactionApplied,
         )
         runMutex.withLock {
             activeRun?.job?.cancel(CancellationException("Replaced by newer attempt"))
@@ -222,13 +238,13 @@ class HybridChatOrchestrator(
                         request.routingConfig.maxPromptChars.coerceAtLeast(1),
                     )
                     if (request.prompt.isBlank() || request.prompt.length > maxAllowedPrompt) {
-                        val trace = buildTrace(key, request.mode, null, ObservedInferenceSource.UNKNOWN, "invalid-prompt", false, 0, null, startMs, TraceStatus.FAILED)
+                        val trace = buildTrace(key, request.mode, null, ObservedInferenceSource.UNKNOWN, "invalid-prompt", effectiveRedactionApplied, 0, null, startMs, TraceStatus.FAILED)
                         return@withContext publishTerminal(key, ChatRunEvent.Failed(key, "INVALID_INPUT", trace))
                     }
 
                     request.imageInput?.let { img ->
                         if (!img.validateBounds()) {
-                            val trace = buildTrace(key, request.mode, null, ObservedInferenceSource.UNKNOWN, "invalid-image", false, 0, null, startMs, TraceStatus.FAILED)
+                            val trace = buildTrace(key, request.mode, null, ObservedInferenceSource.UNKNOWN, "invalid-image", effectiveRedactionApplied, 0, null, startMs, TraceStatus.FAILED)
                             return@withContext publishTerminal(key, ChatRunEvent.Failed(key, "INVALID_INPUT", trace))
                         }
                     }
@@ -265,7 +281,7 @@ class HybridChatOrchestrator(
                         } else {
                             null
                         }
-                        val trace = buildTrace(key, request.mode, decision.effectiveSdkMode, ObservedInferenceSource.UNKNOWN, decision.reason, false, 0, null, startMs, TraceStatus.BLOCKED)
+                        val trace = buildTrace(key, request.mode, decision.effectiveSdkMode, ObservedInferenceSource.UNKNOWN, decision.reason, effectiveRedactionApplied, 0, null, startMs, TraceStatus.BLOCKED)
                         return@withContext publishTerminal(key, ChatRunEvent.Blocked(key, decision.reason, draftId, trace))
                     }
 
@@ -278,13 +294,11 @@ class HybridChatOrchestrator(
 
                     val selectedSdkMode = decision.effectiveSdkMode
                         ?: run {
-                            val trace = buildTrace(key, request.mode, null, ObservedInferenceSource.UNKNOWN, decision.reason, false, 0, null, startMs, TraceStatus.BLOCKED)
+                            val trace = buildTrace(key, request.mode, null, ObservedInferenceSource.UNKNOWN, decision.reason, effectiveRedactionApplied, 0, null, startMs, TraceStatus.BLOCKED)
                             return@withContext publishTerminal(key, ChatRunEvent.Blocked(key, decision.reason, null, trace))
                         }
                     sdkMode = selectedSdkMode
                     runState.sdkMode = selectedSdkMode
-
-                    emitIfCurrent(key, ChatRunEvent.Retrieving(key))
 
                     val ctx = OperationContext(
                         operationId = UUID.randomUUID().toString(),
@@ -296,85 +310,93 @@ class HybridChatOrchestrator(
                         deadlineElapsedMs = startMs + 30_000L,
                     )
                     ctxDeadlineElapsedMs = ctx.deadlineElapsedMs
-                    val evidenceTable = EvidenceTable(request.profileId, epoch)
                     val retrievalScope = if (selectedSdkMode == RequestedSdkMode.ONLY_ON_DEVICE) {
                         RetrievalScope.LOCAL_READ
                     } else {
                         RetrievalScope.CLOUD_ELIGIBLE
                     }
 
-                    val promptEvidence = withContext(Dispatchers.IO) {
-                        loadScopedRecordEvidence(
-                            profileId = request.profileId,
-                            expectedEpoch = epoch,
-                            scopedRecordId = request.scopedRecordId,
-                            retrievalScope = retrievalScope,
-                            vaultAccess = request.vaultAccess,
-                            evidenceTable = evidenceTable,
-                        )
-
-                        if (classification.searchTerms.isNotEmpty() && toolCount < MAX_TOOL_HOPS) {
-                            toolRegistry.execute(
-                                ctx = ctx,
-                                toolName = "search_memory",
-                                args = mapOf("query" to JsonPrimitive(classification.searchTerms.joinToString(" "))),
+                    val evidenceTable: EvidenceTable?
+                    val promptEvidence = if (request.singleTurnPublicNoTools) {
+                        evidenceTable = null
+                        emptyList()
+                    } else {
+                        emitIfCurrent(key, ChatRunEvent.Retrieving(key))
+                        val table = EvidenceTable(request.profileId, epoch)
+                        evidenceTable = table
+                        withContext(Dispatchers.IO) {
+                            loadScopedRecordEvidence(
+                                profileId = request.profileId,
+                                expectedEpoch = epoch,
+                                scopedRecordId = request.scopedRecordId,
                                 retrievalScope = retrievalScope,
-                                evidenceTable = evidenceTable,
                                 vaultAccess = request.vaultAccess,
+                                evidenceTable = table,
                             )
-                            toolCount++
-                            runState.toolCount = toolCount
-                        }
 
-                        // Multi-keyword fallback when implicit-AND FTS query found zero exact conjunction hits
-                        if (evidenceTable.allEntries().isEmpty() && classification.searchTerms.size > 1 && toolCount < MAX_TOOL_HOPS) {
-                            val candidateTerms = classification.searchTerms
-                                .sortedByDescending { it.length }
-                                .take(MAX_TOOL_HOPS - toolCount)
-                            for (term in candidateTerms) {
-                                if (toolCount >= MAX_TOOL_HOPS) break
+                            if (classification.searchTerms.isNotEmpty() && toolCount < MAX_TOOL_HOPS) {
                                 toolRegistry.execute(
                                     ctx = ctx,
                                     toolName = "search_memory",
-                                    args = mapOf("query" to JsonPrimitive(term)),
+                                    args = mapOf("query" to JsonPrimitive(classification.searchTerms.joinToString(" "))),
                                     retrievalScope = retrievalScope,
-                                    evidenceTable = evidenceTable,
+                                    evidenceTable = table,
                                     vaultAccess = request.vaultAccess,
                                 )
                                 toolCount++
                                 runState.toolCount = toolCount
                             }
-                        }
 
-                        // Broad summary/analytics fallback when user asks "Summarize my notes/dataset" without literal body terms
-                        if (evidenceTable.allEntries().isEmpty() &&
-                            toolCount < MAX_TOOL_HOPS &&
-                            classification.intent in setOf(RequestKind.SUMMARIZE, RequestKind.ANALYTICS, RequestKind.VAULT_SYNTHESIS)
-                        ) {
-                            val kindArg = if (classification.intent == RequestKind.ANALYTICS) {
-                                mapOf("kind" to JsonPrimitive("dataset"), "limit" to JsonPrimitive(MAX_GROUNDED_EVIDENCE_ITEMS))
-                            } else {
-                                mapOf("limit" to JsonPrimitive(MAX_GROUNDED_EVIDENCE_ITEMS))
+                            // Multi-keyword fallback when implicit-AND FTS query found zero exact conjunction hits
+                            if (table.allEntries().isEmpty() && classification.searchTerms.size > 1 && toolCount < MAX_TOOL_HOPS) {
+                                val candidateTerms = classification.searchTerms
+                                    .sortedByDescending { it.length }
+                                    .take(MAX_TOOL_HOPS - toolCount)
+                                for (term in candidateTerms) {
+                                    if (toolCount >= MAX_TOOL_HOPS) break
+                                    toolRegistry.execute(
+                                        ctx = ctx,
+                                        toolName = "search_memory",
+                                        args = mapOf("query" to JsonPrimitive(term)),
+                                        retrievalScope = retrievalScope,
+                                        evidenceTable = table,
+                                        vaultAccess = request.vaultAccess,
+                                    )
+                                    toolCount++
+                                    runState.toolCount = toolCount
+                                }
                             }
-                            toolRegistry.execute(
-                                ctx = ctx,
-                                toolName = "query_records",
-                                args = kindArg,
-                                retrievalScope = retrievalScope,
-                                evidenceTable = evidenceTable,
-                                vaultAccess = request.vaultAccess,
-                            )
-                            toolCount++
-                            runState.toolCount = toolCount
-                        }
 
-                        verifyCitations(
-                            profileId = request.profileId,
-                            expectedEpoch = epoch,
-                            evidenceTable = evidenceTable,
-                            retrievalScope = retrievalScope,
-                            vaultAccess = request.vaultAccess,
-                        ).take(MAX_GROUNDED_EVIDENCE_ITEMS)
+                            // Broad summary/analytics fallback when user asks "Summarize my notes/dataset" without literal body terms
+                            if (table.allEntries().isEmpty() &&
+                                toolCount < MAX_TOOL_HOPS &&
+                                classification.intent in setOf(RequestKind.SUMMARIZE, RequestKind.ANALYTICS, RequestKind.VAULT_SYNTHESIS)
+                            ) {
+                                val kindArg = if (classification.intent == RequestKind.ANALYTICS) {
+                                    mapOf("kind" to JsonPrimitive("dataset"), "limit" to JsonPrimitive(MAX_GROUNDED_EVIDENCE_ITEMS))
+                                } else {
+                                    mapOf("limit" to JsonPrimitive(MAX_GROUNDED_EVIDENCE_ITEMS))
+                                }
+                                toolRegistry.execute(
+                                    ctx = ctx,
+                                    toolName = "query_records",
+                                    args = kindArg,
+                                    retrievalScope = retrievalScope,
+                                    evidenceTable = table,
+                                    vaultAccess = request.vaultAccess,
+                                )
+                                toolCount++
+                                runState.toolCount = toolCount
+                            }
+
+                            verifyCitations(
+                                profileId = request.profileId,
+                                expectedEpoch = epoch,
+                                evidenceTable = table,
+                                retrievalScope = retrievalScope,
+                                vaultAccess = request.vaultAccess,
+                            ).take(MAX_GROUNDED_EVIDENCE_ITEMS)
+                        }
                     }
 
                     val inputPolicy = if (selectedSdkMode == RequestedSdkMode.ONLY_ON_DEVICE) {
@@ -389,7 +411,7 @@ class HybridChatOrchestrator(
                     }
 
                     val boundedPrompt = buildHostPrompt(
-                        history = request.hostConversationHistory,
+                        history = if (request.singleTurnPublicNoTools) emptyList() else request.hostConversationHistory,
                         prompt = request.prompt,
                         imageInput = request.imageInput,
                         richResponsesEnabled = request.richResponsesEnabled,
@@ -428,30 +450,34 @@ class HybridChatOrchestrator(
                     }
 
                     // Re-verify citations against EvidenceTable + current canonical DB revisions and scope
-                    val verifiedCitations = withContext(Dispatchers.IO) {
-                        verifyCitations(
-                            profileId = request.profileId,
-                            expectedEpoch = epoch,
-                            evidenceTable = evidenceTable,
-                            retrievalScope = retrievalScope,
-                            vaultAccess = request.vaultAccess,
-                        )
+                    val verifiedCitations = if (evidenceTable == null) {
+                        emptyList()
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            verifyCitations(
+                                profileId = request.profileId,
+                                expectedEpoch = epoch,
+                                evidenceTable = evidenceTable,
+                                retrievalScope = retrievalScope,
+                                vaultAccess = request.vaultAccess,
+                            )
+                        }
                     }
                     val finalText = previewBuilder.toString()
-                    val trace = buildTrace(key, request.mode, selectedSdkMode, observedSource, decision.reason, false, toolCount, firstTokenMs, startMs, TraceStatus.COMPLETED)
+                    val trace = buildTrace(key, request.mode, selectedSdkMode, observedSource, decision.reason, effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.COMPLETED)
                     publishTerminal(key, ChatRunEvent.Completed(key, finalText, verifiedCitations, trace))
                 }
             } catch (_: TimeoutCancellationException) {
-                val trace = buildTrace(key, request.mode, sdkMode, observedSource, "inference-timeout", false, toolCount, firstTokenMs, startMs, TraceStatus.FAILED)
+                val trace = buildTrace(key, request.mode, sdkMode, observedSource, "inference-timeout", effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.FAILED)
                 publishTerminal(key, ChatRunEvent.Failed(key, "TIMEOUT", trace))
             } catch (ce: CancellationException) {
                 val deadline = ctxDeadlineElapsedMs
                 val timedOut = ce.message == "STALE_OPERATION" && deadline != null && nowMs() >= deadline
                 val terminal = if (timedOut) {
-                    val trace = buildTrace(key, request.mode, sdkMode, observedSource, "inference-timeout", false, toolCount, firstTokenMs, startMs, TraceStatus.FAILED)
+                    val trace = buildTrace(key, request.mode, sdkMode, observedSource, "inference-timeout", effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.FAILED)
                     publishTerminal(key, ChatRunEvent.Failed(key, "TIMEOUT", trace))
                 } else {
-                    val trace = buildTrace(key, request.mode, sdkMode, observedSource, "cancelled", false, toolCount, firstTokenMs, startMs, TraceStatus.CANCELLED)
+                    val trace = buildTrace(key, request.mode, sdkMode, observedSource, "cancelled", effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.CANCELLED)
                     publishTerminal(key, ChatRunEvent.Cancelled(key, previewBuilder.toString(), trace))
                 }
                 if (callerJob?.isCancelled == true) {
@@ -459,11 +485,11 @@ class HybridChatOrchestrator(
                 }
                 terminal
             } catch (pde: PolicyDeniedException) {
-                val trace = buildTrace(key, request.mode, sdkMode, observedSource, "policy-denied", false, toolCount, firstTokenMs, startMs, TraceStatus.BLOCKED)
+                val trace = buildTrace(key, request.mode, sdkMode, observedSource, "policy-denied", effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.BLOCKED)
                 publishTerminal(key, ChatRunEvent.Blocked(key, pde.message ?: "POLICY_DENIED", null, trace))
             } catch (t: Exception) {
                 val (safeCode, safeReason) = classifySafeInferenceError(t)
-                val trace = buildTrace(key, request.mode, sdkMode, observedSource, safeReason, false, toolCount, firstTokenMs, startMs, TraceStatus.FAILED)
+                val trace = buildTrace(key, request.mode, sdkMode, observedSource, safeReason, effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.FAILED)
                 publishTerminal(key, ChatRunEvent.Failed(key, safeCode, trace))
             }
         } finally {
@@ -483,13 +509,15 @@ class HybridChatOrchestrator(
                 effectiveSdkMode = current.sdkMode,
                 observedSource = current.observedSource,
                 routeReason = "user-stopped",
-                redactionApplied = false,
+                redactionApplied = current.redactionApplied,
                 toolCallCount = current.toolCount,
                 firstTokenDurationMs = current.firstTokenMs,
                 totalDurationMs = maxOf(0L, nowMs() - current.startMs),
                 status = TraceStatus.CANCELLED,
             )
-            _events.value = ChatRunEvent.Cancelled(current.key, current.preview, trace)
+            val cancelledEvent = ChatRunEvent.Cancelled(current.key, current.preview, trace)
+            _events.value = cancelledEvent
+            _eventStream.emit(cancelledEvent)
             activeRun = null
         }
     }
@@ -737,6 +765,7 @@ class HybridChatOrchestrator(
         runMutex.withLock {
             if (activeRun?.key == key && activeEpochProvider() == key.policyEpoch) {
                 _events.value = event
+                _eventStream.emit(event)
             }
         }
     }
@@ -746,6 +775,7 @@ class HybridChatOrchestrator(
             runMutex.withLock {
                 if (activeRun?.key == key) {
                     _events.value = event
+                    _eventStream.emit(event)
                     activeRun = null
                 }
             }

@@ -132,7 +132,7 @@ class TierTransitionEngine(
 
         // 3. COMMITTED: recheck access & source revision, atomically commit VaultEnvelopeEntity
         val stage3EpochOk = activeEpochProvider?.let { it() == bumpedEpoch } ?: true
-        if (!vaultSession.isCurrent(access, access.policyEpoch) || !stage3EpochOk) {
+        if (!vaultSession.isCurrent(access, expectedEpochFor(access)) || !stage3EpochOk) {
             throw CryptoPolicyException("STALE_OPERATION")
         }
         writerLock.withProfileTransaction(db, profileId) {

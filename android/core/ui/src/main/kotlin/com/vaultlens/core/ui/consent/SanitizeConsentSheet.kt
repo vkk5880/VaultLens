@@ -61,6 +61,7 @@ data class RedactionTokenUi(
     val placeholder: String,
     val category: String,
     val replacementPreview: String,
+    val exactOriginalText: String = "",
 )
 
 @Immutable
@@ -77,17 +78,26 @@ data class SanitizeConsentUiState(
     val attachmentCount: Int = 0,
     val historyPostureLabel: String = "Single-turn public query · Tools disabled",
     val requiresFreshApprovalAfterEdit: Boolean = false,
+    val attachedImageLabel: String? = null,
+    val allowStripAttachment: Boolean = false,
+    val redactionOriginalValues: Map<String, String> = emptyMap(),
 )
 
 private fun buildHighlightedOriginalText(
     original: String,
     redactions: List<RedactionTokenUi>,
+    redactionOriginalValues: Map<String, String>,
     highlightBg: Color,
     highlightFg: Color,
 ): AnnotatedString = buildAnnotatedString {
     append(original)
     val sensitiveLiterals = redactions
-        .map { it.replacementPreview }
+        .mapNotNull { token ->
+            token.exactOriginalText.takeIf { it.isNotBlank() }
+                ?: redactionOriginalValues[token.placeholder]?.takeIf { it.isNotBlank() }
+                ?: token.replacementPreview.takeIf { it.isNotBlank() }
+        }
+        .plus(redactionOriginalValues.values.filter { it.isNotBlank() })
         .filter { it.isNotBlank() && original.contains(it) }
         .distinct()
     sensitiveLiterals.forEach { token ->
@@ -155,6 +165,7 @@ fun SanitizeConsentSheet(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
     windowWidthDpOverride: Int? = null,
+    onStripAttachment: (() -> Unit)? = null,
 ) {
     if (!state.isOpen) return
 
@@ -234,6 +245,7 @@ fun SanitizeConsentSheet(
                             editedSinceOpen = true
                             onPublicQuestionChange(updated)
                         },
+                        onStripAttachment = onStripAttachment,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -258,6 +270,7 @@ fun SanitizeConsentSheet(
                             editedSinceOpen = true
                             onPublicQuestionChange(updated)
                         },
+                        onStripAttachment = onStripAttachment,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -351,12 +364,14 @@ private fun LocalContextDiffPanel(
                 val highlightedOriginal = remember(
                     state.originalQuestion,
                     state.redactions,
+                    state.redactionOriginalValues,
                     trust.blockedContainer,
                     trust.blockedCrimson,
                 ) {
                     buildHighlightedOriginalText(
                         original = state.originalQuestion,
                         redactions = state.redactions,
+                        redactionOriginalValues = state.redactionOriginalValues,
                         highlightBg = trust.blockedContainer,
                         highlightFg = trust.blockedCrimson,
                     )
@@ -422,6 +437,7 @@ private fun OutboundPayloadPanel(
     editedSinceOpen: Boolean,
     onPublicQuestionChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onStripAttachment: (() -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
     val overByteLimit = utf8Bytes > MAX_PUBLIC_QUESTION_UTF8_BYTES
@@ -500,6 +516,31 @@ private fun OutboundPayloadPanel(
                         style = MaterialTheme.typography.labelMedium,
                         color = trust.mutedMetadata,
                     )
+                    state.attachedImageLabel?.takeIf { it.isNotBlank() }?.let { photoLabel ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Photo: $photoLabel",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = trust.deviceOnlyAmber,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("sanitize_attached_image_label"),
+                            )
+                            if (onStripAttachment != null) {
+                                AssistChip(
+                                    onClick = onStripAttachment,
+                                    label = { Text("Strip photo") },
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("sanitize_strip_attachment_btn"),
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

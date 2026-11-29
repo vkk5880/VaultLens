@@ -35,6 +35,7 @@ import com.vaultlens.core.tools.CsvParsedTable
 import com.vaultlens.core.tools.DeterministicAnalyticsEngine
 import com.vaultlens.core.tools.EvidenceTable
 import com.vaultlens.core.tools.OpaqueEvidenceHandle
+import com.vaultlens.core.ui.analytics.SheetPageDataUi
 import com.vaultlens.core.ui.artifact.ArtifactGroundingKind
 import com.vaultlens.core.ui.artifact.ArtifactProvenanceFooterUi
 import com.vaultlens.core.ui.artifact.ArtifactWorkspaceTabKind
@@ -1494,6 +1495,25 @@ class RichResponseBinder(
 
         val effective = PolicyEvaluator.intersectAncestorPolicies(ancestors)
         return effective to isSecret
+    }
+
+    fun buildWorkbookSheetPages(
+        binding: DeterministicDatasetBinding,
+        pageCap: Int = RichProposalCaps.MAX_PAGE_ROWS,
+    ): Map<String, SheetPageDataUi> {
+        val authorizedSheets = binding.workbookFacade?.sheets.orEmpty()
+        if (authorizedSheets.isEmpty()) return emptyMap()
+        val effectiveCap = pageCap.coerceIn(1, RichProposalCaps.MAX_PAGE_ROWS)
+        return authorizedSheets.associate { tab ->
+            val mapped = mapParsedTableToUi(tab.table, effectiveCap)
+            tab.sheetId to SheetPageDataUi(
+                sheetId = tab.sheetId,
+                sheetName = tab.sheetName,
+                columns = mapped.columns,
+                rows = mapped.rows,
+                totalRowCount = mapped.totalRows,
+            )
+        }
     }
 
     fun buildScopedFollowUpLabel(

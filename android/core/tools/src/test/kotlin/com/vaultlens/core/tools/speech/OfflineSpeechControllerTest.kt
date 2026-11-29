@@ -268,5 +268,149 @@ class OfflineSpeechControllerTest {
         partialHandle.listener!!.onError(SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
         assertEquals(SpeechStatus.TRANSCRIBED, permittedController.state.value.status)
         assertEquals("Save flight confirmation", permittedController.state.value.text)
+        assertFalse(permittedController.state.value.isStrictOnDevice)
+    }
+
+    @Test
+    fun `stopDictation captures trailing onResults and ERROR_CLIENT partial, while cancelDictation discards late onResults`() = runTest {
+        val ctx = RuntimeEnvironment.getApplication()
+        val threadLog = CopyOnWriteArrayList<String>()
+        val bridge = FakeSpeechPlatformBridge(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            onDeviceAvailable = true,
+            standardAvailable = true,
+            threadLog = threadLog,
+        )
+        val port = AndroidSpeechRecognizerPort(
+            appContext = ctx,
+            allowStandardRecognizerWhenPermitted = false,
+            languageTag = "en-US",
+            mainDispatcher = Dispatchers.Main.immediate,
+            platformBridge = bridge,
+        )
+        val controller = OfflineSpeechController(port = port, speechGateEnabled = true)
+
+        // 1) stopDictation() calls stopListening() while staying LISTENING and captures trailing onResults
+        controller.startDictation()
+        val stopHandle = bridge.activeHandle!!
+        stopHandle.listener!!.onPartialResults(
+            Bundle().apply {
+                putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("Draft memo"))
+            }
+        )
+        controller.stopDictation()
+        assertTrue(stopHandle.stopped)
+        assertFalse(stopHandle.cancelled)
+        assertEquals(SpeechStatus.LISTENING, controller.state.value.status)
+
+        stopHandle.listener!!.onResults(
+            Bundle().apply {
+                putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("Draft memo for Friday"))
+            }
+        )
+        assertEquals(SpeechStatus.TRANSCRIBED, controller.state.value.status)
+        assertEquals("Draft memo for Friday", controller.state.value.text)
+        assertTrue(controller.state.value.isStrictOnDevice)
+
+        // 2) stopDictation() followed by ERROR_CLIENT preserves lastPartialTranscript into TRANSCRIBED
+        controller.startDictation()
+        val clientErrHandle = bridge.activeHandle!!
+        clientErrHandle.listener!!.onPartialResults(
+            Bundle().apply {
+                putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("Keep partial tail"))
+            }
+        )
+        controller.stopDictation()
+        assertEquals(SpeechStatus.LISTENING, controller.state.value.status)
+        clientErrHandle.listener!!.onError(SpeechRecognizer.ERROR_CLIENT)
+        assertEquals(SpeechStatus.TRANSCRIBED, controller.state.value.status)
+        assertEquals("Keep partial tail", controller.state.value.text)
+
+        // 3) stopDictation() followed by ERROR_CLIENT with no speech cleanly exits LISTENING to ERROR
+        controller.startDictation()
+        val emptyStopHandle = bridge.activeHandle!!
+        controller.stopDictation()
+        emptyStopHandle.listener!!.onError(SpeechRecognizer.ERROR_CLIENT)
+        assertEquals(SpeechStatus.ERROR, controller.state.value.status)
+
+        // 4) cancelDictation() immediately transitions to CANCELLED, calls cancel(), and discards late onResults
+        controller.startDictation()
+        val cancelHandle = bridge.activeHandle!!
+        cancelHandle.listener!!.onPartialResults(
+            Bundle().apply {
+                putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("Stale dictation"))
+            }
+        )
+        controller.cancelDictation()
+        assertTrue(cancelHandle.cancelled)
+        assertEquals(SpeechStatus.CANCELLED, controller.state.value.status)
+
+        cancelHandle.listener!!.onResults(
+            Bundle().apply {
+                putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("Late stale result"))
+            }
+        )
+        assertEquals(SpeechStatus.CANCELLED, controller.state.value.status)
+        assertEquals("Stale dictation", controller.state.value.text)
+    }
+
+    @Test
+    fun `strictOfflineOnlyProvider blocks standard recognizer fallback and propagates isStrictOnDevice`() = runTest {
+        val ctx = RuntimeEnvironment.getApplication()
+        val threadLog = CopyOnWriteArrayList<String>()
+        val bridge = FakeSpeechPlatformBridge(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            onDeviceAvailable = false,
+            standardAvailable = true,
+            threadLog = threadLog,
+        )
+
+        var strictFlag = true
+        val port = AndroidSpeechRecognizerPort(
+            appContext = ctx,
+            allowStandardRecognizerWhenPermitted = true,
+            languageTag = "en-US",
+            mainDispatcher = Dispatchers.Main.immediate,
+            platformBridge = bridge,
+            strictOfflineOnlyProvider = { strictFlag },
+        )
+        val controller = OfflineSpeechController(port = port, speechGateEnabled = true)
+
+        // When strictOfflineOnlyProvider() == true, standard fallback is blocked
+        assertFalse(port.isOnDeviceRecognizerSupported())
+        assertFalse(controller.canActivate())
+        assertTrue(port.isUsingStrictOnDevice())
+        controller.startDictation()
+        assertEquals(SpeechStatus.UNSUPPORTED_OFFLINE, controller.state.value.status)
+        assertTrue(controller.state.value.isStrictOnDevice)
+        assertEquals(0, bridge.createdStandardCount)
+
+        // Even calling port.startOfflineRecognition directly refuses standard fallback when strict
+        var directError = ""
+        port.startOfflineRecognition(
+            onPartial = {},
+            onFinal = {},
+            onError = { directError = it },
+        )
+        assertTrue(directError.contains("Download an offline voice pack"))
+        assertEquals(0, bridge.createdStandardCount)
+
+        // When strictOfflineOnlyProvider() == false, standard offline-preferred recognizer is allowed and isStrictOnDevice == false
+        strictFlag = false
+        assertTrue(port.isOnDeviceRecognizerSupported())
+        assertFalse(port.isUsingStrictOnDevice())
+        controller.startDictation()
+        assertEquals(1, bridge.createdStandardCount)
+        assertEquals(SpeechStatus.LISTENING, controller.state.value.status)
+        assertFalse(controller.state.value.isStrictOnDevice)
+
+        bridge.activeHandle!!.listener!!.onResults(
+            Bundle().apply {
+                putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("Offline preferred text"))
+            }
+        )
+        assertEquals(SpeechStatus.TRANSCRIBED, controller.state.value.status)
+        assertEquals("Offline preferred text", controller.state.value.text)
+        assertFalse(controller.state.value.isStrictOnDevice)
     }
 }

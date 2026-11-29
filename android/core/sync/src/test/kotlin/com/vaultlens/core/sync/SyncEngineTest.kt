@@ -661,4 +661,296 @@ class SyncEngineTest {
         }
         assertTrue(cancelledRethrown)
     }
+
+    @Test
+    fun `quarantinePendingForRecord, latestPendingOrUncertainTargetRevision, and isRecordSyncAllowed enforce policy`() = runTest {
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+        val recA = "55555555-5555-4555-8555-555555555551"
+        val recB = "55555555-5555-4555-8555-555555555552"
+
+        fun makeOpWire(opId: String, recId: String, localRev: Long, targetRev: String, tombstone: Boolean = false): String {
+            val op = SyncOperation(
+                operationId = opId,
+                uid = "aliceUid",
+                namespace = namespace,
+                tier = StorageTier.NORMAL,
+                deviceId = "44444444-4444-4444-8444-444444444444",
+                generation = 1L,
+                policyEpoch = 1L,
+                recordId = recId,
+                localRevision = localRev,
+                targetRevision = targetRev,
+                tombstone = tombstone,
+                sealed = CiphertextEnvelope(
+                    identity = EnvelopeIdentity(
+                        purpose = EnvelopePurpose.SYNC,
+                        namespace = namespace,
+                        tier = StorageTier.NORMAL,
+                        id = recId,
+                        revision = localRev,
+                        keyId = keyId,
+                    ),
+                    iv = "AAAAAAAAAAAAAAAA",
+                    ciphertext = "AAAAAAAAAAAAAAAAAAAAAA",
+                ),
+            )
+            return SyncWireCodec.canonicalOperation(op)
+        }
+
+        val opUncertain = "11111111-1111-4111-8111-000000000001"
+        val revUncertain = "aaaaaaaa-1111-4111-8111-000000000001"
+        val opPending1 = "11111111-1111-4111-8111-000000000002"
+        val revPending1 = "aaaaaaaa-1111-4111-8111-000000000002"
+        val opPendingB = "11111111-1111-4111-8111-000000000003"
+        val revPendingB = "aaaaaaaa-1111-4111-8111-000000000003"
+        val opTombstoneA = "11111111-1111-4111-8111-000000000004"
+        val revTombstoneA = "aaaaaaaa-1111-4111-8111-000000000004"
+
+        outbox.enqueuePending(profileId, opUncertain, recA, StorageTier.NORMAL, makeOpWire(opUncertain, recA, 1L, revUncertain))
+        outbox.markUncertainBeforeDispatch(profileId, opUncertain, nowMs = 1_000L)
+        outbox.enqueuePending(profileId, opPending1, recA, StorageTier.NORMAL, makeOpWire(opPending1, recA, 2L, revPending1))
+        outbox.enqueuePending(profileId, opPendingB, recB, StorageTier.NORMAL, makeOpWire(opPendingB, recB, 1L, revPendingB))
+
+        // Before quarantining pending, latest target revision sees revPending1 (rev 2)
+        assertEquals(revPending1, outbox.latestPendingOrUncertainTargetRevision(profileId, recA))
+
+        // Quarantining pending rows for recA affects only STATE_PENDING for recA, preserving STATE_UNCERTAIN and recB
+        assertEquals(1, outbox.quarantinePendingForRecord(profileId, recA))
+        assertEquals(revUncertain, outbox.latestPendingOrUncertainTargetRevision(profileId, recA))
+        assertEquals(DurableSyncOutbox.STATE_PENDING, outbox.list(profileId).first { it.operationId == opPendingB }.state)
+
+        // isRecordSyncAllowed blocks non-tombstone op for denied record (quarantining immediately) without calling gateway,
+        // while allowing tombstones to dispatch.
+        var gatewayCalls = 0
+        val gateway = object : RemoteSyncGateway {
+            override suspend fun lookupReceiptServerOnly(uid: String, operationId: String): RemoteReceiptSnapshot? = null
+            override suspend fun applyOperationTransaction(op: SyncOperation, digestHex: String): SyncDispatchOutcome {
+                gatewayCalls++
+                return SyncDispatchOutcome.Applied
+            }
+            override suspend fun deleteRemoteNormalRecord(uid: String, recordId: String) {}
+        }
+        val engine = SyncEngine(
+            outbox = outbox,
+            broker = broker,
+            gateway = gateway,
+            syncReleaseEnabled = true,
+            isRecordSyncAllowed = { _, rid, _ -> rid != recB },
+        )
+
+        val gWriteB = EffectRequest.mint(UUID.randomUUID().toString(), profileId, epochStore.epoch.value, 0L, 0L, EffectKind.SYNC_WRITE, true)
+        val deniedRes = engine.dispatchNext(profileId, opPendingB, gWriteB)
+        assertEquals(SyncDispatchOutcome.Rejected("POLICY_DENIED"), deniedRes)
+        assertEquals(0, gatewayCalls)
+        assertEquals(DurableSyncOutbox.STATE_QUARANTINED, outbox.list(profileId).first { it.operationId == opPendingB }.state)
+
+        // Tombstone still dispatches even for a record whose non-tombstone sync is disallowed
+        outbox.enqueuePending(profileId, opTombstoneA, recA, StorageTier.NORMAL, makeOpWire(opTombstoneA, recA, 3L, revTombstoneA, tombstone = true))
+        val tombstoneEngine = SyncEngine(
+            outbox = outbox,
+            broker = broker,
+            gateway = gateway,
+            syncReleaseEnabled = true,
+            isRecordSyncAllowed = { _, _, _ -> false },
+        )
+        val gWriteTomb = EffectRequest.mint(UUID.randomUUID().toString(), profileId, epochStore.epoch.value, 0L, 0L, EffectKind.SYNC_WRITE, true)
+        val tombRes = tombstoneEngine.dispatchNext(profileId, opTombstoneA, gWriteTomb)
+        assertEquals(SyncDispatchOutcome.Applied, tombRes)
+        assertEquals(1, gatewayCalls)
+    }
+
+    @Test
+    fun `FirestoreSyncStore enrollment, revoke, and remote cleanup satisfy firestore rules transactions`() = runTest {
+        val docs = linkedMapOf<String, MutableMap<String, Any?>>()
+        val store = FirestoreSyncStore()
+
+        fun snapOf(data: Map<String, Any?>?): FirestoreDocSnapshot = object : FirestoreDocSnapshot {
+            override val exists: Boolean = data != null
+            override fun getString(field: String): String? = data?.get(field) as? String
+            override fun getLong(field: String): Long? = (data?.get(field) as? Number)?.toLong()
+            override fun getBoolean(field: String): Boolean? = data?.get(field) as? Boolean
+        }
+
+        suspend fun <T> runRuleCheckedTx(block: (FirestoreTxSession) -> T): T {
+            // Snapshot state at tx start so get() reads pre-tx state, matching Firestore rules semantics.
+            val before = docs.mapValues { it.value.toMap() }
+            val after = docs.mapValues { it.value.toMutableMap() }.toMutableMap()
+            val writes = mutableListOf<String>()
+
+            val session = object : FirestoreTxSession {
+                override fun get(path: String): FirestoreDocSnapshot {
+                    require(writes.isEmpty()) { "Firestore requires all reads before writes" }
+                    return snapOf(before[path])
+                }
+
+                override fun set(path: String, data: Map<String, Any?>) {
+                    writes += "set:$path"
+                    after[path] = data.toMutableMap()
+                }
+
+                override fun update(path: String, field: String, value: Any?) {
+                    writes += "update:$path"
+                    val target = after[path] ?: error("Missing doc for update: $path")
+                    target[field] = value
+                }
+
+                override fun delete(path: String) {
+                    writes += "delete:$path"
+                    after.remove(path)
+                }
+            }
+
+            val result = block(session)
+
+            // Validate firestore.rules invariants on modified paths
+            for (w in writes) {
+                val path = w.substringAfter(':')
+                when {
+                    path == "settings/sync" -> {
+                        val s = after[path]!!
+                        assertEquals(setOf("generation", "normal", "vault", "normalKeyId", "vaultKeyId"), s.keys)
+                        val old = before[path]
+                        if (old == null) {
+                            assertEquals(1L, s["generation"])
+                            assertEquals(false, s["normal"])
+                            assertEquals(false, s["vault"])
+                            assertEquals(null, s["normalKeyId"])
+                            assertEquals(null, s["vaultKeyId"])
+                        } else {
+                            assertEquals((old["generation"] as Long) + 1L, s["generation"])
+                        }
+                    }
+                    path.startsWith("keys/") -> {
+                        assertFalse("keys/{kid} is immutable once created", before.containsKey(path))
+                        val k = after[path]!!
+                        assertEquals(setOf("version", "namespace", "tier", "writerDeviceId"), k.keys)
+                        val kid = path.removePrefix("keys/")
+                        assertEquals(null, before["settings/sync"]?.get("normalKeyId"))
+                        assertEquals(kid, after["settings/sync"]?.get("normalKeyId"))
+                    }
+                    path.startsWith("devices/") -> {
+                        val d = after[path]!!
+                        assertEquals(setOf("generation", "active", "namespace", "tier", "keyId"), d.keys)
+                        val s = before["settings/sync"]!!
+                        assertEquals(s["generation"], d["generation"])
+                        assertEquals(s["normalKeyId"], d["keyId"])
+                    }
+                    path.startsWith("cleanup/") -> {
+                        val c = after[path]!!
+                        if (!before.containsKey(path)) {
+                            assertEquals(setOf("recordId", "namespace", "tier", "generation", "intentId", "state"), c.keys)
+                            assertEquals("active", c["state"])
+                            assertEquals(after["settings/sync"]?.get("generation"), c["generation"])
+                            assertEquals(false, after["settings/sync"]?.get("normal"))
+                        } else {
+                            assertEquals("active", before[path]?.get("state"))
+                            assertEquals("complete", c["state"])
+                            assertFalse(after.containsKey("records/${path.removePrefix("cleanup/")}"))
+                        }
+                    }
+                    w.startsWith("delete:records/") -> {
+                        val rid = path.removePrefix("records/")
+                        val c = before["cleanup/$rid"]!!
+                        val s = before["settings/sync"]!!
+                        assertEquals("active", c["state"])
+                        assertEquals(s["generation"], c["generation"])
+                        assertEquals(false, s["normal"])
+                    }
+                }
+            }
+
+            docs.clear()
+            docs.putAll(after)
+            return result
+        }
+
+        val deviceId = "44444444-4444-4444-8444-444444444444"
+        val recId = "55555555-5555-4555-8555-555555555555"
+
+        // 1. Enroll from scratch -> creates settings/sync (gen=1), keys/{keyId} + settings (gen=2), devices/{deviceId} (gen=2)
+        val gen1 = store.ensureNormalSyncEnrolledWithTx(deviceId, namespace, keyId) { runRuleCheckedTx(it) }
+        assertEquals(2L, gen1)
+        assertEquals(true, docs["settings/sync"]?.get("normal"))
+        assertEquals(true, docs["devices/$deviceId"]?.get("active"))
+
+        // 2. Re-enrolling idempotently keeps generation at 2
+        val genAgain = store.ensureNormalSyncEnrolledWithTx(deviceId, namespace, keyId) { runRuleCheckedTx(it) }
+        assertEquals(2L, genAgain)
+
+        // 3. Revoke sets normal = false and increments generation to 3
+        val revokedGen = store.revokeRemoteSyncGrantWithTx { runRuleCheckedTx(it) }
+        assertEquals(3L, revokedGen)
+        assertEquals(false, docs["settings/sync"]?.get("normal"))
+
+        // 4. Re-enroll bumps generation to 4 and updates devices/{deviceId}
+        val genReenrolled = store.ensureNormalSyncEnrolledWithTx(deviceId, namespace, keyId) { runRuleCheckedTx(it) }
+        assertEquals(4L, genReenrolled)
+        assertEquals(true, docs["settings/sync"]?.get("normal"))
+        assertEquals(4L, docs["devices/$deviceId"]?.get("generation"))
+
+        // 5. Delete remote Normal record follows validCleanup -> active (gen=5, normal=false) -> delete record -> complete
+        docs["records/$recId"] = mutableMapOf(
+            "recordId" to recId,
+            "namespace" to namespace,
+            "tier" to StorageTier.NORMAL.name,
+        )
+        store.deleteRemoteNormalRecordWithTx(recId) { runRuleCheckedTx(it) }
+        assertFalse(docs.containsKey("records/$recId"))
+        assertEquals("complete", docs["cleanup/$recId"]?.get("state"))
+        assertEquals(false, docs["settings/sync"]?.get("normal"))
+        assertEquals(5L, docs["settings/sync"]?.get("generation"))
+
+        // 6. Rebind pending offline outbox operations to enrolled remote generation without mutating STATE_UNCERTAIN
+        fun makeOp(opId: String, rid: String, gen: Long): SyncOperation = SyncOperation(
+            operationId = opId,
+            uid = "aliceUid",
+            namespace = namespace,
+            tier = StorageTier.NORMAL,
+            deviceId = deviceId,
+            generation = gen,
+            policyEpoch = 1L,
+            recordId = rid,
+            localRevision = 1L,
+            targetRevision = "bbbbbbbb-1111-4111-8111-000000000001",
+            tombstone = false,
+            sealed = CiphertextEnvelope(
+                identity = EnvelopeIdentity(
+                    purpose = EnvelopePurpose.SYNC,
+                    namespace = namespace,
+                    tier = StorageTier.NORMAL,
+                    id = rid,
+                    revision = 1L,
+                    keyId = keyId,
+                ),
+                iv = "AAAAAAAAAAAAAAAA",
+                ciphertext = "AAAAAAAAAAAAAAAAAAAAAA",
+            ),
+        )
+        val pendingOpId = "22222222-1111-4111-8111-000000000001"
+        val uncertainOpId = "22222222-1111-4111-8111-000000000002"
+        outbox.enqueuePending(
+            profileId,
+            pendingOpId,
+            "66666666-5555-4555-8555-555555555551",
+            StorageTier.NORMAL,
+            SyncWireCodec.canonicalOperation(makeOp(pendingOpId, "66666666-5555-4555-8555-555555555551", gen = 1L)),
+        )
+        outbox.enqueuePending(
+            profileId,
+            uncertainOpId,
+            "66666666-5555-4555-8555-555555555552",
+            StorageTier.NORMAL,
+            SyncWireCodec.canonicalOperation(makeOp(uncertainOpId, "66666666-5555-4555-8555-555555555552", gen = 1L)),
+        )
+        outbox.markUncertainBeforeDispatch(profileId, uncertainOpId, nowMs = 5_000L)
+
+        val reboundCount = outbox.rebindPendingGeneration(profileId, "aliceUid", generation = 4L)
+        assertEquals(1, reboundCount)
+        val reboundPendingWire = outbox.list(profileId).first { it.operationId == pendingOpId }.wireJson
+        val reboundPending = SyncWireCodec.parseOperation(reboundPendingWire)
+        val preservedUncertain = SyncWireCodec.parseOperation(outbox.list(profileId).first { it.operationId == uncertainOpId }.wireJson)
+        assertEquals(4L, reboundPending.generation)
+        assertTrue(SyncWireCodec.operationDigest(reboundPendingWire).length == 64)
+        assertEquals(1L, preservedUncertain.generation)
+    }
 }

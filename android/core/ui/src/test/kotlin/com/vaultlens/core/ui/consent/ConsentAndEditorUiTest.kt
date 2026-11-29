@@ -5,6 +5,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -14,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.ui.editor.MarkdownNoteEditorScreen
 import com.vaultlens.core.ui.editor.NoteEditorUiState
@@ -176,12 +179,73 @@ class ConsentAndEditorUiTest {
 
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("execution_inspector_trace_list").assertIsDisplayed()
-        composeRule.onNodeWithText("IN_CLOUD").assertIsDisplayed()
+        composeRule.onNodeWithText("Gemini Cloud").assertIsDisplayed()
         composeRule.onNodeWithText("Sanitized payload", substring = true).assertIsDisplayed()
         composeRule.onNodeWithText("140 ms first token", substring = true).assertIsDisplayed()
         composeRule.onNodeWithText("redacted=", substring = true).assertDoesNotExist()
 
         composeRule.onNodeWithTag("execution_inspector_clear_btn").performClick()
         assertTrue(cleared)
+    }
+
+    @Test
+    fun `SanitizeConsentSheet highlights masked redactions using exactOriginalText and exposes Strip photo`() {
+        var stripped = false
+        var attachedLabel by mutableStateOf<String?>("receipt.jpg (800x600)")
+        var attachmentCount by mutableStateOf(1)
+
+        composeRule.setContent {
+            VaultLensTheme {
+                SanitizeConsentSheet(
+                    state = SanitizeConsentUiState(
+                        isOpen = true,
+                        originalQuestion = "Email alice@secret.org about invoice",
+                        sanitizedDraft = "Email [REDACTED_EMAIL_1] about invoice",
+                        isPublicQuestionValid = true,
+                        validationError = null,
+                        redactions = listOf(
+                            RedactionTokenUi(
+                                placeholder = "[REDACTED_EMAIL_1]",
+                                category = "EMAIL",
+                                replacementPreview = "a***@secret.org",
+                                exactOriginalText = "alice@secret.org",
+                            ),
+                        ),
+                        attachmentCount = attachmentCount,
+                        attachedImageLabel = attachedLabel,
+                        allowStripAttachment = true,
+                    ),
+                    onPublicQuestionChange = {},
+                    onApproveAndSend = {},
+                    onCancel = {},
+                    onStripAttachment = {
+                        stripped = true
+                        attachedLabel = null
+                        attachmentCount = 0
+                    },
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("sanitize_attached_image_label").assertIsDisplayed()
+        composeRule.onNodeWithText("Photo: receipt.jpg (800x600)").assertIsDisplayed()
+        composeRule.onNodeWithTag("sanitize_strip_attachment_btn")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+        assertTrue(stripped)
+        composeRule.onNodeWithTag("sanitize_attached_image_label").assertDoesNotExist()
+
+        composeRule.onNodeWithTag("sanitize_compare_toggle").performClick()
+        composeRule.waitForIdle()
+        val highlightedNode = composeRule.onNodeWithTag("sanitize_original_highlighted_text")
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+        val annotated = highlightedNode.config[SemanticsProperties.Text].first()
+        assertTrue(annotated.spanStyles.isNotEmpty())
+        val span = annotated.spanStyles.first()
+        assertEquals("alice@secret.org", annotated.text.substring(span.start, span.end))
     }
 }

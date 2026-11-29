@@ -676,7 +676,7 @@ internal fun ArtifactProvenanceFooter(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             ArtifactBadgePill(
-                text = provenance.observedSource.name,
+                text = provenance.observedSource.displayLabel(),
                 fg = sourceFg,
                 bg = sourceBg,
                 border = sourceBorder,

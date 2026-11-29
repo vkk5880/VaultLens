@@ -54,6 +54,7 @@ class SyncEngine(
     private val broker: NetworkAdmissionBroker,
     private val gateway: RemoteSyncGateway,
     val syncReleaseEnabled: Boolean = false,
+    private val isRecordSyncAllowed: (suspend (profileId: String, recordId: String, isTombstone: Boolean) -> Boolean)? = null,
 ) {
     suspend fun dispatchNext(
         profileId: String,
@@ -78,6 +79,10 @@ class SyncEngine(
         if (row.attempts >= DurableSyncOutbox.MAX_FOREGROUND_ATTEMPTS) {
             outbox.transitionState(profileId, operationId, DurableSyncOutbox.STATE_QUARANTINED)
             return SyncDispatchOutcome.Rejected("MAX_ATTEMPTS_EXCEEDED")
+        }
+        if (!op.tombstone && isRecordSyncAllowed != null && !isRecordSyncAllowed(profileId, op.recordId, op.tombstone)) {
+            outbox.transitionState(profileId, operationId, DurableSyncOutbox.STATE_QUARANTINED)
+            return SyncDispatchOutcome.Rejected("POLICY_DENIED")
         }
 
         // Persist `uncertain` BEFORE network dispatch

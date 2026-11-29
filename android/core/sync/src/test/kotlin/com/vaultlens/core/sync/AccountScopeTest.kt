@@ -430,4 +430,43 @@ class AccountScopeTest {
         assertEquals(GoogleSignInOutcome.Denied("CREDENTIAL_FAILED"), missingActivityOutcome)
         assertFalse(accountScopeManager.state.value.isSignedIn)
     }
+
+    @Test
+    fun `restorePersistedSession skips Firebase Auth calls when strict Device Only is enabled`() = runTest {
+        val ctx = RuntimeEnvironment.getApplication()
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+
+        var currentFirebaseUserCalls = 0
+        var isFirebaseInitializedCalls = 0
+        val port = object : CredentialAuthPort {
+            override suspend fun requestGoogleIdToken(activityContext: Context, serverClientId: String): String = "tok"
+            override suspend fun signInFirebaseWithGoogleToken(idToken: String): AuthenticatedGoogleUser =
+                AuthenticatedGoogleUser("uid-alice", "google.com", isAnonymous = false, "alice@vaultlens.dev", "Alice")
+            override suspend fun clearCredentialAndSignOut(context: Context) {}
+            override fun currentFirebaseUser(): AuthenticatedGoogleUser? {
+                currentFirebaseUserCalls++
+                return null
+            }
+            override fun isFirebaseInitialized(): Boolean {
+                isFirebaseInitializedCalls++
+                return true
+            }
+        }
+        val signInAdapter = GoogleCredentialAuthAdapter(broker, accountScopeManager, port)
+        signInAdapter.signIn(ctx, "web-client-id", mintAccountGrant("13131313-1313-4131-8131-131313131313"))
+
+        // Cold restart with Device Only ON: restorePersistedSession must never touch Firebase Auth
+        var strictDeviceOnly = true
+        val strictAdapter = GoogleCredentialAuthAdapter(
+            broker = broker,
+            accountScopeManager = accountScopeManager,
+            authPort = port,
+            isStrictDeviceOnlyProvider = { strictDeviceOnly },
+        )
+        val restored = strictAdapter.restorePersistedSession()
+        assertTrue(restored.isSignedIn)
+        assertEquals("uid-alice", restored.uid)
+        assertEquals(0, currentFirebaseUserCalls)
+        assertEquals(0, isFirebaseInitializedCalls)
+    }
 }

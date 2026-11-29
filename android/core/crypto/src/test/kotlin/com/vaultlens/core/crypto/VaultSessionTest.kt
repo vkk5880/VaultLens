@@ -13,6 +13,7 @@ import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.SyncPolicy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -408,5 +409,108 @@ class VaultSessionTest {
                 ciphertext = "AAAAAAAAAAAAAAAAAAAAAA",
             )
         }
+    }
+
+    @Test
+    fun `ON_STOP and onScreenOff abort in-flight PBKDF2 unlock without bumping epoch`() = runTest {
+        val envelope = makeEnvelope()
+        val profileId = "22222222-2222-4222-8222-222222222222"
+        val owner = object : LifecycleOwner {
+            val reg = LifecycleRegistry.createUnsafe(this)
+            override val lifecycle: Lifecycle get() = reg
+        }
+
+        var started = CompletableDeferred<Unit>()
+        var releaseKdf = CompletableDeferred<Unit>()
+        val session = VaultSession { password, env, readOnly ->
+            started.complete(Unit)
+            releaseKdf.await()
+            if (readOnly) {
+                KeyEnvelopeService.unlockReadOnlyKey(password, env, env.namespace, env.keyId)
+            } else {
+                KeyEnvelopeService.unlockKeyEnvelope(password, env, env.namespace, env.keyId)
+            }
+        }
+        val epochBumps = AtomicLong(0L)
+        val coordinator = VaultLockCoordinator(
+            vaultSession = session,
+            scope = backgroundScope,
+            onEpochBump = { epochBumps.incrementAndGet() },
+        )
+
+        // 1. ON_STOP during in-flight unlock aborts unlock and does NOT bump epoch
+        val unlockJob1 = async {
+            runCatching {
+                session.unlock(profileId, "correct-horse-battery", envelope, policyEpoch = 1L, nowMs = 1_000L)
+            }
+        }
+        started.await()
+        coordinator.onStateChanged(owner, Lifecycle.Event.ON_STOP)
+        releaseKdf.complete(Unit)
+
+        val err1 = unlockJob1.await().exceptionOrNull()
+        assertTrue(err1 is CryptoPolicyException && err1.message == "POLICY_DENIED")
+        assertFalse(session.isUnlocked.value)
+        assertNull(session.currentAccess(1L))
+        assertEquals(0L, epochBumps.get())
+
+        // 2. onScreenOff() during in-flight unlock also aborts unlock without bumping epoch
+        started = CompletableDeferred()
+        releaseKdf = CompletableDeferred()
+        val unlockJob2 = async {
+            runCatching {
+                session.unlock(profileId, "correct-horse-battery", envelope, policyEpoch = 1L, nowMs = 2_000L)
+            }
+        }
+        started.await()
+        coordinator.onScreenOff()
+        releaseKdf.complete(Unit)
+
+        val err2 = unlockJob2.await().exceptionOrNull()
+        assertTrue(err2 is CryptoPolicyException && err2.message == "POLICY_DENIED")
+        assertFalse(session.isUnlocked.value)
+        assertEquals(0L, epochBumps.get())
+
+        // 3. Subsequent uninterrupted unlock succeeds normally (aborted attempt did not trigger backoff)
+        started = CompletableDeferred()
+        releaseKdf = CompletableDeferred<Unit>().apply { complete(Unit) }
+        val access = session.unlock(profileId, "correct-horse-battery", envelope, policyEpoch = 1L, nowMs = 2_050L)
+        assertTrue(session.isUnlocked.value)
+        assertTrue(session.isCurrent(access, 1L))
+    }
+
+    @Test
+    fun `rebindPolicyEpoch and rebindActivePolicyEpoch update live scope epoch safely`() = runTest {
+        val envelope = makeEnvelope()
+        val session = VaultSession()
+        val profileId = "22222222-2222-4222-8222-222222222222"
+        val otherProfileId = "33333333-3333-4333-8333-333333333333"
+
+        val access = session.unlock(profileId, "correct-horse-battery", envelope, policyEpoch = 1L, nowMs = 1_000L)
+        assertTrue(session.isCurrent(access, 1L))
+
+        // Mismatched expectedOldEpoch or profileId returns null without mutating epoch
+        assertNull(session.rebindPolicyEpoch(access, expectedOldEpoch = 99L, newPolicyEpoch = 2L))
+        assertNull(session.rebindActivePolicyEpoch(otherProfileId, expectedOldEpoch = 1L, newPolicyEpoch = 2L))
+        assertEquals(1L, access.policyEpoch)
+
+        // Matching rebindPolicyEpoch updates policyEpoch in place
+        val rebound = session.rebindPolicyEpoch(access, expectedOldEpoch = 1L, newPolicyEpoch = 2L)
+        assertNotNull(rebound)
+        assertEquals(2L, access.policyEpoch)
+        assertFalse(session.isCurrent(access, 1L))
+        assertTrue(session.isCurrent(access, 2L))
+        assertNotNull(session.currentAccess(2L))
+
+        // Matching rebindActivePolicyEpoch updates to epoch 3
+        val reboundActive = session.rebindActivePolicyEpoch(profileId, expectedOldEpoch = 2L, newPolicyEpoch = 3L)
+        assertNotNull(reboundActive)
+        assertEquals(3L, access.policyEpoch)
+        assertTrue(session.isCurrent(access, 3L))
+
+        // After lock(), rebind fails closed with null
+        session.lock(LockReason.MANUAL)
+        assertNull(session.rebindPolicyEpoch(access, expectedOldEpoch = 3L, newPolicyEpoch = 4L))
+        assertNull(session.rebindActivePolicyEpoch(profileId, expectedOldEpoch = 3L, newPolicyEpoch = 4L))
     }
 }

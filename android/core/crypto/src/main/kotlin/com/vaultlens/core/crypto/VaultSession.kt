@@ -45,10 +45,14 @@ class VaultAccessScope internal constructor(
     val namespace: String,
     val keyId: String,
     val unlockGeneration: Long,
-    val policyEpoch: Long,
+    policyEpoch: Long,
     internal val dek: VaultDek,
     val job: Job,
 ) {
+    @Volatile
+    var policyEpoch: Long = policyEpoch
+        internal set
+
     fun isCurrent(activeGeneration: Long, activeEpoch: Long): Boolean =
         !job.isCancelled && unlockGeneration == activeGeneration && policyEpoch == activeEpoch
 
@@ -80,9 +84,22 @@ class VaultAccessScope internal constructor(
  * Enforces bounded exponential backoff on failed passphrase attempts and clears
  * key material + cancels active session coroutines immediately on lock().
  */
-class VaultSession {
+class VaultSession internal constructor(
+    private val deriveDek: suspend (password: String, envelope: KeyEnvelope, readOnly: Boolean) -> VaultDek,
+) {
+    constructor() : this(
+        deriveDek = { password, envelope, readOnly ->
+            if (readOnly) {
+                KeyEnvelopeService.unlockReadOnlyKey(password, envelope, envelope.namespace, envelope.keyId)
+            } else {
+                KeyEnvelopeService.unlockKeyEnvelope(password, envelope, envelope.namespace, envelope.keyId)
+            }
+        },
+    )
+
     private val mutex = Mutex()
     private val generationCounter = AtomicLong(0L)
+    private val unlockAbortSeq = AtomicLong(0L)
 
     @Volatile
     private var activeScope: VaultAccessScope? = null
@@ -96,6 +113,10 @@ class VaultSession {
     val events: SharedFlow<VaultSessionEvent> = _events.asSharedFlow()
 
     fun currentGeneration(): Long = generationCounter.get()
+
+    fun abortInFlightUnlock() {
+        unlockAbortSeq.incrementAndGet()
+    }
 
     suspend fun remainingLockoutMs(nowMs: Long = System.currentTimeMillis()): Long = mutex.withLock {
         (lockoutUntilMs - nowMs).coerceAtLeast(0L)
@@ -114,14 +135,11 @@ class VaultSession {
                 throw CryptoPolicyException("POLICY_DENIED")
             }
         }
+        val startAbortSeq = unlockAbortSeq.get()
 
         // Run expensive PBKDF2 derivation outside mutex so lock()/ON_STOP are never blocked.
         val derived = runCatching {
-            if (readOnly) {
-                KeyEnvelopeService.unlockReadOnlyKey(password, envelope, envelope.namespace, envelope.keyId)
-            } else {
-                KeyEnvelopeService.unlockKeyEnvelope(password, envelope, envelope.namespace, envelope.keyId)
-            }
+            deriveDek(password, envelope, readOnly)
         }
         derived.exceptionOrNull()?.let { ex ->
             if (ex is CancellationException) throw ex
@@ -130,6 +148,9 @@ class VaultSession {
         var installed = false
         return try {
             mutex.withLock {
+                if (unlockAbortSeq.get() != startAbortSeq) {
+                    throw CryptoPolicyException("POLICY_DENIED")
+                }
                 if (dek == null) {
                     consecutiveFailures += 1
                     val backoffMs = minOf(MAX_BACKOFF_MS, BASE_BACKOFF_MS shl minOf(consecutiveFailures - 1, 7))
@@ -143,8 +164,6 @@ class VaultSession {
                 // Clear any prior active scope cleanly before installing the new one
                 clearActiveScopeLocked()
 
-                consecutiveFailures = 0
-                lockoutUntilMs = 0L
                 val generation = generationCounter.incrementAndGet()
                 val job = SupervisorJob()
                 val access = VaultAccessScope(
@@ -158,6 +177,15 @@ class VaultSession {
                 )
                 activeScope = access
                 _isUnlocked.value = true
+                // Re-check abort sequence after publishing _isUnlocked so a concurrent ON_STOP/screen-off
+                // that observed isUnlocked == false cannot race past without locking.
+                if (unlockAbortSeq.get() != startAbortSeq) {
+                    clearActiveScopeLocked()
+                    _isUnlocked.value = false
+                    throw CryptoPolicyException("POLICY_DENIED")
+                }
+                consecutiveFailures = 0
+                lockoutUntilMs = 0L
                 _events.tryEmit(VaultSessionEvent.Unlocked(profileId, generation))
                 installed = true
                 access
@@ -264,7 +292,42 @@ class VaultSession {
         return current === access && access.isCurrent(generationCounter.get(), activePolicyEpoch)
     }
 
+    suspend fun rebindPolicyEpoch(
+        access: VaultAccessScope,
+        expectedOldEpoch: Long,
+        newPolicyEpoch: Long,
+    ): VaultAccessScope? = mutex.withLock {
+        val current = activeScope
+        if (current !== access ||
+            access.job.isCancelled ||
+            access.unlockGeneration != generationCounter.get() ||
+            access.policyEpoch != expectedOldEpoch
+        ) {
+            return@withLock null
+        }
+        access.policyEpoch = newPolicyEpoch
+        access
+    }
+
+    suspend fun rebindActivePolicyEpoch(
+        profileId: String,
+        expectedOldEpoch: Long,
+        newPolicyEpoch: Long,
+    ): VaultAccessScope? = mutex.withLock {
+        val current = activeScope ?: return@withLock null
+        if (current.profileId != profileId ||
+            current.job.isCancelled ||
+            current.unlockGeneration != generationCounter.get() ||
+            current.policyEpoch != expectedOldEpoch
+        ) {
+            return@withLock null
+        }
+        current.policyEpoch = newPolicyEpoch
+        current
+    }
+
     suspend fun lock(reason: LockReason = LockReason.MANUAL): Long = mutex.withLock {
+        unlockAbortSeq.incrementAndGet()
         val nextGeneration = generationCounter.incrementAndGet()
         clearActiveScopeLocked()
         _isUnlocked.value = false

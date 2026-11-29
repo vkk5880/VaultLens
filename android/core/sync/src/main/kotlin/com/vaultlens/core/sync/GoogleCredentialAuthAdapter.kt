@@ -152,8 +152,10 @@ object AndroidCredentialAuthPort : CredentialAuthPort {
     }
 
     override suspend fun clearCredentialAndSignOut(context: Context) {
-        runCatching {
-            CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+        kotlinx.coroutines.withTimeoutOrNull(1_000L) {
+            runCatching {
+                CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+            }
         }
         if (runCatching { FirebaseApp.getInstance() }.isSuccess) {
             runCatching {
@@ -183,6 +185,7 @@ class GoogleCredentialAuthAdapter(
     private val broker: NetworkAdmissionBroker,
     private val accountScopeManager: AccountScopeManager,
     private val authPort: CredentialAuthPort = AndroidCredentialAuthPort,
+    private val isStrictDeviceOnlyProvider: () -> Boolean = { false },
 ) {
     suspend fun signIn(
         activityContext: Context,
@@ -268,7 +271,7 @@ class GoogleCredentialAuthAdapter(
      */
     suspend fun restorePersistedSession(): AccountScopeState {
         val persisted = accountScopeManager.loadPersistedAccountState()
-        if (!persisted.isSignedIn) {
+        if (!persisted.isSignedIn || isStrictDeviceOnlyProvider()) {
             return persisted
         }
         val liveUser = authPort.currentFirebaseUser()

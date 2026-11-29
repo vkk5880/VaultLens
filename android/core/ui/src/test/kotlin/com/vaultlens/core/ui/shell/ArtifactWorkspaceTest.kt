@@ -19,6 +19,7 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -28,6 +29,7 @@ import com.vaultlens.core.contracts.ChartGeometryKind
 import com.vaultlens.core.contracts.DiagramKind
 import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.contracts.StorageTier
+import com.vaultlens.core.contracts.TableColumnTypeHint
 import com.vaultlens.core.ui.artifact.ArtifactGroundingKind
 import com.vaultlens.core.ui.artifact.ArtifactProvenanceFooterUi
 import com.vaultlens.core.ui.artifact.ArtifactSelectionKey
@@ -35,6 +37,9 @@ import com.vaultlens.core.ui.artifact.ArtifactWorkspaceTabKind
 import com.vaultlens.core.ui.artifact.ArtifactWorkspaceUiState
 import com.vaultlens.core.ui.artifact.ChartPointUi
 import com.vaultlens.core.ui.artifact.ChartSeriesUi
+import com.vaultlens.core.ui.artifact.DataTableCellUi
+import com.vaultlens.core.ui.artifact.DataTableColumnUi
+import com.vaultlens.core.ui.artifact.DataTableRowUi
 import com.vaultlens.core.ui.artifact.DiagramEdgeUi
 import com.vaultlens.core.ui.artifact.DiagramNodeUi
 import com.vaultlens.core.ui.artifact.RichArtifactBlockUi
@@ -675,4 +680,232 @@ class ArtifactWorkspaceTest {
             ArtifactWorkspaceTabKind.OUTLINE,
         ),
     )
+
+    @Test
+    @Config(qualifiers = "w360dp-h560dp")
+    fun `DataTableBlockUi SHEET tab renders SheetResultExplorer, keeps pagination visible on compact height, and displays actionFeedback`() {
+        val cols = listOf(
+            DataTableColumnUi("Category", TableColumnTypeHint.TEXT),
+            DataTableColumnUi("Amount", TableColumnTypeHint.MONEY, unitOrCurrency = "USD"),
+        )
+        val rows = (0 until 30).map { idx ->
+            DataTableRowUi(
+                rowIndex = idx,
+                cells = listOf(
+                    DataTableCellUi("Item $idx", "Item $idx"),
+                    DataTableCellUi("${idx + 1}.00", "${idx + 1}.00", BigDecimal("${idx + 1}.00")),
+                ),
+            )
+        }
+        val tableBlock = RichArtifactBlockUi.DataTableBlockUi(
+            blockId = "tbl-sheet",
+            title = "Q3 Ledger",
+            columns = cols,
+            rows = rows,
+            totalRowCount = rows.size,
+            pageRowSize = 10,
+            provenance = ArtifactProvenanceFooterUi(
+                observedSource = ObservedInferenceSource.ON_DEVICE,
+                groundingKind = ArtifactGroundingKind.EXACT_BIG_DECIMAL,
+                storageTier = StorageTier.NORMAL,
+                sourceLineageSummary = "Budget.csv",
+                policyEpoch = 1L,
+            ),
+            availableTabs = listOf(
+                ArtifactWorkspaceTabKind.TABLE,
+                ArtifactWorkspaceTabKind.SHEET,
+                ArtifactWorkspaceTabKind.SOURCE,
+            ),
+        )
+        var workspaceState by mutableStateOf(
+            ArtifactWorkspaceUiState(
+                isOpen = true,
+                selection = ArtifactSelectionKey("c1", "t1", "a1", "tbl-sheet", 1L, ArtifactWorkspaceTabKind.TABLE),
+                turnBlocks = listOf(tableBlock),
+                activeBlock = tableBlock,
+                activeTab = ArtifactWorkspaceTabKind.TABLE,
+                actionFeedback = "Copy blocked: Policy denied",
+            )
+        )
+
+        composeRule.setContent {
+            VaultLensTheme {
+                ArtifactWorkspace(
+                    state = workspaceState,
+                    isVaultUnlocked = false,
+                    canToggleFullscreen = false,
+                    onSelectArtifact = {},
+                    onSelectTab = { tab -> workspaceState = workspaceState.copy(activeTab = tab) },
+                    onToggleFullscreen = {},
+                    onClose = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("artifact_workspace_feedback").assertIsDisplayed()
+        composeRule.onNodeWithText("Copy blocked: Policy denied").assertIsDisplayed()
+        composeRule.onNodeWithTag("response_table_next_page_tbl-sheet").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("artifact_workspace_tab_SHEET").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("sheet_explorer_tbl-sheet_sheet").assertIsDisplayed()
+        composeRule.onNodeWithTag("sheet_next_page_tbl-sheet_sheet").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp")
+    fun `duplicate auto blockId across turns restores focus to the originating turn card even if scrolled offscreen`() {
+        fun autoKpiBlock() = RichArtifactBlockUi.KpiMetricsBlockUi(
+            blockId = "auto_kpi_1",
+            title = "Auto KPI",
+            tiles = listOf(
+                com.vaultlens.core.ui.artifact.KpiTileUi(
+                    label = "Total",
+                    formattedValue = "10.00",
+                    exactValue = BigDecimal("10.00"),
+                    unitOrCurrency = "USD",
+                )
+            ),
+            provenance = ArtifactProvenanceFooterUi(
+                observedSource = ObservedInferenceSource.ON_DEVICE,
+                groundingKind = ArtifactGroundingKind.EXACT_BIG_DECIMAL,
+                storageTier = StorageTier.NORMAL,
+                policyEpoch = 1L,
+            ),
+            availableTabs = listOf(ArtifactWorkspaceTabKind.METRICS, ArtifactWorkspaceTabKind.SOURCE),
+        )
+
+        val block1 = autoKpiBlock()
+        val block2 = autoKpiBlock()
+        val turns = listOf(
+            ChatTurnUi(
+                turnId = "turn-first",
+                isUser = false,
+                markdownBody = "First auto card",
+                isStreaming = false,
+                observedSource = ObservedInferenceSource.ON_DEVICE,
+                durationLabel = "40 ms",
+                citations = emptyList(),
+                richBlocks = listOf(block1),
+            ),
+            ChatTurnUi(
+                turnId = "turn-spacer-1",
+                isUser = true,
+                markdownBody = "Spacer\n".repeat(18),
+                isStreaming = false,
+                observedSource = ObservedInferenceSource.UNKNOWN,
+                durationLabel = null,
+                citations = emptyList(),
+            ),
+            ChatTurnUi(
+                turnId = "turn-spacer-2",
+                isUser = true,
+                markdownBody = "Spacer 2\n".repeat(18),
+                isStreaming = false,
+                observedSource = ObservedInferenceSource.UNKNOWN,
+                durationLabel = null,
+                citations = emptyList(),
+            ),
+            ChatTurnUi(
+                turnId = "turn-second",
+                isUser = false,
+                markdownBody = "Second auto card",
+                isStreaming = false,
+                observedSource = ObservedInferenceSource.ON_DEVICE,
+                durationLabel = "45 ms",
+                citations = emptyList(),
+                richBlocks = listOf(block2),
+            ),
+        )
+
+        var workspaceState by mutableStateOf(ArtifactWorkspaceUiState())
+        lateinit var capturedListState: LazyListState
+
+        composeRule.setContent {
+            val listState = rememberLazyListState()
+            capturedListState = listState
+            VaultLensTheme(reducedMotion = true) {
+                CompositionLocalProvider(
+                    LocalAdaptiveShellPosture provides AdaptiveShellPosture(
+                        widthDp = 360,
+                        suiteType = NavigationSuiteType.NavigationBar,
+                    )
+                ) {
+                    ArtifactWorkspaceAdaptiveLayout(
+                        workspaceState = workspaceState,
+                        showInspector = false,
+                        isVaultUnlocked = false,
+                        onSelectArtifact = {},
+                        onSelectTab = {},
+                        onToggleFullscreen = {},
+                        onCloseWorkspace = { workspaceState = ArtifactWorkspaceUiState() },
+                        inspectorContent = {},
+                        chatContent = {
+                            HybridChatScreen(
+                                state = ChatUiState(
+                                    activeChatId = "c1",
+                                    threads = listOf(ChatThreadSummaryUi("c1", "Field Chat", false, "Now")),
+                                    turns = turns,
+                                ),
+                                onSelectThread = {},
+                                onDraftChange = {},
+                                onSelectMode = {},
+                                onToggleDeviceOnly = {},
+                                onSend = {},
+                                onStop = {},
+                                onRegenerate = {},
+                                onEditAndResend = {},
+                                onSaveAsNote = {},
+                                onCitationClick = {},
+                                onPickPhoto = {},
+                                onPickDocument = {},
+                                onDismissModeExplanation = {},
+                                onOpenArtifactWorkspace = { key ->
+                                    workspaceState = ArtifactWorkspaceUiState(
+                                        isOpen = true,
+                                        selection = key,
+                                        turnBlocks = listOf(block1),
+                                        activeBlock = block1,
+                                        activeTab = ArtifactWorkspaceTabKind.METRICS,
+                                    )
+                                },
+                                transcriptListState = listState,
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        // Scroll to turn-first (auto-scroll initially lands at bottom) and open turn-first's auto_kpi_1
+        composeRule.runOnIdle {
+            kotlinx.coroutines.runBlocking {
+                capturedListState.scrollToItem(index = 0)
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("artifact_open_workspace_auto_kpi_1").onFirst().performClick()
+        composeRule.waitForIdle()
+        assertEquals("turn-first", workspaceState.selection?.turnId)
+
+        // Scroll chat list away from turn-first while workspace is open, so turn-first disposes
+        composeRule.runOnIdle {
+            kotlinx.coroutines.runBlocking {
+                capturedListState.scrollToItem(index = 3)
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Close workspace -> should scroll back to turn-first (index 0) and focus turn-first's button
+        composeRule.runOnUiThread {
+            composeRule.activity.onBackPressedDispatcher.onBackPressed()
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(0, capturedListState.firstVisibleItemIndex)
+        composeRule.onAllNodesWithTag("artifact_open_workspace_auto_kpi_1").onFirst().assertIsFocused()
+    }
 }

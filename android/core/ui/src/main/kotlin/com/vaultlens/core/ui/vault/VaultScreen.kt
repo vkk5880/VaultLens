@@ -96,6 +96,7 @@ data class VaultUiState(
     val activeTransitionStep: VaultTransitionStepUi? = null,
     val secrets: List<VaultSecretItemUi> = emptyList(),
     val isVaultInitialized: Boolean = true,
+    val isVaultStatusLoaded: Boolean = true,
 )
 
 /**
@@ -298,7 +299,33 @@ fun VaultScreen(
     ) {
         Text("Sealed Vault", style = MaterialTheme.typography.headlineMedium, color = trust.primaryInk)
 
-        if (!state.isUnlocked) {
+        if (!state.isUnlocked && !state.isVaultStatusLoaded) {
+            Card(
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.cardColors(containerColor = trust.surfaceContainer),
+                border = BorderStroke(1.dp, trust.vaultBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("vault_status_loading_card"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = trust.vaultIndigo,
+                    )
+                    Text(
+                        text = "Checking Sealed Vault status...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = trust.mutedMetadata,
+                    )
+                }
+            }
+        } else if (!state.isUnlocked) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -788,16 +815,17 @@ fun VaultScreen(
 }
 
 @Composable
-private fun VaultTransitionStepperCard(
+fun VaultTransitionStepperCard(
     activeStep: VaultTransitionStepUi?,
     fallbackLabel: String?,
+    modifier: Modifier = Modifier,
 ) {
     val trust = LocalTrustColors.current
     Card(
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(containerColor = trust.surfaceContainer),
         border = BorderStroke(1.dp, trust.vaultBorder),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .testTag("vault_transition_stepper"),
     ) {

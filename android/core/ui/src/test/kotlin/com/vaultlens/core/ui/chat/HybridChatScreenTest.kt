@@ -204,4 +204,41 @@ class HybridChatScreenTest {
         composeRule.waitForIdle()
         assertEquals("c1", deletedChatId)
     }
+
+    @Test
+    fun `isStrictPending disables device-only switches and hybrid chip even when nanoReady is true`() {
+        composeRule.setContent {
+            VaultLensTheme {
+                HybridChatScreen(
+                    state = ChatUiState(
+                        isDeviceOnly = true,
+                        nanoReady = true,
+                        isStrictPending = true,
+                        threads = listOf(ChatThreadSummaryUi("c1", "Field Chat", false, "Now")),
+                        activeChatId = "c1",
+                    ),
+                    onSelectThread = {},
+                    onDraftChange = {},
+                    onSelectMode = {},
+                    onToggleDeviceOnly = {},
+                    onSend = {},
+                    onStop = {},
+                    onRegenerate = {},
+                    onEditAndResend = {},
+                    onSaveAsNote = {},
+                    onCitationClick = {},
+                    onPickPhoto = {},
+                    onPickDocument = {},
+                    onDismissModeExplanation = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("status_switch_hybrid_chip").assertIsDisplayed().assertIsNotEnabled()
+        composeRule.onNodeWithTag("trust_pill").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("trust_sheet_device_only_switch").assertIsNotEnabled()
+        composeRule.onNodeWithTag("trust_sheet_switch_hybrid_chip").assertIsDisplayed().assertIsNotEnabled()
+    }
 }

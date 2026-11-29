@@ -14,6 +14,8 @@ import com.vaultlens.core.ai.HybridInferenceAdapter
 import com.vaultlens.core.ai.LiveVoiceSessionController
 import com.vaultlens.core.ai.NanoReadinessManager
 import com.vaultlens.core.ai.RemoteRoutingConfigManager
+import com.vaultlens.core.contracts.EgressPolicy
+import com.vaultlens.core.contracts.SyncPolicy
 import com.vaultlens.core.crypto.KeyUsageBudget
 import com.vaultlens.core.crypto.VaultCipher
 import com.vaultlens.core.crypto.VaultLockCoordinator
@@ -21,6 +23,7 @@ import com.vaultlens.core.crypto.VaultSession
 import com.vaultlens.core.policy.DeviceOnlyStore
 import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.PolicyEpochStore
+import com.vaultlens.core.policy.StrictState
 import com.vaultlens.core.storage.AttachmentBlobStore
 import com.vaultlens.core.storage.CanonicalBudgetLedger
 import com.vaultlens.core.storage.NormalFtsIndex
@@ -105,6 +108,7 @@ class VaultLensAppContainer(
         GoogleCredentialAuthAdapter(
             broker = broker,
             accountScopeManager = accountScopeManager,
+            isStrictDeviceOnlyProvider = { deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED },
         )
     }
 
@@ -132,6 +136,7 @@ class VaultLensAppContainer(
         ftsIndex = ftsIndex,
         vaultRamIndex = vaultRamIndex,
         vaultSession = vaultSession,
+        activeEpochProvider = { epochStore.epoch.value },
         blobStore = blobStore,
     )
     val documentIngestor = DocumentIngestor(appContext, blobStore)
@@ -175,12 +180,26 @@ class VaultLensAppContainer(
         broker = broker,
         gateway = firestoreSyncStore,
         syncReleaseEnabled = hasFirebaseConfig,
+        isRecordSyncAllowed = { targetProfileId, targetRecordId, isTombstone ->
+            if (isTombstone) {
+                true
+            } else {
+                val row = db.normalRecordDao().getById(targetProfileId, targetRecordId)
+                row != null &&
+                    row.storageTier == "NORMAL" &&
+                    row.egressPolicy == EgressPolicy.APPROVED_CLOUD.name &&
+                    row.syncPolicy == SyncPolicy.CIPHERTEXT_OPT_IN.name
+            }
+        },
     )
 
     val offlineSpeechController = OfflineSpeechController(
         port = AndroidSpeechRecognizerPort(
             appContext = appContext,
             allowStandardRecognizerWhenPermitted = true,
+            strictOfflineOnlyProvider = {
+                deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED || vaultSession.isUnlocked.value
+            },
         ),
         speechGateEnabled = true,
     )

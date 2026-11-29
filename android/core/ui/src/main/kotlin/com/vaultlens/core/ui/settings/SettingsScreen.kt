@@ -67,6 +67,7 @@ data class SettingsUiState(
     val liveGateReason: String = "Live voice session unavailable",
     val syncGateReason: String = "Sync unavailable until Firebase is configured",
     val isBiometricEnabled: Boolean = false,
+    val isSyncReadyToToggle: Boolean = true,
 )
 
 /**
@@ -249,6 +250,13 @@ fun SettingsScreen(
                         text = when {
                             !state.isSyncAvailable -> state.syncGateReason
                             state.isDeviceOnly -> "Paused while Device Only Shield is active."
+                            !state.isSyncReadyToToggle -> state.syncGateReason.ifBlank {
+                                "Sign in with Google in Sync Hub to sync"
+                            }
+                            !state.isSyncEnabled &&
+                                state.syncGateReason.isNotBlank() &&
+                                state.syncGateReason != "Sync unavailable until Firebase is configured" -> state.syncGateReason
+                            state.isSyncEnabled -> "Encrypted sync enabled"
                             else -> "Ready to sync encrypted changes"
                         },
                         style = MaterialTheme.typography.labelMedium,
@@ -257,7 +265,11 @@ fun SettingsScreen(
                 }
                 Switch(
                     checked = state.isSyncEnabled,
-                    enabled = state.isSyncAvailable && !state.isDeviceOnly && !state.isStrictPending && !state.isBusy,
+                    enabled = state.isSyncAvailable &&
+                        state.isSyncReadyToToggle &&
+                        !state.isDeviceOnly &&
+                        !state.isStrictPending &&
+                        !state.isBusy,
                     onCheckedChange = onToggleSync,
                     modifier = Modifier
                         .semantics { contentDescription = "Enable Ciphertext Sync" }

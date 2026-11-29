@@ -38,17 +38,20 @@ data class SpeechTranscriptResult(
     val text: String = "",
     val status: SpeechStatus = SpeechStatus.IDLE,
     val errorMessage: String? = null,
+    val isStrictOnDevice: Boolean = true,
 )
 
 interface RecognizerCapabilityPort {
     fun isOnDeviceRecognizerSupported(): Boolean
     fun hasRecordAudioPermission(): Boolean = true
+    fun isUsingStrictOnDevice(): Boolean = true
     suspend fun startOfflineRecognition(
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
         onError: (String) -> Unit,
     )
     fun stop()
+    fun cancel() = stop()
     fun destroy()
 }
 
@@ -133,6 +136,7 @@ class AndroidSpeechRecognizerPort internal constructor(
     private val languageTag: String?,
     private val mainDispatcher: CoroutineDispatcher,
     private val platformBridge: SpeechPlatformBridge,
+    private val strictOfflineOnlyProvider: () -> Boolean = { false },
 ) : RecognizerCapabilityPort {
 
     constructor(
@@ -140,12 +144,14 @@ class AndroidSpeechRecognizerPort internal constructor(
         allowStandardRecognizerWhenPermitted: Boolean = false,
         languageTag: String? = null,
         mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+        strictOfflineOnlyProvider: () -> Boolean = { false },
     ) : this(
         appContext = appContext,
         allowStandardRecognizerWhenPermitted = allowStandardRecognizerWhenPermitted,
         languageTag = languageTag,
         mainDispatcher = mainDispatcher,
         platformBridge = RealSpeechPlatformBridge,
+        strictOfflineOnlyProvider = strictOfflineOnlyProvider,
     )
 
     private val appContext: Context = appContext.applicationContext ?: appContext
@@ -163,6 +169,13 @@ class AndroidSpeechRecognizerPort internal constructor(
     private var stopOrDestroyGeneration: Long = 0L
     @Volatile
     private var destroyed: Boolean = false
+    @Volatile
+    private var currentSessionStrictOnDevice: Boolean = true
+    @Volatile
+    private var hasSessionMode: Boolean = false
+
+    private fun canUseStandardFallback(): Boolean =
+        allowStandardRecognizerWhenPermitted && !strictOfflineOnlyProvider()
 
     override fun hasRecordAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(
@@ -174,19 +187,30 @@ class AndroidSpeechRecognizerPort internal constructor(
         if (platformBridge.isOnDeviceRecognitionAvailable(appContext)) {
             return true
         }
-        if (allowStandardRecognizerWhenPermitted) {
+        if (canUseStandardFallback()) {
             return platformBridge.isStandardRecognitionAvailable(appContext)
         }
         return false
     }
 
-    internal fun unsupportedOfflineMessage(): String = when {
-        !allowStandardRecognizerWhenPermitted && platformBridge.sdkInt < Build.VERSION_CODES.S ->
-            "On-device voice dictation requires Android 12 or newer when strict offline mode is active."
-        !allowStandardRecognizerWhenPermitted ->
-            "On-device speech recognition is not available on this phone. Download an offline voice pack in Android Settings."
-        else ->
-            "Voice dictation is unavailable on this device. Enable a speech recognition service in Android Settings."
+    override fun isUsingStrictOnDevice(): Boolean = synchronized(lifecycleLock) {
+        if (hasSessionMode) {
+            currentSessionStrictOnDevice
+        } else {
+            platformBridge.isOnDeviceRecognitionAvailable(appContext) || !canUseStandardFallback()
+        }
+    }
+
+    internal fun unsupportedOfflineMessage(): String {
+        val strictOnly = !canUseStandardFallback()
+        return when {
+            strictOnly && platformBridge.sdkInt < Build.VERSION_CODES.S ->
+                "On-device voice dictation requires Android 12 or newer when strict offline mode is active."
+            strictOnly ->
+                "On-device speech recognition is not available on this phone. Download an offline voice pack in Android Settings."
+            else ->
+                "Voice dictation is unavailable on this device. Enable a speech recognition service in Android Settings."
+        }
     }
 
     override suspend fun startOfflineRecognition(
@@ -211,13 +235,14 @@ class AndroidSpeechRecognizerPort internal constructor(
                 val next = ++sessionId
                 sessionActive = false
                 stopRequested = false
+                hasSessionMode = false
                 next
             }
             tearDownRecognizerOnMain()
 
             val useStrictOnDevice = platformBridge.isOnDeviceRecognitionAvailable(appContext)
             val useOfflinePreferredStandard = !useStrictOnDevice &&
-                allowStandardRecognizerWhenPermitted &&
+                canUseStandardFallback() &&
                 platformBridge.isStandardRecognitionAvailable(appContext)
 
             if (!useStrictOnDevice && !useOfflinePreferredStandard) {
@@ -235,6 +260,8 @@ class AndroidSpeechRecognizerPort internal constructor(
                     false
                 } else {
                     sessionActive = true
+                    currentSessionStrictOnDevice = useStrictOnDevice
+                    hasSessionMode = true
                     true
                 }
             }
@@ -251,11 +278,23 @@ class AndroidSpeechRecognizerPort internal constructor(
                 }
             } catch (_: SecurityException) {
                 synchronized(lifecycleLock) { sessionActive = false }
-                onError(mapSpeechErrorCode(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS))
+                try {
+                    onError(mapSpeechErrorCode(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS))
+                } finally {
+                    synchronized(lifecycleLock) {
+                        if (sessionId == currentSession) hasSessionMode = false
+                    }
+                }
                 return@withContext
             } catch (_: Throwable) {
                 synchronized(lifecycleLock) { sessionActive = false }
-                onError("Unable to start voice dictation on this device.")
+                try {
+                    onError("Unable to start voice dictation on this device.")
+                } finally {
+                    synchronized(lifecycleLock) {
+                        if (sessionId == currentSession) hasSessionMode = false
+                    }
+                }
                 return@withContext
             }
 
@@ -283,10 +322,16 @@ class AndroidSpeechRecognizerPort internal constructor(
                         synchronized(lifecycleLock) { sessionActive = false }
                         val finalCandidate = extractBestTranscript(results).ifEmpty { lastPartialTranscript }
                         tearDownRecognizerOnMain()
-                        if (finalCandidate.isNotEmpty()) {
-                            onFinal(finalCandidate)
-                        } else {
-                            onError(mapSpeechErrorCode(SpeechRecognizer.ERROR_NO_MATCH))
+                        try {
+                            if (finalCandidate.isNotEmpty()) {
+                                onFinal(finalCandidate)
+                            } else {
+                                onError(mapSpeechErrorCode(SpeechRecognizer.ERROR_NO_MATCH))
+                            }
+                        } finally {
+                            synchronized(lifecycleLock) {
+                                if (sessionId == currentSession) hasSessionMode = false
+                            }
                         }
                     }
 
@@ -299,33 +344,53 @@ class AndroidSpeechRecognizerPort internal constructor(
                         }
                         tearDownRecognizerOnMain()
 
-                        // Preserve dictated speech if Android times out or reports no-match after emitting partials
-                        if ((error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH) &&
-                            lastPartialTranscript.isNotEmpty()
-                        ) {
-                            onFinal(lastPartialTranscript)
-                            return
-                        }
-
-                        // Suppress spurious ERROR_CLIENT triggered by explicit stopListening()
-                        if (wasStopRequested && error == SpeechRecognizer.ERROR_CLIENT) {
-                            if (lastPartialTranscript.isNotEmpty()) {
+                        try {
+                            // Preserve dictated speech if Android times out or reports no-match after emitting partials
+                            if ((error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH) &&
+                                lastPartialTranscript.isNotEmpty()
+                            ) {
                                 onFinal(lastPartialTranscript)
+                                return
                             }
-                            return
-                        }
 
-                        onError(mapSpeechErrorCode(error))
+                            // Preserve dictated speech if ERROR_CLIENT fires after explicit stopListening();
+                            // otherwise report stop cleanly so controller does not stay stuck in LISTENING.
+                            if (wasStopRequested && error == SpeechRecognizer.ERROR_CLIENT) {
+                                if (lastPartialTranscript.isNotEmpty()) {
+                                    onFinal(lastPartialTranscript)
+                                } else {
+                                    onError(mapSpeechErrorCode(error))
+                                }
+                                return
+                            }
+
+                            onError(mapSpeechErrorCode(error))
+                        } finally {
+                            synchronized(lifecycleLock) {
+                                if (sessionId == currentSession) hasSessionMode = false
+                            }
+                        }
                     }
                 }
             )
 
-            val cancelledBeforeListen = synchronized(lifecycleLock) {
-                destroyed || stopOrDestroyGeneration != startGeneration || stopRequested || sessionId != currentSession
+            val (cancelledBeforeListen, wasStopOnlyBeforeListen) = synchronized(lifecycleLock) {
+                val cancelled = destroyed || stopOrDestroyGeneration != startGeneration || stopRequested || sessionId != currentSession
+                val stopOnly = !destroyed && sessionId == currentSession && stopRequested
+                cancelled to stopOnly
             }
             if (cancelledBeforeListen) {
                 synchronized(lifecycleLock) { sessionActive = false }
                 tearDownRecognizerOnMain()
+                try {
+                    if (wasStopOnlyBeforeListen) {
+                        onError(mapSpeechErrorCode(SpeechRecognizer.ERROR_CLIENT))
+                    }
+                } finally {
+                    synchronized(lifecycleLock) {
+                        if (sessionId == currentSession) hasSessionMode = false
+                    }
+                }
                 return@withContext
             }
 
@@ -335,11 +400,23 @@ class AndroidSpeechRecognizerPort internal constructor(
             } catch (_: SecurityException) {
                 synchronized(lifecycleLock) { sessionActive = false }
                 tearDownRecognizerOnMain()
-                onError(mapSpeechErrorCode(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS))
+                try {
+                    onError(mapSpeechErrorCode(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS))
+                } finally {
+                    synchronized(lifecycleLock) {
+                        if (sessionId == currentSession) hasSessionMode = false
+                    }
+                }
             } catch (_: Throwable) {
                 synchronized(lifecycleLock) { sessionActive = false }
                 tearDownRecognizerOnMain()
-                onError("Voice dictation could not start. Check microphone access and try again.")
+                try {
+                    onError("Voice dictation could not start. Check microphone access and try again.")
+                } finally {
+                    synchronized(lifecycleLock) {
+                        if (sessionId == currentSession) hasSessionMode = false
+                    }
+                }
             }
         }
     }
@@ -356,6 +433,19 @@ class AndroidSpeechRecognizerPort internal constructor(
         }
     }
 
+    override fun cancel() {
+        synchronized(lifecycleLock) {
+            stopRequested = false
+            stopOrDestroyGeneration++
+            sessionId++
+            sessionActive = false
+            hasSessionMode = false
+        }
+        mainScope.launch {
+            tearDownRecognizerOnMain()
+        }
+    }
+
     override fun destroy() {
         synchronized(lifecycleLock) {
             destroyed = true
@@ -363,6 +453,7 @@ class AndroidSpeechRecognizerPort internal constructor(
             stopOrDestroyGeneration++
             sessionId++
             sessionActive = false
+            hasSessionMode = false
         }
         mainScope.launch {
             tearDownRecognizerOnMain()
@@ -466,6 +557,7 @@ class OfflineSpeechController(
                 _state.value = SpeechTranscriptResult(
                     status = SpeechStatus.DISABLED_BY_FLAG,
                     errorMessage = "Voice dictation is turned off in settings.",
+                    isStrictOnDevice = port.isUsingStrictOnDevice(),
                 )
                 null
             } else if (!port.isOnDeviceRecognizerSupported()) {
@@ -475,11 +567,15 @@ class OfflineSpeechController(
                 _state.value = SpeechTranscriptResult(
                     status = SpeechStatus.UNSUPPORTED_OFFLINE,
                     errorMessage = friendlyMessage,
+                    isStrictOnDevice = port.isUsingStrictOnDevice(),
                 )
                 null
             } else {
                 val nextSeq = dictationSeq.incrementAndGet()
-                _state.value = SpeechTranscriptResult(status = SpeechStatus.LISTENING)
+                _state.value = SpeechTranscriptResult(
+                    status = SpeechStatus.LISTENING,
+                    isStrictOnDevice = port.isUsingStrictOnDevice(),
+                )
                 nextSeq
             }
         } ?: return@withLock state
@@ -492,6 +588,7 @@ class OfflineSpeechController(
                             text = partial,
                             status = SpeechStatus.LISTENING,
                             errorMessage = null,
+                            isStrictOnDevice = port.isUsingStrictOnDevice(),
                         )
                     }
                 }
@@ -502,6 +599,7 @@ class OfflineSpeechController(
                         _state.value = SpeechTranscriptResult(
                             text = finalText,
                             status = SpeechStatus.TRANSCRIBED,
+                            isStrictOnDevice = port.isUsingStrictOnDevice(),
                         )
                     }
                 }
@@ -513,29 +611,40 @@ class OfflineSpeechController(
                             text = _state.value.text,
                             status = SpeechStatus.ERROR,
                             errorMessage = err,
+                            isStrictOnDevice = port.isUsingStrictOnDevice(),
                         )
                     }
                 }
             },
         )
         val (superseded, wasReleased) = synchronized(stateLock) {
-            (dictationSeq.get() != seq) to released
+            val isSuperseded = dictationSeq.get() != seq
+            if (!isSuperseded && !released && _state.value.status == SpeechStatus.LISTENING) {
+                _state.value = _state.value.copy(isStrictOnDevice = port.isUsingStrictOnDevice())
+            }
+            isSuperseded to released
         }
         if (wasReleased) {
             port.destroy()
         } else if (superseded) {
-            port.stop()
+            port.cancel()
         }
         return@withLock state
     }
 
     fun stopDictation() {
         synchronized(stateLock) {
+            port.stop()
+        }
+    }
+
+    fun cancelDictation() {
+        synchronized(stateLock) {
             dictationSeq.incrementAndGet()
             if (_state.value.status == SpeechStatus.LISTENING) {
                 _state.value = _state.value.copy(status = SpeechStatus.CANCELLED)
             }
-            port.stop()
+            port.cancel()
         }
     }
 
@@ -563,11 +672,13 @@ class OfflineSpeechController(
             speechGateEnabled: Boolean = false,
             allowStandardRecognizerWhenPermitted: Boolean = false,
             languageTag: String? = null,
+            strictOfflineOnlyProvider: () -> Boolean = { false },
         ): OfflineSpeechController = OfflineSpeechController(
             port = AndroidSpeechRecognizerPort(
                 appContext = appContext,
                 allowStandardRecognizerWhenPermitted = allowStandardRecognizerWhenPermitted,
                 languageTag = languageTag,
+                strictOfflineOnlyProvider = strictOfflineOnlyProvider,
             ),
             speechGateEnabled = speechGateEnabled,
         )

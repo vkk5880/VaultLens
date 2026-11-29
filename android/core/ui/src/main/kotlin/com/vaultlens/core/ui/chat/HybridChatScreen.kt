@@ -60,6 +60,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -144,12 +145,17 @@ data class ChatUiState(
     val speechGateEnabled: Boolean = false,
     val speechDisabledReason: String = "Voice dictation unavailable on this device",
     val isDictating: Boolean = false,
+    val isStrictPending: Boolean = false,
+    val dictationStatusLabel: String = "Listening on-device — tap mic to stop",
 )
 
 internal data class ArtifactWorkspaceFocusBridge(
     val isOpen: Boolean = false,
     val activeBlockId: String? = null,
+    val activeTurnId: String? = null,
 )
+
+private fun artifactFocusKey(turnId: String, blockId: String): String = "${turnId}_$blockId"
 
 internal val LocalArtifactWorkspaceFocusBridge = compositionLocalOf { ArtifactWorkspaceFocusBridge() }
 
@@ -189,25 +195,59 @@ fun HybridChatScreen(
     activeArtifactBlockId: String? = null,
     onStopDictation: () -> Unit = {},
     onDeleteThread: ((String) -> Unit)? = null,
+    activeArtifactTurnId: String? = null,
 ) {
     val trust = LocalTrustColors.current
     val density = LocalDensity.current
     val reducedMotion = LocalReducedMotion.current
+    val listState = transcriptListState
     val workspaceFocusBridge = LocalArtifactWorkspaceFocusBridge.current
     val effectiveWorkspaceOpen = isArtifactWorkspaceOpen || workspaceFocusBridge.isOpen
     val effectiveActiveBlockId = activeArtifactBlockId ?: workspaceFocusBridge.activeBlockId
+    val effectiveActiveTurnId = activeArtifactTurnId ?: workspaceFocusBridge.activeTurnId
     val artifactFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     var lastOpenedArtifactBlockId by remember { mutableStateOf<String?>(null) }
+    var lastOpenedArtifactTurnId by remember { mutableStateOf<String?>(null) }
     var wasArtifactWorkspaceOpen by remember { mutableStateOf(effectiveWorkspaceOpen) }
 
-    LaunchedEffect(effectiveWorkspaceOpen, effectiveActiveBlockId) {
+    LaunchedEffect(effectiveWorkspaceOpen, effectiveActiveBlockId, effectiveActiveTurnId) {
         if (effectiveWorkspaceOpen && effectiveActiveBlockId != null) {
             lastOpenedArtifactBlockId = effectiveActiveBlockId
+            if (effectiveActiveTurnId != null) {
+                lastOpenedArtifactTurnId = effectiveActiveTurnId
+            }
         } else if (wasArtifactWorkspaceOpen && !effectiveWorkspaceOpen) {
-            val targetId = lastOpenedArtifactBlockId
-            if (targetId != null) {
+            val targetBlockId = lastOpenedArtifactBlockId
+            val targetTurnId = lastOpenedArtifactTurnId
+            if (targetBlockId != null) {
+                val findRequester: () -> FocusRequester? = {
+                    if (targetTurnId != null) {
+                        artifactFocusRequesters[artifactFocusKey(targetTurnId, targetBlockId)]
+                    } else {
+                        artifactFocusRequesters.entries
+                            .firstOrNull { it.key.endsWith("_$targetBlockId") }
+                            ?.value
+                    }
+                }
+                var requester = findRequester()
+                if (requester == null) {
+                    val targetTurnIndex = if (targetTurnId != null) {
+                        state.turns.indexOfFirst { it.turnId == targetTurnId }
+                    } else {
+                        state.turns.indexOfFirst { turn ->
+                            turn.richBlocks.any { it.blockId == targetBlockId }
+                        }
+                    }
+                    if (targetTurnIndex >= 0) {
+                        runCatching {
+                            listState.scrollToItem(targetTurnIndex)
+                        }
+                        withFrameNanos { }
+                        requester = findRequester()
+                    }
+                }
                 runCatching {
-                    artifactFocusRequesters[targetId]?.requestFocus()
+                    requester?.requestFocus()
                 }
             }
         }
@@ -274,6 +314,7 @@ fun HybridChatScreen(
                     }
                     Switch(
                         checked = state.isDeviceOnly,
+                        enabled = !state.isStrictPending,
                         onCheckedChange = { onToggleDeviceOnly(it) },
                         modifier = Modifier
                             .semantics { contentDescription = "Device Only Mode" }
@@ -286,12 +327,13 @@ fun HybridChatScreen(
                     style = MaterialTheme.typography.labelMedium,
                     color = if (state.nanoReady) trust.onDeviceTeal else trust.mutedMetadata,
                 )
-                if (state.isDeviceOnly && !state.nanoReady) {
+                if (state.isDeviceOnly) {
                     AssistChip(
                         onClick = {
                             onToggleDeviceOnly(false)
                             showTrustSheet = false
                         },
+                        enabled = !state.isStrictPending,
                         leadingIcon = {
                             Icon(
                                 imageVector = VaultIcons.Cloud,
@@ -500,7 +542,6 @@ fun HybridChatScreen(
         },
         detailPane = {
             AnimatedPane {
-                val listState = transcriptListState
                 val bottomThresholdPx = with(density) { 72.dp.roundToPx() }
                 val isNearBottom by remember(listState, bottomThresholdPx) {
                     derivedStateOf {
@@ -517,10 +558,11 @@ fun HybridChatScreen(
                     }
                 }
 
-                val lastTurnKey = state.turns.lastOrNull()?.let { "${it.turnId}:${it.markdownBody.length}" }
+                val lastTurn = state.turns.lastOrNull()
+                val lastTurnKey = lastTurn?.let { "${it.turnId}:${it.markdownBody.length}:${it.isStreaming}" }
                 LaunchedEffect(state.turns.size, lastTurnKey) {
                     if (state.turns.isNotEmpty() && isNearBottom) {
-                        if (reducedMotion) {
+                        if (reducedMotion || lastTurn?.isStreaming == true) {
                             listState.scrollToItem(state.turns.lastIndex)
                         } else {
                             listState.animateScrollToItem(state.turns.lastIndex)
@@ -561,7 +603,7 @@ fun HybridChatScreen(
                         )
                     }
 
-                    val showHybridChip = state.isDeviceOnly && !state.nanoReady
+                    val showHybridChip = state.isDeviceOnly
                     val canBackToThreads = navigator.canNavigateBack()
                     if (showHybridChip || canBackToThreads) {
                         FlowRow(
@@ -594,6 +636,7 @@ fun HybridChatScreen(
                             if (showHybridChip) {
                                 AssistChip(
                                     onClick = { onToggleDeviceOnly(false) },
+                                    enabled = !state.isStrictPending,
                                     leadingIcon = {
                                         Icon(
                                             imageVector = VaultIcons.Cloud,
@@ -679,6 +722,7 @@ fun HybridChatScreen(
                                             evaluateUrlPolicy = evaluateUrlPolicy,
                                             evaluateClipboardPolicy = evaluateClipboardPolicy,
                                             onOpenArtifactWorkspace = { key ->
+                                                lastOpenedArtifactTurnId = key.turnId
                                                 lastOpenedArtifactBlockId = key.blockId
                                                 onOpenArtifactWorkspace(key)
                                             },
@@ -749,6 +793,7 @@ fun HybridChatScreen(
                             onStartDictation = onStartDictation,
                             isDictating = state.isDictating,
                             onStopDictation = onStopDictation,
+                            dictationStatusLabel = state.dictationStatusLabel,
                             modifier = Modifier.widthIn(max = 760.dp),
                         )
                     }
@@ -1114,13 +1159,14 @@ private fun AssistantEditorialTurn(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 boundedBlocks.forEach { block ->
-                    key("${turn.turnId}_${block.blockId}") {
-                        val focusRequester = remember(block.blockId) { FocusRequester() }
-                        DisposableEffect(block.blockId, focusRequester, artifactFocusRequesters) {
-                            artifactFocusRequesters?.put(block.blockId, focusRequester)
+                    val focusKey = artifactFocusKey(turn.turnId, block.blockId)
+                    key(focusKey) {
+                        val focusRequester = remember(focusKey) { FocusRequester() }
+                        DisposableEffect(focusKey, focusRequester, artifactFocusRequesters) {
+                            artifactFocusRequesters?.put(focusKey, focusRequester)
                             onDispose {
-                                if (artifactFocusRequesters?.get(block.blockId) === focusRequester) {
-                                    artifactFocusRequesters.remove(block.blockId)
+                                if (artifactFocusRequesters?.get(focusKey) === focusRequester) {
+                                    artifactFocusRequesters.remove(focusKey)
                                 }
                             }
                         }

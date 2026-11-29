@@ -239,10 +239,8 @@ interface ChatDao {
     @Query("DELETE FROM chat_turns WHERE profileId = :profileId")
     suspend fun deleteAllTurnsByProfile(profileId: String): Int
 
-    @Transaction
     suspend fun deleteThreadWithTurns(profileId: String, chatId: String) {
-        deleteTurnsForChat(profileId, chatId)
-        deleteThreadRow(profileId, chatId)
+        deleteThread(profileId, chatId)
     }
 
     @Transaction

@@ -41,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -58,8 +59,10 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,7 +88,9 @@ import com.vaultlens.core.ui.artifact.DataTableRowUi
 import com.vaultlens.core.ui.artifact.KpiMetricStripCard
 import com.vaultlens.core.ui.artifact.ResponseDiagramCard
 import com.vaultlens.core.ui.artifact.RichArtifactBlockUi
+import com.vaultlens.core.ui.artifact.SheetTabSummaryUi
 import com.vaultlens.core.ui.artifact.SourcePreviewCard
+import com.vaultlens.core.ui.artifact.displayLabel
 import com.vaultlens.core.ui.chat.ArtifactWorkspaceFocusBridge
 import com.vaultlens.core.ui.chat.LocalArtifactWorkspaceFocusBridge
 import com.vaultlens.core.ui.chat.toDeterministicChartUiState
@@ -139,6 +144,8 @@ fun ArtifactWorkspaceAdaptiveLayout(
     onExportCsv: ((RichArtifactBlockUi) -> Unit)? = null,
     onNoteToggleAllowCloudAi: (Boolean) -> Unit = {},
     onNoteToggleAllowEncryptedSync: (Boolean) -> Unit = {},
+    onAskAboutSource: ((KnowledgeSourceUi) -> Unit)? = null,
+    onSourcePageChange: ((String, Int) -> Unit)? = null,
 ) {
     val posture = LocalAdaptiveShellPosture.current
     val trust = LocalTrustColors.current
@@ -203,6 +210,8 @@ fun ArtifactWorkspaceAdaptiveLayout(
             onExportCsv = onExportCsv,
             onNoteToggleAllowCloudAi = onNoteToggleAllowCloudAi,
             onNoteToggleAllowEncryptedSync = onNoteToggleAllowEncryptedSync,
+            onAskAboutSource = onAskAboutSource,
+            onSourcePageChange = onSourcePageChange,
         )
     }
 
@@ -210,6 +219,7 @@ fun ArtifactWorkspaceAdaptiveLayout(
         LocalArtifactWorkspaceFocusBridge provides ArtifactWorkspaceFocusBridge(
             isOpen = isWorkspaceOpen,
             activeBlockId = workspaceState.activeBlock?.blockId,
+            activeTurnId = workspaceState.selection?.turnId,
         )
     ) {
         Box(modifier = modifier.fillMaxSize()) {
@@ -312,6 +322,8 @@ fun ArtifactWorkspace(
     onExportCsv: ((RichArtifactBlockUi) -> Unit)? = null,
     onNoteToggleAllowCloudAi: (Boolean) -> Unit = {},
     onNoteToggleAllowEncryptedSync: (Boolean) -> Unit = {},
+    onAskAboutSource: ((KnowledgeSourceUi) -> Unit)? = null,
+    onSourcePageChange: ((String, Int) -> Unit)? = null,
 ) {
     val activeBlock = state.activeBlock ?: return
     val trust = LocalTrustColors.current
@@ -473,7 +485,7 @@ fun ArtifactWorkspace(
                         ObservedInferenceSource.UNKNOWN -> Triple(trust.blockedCrimson, trust.blockedContainer, trust.blockedBorder)
                     }
                     WorkspaceBadgePill(
-                        text = activeBlock.provenance.observedSource.name,
+                        text = activeBlock.provenance.observedSource.displayLabel(),
                         fg = srcFg,
                         bg = srcBg,
                         border = srcBorder,
@@ -610,7 +622,55 @@ fun ArtifactWorkspace(
                     onClose = onClose,
                     onNoteToggleAllowCloudAi = onNoteToggleAllowCloudAi,
                     onNoteToggleAllowEncryptedSync = onNoteToggleAllowEncryptedSync,
+                    onAskAboutSource = onAskAboutSource,
+                    onSourcePageChange = onSourcePageChange,
                 )
+            }
+        }
+
+        state.actionFeedback?.takeIf { it.isNotBlank() }?.let { feedback ->
+            val isErrorOrDenied = feedback.contains("denied", ignoreCase = true) ||
+                feedback.contains("blocked", ignoreCase = true) ||
+                feedback.contains("unavailable", ignoreCase = true) ||
+                feedback.contains("error", ignoreCase = true) ||
+                feedback.contains("failed", ignoreCase = true)
+            Surface(
+                color = if (isErrorOrDenied) trust.blockedContainer else trust.onDeviceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (isErrorOrDenied) trust.blockedBorder else trust.onDeviceBorder,
+                ),
+                shape = VaultShapes.small,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+                    .testTag("artifact_workspace_feedback"),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = feedback,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isErrorOrDenied) trust.blockedCrimson else trust.onDeviceTeal,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!canToggleFullscreen && feedback.startsWith("Scoped follow-up", ignoreCase = true)) {
+                        TextButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("artifact_feedback_return_chat_btn"),
+                        ) {
+                            Text("Return to Chat")
+                        }
+                    }
+                }
             }
         }
 
@@ -704,6 +764,8 @@ private fun WorkspaceTabBody(
     onClose: () -> Unit,
     onNoteToggleAllowCloudAi: (Boolean) -> Unit = {},
     onNoteToggleAllowEncryptedSync: (Boolean) -> Unit = {},
+    onAskAboutSource: ((KnowledgeSourceUi) -> Unit)? = null,
+    onSourcePageChange: ((String, Int) -> Unit)? = null,
 ) {
     when {
         block is RichArtifactBlockUi.KpiMetricsBlockUi && tab == ArtifactWorkspaceTabKind.METRICS -> {
@@ -742,6 +804,29 @@ private fun WorkspaceTabBody(
                     embedded = true,
                 )
             }
+        }
+        block is RichArtifactBlockUi.DataTableBlockUi && tab == ArtifactWorkspaceTabKind.SHEET -> {
+            val baseSheetBlock = remember(block, sheetPages, selectedSheetId) {
+                block.toSheetBlockForWorkspace(sheetPages, selectedSheetId)
+            }
+            val effectiveSheetBlock = selectedSheetId?.let { sid ->
+                val targetName = sheetPages[sid]?.sheetName
+                    ?: baseSheetBlock.workbookSheets.firstOrNull { it.sheetId == sid }?.sheetName
+                if (targetName != null && targetName != baseSheetBlock.activeSheetName) {
+                    baseSheetBlock.copy(activeSheetName = targetName)
+                } else {
+                    baseSheetBlock
+                }
+            } ?: baseSheetBlock
+            SheetResultExplorer(
+                block = effectiveSheetBlock,
+                mode = SheetPresentationMode.WORKSPACE_FULL,
+                sheetPages = sheetPages,
+                onSelectSheet = onSelectSheet,
+                showHeader = false,
+                showProvenanceFooter = false,
+                embedded = true,
+            )
         }
         block is RichArtifactBlockUi.SheetViewBlockUi && tab == ArtifactWorkspaceTabKind.SHEET -> {
             val effectiveSheetBlock = selectedSheetId?.let { sid ->
@@ -831,7 +916,12 @@ private fun WorkspaceTabBody(
                         onDismiss = onClose,
                         onMoveToVault = { onMoveSourceToVault?.invoke(associatedSource.sourceId) },
                         onDelete = { onRequestDeleteSource(associatedSource) },
+                        onPageChange = onSourcePageChange?.let { handler ->
+                            { page -> handler(associatedSource.sourceId, page) }
+                        },
                         showCloseAction = false,
+                        onEditNote = onOpenNote,
+                        onAskAboutSource = onAskAboutSource,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -884,7 +974,7 @@ private fun ArtifactProvenanceSourceView(block: RichArtifactBlockUi) {
                     color = trust.primaryInk,
                 )
                 Text(
-                    text = "Observed Engine: ${block.provenance.observedSource.name} · Authority: ${block.provenance.groundingBadgeLabel}",
+                    text = "Observed Engine: ${block.provenance.observedSource.displayLabel()} · Authority: ${block.provenance.groundingBadgeLabel}",
                     style = MaterialTheme.typography.labelMedium,
                     color = trust.mutedMetadata,
                 )
@@ -919,6 +1009,35 @@ private fun WorkspaceBadgePill(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
+}
+
+private fun RichArtifactBlockUi.DataTableBlockUi.toSheetBlockForWorkspace(
+    sheetPages: Map<String, SheetPageDataUi> = emptyMap(),
+    selectedSheetId: String? = null,
+): RichArtifactBlockUi.SheetViewBlockUi {
+    val tabs = sheetPages.values.map { page ->
+        SheetTabSummaryUi(
+            sheetId = page.sheetId,
+            sheetName = page.sheetName,
+            rowCount = page.totalRowCount,
+            columnCount = page.columns.size,
+        )
+    }
+    val activePage = selectedSheetId?.let { sheetPages[it] } ?: sheetPages.values.firstOrNull()
+    return RichArtifactBlockUi.SheetViewBlockUi(
+        blockId = "${blockId}_sheet",
+        title = title,
+        caption = caption,
+        activeSheetName = activePage?.sheetName ?: title.ifBlank { "Sheet 1" },
+        columns = activePage?.columns ?: columns,
+        rows = activePage?.rows ?: rows,
+        totalRowCount = activePage?.totalRowCount ?: totalRowCount,
+        inlinePreviewRowCount = inlinePreviewRowCount,
+        pageRowSize = pageRowSize,
+        workbookSheets = tabs,
+        provenance = provenance,
+        availableTabs = availableTabs,
+    )
 }
 
 private fun RichArtifactBlockUi.toTableBlockForWorkspace(

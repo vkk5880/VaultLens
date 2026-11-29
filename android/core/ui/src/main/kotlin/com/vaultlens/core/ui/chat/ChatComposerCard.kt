@@ -108,6 +108,7 @@ fun ChatComposerCard(
     onStartDictation: () -> Unit = {},
     isDictating: Boolean = false,
     onStopDictation: () -> Unit = {},
+    dictationStatusLabel: String = "Listening on-device — tap mic to stop",
 ) {
     val trust = LocalTrustColors.current
     val motion = LocalVaultMotion.current
@@ -120,7 +121,7 @@ fun ChatComposerCard(
         ?: composerModes.firstOrNull()
         ?: ComposerModeOptionUi("AUTO", "Auto", isCloudCapable = false, isLocked = false, lockReason = null)
 
-    val canSend = draftText.isNotBlank() || pendingAttachments.isNotEmpty()
+    val canSend = draftText.isNotBlank() || pendingAttachments.isNotEmpty() || scopedContext != null
     val micActive = speechGateEnabled && isDictating
 
     val borderColor by animateColorAsState(
@@ -263,7 +264,8 @@ fun ChatComposerCard(
                     placeholder = {
                         Text(
                             text = when {
-                                pendingAttachments.isNotEmpty() -> "Ask about attachment or press send..."
+                                scopedContext != null && pendingAttachments.isEmpty() -> "Ask about selection or press send..."
+                                pendingAttachments.isNotEmpty() || scopedContext != null -> "Ask about attachment or press send..."
                                 isDeviceOnly -> "Ask VaultLens privately..."
                                 else -> "Ask VaultLens..."
                             },
@@ -315,7 +317,7 @@ fun ChatComposerCard(
                     modifier = Modifier.testTag("composer_dictating_indicator"),
                 ) {
                     Text(
-                        text = "Listening on-device — tap mic to stop",
+                        text = dictationStatusLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = trust.onDeviceTeal,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),

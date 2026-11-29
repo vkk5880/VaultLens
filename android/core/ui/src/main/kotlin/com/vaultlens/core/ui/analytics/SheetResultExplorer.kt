@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -443,7 +444,7 @@ fun SheetResultExplorer(
         }
     }
 
-    val sheetBody: @Composable () -> Unit = {
+    val sheetBody: @Composable ColumnScope.() -> Unit = {
         // Header + single-sheet dimension badge
         if (showHeader || resolvedTabs.size <= 1) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -492,6 +493,7 @@ fun SheetResultExplorer(
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(if (!isInline) Modifier.weight(1f, fill = false) else Modifier)
                     .clip(VaultShapes.small)
                     .border(1.dp, trust.outlineSubtle, VaultShapes.small)
                     .clipToBounds(),
@@ -595,6 +597,7 @@ fun SheetResultExplorer(
                         state = listState,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(if (!isInline) Modifier.weight(1f, fill = false) else Modifier)
                             .heightIn(max = bodyMaxHeight)
                             .semantics {
                                 collectionInfo = CollectionInfo(

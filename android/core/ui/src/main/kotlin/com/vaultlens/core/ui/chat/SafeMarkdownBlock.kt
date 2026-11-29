@@ -52,6 +52,7 @@ private val HTML_TAG_OR_SCRIPT = Regex("""(?is)<(script|iframe|svg|object|embed|
 private val EVENT_ATTR = Regex("""(?is)\bon[a-z]+\s*=""")
 private val MD_IMAGE = Regex("""!\[([^\]]*)\]\(([^)]+)\)""")
 private val MD_LINK = Regex("""\[([^\]]+)\]\(([^)\s]+(?:\s+"[^"]*")?)\)""")
+private val INLINE_EVIDENCE_CITATION = Regex("""\[Source:\s*([^\]]+?)\s*\((ev_[A-Za-z0-9_]+)\)\]""")
 private val HEX_ENTITY = Regex("""&#x([0-9a-fA-F]+);?""")
 private val DEC_ENTITY = Regex("""&#([0-9]+);?""")
 private val TABLE_SEPARATOR_ROW = Regex("""^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$""")
@@ -171,6 +172,27 @@ fun parseSafeUiLinks(
                 links.add(SafeUiLink(label, decision.resolvedHref, isInternalSource = false, isClickable = decision.isClickable))
                 if (isDeviceOnly || !decision.isClickable) "$label [inert in Device Only]" else "$label (${decision.resolvedHref})"
             }
+        }
+    }
+    cleaned = INLINE_EVIDENCE_CITATION.replace(cleaned) { m ->
+        val title = m.groupValues[1].trim()
+        val handle = m.groupValues[2].trim()
+        val targetHref = "vaultlens-source:$handle"
+        val decision = evaluateUrlPolicy?.invoke(targetHref, isDeviceOnly)
+            ?: defaultEvaluateUrlPolicy(targetHref, isDeviceOnly)
+        if (decision.resolvedHref == null) {
+            links.add(SafeUiLink(title, null, isInternalSource = false, isClickable = false))
+            "$title [blocked link]"
+        } else {
+            links.add(
+                SafeUiLink(
+                    label = title,
+                    href = decision.resolvedHref,
+                    isInternalSource = decision.isInternalSource,
+                    isClickable = decision.isClickable,
+                )
+            )
+            "$title [$handle]"
         }
     }
     return cleaned to links

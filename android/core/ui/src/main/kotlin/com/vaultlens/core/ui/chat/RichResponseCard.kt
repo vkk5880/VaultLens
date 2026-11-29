@@ -47,6 +47,7 @@ import com.vaultlens.core.ui.artifact.KpiMetricStripCard
 import com.vaultlens.core.ui.artifact.ResponseDiagramCard
 import com.vaultlens.core.ui.artifact.RichArtifactBlockUi
 import com.vaultlens.core.ui.artifact.SourcePreviewCard
+import com.vaultlens.core.ui.artifact.displayLabel
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
 import com.vaultlens.core.ui.theme.VaultShapes
@@ -246,14 +247,14 @@ private fun RichProvenanceFooter(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             InlineProvenanceBadge(
-                text = provenance.observedSource.name,
+                text = provenance.observedSource.displayLabel(),
                 fg = sourceFg,
                 bg = sourceBg,
                 border = sourceBorder,
                 modifier = Modifier
                     .testTag("artifact_observed_source_$blockId")
                     .semantics {
-                        contentDescription = "Observed inference source ${provenance.observedSource.name}"
+                        contentDescription = "Observed inference source ${provenance.observedSource.displayLabel()}"
                     },
             )
             InlineProvenanceBadge(

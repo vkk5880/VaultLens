@@ -343,4 +343,38 @@ class ChatComposerAndModeSheetTest {
         assertEquals(1, stopCount)
         composeRule.onNodeWithTag("composer_dictating_indicator").assertDoesNotExist()
     }
+
+    @Test
+    fun `scopedContext enables send button with blank draft and shows selection placeholder`() {
+        var sendCount = 0
+
+        composeRule.setContent {
+            VaultLensTheme {
+                ChatComposerCard(
+                    draftText = "",
+                    isDeviceOnly = true,
+                    isVaultUnlocked = false,
+                    isGenerating = false,
+                    selectedModeId = "AUTO",
+                    composerModes = listOf(ComposerModeOptionUi("AUTO", "Auto", false, false, null)),
+                    scopedContext = ScopedContextChipUi(
+                        scopeId = "scope-doc-1",
+                        label = "Q3_Budget.csv",
+                    ),
+                    onDraftChange = {},
+                    onSelectMode = {},
+                    onSend = { sendCount++ },
+                    onStop = {},
+                    onPickPhoto = {},
+                    onPickDocument = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Ask about selection or press send...").assertIsDisplayed()
+        composeRule.onNodeWithTag("send_generation_btn").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, sendCount)
+    }
 }

@@ -276,4 +276,44 @@ class AppearanceAndActionHonestyTest {
         }
         composeRule.onNodeWithTag("settings_device_only_switch").performScrollTo().assertIsEnabled()
     }
+
+    @Test
+    fun `online signed-out sync shows syncGateReason instead of Ready to sync encrypted changes`() {
+        composeRule.setContent {
+            VaultLensTheme {
+                SettingsScreen(
+                    state = SettingsUiState(
+                        isDeviceOnly = false,
+                        nanoStatusLabel = "Ready Offline",
+                        vaultTimeoutMinutes = 5,
+                        isSyncAvailable = true,
+                        isSyncEnabled = false,
+                        isSyncReadyToToggle = false,
+                        syncGateReason = "Sign in with Google in Sync Hub to sync",
+                        speechGateEnabled = false,
+                        groundingGateEnabled = false,
+                        liveGateEnabled = false,
+                        privacyAuditSummary = "Approval gated",
+                    ),
+                    onToggleDeviceOnly = {},
+                    onSelectVaultTimeout = {},
+                    onToggleSync = {},
+                    onOpenInspector = {},
+                    onExportBackup = {},
+                    onConfirmDeleteAll = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Sign in with Google in Sync Hub to sync")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_sync_switch").performScrollTo().assertIsNotEnabled()
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Ready to sync encrypted changes", substring = true)
+                .fetchSemanticsNodes().size,
+        )
+    }
 }

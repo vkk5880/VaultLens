@@ -264,4 +264,11 @@ data class ArtifactWorkspaceUiState(
     val activeBlock: RichArtifactBlockUi? = null,
     val activeTab: ArtifactWorkspaceTabKind? = null,
     val isFullscreenOverride: Boolean = false,
+    val actionFeedback: String? = null,
 )
+
+internal fun ObservedInferenceSource.displayLabel(): String = when (this) {
+    ObservedInferenceSource.ON_DEVICE -> "On-Device"
+    ObservedInferenceSource.IN_CLOUD -> "Gemini Cloud"
+    ObservedInferenceSource.UNKNOWN -> "Local"
+}

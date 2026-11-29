@@ -55,6 +55,8 @@ import com.vaultlens.core.contracts.Utf16Offsets
 import com.vaultlens.core.ui.shell.LocalAdaptiveShellPosture
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
+import com.vaultlens.core.ui.vault.VaultTransitionStepUi
+import com.vaultlens.core.ui.vault.VaultTransitionStepperCard
 
 enum class KnowledgeFilterUi(val label: String) {
     ALL("All"),
@@ -93,6 +95,8 @@ data class KnowledgeBrowserUiState(
     val isVaultUnlocked: Boolean = false,
     val selectedSource: KnowledgeSourceUi? = null,
     val hasAnyCorpus: Boolean = sources.isNotEmpty(),
+    val activeTransitionStep: VaultTransitionStepUi? = null,
+    val transitionLabel: String? = null,
 )
 
 private fun sourceKindIcon(kind: String): ImageVector = when (kind.uppercase()) {
@@ -284,6 +288,13 @@ fun KnowledgeBrowserScreen(
 
                     val isSealedVaultFilter =
                         state.activeFilter == KnowledgeFilterUi.VAULT && !state.isVaultUnlocked
+
+                    if (state.activeTransitionStep != null || !state.transitionLabel.isNullOrBlank()) {
+                        VaultTransitionStepperCard(
+                            activeStep = state.activeTransitionStep,
+                            fallbackLabel = state.transitionLabel,
+                        )
+                    }
 
                     if (isSealedVaultFilter) {
                         Card(

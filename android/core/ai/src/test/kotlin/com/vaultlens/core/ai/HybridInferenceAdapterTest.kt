@@ -452,4 +452,89 @@ class HybridInferenceAdapterTest {
         }
         assertTrue(privateBlocked)
     }
+
+    @Test
+    fun `ONLY_ON_DEVICE stream allows empty UNKNOWN metadata chunk but rejects non-empty UNKNOWN, IN_CLOUD, and UNKNOWN generate`() = runTest {
+        deviceOnlyStore.load()
+        val statusPort = object : OnDeviceStatusPort {
+            override suspend fun checkAvailability() = RawOnDeviceAvailability.AVAILABLE
+            override fun downloadModel(): Flow<RawModelDownloadEvent> = flow {}
+        }
+        val nanoMgr = NanoReadinessManager(broker, statusPort)
+        assertEquals(NanoReadinessState.Ready, nanoMgr.refreshStatus())
+
+        val normalPolicy = RecordPolicy(StorageTier.NORMAL, EgressPolicy.NEVER, SyncPolicy.NEVER, 1L)
+
+        // 1) Trailing empty UNKNOWN metadata chunk is skipped without aborting ONLY_ON_DEVICE stream
+        val trailingMetadataTransport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "" to ObservedInferenceSource.UNKNOWN
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                emit(HybridStreamChunk("On-device ", ObservedInferenceSource.ON_DEVICE, false))
+                emit(HybridStreamChunk("answer", ObservedInferenceSource.ON_DEVICE, false))
+                emit(HybridStreamChunk("", ObservedInferenceSource.UNKNOWN, true))
+            }
+        }
+        val metadataAdapter = HybridInferenceAdapter(broker, nanoMgr, trailingMetadataTransport, { epochStore.epoch.value })
+        val streamedChunks = mutableListOf<HybridStreamChunk>()
+        metadataAdapter.stream(
+            HybridInferenceRequest(makeCtx(), RequestedSdkMode.ONLY_ON_DEVICE, "gemini-3-flash-preview", "hi", normalPolicy)
+        ).collect { streamedChunks.add(it) }
+        assertEquals(2, streamedChunks.size)
+        assertEquals("On-device answer", streamedChunks.joinToString("") { it.textDelta })
+        assertTrue(streamedChunks.all { it.observedSource == ObservedInferenceSource.ON_DEVICE })
+
+        // generate() still rejects UNKNOWN source
+        var generateUnknownDenied = false
+        try {
+            metadataAdapter.generate(
+                HybridInferenceRequest(makeCtx(), RequestedSdkMode.ONLY_ON_DEVICE, "gemini-3-flash-preview", "hi", normalPolicy)
+            )
+        } catch (e: PolicyDeniedException) {
+            generateUnknownDenied = e.message == "POLICY_DENIED"
+        }
+        assertTrue(generateUnknownDenied)
+
+        // 2) Non-empty UNKNOWN chunk in stream still throws POLICY_DENIED
+        val nonEmptyUnknownTransport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.ON_DEVICE
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                emit(HybridStreamChunk("partial", ObservedInferenceSource.ON_DEVICE, false))
+                emit(HybridStreamChunk("unverified-text", ObservedInferenceSource.UNKNOWN, false))
+            }
+        }
+        val nonEmptyUnknownAdapter = HybridInferenceAdapter(broker, nanoMgr, nonEmptyUnknownTransport, { epochStore.epoch.value })
+        var nonEmptyUnknownDenied = false
+        try {
+            nonEmptyUnknownAdapter.stream(
+                HybridInferenceRequest(makeCtx(), RequestedSdkMode.ONLY_ON_DEVICE, "gemini-3-flash-preview", "hi", normalPolicy)
+            ).collect {}
+        } catch (e: PolicyDeniedException) {
+            nonEmptyUnknownDenied = e.message == "POLICY_DENIED"
+        }
+        assertTrue(nonEmptyUnknownDenied)
+
+        // 3) Empty or non-empty IN_CLOUD chunk in ONLY_ON_DEVICE stream always throws POLICY_DENIED
+        val emptyCloudTransport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.ON_DEVICE
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                emit(HybridStreamChunk("", ObservedInferenceSource.IN_CLOUD, true))
+            }
+        }
+        val emptyCloudAdapter = HybridInferenceAdapter(broker, nanoMgr, emptyCloudTransport, { epochStore.epoch.value })
+        var emptyCloudDenied = false
+        try {
+            emptyCloudAdapter.stream(
+                HybridInferenceRequest(makeCtx(), RequestedSdkMode.ONLY_ON_DEVICE, "gemini-3-flash-preview", "hi", normalPolicy)
+            ).collect {}
+        } catch (e: PolicyDeniedException) {
+            emptyCloudDenied = e.message == "POLICY_DENIED"
+        }
+        assertTrue(emptyCloudDenied)
+    }
 }

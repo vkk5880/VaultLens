@@ -246,6 +246,9 @@ class HybridInferenceAdapter(
                 } ?: transport.stream(request.requestedMode, request.modelId, request.prompt)
                 upstream.collect { chunk ->
                     checkContextCurrent(request.context)
+                    if (chunk.observedSource == ObservedInferenceSource.UNKNOWN && chunk.textDelta.isEmpty()) {
+                        return@collect
+                    }
                     enforceObservedSource(request.requestedMode, chunk.observedSource)
                     emit(chunk)
                 }

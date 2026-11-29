@@ -241,4 +241,50 @@ class VaultAndKnowledgeUiTest {
         composeRule.onNodeWithTag("source_viewer_sheet").assertIsDisplayed()
         assertTrue(selected?.sourceId == "s_never")
     }
+
+    @Test
+    fun `VaultScreen hides sealed prompt before status finishes loading and KnowledgeBrowserScreen shows transition stepper`() {
+        composeRule.setContent {
+            VaultLensTheme {
+                androidx.compose.foundation.layout.Column {
+                    VaultScreen(
+                        state = VaultUiState(
+                            isUnlocked = false,
+                            unlockAttemptsRemaining = 5,
+                            lockReason = null,
+                            timeoutLabel = "Auto-lock in 5m",
+                            isBusy = false,
+                            errorMessage = null,
+                            isVaultStatusLoaded = false,
+                        ),
+                        onUnlockWithPassphrase = {},
+                        onUnlockWithBiometric = {},
+                        onLockNow = {},
+                        onExportPackage = {},
+                        onImportPackage = {},
+                    )
+                    KnowledgeBrowserScreen(
+                        state = KnowledgeBrowserUiState(
+                            activeTransitionStep = VaultTransitionStepUi.STAGED,
+                            transitionLabel = "Moving Tax Note to Vault",
+                        ),
+                        onQueryChange = {},
+                        onFilterChange = {},
+                        onImportFile = {},
+                        onImportCsv = {},
+                        onSelectSource = {},
+                        onDismissViewer = {},
+                        onMoveToVault = {},
+                        onDeleteSource = {},
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("vault_status_loading_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("vault_passphrase_input").assertDoesNotExist()
+        composeRule.onNodeWithTag("vault_transition_stepper").assertIsDisplayed()
+        composeRule.onNodeWithText("Moving Tax Note to Vault").assertIsDisplayed()
+    }
 }

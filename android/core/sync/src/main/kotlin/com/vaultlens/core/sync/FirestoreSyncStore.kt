@@ -1,6 +1,8 @@
 package com.vaultlens.core.sync
 
+import com.google.android.gms.tasks.Task
 import com.google.firebase.FirebaseApp
+import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreSettings
@@ -8,7 +10,9 @@ import com.google.firebase.firestore.MemoryCacheSettings
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.TransactionOptions
 import com.vaultlens.core.contracts.StorageTier
+import com.vaultlens.core.contracts.requireUuid
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -41,6 +45,27 @@ interface RemoteSyncGateway {
     suspend fun applyOperationTransaction(op: SyncOperation, digestHex: String): SyncDispatchOutcome
     suspend fun deleteRemoteNormalRecord(uid: String, recordId: String)
     suspend fun fetchRemoteRecordsServerOnly(uid: String): List<RemoteRecordSnapshot> = emptyList()
+    suspend fun ensureNormalSyncEnrolled(
+        uid: String,
+        deviceId: String,
+        namespace: String,
+        keyId: String,
+    ): Long? = null
+    suspend fun revokeRemoteSyncGrant(uid: String): Long? = null
+}
+
+internal interface FirestoreDocSnapshot {
+    val exists: Boolean
+    fun getString(field: String): String?
+    fun getLong(field: String): Long?
+    fun getBoolean(field: String): Boolean?
+}
+
+internal interface FirestoreTxSession {
+    fun get(path: String): FirestoreDocSnapshot
+    fun set(path: String, data: Map<String, Any?>)
+    fun update(path: String, field: String, value: Any?)
+    fun delete(path: String)
 }
 
 /**
@@ -61,18 +86,7 @@ class FirestoreSyncStore(
         val db = firestoreProvider(FirebaseApp.getInstance())
         val docRef = db.collection("users").document(uid)
             .collection("operations").document(operationId)
-        val snap = suspendCancellableCoroutine { cont ->
-            docRef.get(Source.SERVER)
-                .addOnSuccessListener {
-                    if (cont.isActive) cont.resume(it)
-                }
-                .addOnFailureListener {
-                    if (cont.isActive) cont.resumeWithException(it)
-                }
-                .addOnCanceledListener {
-                    cont.cancel()
-                }
-        }
+        val snap = awaitTask(docRef.get(Source.SERVER))
         if (!snap.exists()) return null
         val digest = snap.getString("digest") ?: return null
         val result = snap.getString("result") ?: snap.getString("status") ?: "applied"
@@ -87,22 +101,13 @@ class FirestoreSyncStore(
         var cursor: DocumentSnapshot? = null
 
         while (true) {
-            var query = recordsCol.limit(REMOTE_FETCH_PAGE_SIZE)
+            var query = recordsCol
+                .whereEqualTo("tier", StorageTier.NORMAL.name)
+                .limit(REMOTE_FETCH_PAGE_SIZE)
             if (cursor != null) {
                 query = query.startAfter(cursor)
             }
-            val snap = suspendCancellableCoroutine { cont ->
-                query.get(Source.SERVER)
-                    .addOnSuccessListener {
-                        if (cont.isActive) cont.resume(it)
-                    }
-                    .addOnFailureListener {
-                        if (cont.isActive) cont.resumeWithException(it)
-                    }
-                    .addOnCanceledListener {
-                        cont.cancel()
-                    }
-            }
+            val snap = awaitTask(query.get(Source.SERVER))
             val docs = snap.documents
             for (doc in docs) {
                 collected.add(snapshotToRemoteRecord(uid, doc))
@@ -115,6 +120,31 @@ class FirestoreSyncStore(
         return collected
     }
 
+    override suspend fun ensureNormalSyncEnrolled(
+        uid: String,
+        deviceId: String,
+        namespace: String,
+        keyId: String,
+    ): Long? {
+        require(uid.isNotBlank()) { "INVALID_INPUT" }
+        requireUuid(deviceId, "deviceId")
+        requireUuid(namespace, "namespace")
+        requireUuid(keyId, "keyId")
+        return ensureNormalSyncEnrolledWithTx(
+            deviceId = deviceId,
+            namespace = namespace,
+            keyId = keyId,
+            runTx = { block -> runSingleAttemptTx(uid, block) },
+        )
+    }
+
+    override suspend fun revokeRemoteSyncGrant(uid: String): Long? {
+        require(uid.isNotBlank()) { "INVALID_INPUT" }
+        return revokeRemoteSyncGrantWithTx(
+            runTx = { block -> runSingleAttemptTx(uid, block) },
+        )
+    }
+
     override suspend fun applyOperationTransaction(
         op: SyncOperation,
         digestHex: String,
@@ -125,7 +155,7 @@ class FirestoreSyncStore(
         val recDoc = userDoc.collection("records").document(op.recordId)
         val txOpts = TransactionOptions.Builder().setMaxAttempts(1).build()
 
-        return suspendCancellableCoroutine { cont ->
+        return awaitTask(
             db.runTransaction(txOpts) { tx ->
                 val existingOp = tx.get(opDoc)
                 val existingRec = tx.get(recDoc)
@@ -172,45 +202,325 @@ class FirestoreSyncStore(
                 tx.set(recDoc, recordDocumentMap(op, digestHex))
                 tx.set(opDoc, receiptDocumentMap(op, digestHex, "applied"))
                 SyncDispatchOutcome.Applied
-            }
-                .addOnSuccessListener {
-                    if (cont.isActive) cont.resume(it)
-                }
-                .addOnFailureListener {
-                    if (cont.isActive) cont.resumeWithException(it)
-                }
-                .addOnCanceledListener {
-                    cont.cancel()
-                }
-        }
+            },
+        )
     }
 
     override suspend fun deleteRemoteNormalRecord(uid: String, recordId: String) {
+        require(uid.isNotBlank()) { "INVALID_INPUT" }
+        requireUuid(recordId, "recordId")
+        deleteRemoteNormalRecordWithTx(
+            recordId = recordId,
+            runTx = { block -> runSingleAttemptTx(uid, block) },
+        )
+    }
+
+    internal suspend fun ensureNormalSyncEnrolledWithTx(
+        deviceId: String,
+        namespace: String,
+        keyId: String,
+        runTx: suspend ((FirestoreTxSession) -> Long?) -> Long?,
+    ): Long? {
+        for (attempt in 0 until 3) {
+            val enrolledGen = runTx { tx ->
+                val settingsPath = "settings/sync"
+                val keyPath = "keys/$keyId"
+                val devicePath = "devices/$deviceId"
+                val settingsSnap = tx.get(settingsPath)
+                if (!settingsSnap.exists) {
+                    tx.set(
+                        settingsPath,
+                        settingsMap(
+                            generation = 1L,
+                            normal = false,
+                            vault = false,
+                            normalKeyId = null,
+                            vaultKeyId = null,
+                        ),
+                    )
+                    return@runTx null
+                }
+
+                val gen = settingsSnap.getLong("generation") ?: throw IllegalStateException("CONFLICT")
+                val normal = settingsSnap.getBoolean("normal") ?: false
+                val vault = settingsSnap.getBoolean("vault") ?: false
+                val normalKeyId = settingsSnap.getString("normalKeyId")
+                val vaultKeyId = settingsSnap.getString("vaultKeyId")
+                if (normalKeyId != null && normalKeyId != keyId) {
+                    throw IllegalStateException("CONFLICT")
+                }
+
+                val keySnap = tx.get(keyPath)
+                if (!normal || normalKeyId == null) {
+                    if (keySnap.exists) {
+                        if (!keyMatches(keySnap, namespace, StorageTier.NORMAL, deviceId)) {
+                            throw IllegalStateException("CONFLICT")
+                        }
+                    } else {
+                        if (normalKeyId != null) {
+                            throw IllegalStateException("CONFLICT")
+                        }
+                        tx.set(
+                            keyPath,
+                            mapOf(
+                                "version" to 1L,
+                                "namespace" to namespace,
+                                "tier" to StorageTier.NORMAL.name,
+                                "writerDeviceId" to deviceId,
+                            ),
+                        )
+                    }
+                    val nextGen = gen + 1L
+                    tx.set(
+                        settingsPath,
+                        settingsMap(
+                            generation = nextGen,
+                            normal = true,
+                            vault = vault,
+                            normalKeyId = keyId,
+                            vaultKeyId = vaultKeyId,
+                        ),
+                    )
+                    return@runTx null
+                }
+
+                if (!keySnap.exists || !keyMatches(keySnap, namespace, StorageTier.NORMAL, deviceId)) {
+                    throw IllegalStateException("CONFLICT")
+                }
+                val deviceSnap = tx.get(devicePath)
+                if (deviceSnap.exists) {
+                    if (deviceSnap.getString("namespace") != namespace ||
+                        deviceSnap.getString("tier") != StorageTier.NORMAL.name ||
+                        deviceSnap.getString("keyId") != keyId
+                    ) {
+                        throw IllegalStateException("CONFLICT")
+                    }
+                    val prevDeviceGen = deviceSnap.getLong("generation") ?: 0L
+                    if (gen < prevDeviceGen) {
+                        throw IllegalStateException("CONFLICT")
+                    }
+                    if (prevDeviceGen != gen || deviceSnap.getBoolean("active") != true) {
+                        tx.set(devicePath, deviceMap(gen, namespace, StorageTier.NORMAL, keyId))
+                    }
+                } else {
+                    tx.set(devicePath, deviceMap(gen, namespace, StorageTier.NORMAL, keyId))
+                }
+                gen
+            }
+            if (enrolledGen != null) {
+                return enrolledGen
+            }
+        }
+        throw IllegalStateException("CONFLICT")
+    }
+
+    internal suspend fun revokeRemoteSyncGrantWithTx(
+        runTx: suspend ((FirestoreTxSession) -> Long?) -> Long?,
+    ): Long? = runTx { tx ->
+        val settingsPath = "settings/sync"
+        val settingsSnap = tx.get(settingsPath)
+        if (!settingsSnap.exists) {
+            return@runTx null
+        }
+        val gen = settingsSnap.getLong("generation") ?: throw IllegalStateException("CONFLICT")
+        val normal = settingsSnap.getBoolean("normal") ?: false
+        val vault = settingsSnap.getBoolean("vault") ?: false
+        val normalKeyId = settingsSnap.getString("normalKeyId")
+        val vaultKeyId = settingsSnap.getString("vaultKeyId")
+        if (!normal) {
+            return@runTx gen
+        }
+        val nextGen = gen + 1L
+        tx.set(
+            settingsPath,
+            settingsMap(
+                generation = nextGen,
+                normal = false,
+                vault = vault,
+                normalKeyId = normalKeyId,
+                vaultKeyId = vaultKeyId,
+            ),
+        )
+        nextGen
+    }
+
+    internal suspend fun deleteRemoteNormalRecordWithTx(
+        recordId: String,
+        runTx: suspend ((FirestoreTxSession) -> Boolean) -> Boolean,
+    ) {
+        val settingsPath = "settings/sync"
+        val recPath = "records/$recordId"
+        val cleanupPath = "cleanup/$recordId"
+
+        val needsDeleteAndComplete = runTx { tx ->
+            val settingsSnap = tx.get(settingsPath)
+            val recSnap = tx.get(recPath)
+            val cleanupSnap = tx.get(cleanupPath)
+
+            if (cleanupSnap.exists) {
+                when (cleanupSnap.getString("state")) {
+                    "complete" -> return@runTx false
+                    "active" -> {
+                        val cleanupGen = cleanupSnap.getLong("generation")
+                        val settingsGen = settingsSnap.getLong("generation")
+                        val normal = settingsSnap.getBoolean("normal") ?: false
+                        val cleanupTier = cleanupSnap.getString("tier")
+                        if (!settingsSnap.exists ||
+                            cleanupGen == null ||
+                            cleanupGen != settingsGen ||
+                            normal ||
+                            cleanupTier != StorageTier.NORMAL.name
+                        ) {
+                            throw IllegalStateException("CONFLICT")
+                        }
+                        return@runTx true
+                    }
+                    else -> throw IllegalStateException("CONFLICT")
+                }
+            }
+
+            if (!recSnap.exists || !settingsSnap.exists) {
+                return@runTx false
+            }
+
+            val gen = settingsSnap.getLong("generation") ?: throw IllegalStateException("CONFLICT")
+            val vault = settingsSnap.getBoolean("vault") ?: false
+            val normalKeyId = settingsSnap.getString("normalKeyId")
+            val vaultKeyId = settingsSnap.getString("vaultKeyId")
+            val recNamespace = recSnap.getString("namespace") ?: throw IllegalStateException("CONFLICT")
+            val recTier = recSnap.getString("tier") ?: throw IllegalStateException("CONFLICT")
+            if (recTier != StorageTier.NORMAL.name) {
+                throw IllegalStateException("POLICY_DENIED")
+            }
+
+            val nextGen = gen + 1L
+            tx.set(
+                settingsPath,
+                settingsMap(
+                    generation = nextGen,
+                    normal = false,
+                    vault = vault,
+                    normalKeyId = normalKeyId,
+                    vaultKeyId = vaultKeyId,
+                ),
+            )
+            tx.set(
+                cleanupPath,
+                mapOf(
+                    "recordId" to recordId,
+                    "namespace" to recNamespace,
+                    "tier" to recTier,
+                    "generation" to nextGen,
+                    "intentId" to UUID.randomUUID().toString(),
+                    "state" to "active",
+                ),
+            )
+            true
+        }
+
+        if (!needsDeleteAndComplete) return
+
+        runTx { tx ->
+            val cleanupSnap = tx.get(cleanupPath)
+            val recSnap = tx.get(recPath)
+            if (cleanupSnap.exists && cleanupSnap.getString("state") == "active") {
+                if (recSnap.exists) {
+                    tx.delete(recPath)
+                }
+                tx.update(cleanupPath, "state", "complete")
+            }
+            true
+        }
+    }
+
+    private fun keyMatches(
+        keySnap: FirestoreDocSnapshot,
+        namespace: String,
+        tier: StorageTier,
+        deviceId: String,
+    ): Boolean = keySnap.getLong("version") == 1L &&
+        keySnap.getString("namespace") == namespace &&
+        keySnap.getString("tier") == tier.name &&
+        keySnap.getString("writerDeviceId") == deviceId
+
+    private fun settingsMap(
+        generation: Long,
+        normal: Boolean,
+        vault: Boolean,
+        normalKeyId: String?,
+        vaultKeyId: String?,
+    ): Map<String, Any?> = mapOf(
+        "generation" to generation,
+        "normal" to normal,
+        "vault" to vault,
+        "normalKeyId" to normalKeyId,
+        "vaultKeyId" to vaultKeyId,
+    )
+
+    private fun deviceMap(
+        generation: Long,
+        namespace: String,
+        tier: StorageTier,
+        keyId: String,
+    ): Map<String, Any?> = mapOf(
+        "generation" to generation,
+        "active" to true,
+        "namespace" to namespace,
+        "tier" to tier.name,
+        "keyId" to keyId,
+    )
+
+    private suspend fun <T> runSingleAttemptTx(
+        uid: String,
+        block: (FirestoreTxSession) -> T,
+    ): T {
         val db = firestoreProvider(FirebaseApp.getInstance())
         val userDoc = db.collection("users").document(uid)
-        val recDoc = userDoc.collection("records").document(recordId)
-        val cleanupDoc = userDoc.collection("cleanup").document(recordId)
         val txOpts = TransactionOptions.Builder().setMaxAttempts(1).build()
-        suspendCancellableCoroutine<Unit> { cont ->
+        return awaitTask(
             db.runTransaction(txOpts) { tx ->
-                val cleanupSnap = tx.get(cleanupDoc)
-                tx.delete(recDoc)
-                if (cleanupSnap.exists() && cleanupSnap.getString("state") == "active") {
-                    tx.update(cleanupDoc, "state", "complete")
-                } else {
-                    tx.set(cleanupDoc, mapOf("recordId" to recordId, "cleaned" to true))
-                }
-                null
-            }
-                .addOnSuccessListener {
-                    if (cont.isActive) cont.resume(Unit)
-                }
-                .addOnFailureListener {
-                    if (cont.isActive) cont.resumeWithException(it)
-                }
-                .addOnCanceledListener {
-                    cont.cancel()
-                }
+                block(
+                    object : FirestoreTxSession {
+                        override fun get(path: String): FirestoreDocSnapshot {
+                            val snap = tx.get(resolveDoc(userDoc, path))
+                            return object : FirestoreDocSnapshot {
+                                override val exists: Boolean = snap.exists()
+                                override fun getString(field: String): String? = snap.getString(field)
+                                override fun getLong(field: String): Long? = snap.getLong(field)
+                                override fun getBoolean(field: String): Boolean? = snap.getBoolean(field)
+                            }
+                        }
+
+                        override fun set(path: String, data: Map<String, Any?>) {
+                            tx.set(resolveDoc(userDoc, path), data)
+                        }
+
+                        override fun update(path: String, field: String, value: Any?) {
+                            tx.update(resolveDoc(userDoc, path), field, value)
+                        }
+
+                        override fun delete(path: String) {
+                            tx.delete(resolveDoc(userDoc, path))
+                        }
+                    },
+                )
+            },
+        )
+    }
+
+    private fun resolveDoc(userDoc: DocumentReference, relativePath: String): DocumentReference {
+        val parts = relativePath.split('/')
+        require(parts.size == 2) { "INVALID_INPUT" }
+        return userDoc.collection(parts[0]).document(parts[1])
+    }
+
+    private suspend fun <T> awaitTask(task: Task<T>): T = suspendCancellableCoroutine { cont ->
+        task.addOnSuccessListener {
+            if (cont.isActive) cont.resume(it)
+        }.addOnFailureListener {
+            if (cont.isActive) cont.resumeWithException(it)
+        }.addOnCanceledListener {
+            cont.cancel()
         }
     }
 

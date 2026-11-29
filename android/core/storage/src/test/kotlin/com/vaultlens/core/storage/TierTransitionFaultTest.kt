@@ -507,4 +507,57 @@ class TierTransitionFaultTest {
         assertTrue(db.journalDao().listIncomplete(profileId).isEmpty())
         assertEquals(1, ftsIndex.search(profileId, "Oversizedsearchabletoken", cloudEligibleOnly = false).size)
     }
+
+    @Test
+    fun `moveNormalToVault with activeEpochProvider succeeds when access epoch is rebound and fails closed if not rebound`() = runTest {
+        vaultRamIndex = VaultRamSearchIndex(vaultSession, backgroundScope)
+        val epoch = AtomicLong(1L)
+        engine = TierTransitionEngine(
+            db = db,
+            writerLock = writerLock,
+            ftsIndex = ftsIndex,
+            vaultRamIndex = vaultRamIndex,
+            vaultSession = vaultSession,
+            activeEpochProvider = { epoch.get() },
+        )
+        val env = KeyEnvelopeService.createKeyEnvelope("vault-pass", namespace)
+
+        // 1. Rebinding access epoch during onEpochBump allows Stage 3 + post-transition access to succeed
+        val recOk = "99999999-9999-4999-8999-000000000001"
+        seedNormalWithCanary(recOk)
+        val access1 = vaultSession.unlock(profileId, "vault-pass", env, epoch.get(), nowMs = 1_000L)
+        engine.moveNormalToVault(
+            profileId = profileId,
+            recordId = recOk,
+            access = access1,
+            cipher = cipher,
+            onEpochBump = {
+                val old = epoch.get()
+                val next = epoch.incrementAndGet()
+                vaultSession.rebindPolicyEpoch(access1, old, next)
+                next
+            },
+        )
+        assertNotNull(db.vaultEnvelopeDao().getById(profileId, recOk))
+        assertNotNull(vaultSession.currentAccess(epoch.get()))
+
+        // 2. Bumping activeEpochProvider WITHOUT rebinding access fails Stage 3 with STALE_OPERATION
+        val recStale = "99999999-9999-4999-8999-000000000002"
+        seedNormalWithCanary(recStale)
+        val access2 = vaultSession.unlock(profileId, "vault-pass", env, epoch.get(), nowMs = 2_000L)
+        var staleThrown = false
+        try {
+            engine.moveNormalToVault(
+                profileId = profileId,
+                recordId = recStale,
+                access = access2,
+                cipher = cipher,
+                onEpochBump = { epoch.incrementAndGet() },
+            )
+        } catch (e: CryptoPolicyException) {
+            staleThrown = e.message == "STALE_OPERATION"
+        }
+        assertTrue(staleThrown)
+        assertNull(db.vaultEnvelopeDao().getById(profileId, recStale))
+    }
 }

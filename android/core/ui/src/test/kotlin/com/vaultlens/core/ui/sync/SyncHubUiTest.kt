@@ -1,5 +1,8 @@
 package com.vaultlens.core.ui.sync
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -170,5 +173,42 @@ class SyncHubUiTest {
         composeRule.onNodeWithTag("sync_confirm_revoke_btn").performClick()
         composeRule.waitForIdle()
         assertTrue(revoked)
+    }
+
+    @Test
+    fun `RecoveryTransferSheet avoids duplicate copied confirmation when statusMessage already reports copied`() {
+        var statusMsg by mutableStateOf<String?>(null)
+        composeRule.setContent {
+            VaultLensTheme {
+                Column(modifier = androidx.compose.ui.Modifier.verticalScroll(rememberScrollState())) {
+                    RecoveryTransferSheet(
+                        state = RecoveryTransferUiState(
+                            isOpen = true,
+                            exportedEnvelopeJson = """{"v":1,"keyId":"k1"}""",
+                            importedEnvelopeInput = "",
+                            secretInput = "",
+                            statusMessage = statusMsg,
+                        ),
+                        onEnvelopeChange = {},
+                        onSecretChange = {},
+                        onImportKey = {},
+                        onDismiss = {},
+                        onCopyExportedEnvelope = {
+                            statusMsg = "Copied recovery JSON to clipboard"
+                        },
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("recovery_copy_btn").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            1,
+            composeRule.onAllNodesWithText("Copied recovery JSON to clipboard", substring = true)
+                .fetchSemanticsNodes().size,
+        )
+        composeRule.onNodeWithTag("recovery_clipboard_warning").performScrollTo().assertIsDisplayed()
     }
 }

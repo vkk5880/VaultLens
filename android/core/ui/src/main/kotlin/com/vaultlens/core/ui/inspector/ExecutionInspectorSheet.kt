@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.contracts.ObservedInferenceSource
+import com.vaultlens.core.ui.artifact.displayLabel
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
 
@@ -203,7 +204,7 @@ fun ExecutionInspectorSheet(
                                         border = BorderStroke(1.dp, badgeBorder),
                                     ) {
                                         Text(
-                                            text = trace.observedSource.name,
+                                            text = trace.observedSource.displayLabel(),
                                             style = MaterialTheme.typography.labelMedium,
                                             color = badgeFg,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),

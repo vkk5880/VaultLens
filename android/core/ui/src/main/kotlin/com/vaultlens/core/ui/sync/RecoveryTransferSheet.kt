@@ -161,8 +161,14 @@ fun RecoveryTransferSheet(
                         .testTag("recovery_copy_btn"),
                 ) { Text("Copy Recovery JSON") }
                 if (copiedLocalNotice) {
+                    val hasCopiedStatus = state.statusMessage?.contains("copied", ignoreCase = true) == true
+                    val noticeText = if (hasCopiedStatus) {
+                        "Warning: other apps or OS clipboard history may retain clipboard data — clear your clipboard after transferring."
+                    } else {
+                        "Copied recovery JSON to clipboard. Warning: other apps or OS clipboard history may retain clipboard data — clear your clipboard after transferring."
+                    }
                     Text(
-                        text = "Copied recovery JSON to clipboard. Warning: other apps or OS clipboard history may retain clipboard data — clear your clipboard after transferring.",
+                        text = noticeText,
                         style = MaterialTheme.typography.labelMedium,
                         color = trust.deviceOnlyAmber,
                         modifier = Modifier

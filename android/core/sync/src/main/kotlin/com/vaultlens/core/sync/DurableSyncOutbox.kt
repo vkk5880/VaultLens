@@ -293,6 +293,52 @@ class DurableSyncOutbox(
         }
     }
 
+    suspend fun quarantinePendingForRecord(profileId: String, recordId: String): Int {
+        var count = 0
+        writerLock.withProfileTransaction(db, profileId) {
+            val rows = db.outboxDao().listByProfile(profileId)
+            for (row in rows) {
+                if (row.recordId == recordId && row.state == STATE_PENDING) {
+                    db.outboxDao().upsert(row.copy(state = STATE_QUARANTINED))
+                    count++
+                }
+            }
+        }
+        return count
+    }
+
+    suspend fun rebindPendingGeneration(profileId: String, uid: String, generation: Long): Int {
+        if (generation < 1L || uid.isBlank()) return 0
+        var updated = 0
+        writerLock.withProfileTransaction(db, profileId) {
+            val rows = db.outboxDao().listByProfile(profileId)
+            for (row in rows) {
+                if (row.state != STATE_PENDING) continue
+                val op = runCatching { SyncWireCodec.parseOperation(row.wireJson) }.getOrNull() ?: continue
+                if (op.uid != uid || op.generation == generation) continue
+                val rebound = op.copy(generation = generation)
+                val newWire = SyncWireCodec.canonicalOperation(rebound)
+                db.outboxDao().upsert(
+                    row.copy(wireJson = newWire)
+                )
+                updated++
+            }
+        }
+        return updated
+    }
+
+    suspend fun latestPendingOrUncertainTargetRevision(profileId: String, recordId: String): String? {
+        return listPendingAndUncertain(profileId)
+            .filter { it.recordId == recordId }
+            .mapIndexedNotNull { idx, row ->
+                val op = runCatching { SyncWireCodec.parseOperation(row.wireJson) }.getOrNull()
+                    ?: return@mapIndexedNotNull null
+                Triple(op.localRevision, idx, op.targetRevision)
+            }
+            .maxWithOrNull(compareBy<Triple<Long, Int, String>>({ it.first }, { it.second }))
+            ?.third
+    }
+
     suspend fun list(profileId: String): List<OutboxEntity> = db.outboxDao().listByProfile(profileId)
 
     suspend fun listPendingAndUncertain(profileId: String): List<OutboxEntity> =

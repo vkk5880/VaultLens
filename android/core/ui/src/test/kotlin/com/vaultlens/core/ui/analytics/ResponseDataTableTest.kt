@@ -374,6 +374,6 @@ class ResponseDataTableTest {
             SemanticsMatcher.keyIsDefined(SemanticsProperties.CollectionInfo),
         )
         composeRule.onNodeWithText("Exact · BigDecimal").assertIsDisplayed()
-        composeRule.onNodeWithText("ON_DEVICE").assertIsDisplayed()
+        composeRule.onNodeWithText("On-Device").assertIsDisplayed()
     }
 }

@@ -246,7 +246,7 @@ class BoundedAttachmentReader(
         markIndexingOnSuccess: Boolean = false,
     ): BoundedReadOutcome {
         if (maxBytes <= 0) {
-            updateStatus(AttachmentIngressStage.FAILED, SafeErrorCode.INVALID_INPUT, "Attachment rejected: INVALID_INPUT")
+            updateStatus(AttachmentIngressStage.FAILED, SafeErrorCode.INVALID_INPUT, "Attachment rejected: invalid or empty file.")
             return BoundedReadOutcome.InvalidInput()
         }
         val cap = minOf(maxBytes, MAX_IMPORT_BYTES)
@@ -263,7 +263,7 @@ class BoundedAttachmentReader(
                         updateStatus(
                             AttachmentIngressStage.FAILED,
                             SafeErrorCode.INVALID_INPUT,
-                            "Attachment rejected: INVALID_INPUT",
+                            "Attachment rejected: invalid file metadata.",
                         )
                         return@withContext BoundedReadOutcome.InvalidInput()
                     }
@@ -271,7 +271,7 @@ class BoundedAttachmentReader(
                         updateStatus(
                             AttachmentIngressStage.FAILED,
                             SafeErrorCode.QUOTA,
-                            "Attachment rejected: QUOTA",
+                            "Attachment rejected: exceeds maximum supported size.",
                         )
                         return@withContext BoundedReadOutcome.QuotaExceeded(maxBytes = cap)
                     }
@@ -283,7 +283,7 @@ class BoundedAttachmentReader(
                     updateStatus(
                         AttachmentIngressStage.FAILED,
                         SafeErrorCode.STORAGE_UNAVAILABLE,
-                        "Attachment failed: STORAGE_UNAVAILABLE",
+                        "Attachment failed: selected file could not be opened.",
                     )
                     return@withContext BoundedReadOutcome.IoFailure()
                 }
@@ -293,7 +293,7 @@ class BoundedAttachmentReader(
                     updateStatus(
                         AttachmentIngressStage.FAILED,
                         SafeErrorCode.QUOTA,
-                        "Attachment rejected: QUOTA",
+                        "Attachment rejected: exceeds maximum supported size.",
                     )
                     return@withContext BoundedReadOutcome.QuotaExceeded(maxBytes = cap)
                 }
@@ -303,7 +303,7 @@ class BoundedAttachmentReader(
                     updateStatus(
                         AttachmentIngressStage.FAILED,
                         SafeErrorCode.INVALID_INPUT,
-                        "Attachment rejected: INVALID_INPUT",
+                        "Attachment rejected: file is empty.",
                     )
                     return@withContext BoundedReadOutcome.InvalidInput()
                 }
@@ -314,7 +314,7 @@ class BoundedAttachmentReader(
                         updateStatus(
                             AttachmentIngressStage.FAILED,
                             SafeErrorCode.INVALID_INPUT,
-                            "Attachment rejected: INVALID_INPUT",
+                            "Attachment rejected: invalid image data.",
                         )
                         return@withContext BoundedReadOutcome.InvalidInput()
                     }
@@ -326,7 +326,7 @@ class BoundedAttachmentReader(
                         updateStatus(
                             AttachmentIngressStage.FAILED,
                             SafeErrorCode.QUOTA,
-                            "Attachment rejected: QUOTA",
+                            "Attachment rejected: image exceeds dimension or memory limits.",
                         )
                         return@withContext BoundedReadOutcome.QuotaExceeded(maxBytes = cap)
                     }
@@ -343,6 +343,14 @@ class BoundedAttachmentReader(
                     safeFileName = safeName,
                     bytes = bytes,
                 )
+                if (decodeImageBounds && safeMime != "image/jpeg" && safeMime != "image/png") {
+                    updateStatus(
+                        AttachmentIngressStage.FAILED,
+                        SafeErrorCode.INVALID_INPUT,
+                        "Only JPEG and PNG images are supported.",
+                    )
+                    return@withContext BoundedReadOutcome.InvalidInput()
+                }
                 if (markIndexingOnSuccess) {
                     updateStatus(AttachmentIngressStage.INDEXING, null, "Indexing attachment...")
                 } else {
@@ -361,38 +369,38 @@ class BoundedAttachmentReader(
             updateStatus(
                 AttachmentIngressStage.FAILED,
                 SafeErrorCode.CANCELLED,
-                "Attachment cancelled: CANCELLED",
+                "Attachment read cancelled.",
             )
             BoundedReadOutcome.Cancelled()
         } catch (_: AttachmentQuotaExceededException) {
             updateStatus(
                 AttachmentIngressStage.FAILED,
                 SafeErrorCode.QUOTA,
-                "Attachment rejected: QUOTA",
+                "Attachment rejected: exceeds maximum supported size.",
             )
             BoundedReadOutcome.QuotaExceeded(maxBytes = cap)
         } catch (_: SecurityException) {
             updateStatus(
                 AttachmentIngressStage.FAILED,
                 SafeErrorCode.POLICY_DENIED,
-                "Attachment rejected: POLICY_DENIED",
+                "Attachment rejected: permission denied.",
             )
             BoundedReadOutcome.IoFailure(
                 errorCode = SafeErrorCode.POLICY_DENIED,
-                message = "Attachment rejected (${SafeErrorCode.POLICY_DENIED.name}).",
+                message = "Attachment rejected: permission denied.",
             )
         } catch (_: IllegalArgumentException) {
             updateStatus(
                 AttachmentIngressStage.FAILED,
                 SafeErrorCode.INVALID_INPUT,
-                "Attachment rejected: INVALID_INPUT",
+                "Attachment rejected: invalid file.",
             )
             BoundedReadOutcome.InvalidInput()
         } catch (_: UnsupportedOperationException) {
             updateStatus(
                 AttachmentIngressStage.FAILED,
                 SafeErrorCode.INVALID_INPUT,
-                "Attachment rejected: INVALID_INPUT",
+                "Attachment rejected: unsupported file provider.",
             )
             BoundedReadOutcome.InvalidInput()
         } catch (_: IOException) {
@@ -400,14 +408,14 @@ class BoundedAttachmentReader(
                 updateStatus(
                     AttachmentIngressStage.FAILED,
                     SafeErrorCode.CANCELLED,
-                    "Attachment cancelled: CANCELLED",
+                    "Attachment read cancelled.",
                 )
                 BoundedReadOutcome.Cancelled()
             } else {
                 updateStatus(
                     AttachmentIngressStage.FAILED,
                     SafeErrorCode.STORAGE_UNAVAILABLE,
-                    "Attachment failed: STORAGE_UNAVAILABLE",
+                    "Attachment failed: unable to read file.",
                 )
                 BoundedReadOutcome.IoFailure()
             }
@@ -464,6 +472,14 @@ class BoundedAttachmentReader(
 
     fun markReady() {
         updateStatus(AttachmentIngressStage.READY, null, "Attachment ready")
+    }
+
+    fun markFailed(message: String) {
+        updateStatus(
+            AttachmentIngressStage.FAILED,
+            SafeErrorCode.INVALID_INPUT,
+            message.ifBlank { "Attachment rejected." },
+        )
     }
 
     fun clearStatus() {

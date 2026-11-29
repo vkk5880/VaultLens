@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -73,6 +74,7 @@ import com.vaultlens.core.ui.artifact.DataTableColumnUi
 import com.vaultlens.core.ui.artifact.DataTableRowUi
 import com.vaultlens.core.ui.artifact.KpiTileUi
 import com.vaultlens.core.ui.artifact.RichArtifactBlockUi
+import com.vaultlens.core.ui.artifact.displayLabel
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
 import com.vaultlens.core.ui.theme.VaultShapes
@@ -314,7 +316,7 @@ fun ResponseDataTable(
         }
     }
 
-    val tableBody: @Composable () -> Unit = {
+    val tableBody: @Composable ColumnScope.() -> Unit = {
         // Zone 1: Title, caption & unaltered summary metrics
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (showHeader) {
@@ -435,6 +437,7 @@ fun ResponseDataTable(
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(if (!isInline) Modifier.weight(1f, fill = false) else Modifier)
                     .clip(VaultShapes.small)
                     .border(1.dp, trust.outlineSubtle, VaultShapes.small)
                     .clipToBounds(),
@@ -566,6 +569,7 @@ fun ResponseDataTable(
                         state = listState,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(if (!isInline) Modifier.weight(1f, fill = false) else Modifier)
                             .heightIn(max = bodyMaxHeight)
                             .semantics {
                                 collectionInfo = CollectionInfo(
@@ -833,7 +837,7 @@ internal fun ArtifactProvenanceStrip(
             )
         }
         MetricPill(
-            label = provenance.observedSource.name,
+            label = provenance.observedSource.displayLabel(),
             textColor = srcText,
             containerColor = srcContainer,
             borderColor = srcBorder,

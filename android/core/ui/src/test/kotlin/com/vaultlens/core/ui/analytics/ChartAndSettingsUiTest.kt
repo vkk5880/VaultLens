@@ -72,7 +72,7 @@ class ChartAndSettingsUiTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Expenses by Category").assertIsDisplayed()
         composeRule.onNodeWithText("55.00", substring = true).assertIsDisplayed()
-        composeRule.onNodeWithText("ON_DEVICE").assertIsDisplayed()
+        composeRule.onNodeWithText("On-Device").assertIsDisplayed()
         composeRule.onNodeWithText("offline_nano_ready", substring = true).assertIsDisplayed()
     }
 

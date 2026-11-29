@@ -106,7 +106,12 @@ class VaultLockCoordinator(
 
     override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
         if (event == Lifecycle.Event.ON_STOP) {
-            if (!vaultSession.isUnlocked.value && !secretRevealed.get()) return
+            if (!vaultSession.isUnlocked.value && !secretRevealed.get()) {
+                vaultSession.abortInFlightUnlock()
+                if (!vaultSession.isUnlocked.value && !secretRevealed.get()) {
+                    return
+                }
+            }
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 lockAndBump(LockReason.BACKGROUND)
             }
@@ -114,7 +119,12 @@ class VaultLockCoordinator(
     }
 
     suspend fun onScreenOff() {
-        if (!vaultSession.isUnlocked.value && !secretRevealed.get()) return
+        if (!vaultSession.isUnlocked.value && !secretRevealed.get()) {
+            vaultSession.abortInFlightUnlock()
+            if (!vaultSession.isUnlocked.value && !secretRevealed.get()) {
+                return
+            }
+        }
         lockAndBump(LockReason.SCREEN_OFF)
     }
 
