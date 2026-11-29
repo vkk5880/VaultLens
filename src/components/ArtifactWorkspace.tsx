@@ -19,6 +19,7 @@ import { ResponseFacts } from './ResponseFacts';
 import { ResponsePreview } from './ResponsePreview';
 import { ResponseTable, type ResponseTableCell } from './ResponseTable';
 import { SourceViewer } from './SourceViewer';
+import { SpreadsheetResult } from './SpreadsheetResult';
 import { UiButton, type UiIconName } from './UiButton';
 import { UiStatusPill, UiTabs, type UiStatusTone, type UiTabItem } from './UiStatus';
 
@@ -173,18 +174,6 @@ function buildTableFromMetricStrip(
       .join(' · ') || null,
   ]);
   return { columns, rows };
-}
-
-function buildTableFromSheet(block: Extract<BoundResponseBlock, { kind: 'sheet' }>): {
-  columns: ResponseColumn[];
-  rows: ResponseTableCell[][];
-  totalRows: number;
-} {
-  return {
-    columns: [...block.columns],
-    rows: block.rows.map(row => [...row.cells]),
-    totalRows: block.totalRows,
-  };
 }
 
 function getApplicableTabs(block: BoundResponseBlock): UiTabItem[] {
@@ -412,13 +401,15 @@ export function ArtifactWorkspace({
           );
         }
         if (resolvedTab === 'sheet') {
-          const tableData = buildTableFromChart(activeBlock);
           return (
-            <ResponseTable
-              columns={tableData.columns}
-              rows={tableData.rows}
-              totalRows={tableData.totalRows}
-              mode="workspace"
+            <SpreadsheetResult
+              workspace={workspace}
+              datasetId={activeBlock.meta?.datasetId ?? activeBlock.sources[0]?.id}
+              datasetRevision={activeBlock.meta?.revision ?? activeBlock.sources[0]?.revision}
+              preferredSheetName={activeBlock.meta?.worksheet}
+              result={boundAnalyticsResult}
+              block={activeBlock}
+              lockEpoch={lockEpoch}
             />
           );
         }
@@ -436,18 +427,40 @@ export function ArtifactWorkspace({
           );
         }
         if (resolvedTab === 'sheet') {
-          return <ResponseTable block={activeBlock} mode="workspace" />;
+          return (
+            <SpreadsheetResult
+              workspace={workspace}
+              datasetId={activeBlock.meta?.datasetId ?? activeBlock.sources[0]?.id}
+              datasetRevision={activeBlock.meta?.revision ?? activeBlock.sources[0]?.revision}
+              preferredSheetName={activeBlock.meta?.worksheet}
+              result={boundAnalyticsResult}
+              block={activeBlock}
+              lockEpoch={lockEpoch}
+            />
+          );
         }
         return <ResponseTable block={activeBlock} result={boundAnalyticsResult} mode="workspace" />;
       }
       case 'sheet': {
-        const sheetTable = buildTableFromSheet(activeBlock);
+        if (resolvedTab === 'table') {
+          return (
+            <ResponseTable
+              columns={activeBlock.columns}
+              rows={activeBlock.rows.map(row => row.cells)}
+              totalRows={activeBlock.totalRows}
+              mode="workspace"
+            />
+          );
+        }
         return (
-          <ResponseTable
-            columns={sheetTable.columns}
-            rows={sheetTable.rows}
-            totalRows={sheetTable.totalRows}
-            mode="workspace"
+          <SpreadsheetResult
+            workspace={workspace}
+            datasetId={activeBlock.meta?.datasetId ?? activeBlock.sources[0]?.id}
+            datasetRevision={activeBlock.meta?.revision ?? activeBlock.sources[0]?.revision}
+            preferredSheetName={activeBlock.sheetName ?? activeBlock.meta?.worksheet}
+            result={boundAnalyticsResult}
+            block={activeBlock}
+            lockEpoch={lockEpoch}
           />
         );
       }
