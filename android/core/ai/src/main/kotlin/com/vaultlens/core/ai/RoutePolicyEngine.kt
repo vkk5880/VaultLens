@@ -81,20 +81,20 @@ object RoutePolicyEngine {
             }
         }
 
-        fun online(effective: RequestedSdkMode): RouteDecision =
+        fun online(effective: RequestedSdkMode, unapprovedReason: String = "approval-required"): RouteDecision =
             if (!cloudAvailable) {
                 RouteDecision(input.mode, null, RouteNextAction.BLOCKED, "cloud-unavailable", false)
             } else if (input.exactApproval) {
                 RouteDecision(input.mode, effective, RouteNextAction.GENERATE, "approved", true)
             } else {
-                RouteDecision(input.mode, null, RouteNextAction.REVIEW_APPROVAL, "approval-required", true)
+                RouteDecision(input.mode, null, RouteNextAction.REVIEW_APPROVAL, unapprovedReason, true)
             }
 
         return when (input.mode) {
             ComposerMode.CLOUD_ONLY -> online(RequestedSdkMode.ONLY_IN_CLOUD)
             ComposerMode.AUTO -> when {
                 localAvailable -> onlyLocal()
-                cloudAvailable -> RouteDecision(input.mode, null, RouteNextAction.REVIEW_APPROVAL, "cloud-suggestion", true)
+                cloudAvailable -> online(RequestedSdkMode.ONLY_IN_CLOUD, unapprovedReason = "cloud-suggestion")
                 else -> onlyLocal()
             }
             ComposerMode.PREFER_DEVICE -> {

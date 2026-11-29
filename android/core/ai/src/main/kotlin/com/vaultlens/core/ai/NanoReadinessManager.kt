@@ -11,6 +11,7 @@ import com.vaultlens.core.policy.EffectRequest
 import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.ScopedEffect
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -75,16 +76,22 @@ class NanoReadinessManager(
     val state: StateFlow<NanoReadinessState> = _state.asStateFlow()
 
     suspend fun refreshStatus(): NanoReadinessState {
+        val previous = _state.value
         val next = runCatching { statusPort.checkAvailability() }.fold(
             onSuccess = { avail ->
                 when (avail) {
                     RawOnDeviceAvailability.AVAILABLE -> NanoReadinessState.Ready
                     RawOnDeviceAvailability.DOWNLOADABLE -> NanoReadinessState.Downloadable
-                    RawOnDeviceAvailability.DOWNLOADING -> NanoReadinessState.Downloading(0L, null)
+                    RawOnDeviceAvailability.DOWNLOADING -> {
+                        previous as? NanoReadinessState.Downloading ?: NanoReadinessState.Downloading(0L, null)
+                    }
                     RawOnDeviceAvailability.UNAVAILABLE -> NanoReadinessState.Unsupported
                 }
             },
-            onFailure = { NanoReadinessState.Error(SafeErrorCode.CAPABILITY_UNAVAILABLE) },
+            onFailure = { err ->
+                if (err is CancellationException) throw err
+                NanoReadinessState.Error(SafeErrorCode.CAPABILITY_UNAVAILABLE)
+            },
         )
         _state.value = next
         return next
@@ -116,8 +123,10 @@ class NanoReadinessManager(
                         }
                     }
                 }
-            } catch (_: PolicyDeniedException) {
-                throw PolicyDeniedException("POLICY_DENIED")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (pde: PolicyDeniedException) {
+                throw PolicyDeniedException(pde.message ?: "POLICY_DENIED")
             } catch (_: Exception) {
                 _state.value = NanoReadinessState.Error(SafeErrorCode.CAPABILITY_UNAVAILABLE)
             }

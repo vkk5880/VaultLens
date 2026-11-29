@@ -1,5 +1,6 @@
 package com.vaultlens.core.ai
 
+import android.graphics.Bitmap
 import androidx.room.Room
 import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.ObservedInferenceSource
@@ -18,11 +19,14 @@ import com.vaultlens.core.policy.PolicyEpochStore
 import com.vaultlens.core.storage.ProfileWriterLock
 import com.vaultlens.core.storage.VaultLensDatabase
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.runTest
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -30,8 +34,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -70,6 +76,14 @@ class HybridInferenceAdapterTest {
         capabilityVersion = 1L,
         purpose = OperationPurpose.INFER,
     )
+
+    private fun createValidPngBytes(width: Int = 16, height: Int = 16): ByteArray {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
 
     @Test
     fun `ONLY_ON_DEVICE works offline without broker permit when Nano Ready, while PREFER and CLOUD require EffectRequest`() = runTest {
@@ -218,5 +232,224 @@ class HybridInferenceAdapterTest {
         }
         assertTrue(stopped)
         assertEquals(listOf("chunk1"), chunks)
+    }
+
+    @Test
+    fun `cloud stream emits chunks live before upstream finishes, supports gemini-3_5-flash-lite, and aborts on DeviceOnly toggle`() = runTest {
+        deviceOnlyStore.load()
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+
+        val statusPort = object : OnDeviceStatusPort {
+            override suspend fun checkAvailability() = RawOnDeviceAvailability.UNAVAILABLE
+            override fun downloadModel(): Flow<RawModelDownloadEvent> = flow {}
+        }
+        val nanoMgr = NanoReadinessManager(broker, statusPort)
+        nanoMgr.refreshStatus()
+
+        val firstChunkObservedByUi = CompletableDeferred<Unit>()
+        val allowSecondChunk = CompletableDeferred<Unit>()
+
+        val transport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.IN_CLOUD
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                emit(HybridStreamChunk("Live token 1 ", ObservedInferenceSource.IN_CLOUD, false))
+                // Wait until downstream collector actually receives chunk 1 before emitting chunk 2!
+                allowSecondChunk.await()
+                emit(HybridStreamChunk("Live token 2", ObservedInferenceSource.IN_CLOUD, true))
+            }
+        }
+        val adapter = HybridInferenceAdapter(broker, nanoMgr, transport, { epochStore.epoch.value })
+        val cloudPolicy = RecordPolicy(StorageTier.NORMAL, EgressPolicy.APPROVED_CLOUD, SyncPolicy.NEVER, 1L)
+        val grant1 = EffectRequest.mint(
+            "44444444-4444-4444-8444-444444444444",
+            profileId,
+            epochStore.epoch.value,
+            0L,
+            0L,
+            EffectKind.CLOUD_AI,
+            true,
+        )
+
+        val received = mutableListOf<String>()
+        adapter.stream(
+            HybridInferenceRequest(
+                context = makeCtx(),
+                requestedMode = RequestedSdkMode.ONLY_IN_CLOUD,
+                modelId = "gemini-3.5-flash-lite",
+                prompt = "Stream live",
+                inputPolicy = cloudPolicy,
+            ),
+            grant = grant1,
+        ).collect { chunk ->
+            received.add(chunk.textDelta)
+            if (received.size == 1) {
+                firstChunkObservedByUi.complete(Unit)
+                allowSecondChunk.complete(Unit)
+            }
+        }
+        assertTrue(firstChunkObservedByUi.isCompleted)
+        assertEquals(listOf("Live token 1 ", "Live token 2"), received)
+
+        // Deprecated Gemini 2.x model is rejected fail-closed
+        var deprecatedRejected = false
+        try {
+            adapter.generate(
+                HybridInferenceRequest(makeCtx(), RequestedSdkMode.ONLY_IN_CLOUD, "gemini-2.5-flash", "hi", cloudPolicy),
+                grant = EffectRequest.mint("55555555-5555-4555-8555-555555555555", profileId, epochStore.epoch.value, 0L, 0L, EffectKind.CLOUD_AI, true),
+            )
+        } catch (e: PolicyDeniedException) {
+            deprecatedRejected = e.message == "INVALID_INPUT"
+        }
+        assertTrue(deprecatedRejected)
+
+        // Entering strict DeviceOnly mid-stream cancels active cloud stream before next chunk
+        val strictTransport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.IN_CLOUD
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                emit(HybridStreamChunk("partial", ObservedInferenceSource.IN_CLOUD, false))
+                broker.enterStrict(profileId)
+                emit(HybridStreamChunk("leaked-after-strict", ObservedInferenceSource.IN_CLOUD, true))
+            }
+        }
+        val strictAdapter = HybridInferenceAdapter(broker, nanoMgr, strictTransport, { epochStore.epoch.value })
+        val strictChunks = mutableListOf<String>()
+        var strictAborted = false
+        try {
+            strictAdapter.stream(
+                HybridInferenceRequest(
+                    context = makeCtx(),
+                    requestedMode = RequestedSdkMode.ONLY_IN_CLOUD,
+                    modelId = "gemini-3-flash-preview",
+                    prompt = "Stream before strict",
+                    inputPolicy = cloudPolicy,
+                ),
+                grant = EffectRequest.mint("66666666-6666-4666-8666-666666666666", profileId, epochStore.epoch.value, 0L, 0L, EffectKind.CLOUD_AI, true),
+            ).collect { strictChunks.add(it.textDelta) }
+        } catch (_: CancellationException) {
+            strictAborted = true
+        } catch (_: PolicyDeniedException) {
+            strictAborted = true
+        }
+        assertTrue(strictAborted)
+        assertEquals(listOf("partial"), strictChunks)
+    }
+
+    @Test
+    fun `multimodal imageInput forwards bytes to generateWithImage and streamWithImage, validates real Bitmap, and blocks private images on cloud`() = runTest {
+        deviceOnlyStore.load()
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+
+        val statusPort = object : OnDeviceStatusPort {
+            override suspend fun checkAvailability() = RawOnDeviceAvailability.AVAILABLE
+            override fun downloadModel(): Flow<RawModelDownloadEvent> = flow {}
+        }
+        val nanoMgr = NanoReadinessManager(broker, statusPort)
+        nanoMgr.refreshStatus()
+
+        val pngBytes = createValidPngBytes(24, 18)
+        val publicImg = LocalImageInput("image/png", pngBytes, 24, 18, isPrivateOrVault = false)
+        val decoded = FirebaseHybridTransportPort.decodeValidatedBitmap(publicImg)
+        assertNotNull(decoded)
+        assertEquals(24, decoded.width)
+        assertEquals(18, decoded.height)
+        decoded.recycle()
+
+        // Corrupted payload with PNG header fails decode cleanly instead of NPE
+        val bogusPng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01)
+        var decodeRejected = false
+        try {
+            FirebaseHybridTransportPort.decodeValidatedBitmap(
+                LocalImageInput("image/png", bogusPng, 16, 16, isPrivateOrVault = false)
+            )
+        } catch (e: IllegalArgumentException) {
+            decodeRejected = e.message == "INVALID_IMAGE_DECODE"
+        }
+        assertTrue(decodeRejected)
+
+        val capturedGenImage = AtomicReference<LocalImageInput?>(null)
+        val capturedStreamImage = AtomicReference<LocalImageInput?>(null)
+        val visionTransport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "text-only" to ObservedInferenceSource.IN_CLOUD
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                emit(HybridStreamChunk("text-only", ObservedInferenceSource.IN_CLOUD, true))
+            }
+
+            override suspend fun generateWithImage(
+                mode: RequestedSdkMode,
+                modelId: String,
+                prompt: String,
+                imageInput: LocalImageInput,
+            ): Pair<String, ObservedInferenceSource> {
+                capturedGenImage.set(imageInput)
+                return "vision-gen" to ObservedInferenceSource.IN_CLOUD
+            }
+
+            override fun streamWithImage(
+                mode: RequestedSdkMode,
+                modelId: String,
+                prompt: String,
+                imageInput: LocalImageInput,
+            ): Flow<HybridStreamChunk> = flow {
+                capturedStreamImage.set(imageInput)
+                emit(HybridStreamChunk("vision-stream", ObservedInferenceSource.IN_CLOUD, true))
+            }
+        }
+        val adapter = HybridInferenceAdapter(broker, nanoMgr, visionTransport, { epochStore.epoch.value })
+        val cloudPolicy = RecordPolicy(StorageTier.NORMAL, EgressPolicy.APPROVED_CLOUD, SyncPolicy.NEVER, 1L)
+
+        val genRes = adapter.generate(
+            HybridInferenceRequest(
+                context = makeCtx(),
+                requestedMode = RequestedSdkMode.ONLY_IN_CLOUD,
+                modelId = "gemini-3.1-pro-preview",
+                prompt = "Describe chart",
+                inputPolicy = cloudPolicy,
+                imageInput = publicImg,
+            ),
+            grant = EffectRequest.mint("77777777-7777-4777-8777-777777777777", profileId, epochStore.epoch.value, 0L, 0L, EffectKind.CLOUD_AI, true),
+        )
+        assertEquals("vision-gen", genRes.text)
+        assertArrayEquals(pngBytes, capturedGenImage.get()!!.bytes)
+
+        val streamedText = StringBuilder()
+        adapter.stream(
+            HybridInferenceRequest(
+                context = makeCtx(),
+                requestedMode = RequestedSdkMode.ONLY_IN_CLOUD,
+                modelId = "gemini-3-flash-preview",
+                prompt = "Read whiteboard",
+                inputPolicy = cloudPolicy,
+                imageInput = publicImg,
+            ),
+            grant = EffectRequest.mint("88888888-8888-4888-8888-888888888888", profileId, epochStore.epoch.value, 0L, 0L, EffectKind.CLOUD_AI, true),
+        ).collect { streamedText.append(it.textDelta) }
+        assertEquals("vision-stream", streamedText.toString())
+        assertArrayEquals(pngBytes, capturedStreamImage.get()!!.bytes)
+
+        // Private/Vault image is strictly blocked from cloud/prefer modes even if inputPolicy says APPROVED_CLOUD
+        val privateImg = LocalImageInput("image/png", pngBytes, 24, 18, isPrivateOrVault = true)
+        var privateBlocked = false
+        try {
+            adapter.generate(
+                HybridInferenceRequest(
+                    context = makeCtx(),
+                    requestedMode = RequestedSdkMode.ONLY_IN_CLOUD,
+                    modelId = "gemini-3-flash-preview",
+                    prompt = "Leak attempt",
+                    inputPolicy = cloudPolicy,
+                    imageInput = privateImg,
+                ),
+                grant = EffectRequest.mint("99999999-9999-4999-8999-999999999999", profileId, epochStore.epoch.value, 0L, 0L, EffectKind.CLOUD_AI, true),
+            )
+        } catch (e: PolicyDeniedException) {
+            privateBlocked = e.message == "POLICY_DENIED"
+        }
+        assertTrue(privateBlocked)
     }
 }

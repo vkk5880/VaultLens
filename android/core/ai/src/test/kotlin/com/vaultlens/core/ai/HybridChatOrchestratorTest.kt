@@ -1,13 +1,16 @@
 package com.vaultlens.core.ai
 
+import android.graphics.Bitmap
 import androidx.room.Room
 import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.contracts.RequestedSdkMode
 import com.vaultlens.core.contracts.RichProposalValidationResult
 import com.vaultlens.core.contracts.RichResponseProposalValidator
 import com.vaultlens.core.policy.DeviceOnlyStore
-import com.vaultlens.core.policy.PolicyEpochStore
+import com.vaultlens.core.policy.EffectKind
+import com.vaultlens.core.policy.EffectRequest
 import com.vaultlens.core.policy.NetworkAdmissionBroker
+import com.vaultlens.core.policy.PolicyEpochStore
 import com.vaultlens.core.storage.NormalFtsIndex
 import com.vaultlens.core.storage.NormalRecordEntity
 import com.vaultlens.core.storage.ProfileWriterLock
@@ -19,6 +22,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.runTest
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -29,7 +33,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.net.UnknownHostException
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -123,9 +130,10 @@ class HybridChatOrchestratorTest {
         assertEquals(RequestedSdkMode.ONLY_ON_DEVICE, completed.trace.effectiveSdkMode)
         assertFalse(completed.trace.toString().contains(privateCanary))
 
-        // Idempotent stop leaves no errors
+        // Idempotent stop leaves completed event intact without overwriting with Cancelled
         orchestrator.stop()
         orchestrator.stop()
+        assertTrue(orchestrator.events.value is ChatRunEvent.Completed)
     }
 
     @Test
@@ -223,5 +231,250 @@ class HybridChatOrchestratorTest {
         val sampleModelEnvelopeJson = """{"schemaVersion":1,"blocks":[{"kind":"DIAGRAM","blockId":"diag_1","title":"Auth Flow","diagramKind":"FLOWCHART","groundingMode":"ILLUSTRATIVE","nodes":[{"nodeId":"n1","label":"Step 1"},{"nodeId":"n2","label":"Step 2"}],"edges":[{"fromNodeId":"n1","toNodeId":"n2","label":"next","directed":true}]},{"kind":"COMPARISON_CALLOUT","blockId":"cmp_1","title":"Storage Tradeoffs","leftHeader":"SQLite","rightHeader":"Firestore","groundingMode":"ILLUSTRATIVE","rows":[{"criterion":"Offline","leftValue":"Native","rightValue":"Opt-in sync"}]}]}"""
         val validated = RichResponseProposalValidator.parseAndValidate(sampleModelEnvelopeJson)
         assertTrue("Sample prompt schema JSON must validate cleanly", validated is RichProposalValidationResult.Valid)
+    }
+
+    @Test
+    fun `runTurn injects scope-filtered Grounded Local Evidence snippets and forwards multimodal imageInput`() = runTest {
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+
+        val localNoteId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+        val cloudNoteId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2"
+        val secretNoteId = "cccccccc-cccc-4ccc-8ccc-ccccccccccc3"
+
+        val localBody = "Project Atlas target launch date is October 14 with allocated budget $45,000."
+        val cloudBody = "Project Atlas public architecture uses SQLite FTS5 for deterministic indexing."
+        val secretBody = "Project Atlas master root password SECRET_VAULT_TOKEN_999"
+
+        db.normalRecordDao().upsert(
+            NormalRecordEntity(
+                profileId = profileId,
+                id = localNoteId,
+                revision = 1L,
+                kind = "note",
+                title = "Atlas Internal Plan",
+                storageTier = "NORMAL",
+                egressPolicy = "NEVER",
+                syncPolicy = "NEVER",
+                policyVersion = 1L,
+                policyEpoch = epochStore.epoch.value,
+                recordJson = localBody,
+                payloadBytes = localBody.length.toLong(),
+                updatedAt = "2026-11-29T12:00:00Z",
+            )
+        )
+        ftsIndex.indexNormalRecord(profileId, localNoteId, "Atlas Internal Plan", localBody, "NORMAL", "NEVER")
+
+        db.normalRecordDao().upsert(
+            NormalRecordEntity(
+                profileId = profileId,
+                id = cloudNoteId,
+                revision = 1L,
+                kind = "note",
+                title = "Atlas Public Spec",
+                storageTier = "NORMAL",
+                egressPolicy = "APPROVED_CLOUD",
+                syncPolicy = "NEVER",
+                policyVersion = 1L,
+                policyEpoch = epochStore.epoch.value,
+                recordJson = cloudBody,
+                payloadBytes = cloudBody.length.toLong(),
+                updatedAt = "2026-11-29T12:00:00Z",
+            )
+        )
+        ftsIndex.indexNormalRecord(profileId, cloudNoteId, "Atlas Public Spec", cloudBody, "NORMAL", "APPROVED_CLOUD")
+
+        db.normalRecordDao().upsert(
+            NormalRecordEntity(
+                profileId = profileId,
+                id = secretNoteId,
+                revision = 1L,
+                kind = "secret",
+                title = "Atlas Root Key",
+                storageTier = "NORMAL",
+                egressPolicy = "NEVER",
+                syncPolicy = "NEVER",
+                policyVersion = 1L,
+                policyEpoch = epochStore.epoch.value,
+                recordJson = secretBody,
+                payloadBytes = secretBody.length.toLong(),
+                updatedAt = "2026-11-29T12:00:00Z",
+            )
+        )
+        ftsIndex.indexNormalRecord(profileId, secretNoteId, "Atlas Root Key", secretBody, "NORMAL", "NEVER")
+
+        val capturedLocalPrompt = AtomicReference<String>("")
+        val capturedCloudPrompt = AtomicReference<String>("")
+        val capturedCloudImage = AtomicReference<LocalImageInput?>(null)
+
+        val transport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.ON_DEVICE
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String): Flow<HybridStreamChunk> = flow {
+                if (mode == RequestedSdkMode.ONLY_ON_DEVICE) {
+                    capturedLocalPrompt.set(prompt)
+                    emit(HybridStreamChunk("Launch is October 14 ($45,000).", ObservedInferenceSource.ON_DEVICE, true))
+                } else {
+                    capturedCloudPrompt.set(prompt)
+                    emit(HybridStreamChunk("Uses SQLite FTS5.", ObservedInferenceSource.IN_CLOUD, true))
+                }
+            }
+
+            override fun streamWithImage(
+                mode: RequestedSdkMode,
+                modelId: String,
+                prompt: String,
+                imageInput: LocalImageInput,
+            ): Flow<HybridStreamChunk> = flow {
+                capturedCloudPrompt.set(prompt)
+                capturedCloudImage.set(imageInput)
+                emit(HybridStreamChunk("Diagram matches Atlas Public Spec.", ObservedInferenceSource.IN_CLOUD, true))
+            }
+        }
+
+        val adapter = HybridInferenceAdapter(broker, nanoMgr, transport, { epochStore.epoch.value })
+        val ramIndex = VaultRamSearchIndex(com.vaultlens.core.crypto.VaultSession(), backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, com.vaultlens.core.crypto.VaultSession())
+        val registry = BoundedToolRegistry(db, writerLock, retrieval, { epochStore.epoch.value })
+        val orchestrator = HybridChatOrchestrator(db, writerLock, adapter, nanoMgr, registry, { epochStore.epoch.value })
+
+        // 1) Local turn answers natural question with NEVER + APPROVED_CLOUD evidence, excluding SECRET
+        val localEvent = orchestrator.runTurn(
+            ChatTurnRequest(
+                profileId = profileId,
+                chatId = "44444444-4444-4444-8444-444444444444",
+                prompt = "What is the launch date for Project Atlas?",
+                mode = ComposerMode.AUTO,
+                strictDeviceOnly = true,
+                chatLocalOnly = true,
+                vaultActive = false,
+                publicEligible = false,
+                exactApproval = false,
+                fallbackVerified = false,
+                cloudReady = false,
+                richResponsesEnabled = false,
+            )
+        )
+        assertTrue(localEvent is ChatRunEvent.Completed)
+        val localCompleted = localEvent as ChatRunEvent.Completed
+        assertTrue(capturedLocalPrompt.get().contains("[Grounded Local Evidence]"))
+        assertTrue(capturedLocalPrompt.get().contains("[Source: Atlas Internal Plan (ev_"))
+        assertTrue(capturedLocalPrompt.get().contains("$45,000"))
+        assertFalse(capturedLocalPrompt.get().contains("SECRET_VAULT_TOKEN_999"))
+        assertTrue(localCompleted.citations.any { it.evidence.title == "Atlas Internal Plan" })
+
+        // 2) Cloud turn with attached PNG forwards imageInput to streamWithImage AND injects ONLY APPROVED_CLOUD evidence
+        val bmp = Bitmap.createBitmap(12, 12, Bitmap.Config.ARGB_8888)
+        val pngOut = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, pngOut)
+        bmp.recycle()
+        val pngBytes = pngOut.toByteArray()
+        val publicDiagram = LocalImageInput("image/png", pngBytes, 12, 12, isPrivateOrVault = false)
+
+        val cloudGrant = EffectRequest.mint(
+            "55555555-5555-4555-8555-555555555555",
+            profileId,
+            epochStore.epoch.value,
+            0L,
+            0L,
+            EffectKind.CLOUD_AI,
+            true,
+        )
+        val cloudEvent = orchestrator.runTurn(
+            ChatTurnRequest(
+                profileId = profileId,
+                chatId = "44444444-4444-4444-8444-444444444444",
+                prompt = "How does Project Atlas architecture handle indexing?",
+                mode = ComposerMode.CLOUD_ONLY,
+                strictDeviceOnly = false,
+                chatLocalOnly = false,
+                vaultActive = false,
+                publicEligible = true,
+                exactApproval = true,
+                fallbackVerified = true,
+                cloudReady = true,
+                imageInput = publicDiagram,
+                cloudGrant = cloudGrant,
+                richResponsesEnabled = false,
+            )
+        )
+        assertTrue(cloudEvent is ChatRunEvent.Completed)
+        assertNotNull(capturedCloudImage.get())
+        assertArrayEquals(pngBytes, capturedCloudImage.get()!!.bytes)
+        assertTrue(capturedCloudPrompt.get().contains("[Source: Atlas Public Spec (ev_"))
+        assertTrue(capturedCloudPrompt.get().contains("SQLite FTS5"))
+        // NEVER-egress internal plan and SECRET key must NEVER appear in outbound cloud prompt
+        assertFalse(capturedCloudPrompt.get().contains("Atlas Internal Plan"))
+        assertFalse(capturedCloudPrompt.get().contains("$45,000"))
+        assertFalse(capturedCloudPrompt.get().contains("SECRET_VAULT_TOKEN_999"))
+    }
+
+    @Test
+    fun `maps Firebase AI, App Check, network, quota, and model exceptions to safe zero-leak error codes`() = runTest {
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+        val canary = "TOP_SECRET_USER_PROMPT_CANARY_777"
+
+        val failureToThrow = AtomicReference<Throwable>(UnknownHostException("Unable to resolve host firebasevertexai.googleapis.com ($canary)"))
+        val failingTransport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                throw failureToThrow.get()
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String): Flow<HybridStreamChunk> = flow {
+                throw failureToThrow.get()
+            }
+        }
+        val adapter = HybridInferenceAdapter(broker, nanoMgr, failingTransport, { epochStore.epoch.value })
+        val ramIndex = VaultRamSearchIndex(com.vaultlens.core.crypto.VaultSession(), backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, com.vaultlens.core.crypto.VaultSession())
+        val registry = BoundedToolRegistry(db, writerLock, retrieval, { epochStore.epoch.value })
+        val orchestrator = HybridChatOrchestrator(db, writerLock, adapter, nanoMgr, registry, { epochStore.epoch.value })
+
+        suspend fun runFailingCloudTurn(opId: String): ChatRunEvent.Failed {
+            val ev = orchestrator.runTurn(
+                ChatTurnRequest(
+                    profileId = profileId,
+                    chatId = "66666666-6666-4666-8666-666666666666",
+                    prompt = "Public question $canary",
+                    mode = ComposerMode.CLOUD_ONLY,
+                    strictDeviceOnly = false,
+                    chatLocalOnly = false,
+                    vaultActive = false,
+                    publicEligible = true,
+                    exactApproval = true,
+                    fallbackVerified = true,
+                    cloudReady = true,
+                    cloudGrant = EffectRequest.mint(opId, profileId, epochStore.epoch.value, 0L, 0L, EffectKind.CLOUD_AI, true),
+                )
+            )
+            assertTrue(ev is ChatRunEvent.Failed)
+            return ev as ChatRunEvent.Failed
+        }
+
+        val netFailed = runFailingCloudTurn("70000000-0000-4000-8000-000000000001")
+        assertEquals("NETWORK_UNAVAILABLE", netFailed.errorCode)
+        assertFalse(netFailed.toString().contains(canary))
+
+        failureToThrow.set(RuntimeException("HTTP 403: To access this model, you must enforce Firebase App Check ($canary)"))
+        val appCheckFailed = runFailingCloudTurn("70000000-0000-4000-8000-000000000002")
+        assertEquals("APP_CHECK_REJECTED", appCheckFailed.errorCode)
+        assertFalse(appCheckFailed.toString().contains(canary))
+
+        failureToThrow.set(RuntimeException("PERMISSION_DENIED: Firebase AI Logic API firebaseai.googleapis.com has not been used in project ($canary)"))
+        val unprovisionedFailed = runFailingCloudTurn("70000000-0000-4000-8000-000000000003")
+        assertEquals("FIREBASE_AI_UNPROVISIONED", unprovisionedFailed.errorCode)
+        assertFalse(unprovisionedFailed.toString().contains(canary))
+
+        failureToThrow.set(RuntimeException("429 RESOURCE_EXHAUSTED: Quota exceeded for metric ($canary)"))
+        val quotaFailed = runFailingCloudTurn("70000000-0000-4000-8000-000000000004")
+        assertEquals("QUOTA_EXCEEDED", quotaFailed.errorCode)
+        assertFalse(quotaFailed.toString().contains(canary))
+
+        failureToThrow.set(RuntimeException("503 Model temporarily unavailable ($canary)"))
+        val modelFailed = runFailingCloudTurn("70000000-0000-4000-8000-000000000005")
+        assertEquals("MODEL_UNAVAILABLE", modelFailed.errorCode)
+        assertFalse(modelFailed.toString().contains(canary))
+
+        assertTrue(HybridChatOrchestrator.describeUserFacingError("APP_CHECK_REJECTED").contains("App Check"))
+        assertTrue(HybridChatOrchestrator.describeUserFacingError("FIREBASE_AI_UNPROVISIONED").contains("init ailogic"))
     }
 }

@@ -2,6 +2,7 @@ package com.vaultlens.core.ai
 
 import com.vaultlens.core.contracts.RequestedSdkMode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -20,6 +21,11 @@ class RoutePolicyEngineTest {
         assertEquals(RemoteRoutingConfig.DEFAULT_CLOUD_MODEL, badConfig.cloudModelId)
         assertEquals(100, badConfig.confidenceThreshold)
         assertEquals(4000, badConfig.maxPromptChars)
+
+        val flashLiteConfig = RemoteRoutingConfig.fromRawSnapshot(
+            rawModelId = "gemini-3.5-flash-lite",
+        )
+        assertEquals("gemini-3.5-flash-lite", flashLiteConfig.cloudModelId)
 
         val emergencyDecision = RoutePolicyEngine.decideRoute(
             RouteInput(
@@ -98,12 +104,60 @@ class RoutePolicyEngineTest {
     }
 
     @Test
-    fun `LocalRequestClassifier detects analytics, current info, and secret hints`() {
+    fun `LocalRequestClassifier detects analytics, current info, secret hints, and filters conversational stop words`() {
         val csv = LocalRequestClassifier.classify("Calculate sum and average from dataset", hasCsvAttachment = true)
         assertEquals(RequestKind.ANALYTICS, csv.intent)
         assertTrue(csv.needsTool)
 
         val secret = LocalRequestClassifier.classify("Store my api key for service")
         assertEquals(SensitivityLevel.SECRET, secret.sensitivity)
+
+        val naturalQuestion = LocalRequestClassifier.classify("What is the Q3 launch budget for Project Atlas?")
+        assertFalse(naturalQuestion.searchTerms.contains("what"))
+        assertFalse(naturalQuestion.searchTerms.contains("the"))
+        assertFalse(naturalQuestion.searchTerms.contains("for"))
+        assertTrue(naturalQuestion.searchTerms.containsAll(listOf("q3", "launch", "budget", "project", "atlas")))
+    }
+
+    @Test
+    fun `AUTO mode on non-Nano devices requests approval once then dispatches cleanly without infinite nagging loop`() {
+        val cfg = RemoteRoutingConfig()
+        val unapproved = RoutePolicyEngine.decideRoute(
+            RouteInput(
+                mode = ComposerMode.AUTO,
+                kind = RequestKind.GENERAL_QA,
+                strictDeviceOnly = false,
+                chatLocalOnly = false,
+                vaultActive = false,
+                publicEligible = true,
+                exactApproval = false,
+                fallbackVerified = false,
+                nanoReady = false,
+                cloudReady = true,
+                config = cfg,
+            )
+        )
+        assertEquals(RouteNextAction.REVIEW_APPROVAL, unapproved.nextAction)
+        assertEquals("cloud-suggestion", unapproved.reason)
+        assertNull(unapproved.effectiveSdkMode)
+
+        val approved = RoutePolicyEngine.decideRoute(
+            RouteInput(
+                mode = ComposerMode.AUTO,
+                kind = RequestKind.GENERAL_QA,
+                strictDeviceOnly = false,
+                chatLocalOnly = false,
+                vaultActive = false,
+                publicEligible = true,
+                exactApproval = true,
+                fallbackVerified = true,
+                nanoReady = false,
+                cloudReady = true,
+                config = cfg,
+            )
+        )
+        assertEquals(RouteNextAction.GENERATE, approved.nextAction)
+        assertEquals(RequestedSdkMode.ONLY_IN_CLOUD, approved.effectiveSdkMode)
+        assertEquals("approved", approved.reason)
     }
 }
