@@ -18,9 +18,14 @@ import { LocalRecordEditor } from './LocalRecordEditor';
 import { AttachmentPanel } from './AttachmentPanel';
 import { LocalChat } from './LocalChat';
 import { LocalRecordPolicy } from './LocalRecordPolicy';
-import { LocalSearchResults, matchesSearchRevision } from './LocalSearchResults';
+import {
+  KnowledgeRecordCard,
+  LocalSearchResults,
+  matchesSearchRevision,
+} from './LocalSearchResults';
 import type { LocalSearchView, LocalSearchHit } from './LocalSearchResults';
 import { UiButton } from './UiButton';
+import { UiBanner, UiEmptyState } from './UiFeedback';
 import { UiDialog } from './UiOverlay';
 import { WorkspaceFrame, type WorkspaceSection } from './WorkspaceFrame';
 import { WorkspaceWelcome } from './WorkspaceWelcome';
@@ -34,6 +39,17 @@ type PendingNavigation =
 
 function isSpreadsheetMime(mime: string | null): boolean {
   return mime === 'text/csv' || (mime?.endsWith('spreadsheetml.sheet') ?? false);
+}
+
+function recordExcerpt(record: NormalRecord): string {
+  const fields = record.payload.fields as { text?: unknown; value?: unknown };
+  if (typeof fields.text === 'string' && fields.text.trim()) {
+    return fields.text.trim().slice(0, 240);
+  }
+  if (typeof fields.value === 'string' && fields.value.trim()) {
+    return fields.value.trim().slice(0, 240);
+  }
+  return '';
 }
 
 function sectionForRecord(record: NormalRecord, currentSection: WorkspaceSection): WorkspaceSection {
@@ -70,6 +86,8 @@ export function LocalKnowledge({
   const [filters, setFilters] = useState<BrowserFilters>(defaultBrowserFilters);
   const [query, setQuery] = useState('');
   const [searchView, setSearchView] = useState<LocalSearchView | null>(null);
+  const [listPartial, setListPartial] = useState(false);
+  const [noteCaptureOpen, setNoteCaptureOpen] = useState(false);
   const [vaultLockEpoch, setVaultLockEpoch] = useState(0);
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
   const [cancellingNav, setCancellingNav] = useState(false);
@@ -120,6 +138,7 @@ export function LocalKnowledge({
     (nextSection: WorkspaceSection) => {
       searchGeneration.current++;
       setSearchView(null);
+      setNoteCaptureOpen(false);
       if (nextSection !== 'settings') {
         applySelection(null);
       }
@@ -169,6 +188,7 @@ export function LocalKnowledge({
       const next = additional ? [...result.records, additional] : result.records;
       recordsRef.current = next;
       setRecords(next);
+      setListPartial(result.partial);
       setStorageError(null);
       if (selectedRef.current && !next.some(row => row.metadata.id === selectedRef.current)) {
         applySelection(null);
@@ -180,6 +200,7 @@ export function LocalKnowledge({
       if (ticket === generation.current && current.current === w) {
         recordsRef.current = [];
         setRecords([]);
+        setListPartial(false);
         applySelection(null);
         const message = 'Storage unavailable or changed. Reload to retry.';
         setStorageError(message);
@@ -555,6 +576,30 @@ export function LocalKnowledge({
   const knowledgeRecords = records.filter(r => r.metadata.kind !== 'chat');
   const vaultUnlocked = Boolean(vaultSnap?.unlocked && !vaultSnap?.pending);
 
+  const renderRecordList = (
+    items: readonly NormalRecord[],
+    listLabel: string,
+    fallbackTitle: string,
+  ) => (
+    <ul className="vl-record-list" aria-label={listLabel}>
+      {items.map(r => (
+        <KnowledgeRecordCard
+          key={r.metadata.id}
+          title={r.payload.title}
+          fallbackTitle={fallbackTitle}
+          kind={r.metadata.kind}
+          revision={r.metadata.revision}
+          egress={r.metadata.policy.egress}
+          tags={r.payload.tags}
+          excerpt={recordExcerpt(r)}
+          updatedAt={r.metadata.updatedAt}
+          selected={selected === r.metadata.id}
+          onSelect={() => selectRecord(r.metadata.id)}
+        />
+      ))}
+    </ul>
+  );
+
   return (
     <WorkspaceFrame
       activeSection={section}
@@ -641,53 +686,66 @@ export function LocalKnowledge({
                     void refresh();
                   }}
                 />
-                <button
-                  type="button"
-                  onClick={() =>
-                    void workspace
-                      .recoverCleanup()
-                      .then(async result => {
-                        await refresh();
-                        setStatus(
-                          result.pending
-                            ? 'Local cleanup still pending (' + result.pending + ').'
-                            : 'Local cleanup recovered.',
-                        );
-                      })
-                      .catch(() => setStatus('Cleanup unavailable.'))
-                  }
-                >
-                  Resume local cleanup
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void workspace
-                      .repairIndex()
-                      .then(result =>
-                        setStatus(
-                          result.partial
-                            ? 'Index recovery incomplete; some results may be missing.'
-                            : 'Local index recovery completed.',
-                        ),
-                      )
-                      .catch(() => setStatus('Index recovery unavailable.'))
-                  }
-                >
-                  Repair local index
-                </button>
+                <div className="vl-knowledge-toolbar">
+                  <UiButton
+                    variant="outline"
+                    icon="refresh"
+                    onClick={() =>
+                      void workspace
+                        .recoverCleanup()
+                        .then(async result => {
+                          await refresh();
+                          setStatus(
+                            result.pending
+                              ? 'Local cleanup still pending (' + result.pending + ').'
+                              : 'Local cleanup recovered.',
+                          );
+                        })
+                        .catch(() => setStatus('Cleanup unavailable.'))
+                    }
+                  >
+                    Resume local cleanup
+                  </UiButton>
+                  <UiButton
+                    variant="outline"
+                    icon="refresh"
+                    onClick={() =>
+                      void workspace
+                        .repairIndex()
+                        .then(result =>
+                          setStatus(
+                            result.partial
+                              ? 'Index recovery incomplete; some results may be missing.'
+                              : 'Local index recovery completed.',
+                          ),
+                        )
+                        .catch(() => setStatus('Index recovery unavailable.'))
+                    }
+                  >
+                    Repair local index
+                  </UiButton>
+                </div>
+                {listPartial && !searchView ? (
+                  <UiBanner
+                    tone="info"
+                    message="Showing a bounded subset of saved records on this device."
+                  />
+                ) : null}
                 {searchView ? (
-                  <LocalSearchResults view={searchView} onOpen={hit => void openSearchHit(hit)} />
+                  <LocalSearchResults
+                    view={searchView}
+                    selectedId={selected}
+                    records={records}
+                    onOpen={hit => void openSearchHit(hit)}
+                  />
+                ) : knowledgeRecords.length === 0 ? (
+                  <UiEmptyState
+                    icon="document"
+                    title="No saved knowledge yet"
+                    description="Capture a note, fact, receipt, event, or document locally on this device."
+                  />
                 ) : (
-                  <ul>
-                    {knowledgeRecords.map(r => (
-                      <li key={r.metadata.id}>
-                        <button type="button" onClick={() => selectRecord(r.metadata.id)}>
-                          {r.payload.title || 'Untitled'} ({r.metadata.kind})
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
+                  renderRecordList(knowledgeRecords, 'Knowledge records', 'Untitled')
                 )}
                 {activeItem && renderSelectedDetails(activeItem)}
               </section>
@@ -714,19 +772,51 @@ export function LocalKnowledge({
 
             {section === 'notes' && (
               <section id="workspace-notes" aria-label="Notes workspace" className="vl-section">
-                <h2>Notes</h2>
+                <div className="vl-knowledge-section-header">
+                  <h2>Notes</h2>
+                  <UiButton
+                    variant="primary"
+                    icon={noteCaptureOpen ? 'close' : 'plus'}
+                    onClick={() => setNoteCaptureOpen(open => !open)}
+                  >
+                    {noteCaptureOpen ? 'Close note capture' : 'New note'}
+                  </UiButton>
+                </div>
+                {noteCaptureOpen ? (
+                  <KnowledgeCapture
+                    onCapture={async input => {
+                      const result = await workspace.capture(input);
+                      await refresh();
+                      setNoteCaptureOpen(false);
+                      if (result.index !== 'READY') setStatus('Saved locally. Indexing pending.');
+                    }}
+                  />
+                ) : null}
+                {listPartial ? (
+                  <UiBanner
+                    tone="info"
+                    message="Showing a bounded subset of saved records on this device."
+                  />
+                ) : null}
                 {noteRecords.length === 0 ? (
-                  <p>No saved notes.</p>
+                  <UiEmptyState
+                    icon="note"
+                    title="No saved notes."
+                    description="Create a Markdown note locally or save an assistant response as a note."
+                    primaryAction={
+                      !noteCaptureOpen ? (
+                        <UiButton
+                          variant="primary"
+                          icon="plus"
+                          onClick={() => setNoteCaptureOpen(true)}
+                        >
+                          New note
+                        </UiButton>
+                      ) : undefined
+                    }
+                  />
                 ) : (
-                  <ul>
-                    {noteRecords.map(r => (
-                      <li key={r.metadata.id}>
-                        <button type="button" onClick={() => selectRecord(r.metadata.id)}>
-                          {r.payload.title || 'Untitled note'}
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
+                  renderRecordList(noteRecords, 'Saved notes', 'Untitled note')
                 )}
                 {activeItem && renderSelectedDetails(activeItem)}
               </section>
@@ -740,17 +830,13 @@ export function LocalKnowledge({
               >
                 <h2>Analytics</h2>
                 {analyticsRecords.length === 0 ? (
-                  <p>No spreadsheets or datasets available yet.</p>
+                  <UiEmptyState
+                    icon="chart"
+                    title="No spreadsheets or datasets available yet."
+                    description="Import a CSV or Excel workbook in Knowledge to analyze it deterministically."
+                  />
                 ) : (
-                  <ul>
-                    {analyticsRecords.map(r => (
-                      <li key={r.metadata.id}>
-                        <button type="button" onClick={() => selectRecord(r.metadata.id)}>
-                          {r.payload.title || 'Untitled dataset'} ({r.metadata.kind})
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
+                  renderRecordList(analyticsRecords, 'Analytics datasets', 'Untitled dataset')
                 )}
                 {activeItem && renderSelectedDetails(activeItem)}
               </section>
