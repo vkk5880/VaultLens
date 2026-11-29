@@ -40,6 +40,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -54,7 +55,9 @@ private val HEX_ENTITY = Regex("""&#x([0-9a-fA-F]+);?""")
 private val DEC_ENTITY = Regex("""&#([0-9]+);?""")
 private val TABLE_SEPARATOR_ROW = Regex("""^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$""")
 private val NUMBERED_LIST_ITEM = Regex("""^\s*(\d+)\.\s+(.*)$""")
-private val INLINE_TOKEN_REGEX = Regex("""(`[^`]+`|\*\*[^*]+\*\*)""")
+private val HEADING_LINE = Regex("""^(#{1,6})\s+(.*)$""")
+private val HORIZONTAL_RULE = Regex("""^\s*(?:---+|\*\*\*+|___+)\s*$""")
+private val INLINE_TOKEN_REGEX = Regex("""(`[^`]+`|\*\*[^*]+\*\*|(?<!\*)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\*))""")
 
 data class SafeUiLink(
     val label: String,
@@ -199,6 +202,10 @@ private fun buildInlineMarkdownString(
         } else if (token.startsWith("**") && token.endsWith("**") && token.length >= 4) {
             withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
                 append(token.drop(2).dropLast(2))
+            }
+        } else if (token.startsWith("*") && token.endsWith("*") && token.length >= 3) {
+            withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                append(token.drop(1).dropLast(1))
             }
         } else {
             append(token)
@@ -381,9 +388,10 @@ fun SafeMarkdownBlock(
                 continue
             }
 
-            if (trimmed.startsWith("#")) {
-                val level = trimmed.takeWhile { it == '#' }.length
-                val heading = trimmed.drop(level).trim()
+            val headingMatch = HEADING_LINE.matchEntire(trimmed)
+            if (headingMatch != null) {
+                val level = headingMatch.groupValues[1].length
+                val heading = headingMatch.groupValues[2].trim()
                 val (cleanHeading, links) = parseSafeUiLinks(heading, isDeviceOnly, evaluateUrlPolicy)
                 Text(
                     text = buildInlineMarkdownString(cleanHeading, trust.surfaceContainerHighest, trust.primaryInk),
@@ -394,6 +402,12 @@ fun SafeMarkdownBlock(
                     links = links,
                     onInternalCitationClick = onInternalCitationClick,
                     onRequestExternalConfirm = { pendingExternalUrl = it },
+                )
+            } else if (HORIZONTAL_RULE.matches(line)) {
+                HorizontalDivider(
+                    color = trust.outlineSubtle,
+                    thickness = 1.dp,
+                    modifier = Modifier.padding(vertical = 4.dp),
                 )
             } else if (trimmed.startsWith("> ")) {
                 val quoteBody = trimmed.removePrefix("> ").trimStart()

@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -139,7 +140,8 @@ data class ChatUiState(
     val pendingAttachments: List<PendingAttachmentChipUi> = emptyList(),
     val scopedContext: ScopedContextChipUi? = null,
     val speechGateEnabled: Boolean = false,
-    val speechDisabledReason: String = "Offline dictation disabled pending A08.01 device verification.",
+    val speechDisabledReason: String = "Voice dictation unavailable on this device",
+    val isDictating: Boolean = false,
 )
 
 internal data class ArtifactWorkspaceFocusBridge(
@@ -183,6 +185,8 @@ fun HybridChatScreen(
     transcriptListState: LazyListState = rememberLazyListState(),
     isArtifactWorkspaceOpen: Boolean = false,
     activeArtifactBlockId: String? = null,
+    onStopDictation: () -> Unit = {},
+    onDeleteThread: ((String) -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
     val density = LocalDensity.current
@@ -237,7 +241,7 @@ fun HybridChatScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Device Only Mode", style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            text = if (state.isDeviceOnly) "STRICT_READY — Zero cloud egress" else "ONLINE_ALLOWED — Approval gated",
+                            text = if (state.isDeviceOnly) "Device Only — Zero cloud egress" else "Hybrid Online — Approval gated",
                             style = MaterialTheme.typography.labelMedium,
                             color = if (state.isDeviceOnly) trust.deviceOnlyAmber else trust.approvedCloudSky,
                         )
@@ -248,12 +252,32 @@ fun HybridChatScreen(
                         modifier = Modifier.testTag("trust_sheet_device_only_switch"),
                     )
                 }
-                Text("Policy Epoch: ${state.policyEpoch}", style = MaterialTheme.typography.labelMedium)
+                Text("Security Policy v${state.policyEpoch}", style = MaterialTheme.typography.labelMedium)
                 Text(
-                    text = if (state.nanoReady) "Gemini Nano: Ready Offline" else "Gemini Nano: Unavailable / Not Downloaded",
+                    text = if (state.nanoReady) "Gemini Nano: Ready Offline" else "Gemini Nano: Unavailable on this device",
                     style = MaterialTheme.typography.labelMedium,
                     color = if (state.nanoReady) trust.onDeviceTeal else trust.mutedMetadata,
                 )
+                if (state.isDeviceOnly && !state.nanoReady) {
+                    AssistChip(
+                        onClick = {
+                            onToggleDeviceOnly(false)
+                            showTrustSheet = false
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = VaultIcons.Cloud,
+                                contentDescription = null,
+                                tint = trust.approvedCloudSky,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        label = { Text("Switch to Hybrid Online") },
+                        modifier = Modifier
+                            .sizeIn(minHeight = 48.dp)
+                            .testTag("trust_sheet_switch_hybrid_chip"),
+                    )
+                }
             }
         }
     }
@@ -312,7 +336,12 @@ fun HybridChatScreen(
                     ) {
                         Text("Threads", style = MaterialTheme.typography.titleLarge, color = trust.primaryInk)
                         FilledTonalButton(
-                            onClick = { onNewChat?.invoke() },
+                            onClick = {
+                                onNewChat?.invoke()
+                                scope.launch {
+                                    navigator.navigateTo(ListDetailPaneScaffoldRole.Detail)
+                                }
+                            },
                             enabled = onNewChat != null,
                             modifier = Modifier
                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -394,13 +423,37 @@ fun HybridChatScreen(
                                             containerColor = if (thread.chatId == state.activeChatId) trust.responseSurface else trust.surfaceContainer
                                         ),
                                     ) {
-                                        Column(modifier = Modifier.padding(12.dp)) {
-                                            Text(thread.title, color = trust.primaryInk)
-                                            Text(
-                                                text = "${if (thread.isVault) "VAULT · " else ""}${thread.updatedLabel}",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = trust.mutedMetadata,
-                                            )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .padding(12.dp),
+                                            ) {
+                                                Text(thread.title, color = trust.primaryInk)
+                                                Text(
+                                                    text = "${if (thread.isVault) "VAULT · " else ""}${thread.updatedLabel}",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = trust.mutedMetadata,
+                                                )
+                                            }
+                                            if (onDeleteThread != null) {
+                                                IconButton(
+                                                    onClick = { onDeleteThread(thread.chatId) },
+                                                    modifier = Modifier
+                                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                        .testTag("delete_thread_${thread.chatId}"),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = VaultIcons.Delete,
+                                                        contentDescription = "Delete ${thread.title}",
+                                                        tint = trust.mutedMetadata,
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -471,6 +524,56 @@ fun HybridChatScreen(
                             color = if (state.nanoReady) trust.onDeviceTeal else trust.mutedMetadata,
                             style = MaterialTheme.typography.labelMedium,
                         )
+                    }
+
+                    val showHybridChip = state.isDeviceOnly && !state.nanoReady
+                    val canBackToThreads = navigator.canNavigateBack()
+                    if (showHybridChip || canBackToThreads) {
+                        FlowRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (canBackToThreads) {
+                                AssistChip(
+                                    onClick = {
+                                        scope.launch {
+                                            navigator.navigateBack()
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = VaultIcons.Chats,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    },
+                                    label = { Text("Threads") },
+                                    modifier = Modifier
+                                        .sizeIn(minHeight = 48.dp)
+                                        .testTag("chat_threads_btn"),
+                                )
+                            }
+                            if (showHybridChip) {
+                                AssistChip(
+                                    onClick = { onToggleDeviceOnly(false) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = VaultIcons.Cloud,
+                                            contentDescription = null,
+                                            tint = trust.approvedCloudSky,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    },
+                                    label = { Text("Switch to Hybrid Online") },
+                                    modifier = Modifier
+                                        .sizeIn(minHeight = 48.dp)
+                                        .testTag("status_switch_hybrid_chip"),
+                                )
+                            }
+                        }
                     }
 
                     if (state.statusAnnouncement.isNotBlank()) {
@@ -609,6 +712,8 @@ fun HybridChatScreen(
                             onRemoveAttachment = onRemoveAttachment,
                             onRemoveScopedContext = onRemoveScopedContext,
                             onStartDictation = onStartDictation,
+                            isDictating = state.isDictating,
+                            onStopDictation = onStopDictation,
                             modifier = Modifier.widthIn(max = 760.dp),
                         )
                     }
@@ -794,12 +899,87 @@ private fun UserTurnBubble(turn: ChatTurnUi) {
                             color = trust.onDeviceTeal,
                         )
                     }
-                    Text(
-                        text = turn.markdownBody,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = trust.primaryInk,
-                    )
+                    if (turn.markdownBody.isNotBlank()) {
+                        Text(
+                            text = turn.markdownBody,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = trust.primaryInk,
+                        )
+                    }
                 }
+            }
+        }
+    }
+}
+
+private data class ObservedSourceBadgeStyle(
+    val label: String,
+    val contentColor: Color,
+    val containerColor: Color,
+    val borderColor: Color,
+)
+
+@Composable
+private fun resolveObservedSourceBadge(turn: ChatTurnUi): ObservedSourceBadgeStyle {
+    val trust = LocalTrustColors.current
+    return when (turn.observedSource) {
+        ObservedInferenceSource.ON_DEVICE -> ObservedSourceBadgeStyle(
+            label = "On-Device Nano",
+            contentColor = trust.onDeviceTeal,
+            containerColor = trust.onDeviceContainer,
+            borderColor = trust.onDeviceBorder,
+        )
+        ObservedInferenceSource.IN_CLOUD -> ObservedSourceBadgeStyle(
+            label = "Gemini Cloud",
+            contentColor = trust.approvedCloudSky,
+            containerColor = trust.approvedCloudContainer,
+            borderColor = trust.approvedCloudBorder,
+        )
+        ObservedInferenceSource.UNKNOWN -> {
+            val hints = listOfNotNull(turn.durationLabel, turn.routeFallbackReason)
+                .joinToString(" ")
+                .lowercase()
+            val isLocalSearchOrAnalytics = hints.contains("fts") ||
+                hints.contains("local") ||
+                hints.contains("bigdecimal") ||
+                hints.contains("exact") ||
+                hints.contains("csv") ||
+                hints.contains("deterministic")
+            val errorHints = "$hints ${turn.markdownBody.take(160).lowercase()}"
+            val isActualError = !isLocalSearchOrAnalytics && !turn.isStreaming && (
+                errorHints.contains("error") ||
+                    errorHints.contains("failed") ||
+                    errorHints.contains("blocked") ||
+                    errorHints.contains("denied") ||
+                    errorHints.contains("timeout") ||
+                    errorHints.contains("cancelled") ||
+                    errorHints.contains("unavailable")
+                )
+            when {
+                isLocalSearchOrAnalytics -> ObservedSourceBadgeStyle(
+                    label = "Local Search",
+                    contentColor = trust.onDeviceTeal,
+                    containerColor = trust.surfaceContainer,
+                    borderColor = trust.onDeviceBorder,
+                )
+                turn.isStreaming -> ObservedSourceBadgeStyle(
+                    label = "Drafting...",
+                    contentColor = trust.mutedMetadata,
+                    containerColor = trust.surfaceContainer,
+                    borderColor = trust.outlineSubtle,
+                )
+                isActualError -> ObservedSourceBadgeStyle(
+                    label = "Unavailable",
+                    contentColor = trust.blockedCrimson,
+                    containerColor = trust.blockedContainer,
+                    borderColor = trust.blockedBorder,
+                )
+                else -> ObservedSourceBadgeStyle(
+                    label = "On-Device",
+                    contentColor = trust.mutedMetadata,
+                    containerColor = trust.surfaceContainer,
+                    borderColor = trust.outlineSubtle,
+                )
             }
         }
     }
@@ -825,11 +1005,7 @@ private fun AssistantEditorialTurn(
     artifactFocusRequesters: MutableMap<String, FocusRequester>? = null,
 ) {
     val trust = LocalTrustColors.current
-    val (sourceContent, sourceContainer, sourceBorder) = when (turn.observedSource) {
-        ObservedInferenceSource.ON_DEVICE -> Triple(trust.onDeviceTeal, trust.onDeviceContainer, trust.onDeviceBorder)
-        ObservedInferenceSource.IN_CLOUD -> Triple(trust.approvedCloudSky, trust.approvedCloudContainer, trust.approvedCloudBorder)
-        ObservedInferenceSource.UNKNOWN -> Triple(trust.blockedCrimson, trust.blockedContainer, trust.blockedBorder)
-    }
+    val badgeStyle = resolveObservedSourceBadge(turn)
 
     Column(
         modifier = Modifier
@@ -844,14 +1020,14 @@ private fun AssistantEditorialTurn(
         ) {
             Surface(
                 shape = CircleShape,
-                color = sourceContainer,
-                border = BorderStroke(1.dp, sourceBorder),
+                color = badgeStyle.containerColor,
+                border = BorderStroke(1.dp, badgeStyle.borderColor),
                 modifier = Modifier.testTag("observed_source_badge_${turn.turnId}"),
             ) {
                 Text(
-                    text = turn.observedSource.name,
+                    text = badgeStyle.label,
                     style = MaterialTheme.typography.labelMedium,
-                    color = sourceContent,
+                    color = badgeStyle.contentColor,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                 )
             }

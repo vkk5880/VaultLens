@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -17,7 +18,7 @@ import androidx.compose.ui.unit.dp
 import com.vaultlens.core.ui.theme.LocalTrustColors
 
 /**
- * Offline speech dictation bar; disabled by default until A08.01 device verification enables `speechGateEnabled`.
+ * Offline speech dictation bar; disabled until device speech verification enables `speechGateEnabled`.
  */
 @Composable
 fun VoiceInputBar(
@@ -48,21 +49,29 @@ fun VoiceInputBar(
             Button(
                 onClick = if (isListening) onStopDictation else onStartDictation,
                 enabled = enabled,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isListening) trust.blockedCrimson else trust.onDeviceTeal,
+                    contentColor = trust.canvasBackground,
+                ),
                 modifier = Modifier
                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                     .testTag("voice_mic_btn"),
             ) {
-                Text(if (isListening) "Stop Mic" else "Offline Dictation")
+                Text(if (isListening) "Stop Mic" else "Voice Dictation")
             }
 
             Text(
                 text = when {
-                    !enabled -> disabledReason ?: "Offline dictation disabled on this build"
-                    isListening -> "Listening offline..."
-                    else -> "Ready (On-device only)"
+                    !enabled -> disabledReason ?: "Voice dictation unavailable on this device"
+                    isListening -> "Listening on-device..."
+                    else -> "Ready (On-device)"
                 },
                 style = MaterialTheme.typography.labelMedium,
-                color = if (enabled) trust.onDeviceTeal else trust.mutedMetadata,
+                color = when {
+                    !enabled -> trust.mutedMetadata
+                    isListening -> trust.blockedCrimson
+                    else -> trust.onDeviceTeal
+                },
                 modifier = Modifier
                     .weight(1f)
                     .padding(start = 10.dp)
