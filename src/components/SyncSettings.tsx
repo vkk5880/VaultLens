@@ -1,15 +1,154 @@
-interface Props{
- releaseVerified:boolean;normal:boolean;vault:boolean;busy:boolean;onChange:(tier:'NORMAL'|'VAULT',enabled:boolean)=>void;
+import { useId } from 'react';
+import { UiIcon } from './UiButton';
+import { UiStatusPill } from './UiStatus';
+import './ui-controls.css';
+import './sync.css';
+
+export interface SyncSettingsProps {
+  releaseVerified: boolean;
+  normal: boolean;
+  vault: boolean;
+  busy: boolean;
+  onChange: (tier: 'NORMAL' | 'VAULT', enabled: boolean) => void;
 }
-export function SyncSettings({releaseVerified,normal,vault,busy,onChange}:Props){
- return <section aria-label="Encrypted sync">
-  <h2>Encrypted sync</h2>
-  <p>Sync is optional. Each tier requires separate permission. Local storage remains available when sync is off.</p>
-  {!releaseVerified&&<p role="status">Sync unavailable until recovery and security verification passes.</p>}
-  <label><input type="checkbox" checked={normal} disabled={!releaseVerified||busy}
-   onChange={e=>onChange('NORMAL',e.currentTarget.checked)}/>Normal chats and notes</label>
-  <label><input type="checkbox" checked={vault} disabled={!releaseVerified||busy}
-   onChange={e=>onChange('VAULT',e.currentTarget.checked)}/>Vault chats and notes</label>
-  <p>Attachments remain on this device. Disabling sync is not confirmation of remote deletion.</p>
- </section>;
+
+interface TierSwitchRowProps {
+  label: string;
+  description: string;
+  checked: boolean;
+  disabled: boolean;
+  busy: boolean;
+  onToggle: (next: boolean) => void;
+}
+
+function TierSwitchRow({
+  label,
+  description,
+  checked,
+  disabled,
+  busy,
+  onToggle,
+}: TierSwitchRowProps) {
+  const inputId = useId();
+  const labelId = `${inputId}-label`;
+  const descId = `${inputId}-desc`;
+
+  return (
+    <div className="vl-switch">
+      <label
+        htmlFor={inputId}
+        className={
+          disabled ? 'vl-switch__row vl-switch__row--disabled' : 'vl-switch__row'
+        }
+      >
+        <span className="vl-switch__text">
+          <span id={labelId} className="vl-switch__label">
+            {label}
+          </span>
+          <span id={descId} className="vl-switch__description">
+            {description}
+          </span>
+        </span>
+
+        <span className="vl-switch__control">
+          {busy ? (
+            <span className="vl-switch__pending" aria-hidden="true">
+              <span className="vl-spinner" />
+              <span>Updating…</span>
+            </span>
+          ) : null}
+          <input
+            id={inputId}
+            type="checkbox"
+            className="vl-switch__input"
+            checked={checked}
+            disabled={disabled}
+            aria-busy={busy ? 'true' : undefined}
+            aria-labelledby={labelId}
+            aria-describedby={descId}
+            onChange={event => {
+              if (!disabled) {
+                onToggle(event.currentTarget.checked);
+              }
+            }}
+          />
+          <span className="vl-switch__track" aria-hidden="true">
+            <span className="vl-switch__thumb" />
+          </span>
+        </span>
+      </label>
+    </div>
+  );
+}
+
+export function SyncSettings({
+  releaseVerified,
+  normal,
+  vault,
+  busy,
+  onChange,
+}: SyncSettingsProps) {
+  const isDisabled = !releaseVerified || busy;
+
+  const pillProps = !releaseVerified
+    ? { tone: 'warning' as const, icon: 'lock' as const, label: 'Verification required' }
+    : normal || vault
+      ? { tone: 'vault' as const, icon: 'lock' as const, label: 'Ciphertext opt-in', pending: busy }
+      : { tone: 'neutral' as const, icon: 'shield' as const, label: 'All tiers off' };
+
+  return (
+    <section aria-label="Encrypted sync" className="vl-card vl-sync-card">
+      <div className="vl-sync-card__header">
+        <h2 className="vl-heading-section">Encrypted sync</h2>
+        <UiStatusPill {...pillProps} />
+      </div>
+
+      <p className="vl-sync-card__lead">
+        Sync is optional and each tier requires separate permission. Ciphertext-only
+        envelopes require separate local recovery material—a Google account alone
+        cannot decrypt data. Local storage remains available when sync is off.
+      </p>
+
+      <div
+        role="status"
+        aria-live="polite"
+        className={
+          !releaseVerified
+            ? 'vl-sync-status vl-sync-status--warning'
+            : 'vl-sync-status vl-sync-status--empty'
+        }
+      >
+        {!releaseVerified ? (
+          <>
+            <UiIcon name="warning" size={18} />
+            <span>Sync unavailable until recovery and security verification passes.</span>
+          </>
+        ) : null}
+      </div>
+
+      <div className="vl-sync-tiers">
+        <TierSwitchRow
+          label="Normal chats and notes"
+          description="Syncs Normal tier ciphertext envelopes only after explicit staging with your separate Normal recovery secret."
+          checked={normal}
+          disabled={isDisabled}
+          busy={busy}
+          onToggle={enabled => onChange('NORMAL', enabled)}
+        />
+        <TierSwitchRow
+          label="Vault chats and notes"
+          description="Syncs protected Vault ciphertext envelopes independently; signing in or enabling Normal sync never enables Vault sync."
+          checked={vault}
+          disabled={isDisabled}
+          busy={busy}
+          onToggle={enabled => onChange('VAULT', enabled)}
+        />
+      </div>
+
+      <p className="vl-sync-card__footnote">
+        Attachments remain strictly on this device. Disabling or revoking local sync is
+        not confirmation of remote deletion.
+      </p>
+    </section>
+  );
 }
