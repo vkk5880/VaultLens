@@ -41,53 +41,103 @@ class ScopedRetrieval(
         vaultAccess: VaultAccessScope? = null,
         limit: Int = 20,
     ): List<RetrievedEvidence> {
+        if (NormalFtsIndex.isHostileFtsSyntax(query)) return emptyList()
+        val boundedLimit = limit.coerceAtLeast(1)
         val cloudOnly = scope == RetrievalScope.CLOUD_ELIGIBLE
         val ftsHits = normalFtsIndex.search(
             profileId = profileId,
             rawQuery = query,
             cloudEligibleOnly = cloudOnly,
-            limit = limit,
+            limit = boundedLimit,
         )
 
-        val results = mutableListOf<RetrievedEvidence>()
+        val resultsByRecordId = LinkedHashMap<String, RetrievedEvidence>()
         for (hit in ftsHits) {
             val row = db.normalRecordDao().getById(profileId, hit.recordId) ?: continue
             if (row.storageTier != "NORMAL") continue
             if (cloudOnly && row.egressPolicy != "APPROVED_CLOUD") continue
-            if (row.kind == "secret") continue
-            results.add(
-                RetrievedEvidence(
-                    recordId = row.id,
-                    revision = row.revision,
-                    policyVersion = row.policyVersion,
-                    storageTier = StorageTier.NORMAL,
-                    title = row.title,
-                    snippet = hit.snippet,
-                    score = hit.score,
-                )
+            if (row.kind.equals("secret", ignoreCase = true)) continue
+            val candidate = RetrievedEvidence(
+                recordId = row.id,
+                revision = row.revision,
+                policyVersion = row.policyVersion,
+                storageTier = StorageTier.NORMAL,
+                title = row.title,
+                snippet = hit.snippet,
+                score = hit.score,
             )
+            val prev = resultsByRecordId[row.id]
+            if (prev == null || candidate.score > prev.score) {
+                resultsByRecordId[row.id] = candidate
+            }
         }
 
         if (scope == RetrievalScope.LOCAL_READ &&
             vaultAccess != null &&
             vaultSession.isCurrent(vaultAccess, policyEpoch)
         ) {
-            val vaultHits = vaultRamIndex.search(vaultAccess, policyEpoch, query, limit)
-            for (v in vaultHits) {
-                results.add(
-                    RetrievedEvidence(
-                        recordId = v.recordId,
-                        revision = v.revision,
-                        policyVersion = v.policyVersion,
-                        storageTier = StorageTier.VAULT,
-                        title = v.title,
-                        snippet = v.body.take(240),
-                        score = 1.0,
-                    )
+            val vaultMatches = searchVaultWithNaturalLanguageFallback(
+                access = vaultAccess,
+                policyEpoch = policyEpoch,
+                rawQuery = query,
+                limit = boundedLimit,
+            )
+            for ((v, score) in vaultMatches) {
+                resultsByRecordId[v.recordId] = RetrievedEvidence(
+                    recordId = v.recordId,
+                    revision = v.revision,
+                    policyVersion = v.policyVersion,
+                    storageTier = StorageTier.VAULT,
+                    title = v.title,
+                    snippet = v.body.take(240),
+                    score = score,
                 )
             }
         }
 
-        return results.sortedByDescending { it.score }.take(limit)
+        return resultsByRecordId.values
+            .sortedByDescending { it.score }
+            .take(boundedLimit)
+    }
+
+    private fun searchVaultWithNaturalLanguageFallback(
+        access: VaultAccessScope,
+        policyEpoch: Long,
+        rawQuery: String,
+        limit: Int,
+    ): List<Pair<VaultRamEntry, Double>> {
+        val direct = vaultRamIndex.search(access, policyEpoch, rawQuery, limit)
+        if (direct.isNotEmpty()) {
+            return direct.map { it to 1.0 }
+        }
+        val keywords = NormalFtsIndex.extractMeaningfulKeywords(rawQuery)
+        if (keywords.isEmpty()) return emptyList()
+
+        val joinedKeywords = keywords.joinToString(" ")
+        if (!joinedKeywords.equals(rawQuery.trim(), ignoreCase = true)) {
+            val allKwHits = vaultRamIndex.search(access, policyEpoch, joinedKeywords, limit)
+            if (allKwHits.isNotEmpty()) {
+                return allKwHits.map { it to 1.0 }
+            }
+        }
+
+        if (keywords.size < 2) return emptyList()
+
+        val entryById = LinkedHashMap<String, VaultRamEntry>()
+        val matchCountById = LinkedHashMap<String, Int>()
+        for (kw in keywords) {
+            if (kw.length < 2) continue
+            for (hit in vaultRamIndex.search(access, policyEpoch, kw, limit)) {
+                entryById.putIfAbsent(hit.recordId, hit)
+                matchCountById[hit.recordId] = (matchCountById[hit.recordId] ?: 0) + 1
+            }
+        }
+        return entryById.values
+            .map { entry ->
+                val matched = matchCountById[entry.recordId] ?: 1
+                entry to (matched.toDouble() / keywords.size.toDouble()).coerceAtLeast(0.1)
+            }
+            .sortedByDescending { it.second }
+            .take(limit)
     }
 }

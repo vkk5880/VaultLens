@@ -9,6 +9,7 @@ import com.vaultlens.core.crypto.VaultSession
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -126,5 +127,134 @@ class ScopedRetrievalTest {
         vaultSession.lock(LockReason.MANUAL)
         assertEquals(0, ramIndex.size())
         assertTrue(ramIndex.search(access, 1L, "budget").isEmpty())
+    }
+
+    @Test
+    fun `FTS5 handles real-life punctuation without crashing and resolves natural-language stop-word questions`() = runTest {
+        val profileId = "11111111-1111-4111-8111-111111111111"
+        val ramIndex = VaultRamSearchIndex(vaultSession, backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, vaultSession)
+
+        insertNormal(
+            profileId = profileId,
+            id = "00000000-0000-4000-8000-000000000010",
+            title = "Quarterly Sales",
+            body = "Regional software deals closed strong at $240,000.",
+            egressPolicy = "NEVER",
+        )
+        insertNormal(
+            profileId = profileId,
+            id = "00000000-0000-4000-8000-000000000011",
+            title = "Q3 Revenue (USD)",
+            body = "foo-bar pipeline reached 100450 USD with config key:value active.",
+            egressPolicy = "APPROVED_CLOUD",
+        )
+        insertNormal(
+            profileId = profileId,
+            id = "00000000-0000-4000-8000-000000000012",
+            title = "Expense Report",
+            body = "Travel receipts for conference.",
+            egressPolicy = "NEVER",
+        )
+
+        // 1. Multi-word natural-language question where "Summarize", "my", and "report" are absent from "Quarterly Sales"
+        val naturalSales = retrieval.search(
+            profileId = profileId,
+            query = "Summarize my quarterly sales report",
+            scope = RetrievalScope.LOCAL_READ,
+            policyEpoch = 1L,
+        )
+        assertTrue("Expected 'Quarterly Sales' to be retrieved", naturalSales.isNotEmpty())
+        assertEquals("Quarterly Sales", naturalSales.first().title)
+
+        // 2. Real-life punctuation: apostrophe, parentheses, question mark
+        val q3Question = retrieval.search(
+            profileId = profileId,
+            query = "What's my Q3 revenue (USD)?",
+            scope = RetrievalScope.LOCAL_READ,
+            policyEpoch = 1L,
+        )
+        assertEquals("Q3 Revenue (USD)", q3Question.firstOrNull()?.title)
+
+        // 3. Hyphens, standalone dashes, colons, and prefix wildcards must never throw SQLiteException
+        val hyphenHits = retrieval.search(profileId, "foo-bar", RetrievalScope.LOCAL_READ, 1L)
+        assertEquals("Q3 Revenue (USD)", hyphenHits.firstOrNull()?.title)
+
+        val dashHits = retrieval.search(profileId, "Q3 - revenue", RetrievalScope.LOCAL_READ, 1L)
+        assertEquals("Q3 Revenue (USD)", dashHits.firstOrNull()?.title)
+
+        val colonHits = retrieval.search(profileId, "key:value", RetrievalScope.LOCAL_READ, 1L)
+        assertEquals("Q3 Revenue (USD)", colonHits.firstOrNull()?.title)
+
+        val prefixHits = retrieval.search(profileId, "100*", RetrievalScope.LOCAL_READ, 1L)
+        assertEquals("Q3 Revenue (USD)", prefixHits.firstOrNull()?.title)
+
+        // 4. Pure boolean / punctuation strings return empty cleanly without SQL syntax error
+        assertTrue(retrieval.search(profileId, "AND / OR / NOT", RetrievalScope.LOCAL_READ, 1L).isEmpty())
+        assertTrue(retrieval.search(profileId, "??? () : - * \"\"", RetrievalScope.LOCAL_READ, 1L).isEmpty())
+
+        // 5. Unlocked Vault RAM search also benefits from natural-language stop-word fallback
+        val env = KeyEnvelopeService.createKeyEnvelope("pw", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        val access = vaultSession.unlock(profileId, "pw", env, 1L, nowMs = 1_000L)
+        ramIndex.indexRecord(
+            access = access,
+            policyEpoch = 1L,
+            recordId = "30000000-0000-4000-8000-000000000099",
+            revision = 1L,
+            policyVersion = 1L,
+            kind = RecordKind.NOTE,
+            title = "Medical Insurance Policy",
+            body = "Deductible is $500 per calendar year.",
+        )
+        val vaultNatural = retrieval.search(
+            profileId = profileId,
+            query = "Show me my medical deductible",
+            scope = RetrievalScope.LOCAL_READ,
+            policyEpoch = 1L,
+            vaultAccess = access,
+        )
+        assertTrue(vaultNatural.any { it.title == "Medical Insurance Policy" && it.storageTier == StorageTier.VAULT })
+    }
+
+    @Test
+    fun `NormalFtsIndex handles repeated edits, policy downgrades, and orphan cleanup on clearAllTables`() = runTest {
+        val profileId = "11111111-1111-4111-8111-111111111111"
+        val recordId = "00000000-0000-4000-8000-000000000077"
+        val ramIndex = VaultRamSearchIndex(vaultSession, backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, vaultSession)
+
+        insertNormal(profileId, recordId, "Draft Roadmap", "alpha milestone", "APPROVED_CLOUD")
+        assertEquals(1, retrieval.search(profileId, "alpha", RetrievalScope.CLOUD_ELIGIBLE, 1L).size)
+
+        // Edit body + downgrade egress policy to NEVER: old term disappears, cloud index drops record
+        db.normalRecordDao().upsert(
+            NormalRecordEntity(
+                profileId = profileId,
+                id = recordId,
+                revision = 2L,
+                kind = "note",
+                title = "Final Roadmap",
+                storageTier = "NORMAL",
+                egressPolicy = "NEVER",
+                syncPolicy = "NEVER",
+                policyVersion = 2L,
+                policyEpoch = 2L,
+                recordJson = "{}",
+                payloadBytes = 14L,
+                updatedAt = "2026-11-29T12:00:00.000Z",
+            )
+        )
+        ftsIndex.indexNormalRecord(profileId, recordId, "Final Roadmap", "omega milestone", "NORMAL", "NEVER")
+
+        assertTrue(retrieval.search(profileId, "alpha", RetrievalScope.LOCAL_READ, 2L).isEmpty())
+        assertTrue(retrieval.search(profileId, "omega", RetrievalScope.CLOUD_ELIGIBLE, 2L).isEmpty())
+        val editedLocal = retrieval.search(profileId, "omega", RetrievalScope.LOCAL_READ, 2L)
+        assertEquals(1, editedLocal.size)
+        assertEquals("Final Roadmap", editedLocal.first().title)
+
+        // Simulate Delete All Local Data: db.clearAllTables() + ftsIndex.ensureTables() scrubs FTS virtual tables
+        db.clearAllTables()
+        ftsIndex.ensureTables()
+        assertFalse(ftsIndex.search(profileId, "omega", cloudEligibleOnly = false).isNotEmpty())
     }
 }

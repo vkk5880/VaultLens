@@ -1,11 +1,16 @@
 package com.vaultlens.core.storage
 
+import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Dao
 interface NormalRecordDao {
@@ -101,6 +106,15 @@ interface BlobManifestDao {
 
     @Query("SELECT * FROM blob_manifests WHERE profileId = :profileId AND id = :id LIMIT 1")
     suspend fun getById(profileId: String, id: String): BlobManifestEntity?
+
+    @Query("SELECT * FROM blob_manifests WHERE profileId = :profileId AND recordId = :recordId")
+    suspend fun listForRecord(profileId: String, recordId: String): List<BlobManifestEntity>
+
+    @Query("DELETE FROM blob_manifests WHERE profileId = :profileId AND recordId = :recordId")
+    suspend fun deleteForRecord(profileId: String, recordId: String): Int
+
+    @Query("DELETE FROM blob_manifests WHERE profileId = :profileId AND id = :id")
+    suspend fun deleteById(profileId: String, id: String): Int
 }
 
 @Dao
@@ -131,6 +145,9 @@ interface DraftDao {
 interface ProposalDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: ProposalEntity)
+
+    @Query("DELETE FROM proposals WHERE profileId = :profileId AND recordId = :recordId")
+    suspend fun deleteForRecord(profileId: String, recordId: String): Int
 }
 
 @Dao
@@ -163,6 +180,54 @@ interface KeyUsageDao {
     suspend fun get(namespace: String, keyId: String): KeyUsageEntity?
 }
 
+@Dao
+interface ChatDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertThread(entity: ChatThreadEntity)
+
+    @Query("SELECT * FROM chat_threads WHERE profileId = :profileId AND chatId = :chatId LIMIT 1")
+    suspend fun getThread(profileId: String, chatId: String): ChatThreadEntity?
+
+    @Query("SELECT * FROM chat_threads WHERE profileId = :profileId ORDER BY updatedAt DESC, createdAt DESC")
+    suspend fun listThreadsByProfile(profileId: String): List<ChatThreadEntity>
+
+    @Query("DELETE FROM chat_threads WHERE profileId = :profileId AND chatId = :chatId")
+    suspend fun deleteThread(profileId: String, chatId: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTurn(entity: ChatTurnEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTurns(entities: List<ChatTurnEntity>)
+
+    @Query("SELECT * FROM chat_turns WHERE profileId = :profileId AND chatId = :chatId ORDER BY sequenceIndex ASC, turnId ASC")
+    suspend fun listTurnsForChat(profileId: String, chatId: String): List<ChatTurnEntity>
+
+    @Query("DELETE FROM chat_turns WHERE profileId = :profileId AND chatId = :chatId")
+    suspend fun deleteTurnsForChat(profileId: String, chatId: String): Int
+
+    @Query("DELETE FROM chat_turns WHERE profileId = :profileId AND turnId = :turnId")
+    suspend fun deleteTurn(profileId: String, turnId: String): Int
+
+    @Query("DELETE FROM chat_threads WHERE profileId = :profileId")
+    suspend fun deleteAllThreadsByProfile(profileId: String): Int
+
+    @Query("DELETE FROM chat_turns WHERE profileId = :profileId")
+    suspend fun deleteAllTurnsByProfile(profileId: String): Int
+
+    @Transaction
+    suspend fun deleteThreadWithTurns(profileId: String, chatId: String) {
+        deleteTurnsForChat(profileId, chatId)
+        deleteThread(profileId, chatId)
+    }
+
+    @Transaction
+    suspend fun clearProfileChats(profileId: String) {
+        deleteAllTurnsByProfile(profileId)
+        deleteAllThreadsByProfile(profileId)
+    }
+}
+
 @Database(
     entities = [
         NormalRecordEntity::class,
@@ -179,8 +244,10 @@ interface KeyUsageDao {
         OutboxEntity::class,
         AuditEntity::class,
         KeyUsageEntity::class,
+        ChatThreadEntity::class,
+        ChatTurnEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class VaultLensDatabase : RoomDatabase() {
@@ -198,4 +265,67 @@ abstract class VaultLensDatabase : RoomDatabase() {
     abstract fun outboxDao(): OutboxDao
     abstract fun auditDao(): AuditDao
     abstract fun keyUsageDao(): KeyUsageDao
+    abstract fun chatDao(): ChatDao
+
+    companion object {
+        /**
+         * Preserves all existing v1 user notes, Vault envelopes, sync outbox, and settings
+         * while adding persistent NORMAL chat threads and ordered chat turns.
+         */
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `chat_threads` (
+                        `profileId` TEXT NOT NULL,
+                        `chatId` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `createdAt` TEXT NOT NULL,
+                        `updatedAt` TEXT NOT NULL,
+                        `selectedModeId` TEXT NOT NULL,
+                        PRIMARY KEY(`profileId`, `chatId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `chat_turns` (
+                        `profileId` TEXT NOT NULL,
+                        `turnId` TEXT NOT NULL,
+                        `chatId` TEXT NOT NULL,
+                        `sequenceIndex` INTEGER NOT NULL,
+                        `isUser` INTEGER NOT NULL,
+                        `markdownBody` TEXT NOT NULL,
+                        `observedSource` TEXT NOT NULL,
+                        `durationLabel` TEXT,
+                        `requestedModeLabel` TEXT,
+                        `routeFallbackReason` TEXT,
+                        `attachedImageLabel` TEXT,
+                        `citationsJson` TEXT NOT NULL,
+                        `createdAt` TEXT NOT NULL,
+                        PRIMARY KEY(`profileId`, `turnId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE INDEX IF NOT EXISTS `index_chat_turns_profileId_chatId_sequenceIndex`
+                    ON `chat_turns` (`profileId`, `chatId`, `sequenceIndex`)
+                    """.trimIndent()
+                )
+            }
+        }
+
+        fun build(
+            context: Context,
+            databaseName: String = "vaultlens.db",
+        ): VaultLensDatabase =
+            Room.databaseBuilder(
+                context.applicationContext ?: context,
+                VaultLensDatabase::class.java,
+                databaseName,
+            )
+                .addMigrations(MIGRATION_1_2)
+                .build()
+    }
 }
