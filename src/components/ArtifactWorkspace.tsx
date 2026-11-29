@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { Source } from '../core/contracts/domain';
 import {
   MAX_CHART_POINTS,
@@ -13,14 +13,20 @@ import {
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { Turn } from '../core/storage/schema';
 import type { AnalyticsResult } from '../core/tools/analytics-result';
-import { AnalyticsChart } from './AnalyticsChart';
+import { AnalyticsChart, type AnalyticsExportOutcome } from './AnalyticsChart';
 import { parseDiagramOutline, ResponseDiagram } from './ResponseDiagram';
 import { ResponseFacts } from './ResponseFacts';
 import { ResponsePreview } from './ResponsePreview';
 import { ResponseTable, type ResponseTableCell } from './ResponseTable';
+import { SaveNote } from './SaveNote';
 import { SourceViewer } from './SourceViewer';
-import { SpreadsheetResult } from './SpreadsheetResult';
+import {
+  SpreadsheetResult,
+  type SheetSelectionSummary,
+} from './SpreadsheetResult';
 import { UiButton, type UiIconName } from './UiButton';
+import { UiToastStatus } from './UiFeedback';
+import { UiDialog } from './UiOverlay';
 import { UiStatusPill, UiTabs, type UiStatusTone, type UiTabItem } from './UiStatus';
 
 export type ArtifactWorkspaceTabId =
@@ -32,6 +38,18 @@ export type ArtifactWorkspaceTabId =
   | 'source'
   | 'preview';
 
+export interface ArtifactFollowUpContext {
+  readonly threadId: string;
+  readonly revision: number;
+  readonly turnId: string;
+  readonly blockId: string;
+  readonly title: string;
+  readonly blockKind: ResponseBlockKind;
+  readonly source: Source | null;
+  readonly selectionRange?: string | undefined;
+  readonly selectionCount?: number | undefined;
+}
+
 export interface ArtifactWorkspaceProps {
   workspace?: LocalWorkspace | undefined;
   threadId: string;
@@ -42,8 +60,13 @@ export interface ArtifactWorkspaceProps {
   onClose: () => void;
   onChanged?: (() => Promise<void>) | undefined;
   lockEpoch?: number | undefined;
+  storagePolicy?: 'NORMAL' | 'VAULT' | undefined;
   returnFocusRef?: RefObject<HTMLElement | null> | undefined;
   analyticsResults?: ReadonlyMap<string, AnalyticsResult> | undefined;
+  onAskFollowUp?: ((context: ArtifactFollowUpContext) => void) | undefined;
+  onExportCsv?:
+    | ((result: AnalyticsResult, signal: AbortSignal) => Promise<AnalyticsExportOutcome>)
+    | undefined;
 }
 
 const ALLOWED_KINDS: ReadonlySet<ResponseBlockKind> = new Set([
@@ -107,10 +130,7 @@ function buildChartSeriesFromTable(
     currency: col.currency,
     points: rows.slice(0, MAX_CHART_POINTS).map((row, rIdx) => ({
       label: row[0] !== null && row[0] !== undefined ? String(row[0]) : `Row ${rIdx + 1}`,
-      value:
-        typeof row[idx] === 'string'
-          ? row[idx]
-          : null,
+      value: typeof row[idx] === 'string' ? row[idx] : null,
     })),
   }));
 }
@@ -254,14 +274,19 @@ export function ArtifactWorkspace({
   onClose,
   onChanged,
   lockEpoch = 0,
+  storagePolicy = 'NORMAL',
   returnFocusRef,
   analyticsResults,
+  onAskFollowUp,
+  onExportCsv,
 }: ArtifactWorkspaceProps) {
   const rootRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const returnFocusPropRef = useRef(returnFocusRef);
   returnFocusPropRef.current = returnFocusRef;
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const exportReviewRef = useRef<((accepted: boolean) => void) | null>(null);
 
   const turnBlocks = useMemo(
     () =>
@@ -284,10 +309,41 @@ export function ArtifactWorkspace({
   );
 
   const [activeTab, setActiveTab] = useState<string>(applicableTabs[0]?.id ?? 'preview');
+  const [activeSelection, setActiveSelection] = useState<SheetSelectionSummary | null>(null);
+  const [actionStatus, setActionStatus] = useState('');
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportReview, setExportReview] = useState<{
+    filename: string;
+    csv: string;
+    bytes: number;
+    revision: number;
+    resolve: (accepted: boolean) => void;
+  } | null>(null);
 
   useEffect(() => {
     setActiveTab(applicableTabs[0]?.id ?? 'preview');
   }, [activeBlock?.blockId, applicableTabs]);
+
+  useEffect(() => {
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
+    exportReviewRef.current?.(false);
+    exportReviewRef.current = null;
+    setExportReview(null);
+    setExportBusy(false);
+    setActiveSelection(null);
+    setActionStatus('');
+  }, [workspace, threadId, revision, turn.id, activeBlock?.blockId, lockEpoch]);
+
+  useEffect(
+    () => () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+      exportReviewRef.current?.(false);
+      exportReviewRef.current = null;
+    },
+    [],
+  );
 
   // Docked keyboard Escape dismissal and focus restoration when outside UiDrawer modal
   useEffect(() => {
@@ -315,6 +371,122 @@ export function ArtifactWorkspace({
     };
   }, []);
 
+  const boundAnalyticsResult = activeBlock ? analyticsResults?.get(activeBlock.blockId) : undefined;
+  const canDelegateExport =
+    storagePolicy === 'NORMAL' &&
+    boundAnalyticsResult !== undefined &&
+    (typeof onExportCsv === 'function' || typeof workspace?.exportAttachmentCsv === 'function');
+
+  const delegatedExportHandler = useMemo<
+    ((result: AnalyticsResult, signal: AbortSignal) => Promise<AnalyticsExportOutcome>) | undefined
+  >(() => {
+    if (storagePolicy !== 'NORMAL') return undefined;
+    if (typeof onExportCsv === 'function') return onExportCsv;
+    if (!workspace || typeof workspace.exportAttachmentCsv !== 'function') return undefined;
+    return async (targetResult, signal) => {
+      const outcome = await workspace.exportAttachmentCsv(
+        targetResult,
+        review =>
+          new Promise<boolean>(resolve => {
+            if (signal.aborted) {
+              resolve(false);
+              return;
+            }
+            const onAbort = () => {
+              if (exportReviewRef.current === finish) {
+                exportReviewRef.current = null;
+              }
+              setExportReview(prev => (prev?.resolve === finish ? null : prev));
+              resolve(false);
+            };
+            const finish = (accepted: boolean) => {
+              signal.removeEventListener('abort', onAbort);
+              if (exportReviewRef.current === finish) {
+                exportReviewRef.current = null;
+              }
+              setExportReview(null);
+              resolve(accepted);
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            exportReviewRef.current = finish;
+            setExportReview({
+              filename: review.filename,
+              csv: review.csv,
+              bytes: review.bytes,
+              revision: review.source.revision,
+              resolve: finish,
+            });
+          }),
+        signal,
+      );
+      return outcome.status;
+    };
+  }, [storagePolicy, onExportCsv, workspace]);
+
+  const handleCopySelectionTsv = useCallback(
+    async (summary: SheetSelectionSummary) => {
+      if (storagePolicy !== 'NORMAL') {
+        setActionStatus('Clipboard copy denied by storage policy.');
+        return;
+      }
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.writeText !== 'function'
+      ) {
+        setActionStatus('Clipboard unavailable.');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(summary.tsv);
+        setActionStatus(`Copied ${summary.selectedCount} cells (formula-neutral TSV).`);
+      } catch {
+        setActionStatus('Clipboard unavailable.');
+      }
+    },
+    [storagePolicy],
+  );
+
+  const handleStudioExportCsv = useCallback(() => {
+    if (
+      !canDelegateExport ||
+      !delegatedExportHandler ||
+      !boundAnalyticsResult ||
+      exportBusy ||
+      exportAbortRef.current
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    setExportBusy(true);
+    setActionStatus('Authorizing local CSV export…');
+    void delegatedExportHandler(boundAnalyticsResult, controller.signal)
+      .then(outcome => {
+        if (controller.signal.aborted) return;
+        if (outcome === 'applied') {
+          setActionStatus('Formula-neutral CSV exported locally.');
+        } else if (outcome === 'cancelled') {
+          setActionStatus('CSV export cancelled — no file was created.');
+        } else if (outcome === 'denied') {
+          setActionStatus('CSV export denied by privacy policy or stale source.');
+        } else {
+          setActionStatus('CSV export unavailable or failed.');
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setActionStatus('CSV export denied or unavailable.');
+        }
+      })
+      .finally(() => {
+        if (exportAbortRef.current === controller) {
+          exportAbortRef.current = null;
+          if (!controller.signal.aborted) setExportBusy(false);
+        }
+      });
+  }, [canDelegateExport, delegatedExportHandler, boundAnalyticsResult, exportBusy]);
+
   if (!activeBlock) {
     return null;
   }
@@ -326,7 +498,27 @@ export function ArtifactWorkspace({
     : (applicableTabs[0]?.id ?? 'preview');
   const sources = blockSources(activeBlock);
   const coverageMeta = 'meta' in activeBlock ? activeBlock.meta : undefined;
-  const boundAnalyticsResult = analyticsResults?.get(activeBlock.blockId);
+  const supportsExportButton =
+    activeBlock.kind === 'chart' || activeBlock.kind === 'table' || activeBlock.kind === 'sheet';
+
+  const triggerFollowUp = (selection?: SheetSelectionSummary | null) => {
+    if (!onAskFollowUp || storagePolicy !== 'NORMAL') return;
+    onAskFollowUp({
+      threadId,
+      revision,
+      turnId: turn.id,
+      blockId: activeBlock.blockId,
+      title: activeBlock.title,
+      blockKind: activeBlock.kind,
+      source: sources[0] ?? null,
+      ...(selection
+        ? {
+            selectionRange: selection.rangeLabel,
+            selectionCount: selection.selectedCount,
+          }
+        : {}),
+    });
+  };
 
   function renderActiveTabBody() {
     if (!activeBlock) return null;
@@ -410,21 +602,24 @@ export function ArtifactWorkspace({
               result={boundAnalyticsResult}
               block={activeBlock}
               lockEpoch={lockEpoch}
+              onSelectionChange={setActiveSelection}
+              onCopySelection={summary => void handleCopySelectionTsv(summary)}
+              onAskSelection={onAskFollowUp ? summary => triggerFollowUp(summary) : undefined}
             />
           );
         }
-        return <AnalyticsChart block={activeBlock} result={boundAnalyticsResult} />;
+        return (
+          <AnalyticsChart
+            block={activeBlock}
+            result={boundAnalyticsResult}
+            onExport={canDelegateExport ? delegatedExportHandler : undefined}
+          />
+        );
       }
       case 'table': {
         if (resolvedTab === 'chart') {
           const series = buildChartSeriesFromTable(activeBlock);
-          return (
-            <AnalyticsChart
-              series={series}
-              orderedDomain={false}
-              kind="bar"
-            />
-          );
+          return <AnalyticsChart series={series} orderedDomain={false} kind="bar" />;
         }
         if (resolvedTab === 'sheet') {
           return (
@@ -436,6 +631,9 @@ export function ArtifactWorkspace({
               result={boundAnalyticsResult}
               block={activeBlock}
               lockEpoch={lockEpoch}
+              onSelectionChange={setActiveSelection}
+              onCopySelection={summary => void handleCopySelectionTsv(summary)}
+              onAskSelection={onAskFollowUp ? summary => triggerFollowUp(summary) : undefined}
             />
           );
         }
@@ -461,6 +659,9 @@ export function ArtifactWorkspace({
             result={boundAnalyticsResult}
             block={activeBlock}
             lockEpoch={lockEpoch}
+            onSelectionChange={setActiveSelection}
+            onCopySelection={summary => void handleCopySelectionTsv(summary)}
+            onAskSelection={onAskFollowUp ? summary => triggerFollowUp(summary) : undefined}
           />
         );
       }
@@ -577,6 +778,60 @@ export function ArtifactWorkspace({
           />
         </div>
 
+        <div className="vl-artifact-studio__actions" aria-label="Artifact actions">
+          {onAskFollowUp && storagePolicy === 'NORMAL' && (
+            <UiButton
+              variant="outline"
+              icon="chat"
+              iconSize={16}
+              onClick={() => triggerFollowUp(activeSelection)}
+            >
+              {activeSelection ? 'Ask about selection' : 'Ask about this artifact'}
+            </UiButton>
+          )}
+          {sources.length > 0 && applicableTabs.some(t => t.id === 'source') && (
+            <UiButton
+              variant="ghost"
+              icon="document"
+              iconSize={16}
+              onClick={() => setActiveTab('source')}
+            >
+              Open source
+            </UiButton>
+          )}
+          {workspace &&
+            storagePolicy === 'NORMAL' &&
+            turn.role === 'assistant' &&
+            turn.status === 'complete' && (
+              <SaveNote
+                workspace={workspace}
+                thread={threadId}
+                revision={revision}
+                turn={turn}
+                onSaved={onChanged ?? (async () => {})}
+                disabled={false}
+                lockEpoch={lockEpoch}
+              />
+            )}
+          {supportsExportButton && (
+            <UiButton
+              variant="outline"
+              disabled={!canDelegateExport || exportBusy}
+              busy={exportBusy}
+              tooltip={
+                canDelegateExport
+                  ? undefined
+                  : 'CSV export unavailable — requires host transfer authorization.'
+              }
+              onClick={handleStudioExportCsv}
+            >
+              Export formula-neutral CSV
+            </UiButton>
+          )}
+        </div>
+
+        {actionStatus ? <UiToastStatus message={actionStatus} /> : null}
+
         {turnBlocks.length > 1 && (
           <nav
             aria-label="Artifacts in this response"
@@ -637,6 +892,31 @@ export function ArtifactWorkspace({
       </header>
 
       <div className="vl-artifact-studio__body">{renderActiveTabBody()}</div>
+
+      {exportReview && (
+        <UiDialog
+          open
+          title="Confirm authorized CSV export"
+          description={`Review exact formula-neutral CSV (${exportReview.filename}, ${exportReview.bytes} bytes, rev ${exportReview.revision}) before local export.`}
+          onClose={() => exportReview.resolve(false)}
+          footer={
+            <>
+              <UiButton variant="outline" onClick={() => exportReview.resolve(false)}>
+                Cancel
+              </UiButton>
+              <UiButton
+                variant="primary"
+                icon="check"
+                onClick={() => exportReview.resolve(true)}
+              >
+                Export reviewed CSV
+              </UiButton>
+            </>
+          }
+        >
+          <pre className="vl-analytics-pre">{exportReview.csv}</pre>
+        </UiDialog>
+      )}
     </section>
   );
 }

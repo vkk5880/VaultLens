@@ -110,6 +110,11 @@ function isNumericColumn(col: ResponseColumn): boolean {
   return col.type === 'integer' || col.type === 'decimal';
 }
 
+function neutralizeTsvCell(value: string): string {
+  const normalized = value.replace(/[\t\r\n]+/g, ' ');
+  return /^[\s\u0000-\u001f]*[=+\-@]/u.test(normalized) ? `'${normalized}` : normalized;
+}
+
 function fractionDigits(text: string): number {
   const dot = text.indexOf('.');
   return dot === -1 ? 0 : text.length - dot - 1;
@@ -274,7 +279,7 @@ function computeSelectionSummary(
     for (let c = minCol; c <= maxCol; c++) {
       const col = columns[c];
       const val = row.cells[c] ?? null;
-      lineCells.push(val === null ? '' : String(val));
+      lineCells.push(val === null ? '' : neutralizeTsvCell(String(val)));
       if (val !== null) {
         nonNullCount++;
         if (col && isNumericColumn(col) && typeof val === 'string') {

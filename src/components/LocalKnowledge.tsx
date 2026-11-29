@@ -3,7 +3,10 @@ import { threadSchema, type NormalRecord } from '../core/storage/schema';
 import type { WorkspaceRelease } from '../core/knowledge/local-workspace';
 import { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { VaultWorkspace } from '../core/knowledge/vault-workspace';
-import { ArtifactWorkspace } from './ArtifactWorkspace';
+import {
+  ArtifactWorkspace,
+  type ArtifactFollowUpContext,
+} from './ArtifactWorkspace';
 import { RecordActions } from './RecordActions';
 import { VaultPanel } from './VaultPanel';
 import { Settings } from './Settings';
@@ -100,6 +103,7 @@ export function LocalKnowledge({
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
   const [cancellingNav, setCancellingNav] = useState(false);
   const [artifactTarget, setArtifactTarget] = useState<ArtifactStudioTarget | null>(null);
+  const [followUpContext, setFollowUpContext] = useState<ArtifactFollowUpContext | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const artifactTriggerRef = useRef<HTMLElement | null>(null);
 
@@ -120,6 +124,7 @@ export function LocalKnowledge({
     selectedRef.current = id;
     setSelected(id);
     setArtifactTarget(null);
+    setFollowUpContext(null);
     artifactTriggerRef.current = null;
     if (!id) return;
     const target = explicitRecord ?? recordsRef.current.find(r => r.metadata.id === id);
@@ -153,6 +158,7 @@ export function LocalKnowledge({
       setSearchView(null);
       setNoteCaptureOpen(false);
       setArtifactTarget(null);
+      setFollowUpContext(null);
       artifactTriggerRef.current = null;
       if (nextSection !== 'settings') {
         applySelection(null);
@@ -576,6 +582,8 @@ export function LocalKnowledge({
             record={activeRecord}
             onChanged={refresh}
             lockEpoch={vaultLockEpoch}
+            followUpContext={followUpContext}
+            onClearFollowUp={() => setFollowUpContext(null)}
             onOpenWorkspace={(turnId, blockId, triggerEl) => {
               artifactTriggerRef.current = triggerEl;
               setInspectorOpen(false);
@@ -636,6 +644,7 @@ export function LocalKnowledge({
 
   useEffect(() => {
     setArtifactTarget(null);
+    setFollowUpContext(null);
     artifactTriggerRef.current = null;
   }, [vaultLockEpoch]);
 
@@ -731,7 +740,9 @@ export function LocalKnowledge({
             onClose={closeArtifactStudio}
             onChanged={refresh}
             lockEpoch={vaultLockEpoch}
+            storagePolicy={activeItem.metadata.policy.storage}
             returnFocusRef={artifactTriggerRef}
+            onAskFollowUp={setFollowUpContext}
           />
         ) : undefined
       }
