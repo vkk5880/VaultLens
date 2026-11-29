@@ -322,17 +322,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val nextDraft = if (clearVaultDraft) "" else cur.chat.draftText
                 val nextScoped = if (!unlocked) null else cur.chat.scopedContext
                 val vaultIds = allKnowledgeSources.filter { it.isVault }.map { it.sourceId }.toSet()
-                val nextTurns = if (!unlocked && vaultIds.isNotEmpty()) {
-                    cur.chat.turns.map { turn ->
-                        turn.copy(
-                            citations = turn.citations.map { cit ->
-                                if (cit.handle in vaultIds) cit.copy(isStaleOrRestricted = true) else cit
-                            }
-                        )
-                    }
-                } else {
-                    cur.chat.turns
-                }
+                val nextTurns = syncTurnRichBlocks(
+                    turns = if (!unlocked && vaultIds.isNotEmpty()) {
+                        cur.chat.turns.map { turn ->
+                            turn.copy(
+                                citations = turn.citations.map { cit ->
+                                    if (cit.handle in vaultIds) cit.copy(isStaleOrRestricted = true) else cit
+                                }
+                            )
+                        }
+                    } else {
+                        cur.chat.turns
+                    },
+                    blocksByTurn = prunedBlocks,
+                )
                 val nextActiveChatId = if (!unlocked &&
                     cur.chat.threads.firstOrNull { it.chatId == cur.chat.activeChatId }?.isVault == true
                 ) {
@@ -1610,6 +1613,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
             hasVaultRichArtifacts(nextBlocks, nextWorkspace)
         _state.value = cur.copy(
+            chat = cur.chat.copy(turns = syncTurnRichBlocks(cur.chat.turns, nextBlocks)),
             richResponsesEnabled = enabled,
             richBlocksByTurnId = nextBlocks,
             artifactWorkspace = nextWorkspace,
@@ -1744,6 +1748,9 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             activeChatRunKey = null
             refreshAllStates()
             _state.value = _state.value.copy(
+                chat = _state.value.chat.copy(
+                    turns = syncTurnRichBlocks(_state.value.chat.turns, emptyMap())
+                ),
                 richBlocksByTurnId = emptyMap(),
                 artifactWorkspace = ArtifactWorkspaceUiState(),
                 vault = _state.value.vault.copy(timeoutLabel = "Auto-lock in 5m"),
@@ -2085,8 +2092,9 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val citations = event.citations.map {
                     CitationChipUi(it.recordId, it.evidence.title, isStaleOrRestricted = false)
                 }
-                val nextBlocks = if (latest.richResponsesEnabled && bindOutcome.boundBlocks.isNotEmpty()) {
-                    latest.richBlocksByTurnId + (event.key.turnId to bindOutcome.boundBlocks)
+                val boundForTurn = if (latest.richResponsesEnabled) bindOutcome.boundBlocks else emptyList()
+                val nextBlocks = if (boundForTurn.isNotEmpty()) {
+                    latest.richBlocksByTurnId + (event.key.turnId to boundForTurn)
                 } else {
                     latest.richBlocksByTurnId - event.key.turnId
                 }
@@ -2106,6 +2114,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                             citations = citations,
                             requestedModeLabel = event.trace.requestedComposerMode.name,
                             routeFallbackReason = event.trace.routeReason,
+                            attemptId = event.key.attemptId,
+                            richBlocks = boundForTurn,
                         ),
                         isGenerating = false,
                         statusAnnouncement = "Completed via ${event.trace.observedSource.name}",
@@ -2226,6 +2236,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
                 hasVaultRichArtifacts(prunedBlocks, nextWs)
             _state.value = cur.copy(
+                chat = cur.chat.copy(turns = syncTurnRichBlocks(cur.chat.turns, prunedBlocks)),
                 richBlocksByTurnId = prunedBlocks,
                 artifactWorkspace = nextWs,
                 requireSecureWindow = secure,
@@ -2249,10 +2260,23 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
             hasVaultRichArtifacts(prunedBlocks, nextWs)
         _state.value = cur.copy(
+            chat = cur.chat.copy(turns = syncTurnRichBlocks(cur.chat.turns, prunedBlocks)),
             richBlocksByTurnId = prunedBlocks,
             artifactWorkspace = nextWs,
             requireSecureWindow = secure,
         )
+    }
+
+    private fun syncTurnRichBlocks(
+        turns: List<ChatTurnUi>,
+        blocksByTurn: Map<String, List<RichArtifactBlockUi>>,
+    ): List<ChatTurnUi> = turns.map { turn ->
+        val expectedBlocks = if (turn.isStreaming || turn.isUser) {
+            emptyList()
+        } else {
+            blocksByTurn[turn.turnId].orEmpty()
+        }
+        if (turn.richBlocks == expectedBlocks) turn else turn.copy(richBlocks = expectedBlocks)
     }
 
     private fun hasVaultRichArtifacts(
@@ -2273,6 +2297,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         citations: List<CitationChipUi>,
         requestedModeLabel: String? = null,
         routeFallbackReason: String? = null,
+        attemptId: String = "",
+        richBlocks: List<RichArtifactBlockUi> = emptyList(),
     ): List<ChatTurnUi> {
         val next = ChatTurnUi(
             turnId = turnId,
@@ -2284,6 +2310,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             citations = citations,
             requestedModeLabel = requestedModeLabel,
             routeFallbackReason = routeFallbackReason,
+            attemptId = attemptId,
+            richBlocks = if (streaming) emptyList() else richBlocks,
         )
         val idx = turns.indexOfFirst { it.turnId == turnId }
         return if (idx >= 0) turns.toMutableList().apply { set(idx, next) } else turns + next

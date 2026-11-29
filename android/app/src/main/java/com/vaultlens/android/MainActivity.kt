@@ -54,6 +54,7 @@ import com.vaultlens.core.ui.editor.MarkdownNoteEditorScreen
 import com.vaultlens.core.ui.inspector.ExecutionInspectorSheet
 import com.vaultlens.core.ui.knowledge.KnowledgeBrowserScreen
 import com.vaultlens.core.ui.settings.SettingsScreen
+import com.vaultlens.core.ui.shell.ArtifactWorkspaceAdaptiveLayout
 import com.vaultlens.core.ui.shell.TopLevelDestination
 import com.vaultlens.core.ui.shell.VaultLensAdaptiveShell
 import com.vaultlens.core.ui.sync.SyncHubScreen
@@ -229,64 +230,98 @@ private fun VaultLensRootContent(
                 }
                 else -> when (state.currentDestination) {
                     TopLevelDestination.CHATS -> {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            if (state.showNanoCard) {
-                                NanoSetupCard(
-                                    state = state.nanoSetup,
-                                    onDownload = viewModel::onDownloadNanoModel,
-                                    onRetry = viewModel::onRefreshNanoStatus,
-                                )
-                            }
-                            HybridChatScreen(
-                                state = state.chat,
-                                onSelectThread = viewModel::onSelectChatThread,
-                                onDraftChange = viewModel::onChatDraftChanged,
-                                onSelectMode = viewModel::onSelectComposerMode,
-                                onToggleDeviceOnly = viewModel::onToggleDeviceOnly,
-                                onSend = viewModel::onSendChat,
-                                onStop = viewModel::onStopGeneration,
-                                onRegenerate = { viewModel.onRegenerateTurn() },
-                                onEditAndResend = viewModel::onEditAndResendTurn,
-                                onSaveAsNote = viewModel::onSaveTurnAsNote,
-                                onCitationClick = viewModel::onCitationClick,
-                                onPickPhoto = {
-                                    pickPhotoLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                },
-                                onPickDocument = {
-                                    pickDocumentLauncher.launch(
-                                        arrayOf("application/pdf", "text/plain", "text/markdown", "text/csv", "application/json")
-                                    )
-                                },
-                                onDismissModeExplanation = viewModel::dismissModeExplanation,
-                                modifier = Modifier.weight(1f),
-                                onQuickActionAskLocal = viewModel::onQuickActionAskLocal,
-                                onQuickActionImportCsv = {
-                                    pickDocumentLauncher.launch(arrayOf("text/csv", "text/comma-separated-values"))
-                                },
-                                onQuickActionNewNote = viewModel::onOpenNewNoteEditor,
-                                onExternalLinkConfirmed = { url ->
-                                    if (viewModel.onExternalLinkConfirmed(url)) {
-                                        runCatching {
-                                            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-                                            context.startActivity(intent)
-                                        }
-                                    }
-                                },
-                                onCopyTurnOrCode = { text ->
-                                    if (viewModel.onCopyChatContent(text)) {
-                                        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("VaultLens", text))
-                                    }
-                                },
-                                evaluateUrlPolicy = { rawUrl, confirmed -> viewModel.evaluateSafeUrl(rawUrl, confirmed) },
-                                evaluateClipboardPolicy = { viewModel.evaluateSafeClipboardCopy() },
-                                onNewChat = viewModel::onNewChatThread,
-                                onRemoveAttachment = viewModel::onRemovePendingAttachment,
-                                onRemoveScopedContext = viewModel::onClearScopedContext,
-                            )
+                        val activeRecordId = state.artifactWorkspace.activeBlock?.provenance?.sourceRecordId
+                        val associatedSource = activeRecordId?.let { id ->
+                            state.knowledge.sources.firstOrNull { it.sourceId == id }
                         }
+                        ArtifactWorkspaceAdaptiveLayout(
+                            workspaceState = state.artifactWorkspace,
+                            showInspector = state.showInspector,
+                            isVaultUnlocked = state.vault.isUnlocked,
+                            onSelectArtifact = viewModel::onSelectArtifactInWorkspace,
+                            onSelectTab = viewModel::onSelectArtifactWorkspaceTab,
+                            onToggleFullscreen = viewModel::onToggleArtifactWorkspaceFullscreen,
+                            onCloseWorkspace = viewModel::onCloseArtifactWorkspace,
+                            associatedSource = associatedSource,
+                            onInspectSource = viewModel::onCitationClick,
+                            onMoveSourceToVault = viewModel::onMoveToVault,
+                            onDeleteSource = viewModel::onDeleteNormalSource,
+                            inspectorContent = {
+                                ExecutionInspectorSheet(
+                                    traces = state.traces,
+                                    onDismiss = { viewModel.onToggleShowInspector(false) },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            },
+                            chatContent = {
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    if (state.showNanoCard) {
+                                        NanoSetupCard(
+                                            state = state.nanoSetup,
+                                            onDownload = viewModel::onDownloadNanoModel,
+                                            onRetry = viewModel::onRefreshNanoStatus,
+                                        )
+                                    }
+                                    HybridChatScreen(
+                                        state = state.chat,
+                                        onSelectThread = viewModel::onSelectChatThread,
+                                        onDraftChange = viewModel::onChatDraftChanged,
+                                        onSelectMode = viewModel::onSelectComposerMode,
+                                        onToggleDeviceOnly = viewModel::onToggleDeviceOnly,
+                                        onSend = viewModel::onSendChat,
+                                        onStop = viewModel::onStopGeneration,
+                                        onRegenerate = { viewModel.onRegenerateTurn() },
+                                        onEditAndResend = viewModel::onEditAndResendTurn,
+                                        onSaveAsNote = viewModel::onSaveTurnAsNote,
+                                        onCitationClick = viewModel::onCitationClick,
+                                        onPickPhoto = {
+                                            pickPhotoLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                            )
+                                        },
+                                        onPickDocument = {
+                                            pickDocumentLauncher.launch(
+                                                arrayOf("application/pdf", "text/plain", "text/markdown", "text/csv", "application/json")
+                                            )
+                                        },
+                                        onDismissModeExplanation = viewModel::dismissModeExplanation,
+                                        modifier = Modifier.weight(1f),
+                                        onQuickActionAskLocal = viewModel::onQuickActionAskLocal,
+                                        onQuickActionImportCsv = {
+                                            pickDocumentLauncher.launch(arrayOf("text/csv", "text/comma-separated-values"))
+                                        },
+                                        onQuickActionNewNote = viewModel::onOpenNewNoteEditor,
+                                        onExternalLinkConfirmed = { url ->
+                                            if (viewModel.onExternalLinkConfirmed(url)) {
+                                                runCatching {
+                                                    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                                                    context.startActivity(intent)
+                                                }
+                                            }
+                                        },
+                                        onCopyTurnOrCode = { text ->
+                                            if (viewModel.onCopyChatContent(text)) {
+                                                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                                                clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("VaultLens", text))
+                                            }
+                                        },
+                                        evaluateUrlPolicy = { rawUrl, confirmed -> viewModel.evaluateSafeUrl(rawUrl, confirmed) },
+                                        evaluateClipboardPolicy = { viewModel.evaluateSafeClipboardCopy() },
+                                        onNewChat = viewModel::onNewChatThread,
+                                        onRemoveAttachment = viewModel::onRemovePendingAttachment,
+                                        onRemoveScopedContext = viewModel::onClearScopedContext,
+                                        onOpenArtifactWorkspace = { key ->
+                                            viewModel.onOpenArtifactWorkspace(
+                                                turnId = key.turnId,
+                                                blockId = key.blockId,
+                                                initialTab = key.activeTab,
+                                            )
+                                        },
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     }
                     TopLevelDestination.KNOWLEDGE -> {
                         Column(

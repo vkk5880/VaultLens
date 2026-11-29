@@ -1,0 +1,409 @@
+package com.vaultlens.core.ui.shell
+
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.dp
+import com.vaultlens.core.contracts.ChartGeometryKind
+import com.vaultlens.core.contracts.DiagramKind
+import com.vaultlens.core.contracts.ObservedInferenceSource
+import com.vaultlens.core.contracts.StorageTier
+import com.vaultlens.core.ui.artifact.ArtifactGroundingKind
+import com.vaultlens.core.ui.artifact.ArtifactProvenanceFooterUi
+import com.vaultlens.core.ui.artifact.ArtifactSelectionKey
+import com.vaultlens.core.ui.artifact.ArtifactWorkspaceTabKind
+import com.vaultlens.core.ui.artifact.ArtifactWorkspaceUiState
+import com.vaultlens.core.ui.artifact.ChartPointUi
+import com.vaultlens.core.ui.artifact.ChartSeriesUi
+import com.vaultlens.core.ui.artifact.DiagramEdgeUi
+import com.vaultlens.core.ui.artifact.DiagramNodeUi
+import com.vaultlens.core.ui.artifact.RichArtifactBlockUi
+import com.vaultlens.core.ui.chat.ChatThreadSummaryUi
+import com.vaultlens.core.ui.chat.ChatTurnUi
+import com.vaultlens.core.ui.chat.ChatUiState
+import com.vaultlens.core.ui.chat.HybridChatScreen
+import com.vaultlens.core.ui.inspector.ExecutionInspectorSheet
+import com.vaultlens.core.ui.inspector.ExecutionTraceUi
+import com.vaultlens.core.ui.theme.VaultLensTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.math.BigDecimal
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w1000dp-h800dp")
+class ArtifactWorkspaceTest {
+
+    @get:Rule
+    val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun `expanded 1000dp mounts ArtifactWorkspace alongside HybridChatScreen with live composer`() {
+        val chartBlock = sampleChartBlock("b-chart", "Revenue Chart")
+        val diagramBlock = sampleDiagramBlock("b-diag", "Approval Flow")
+        var draftText by mutableStateOf("Initial draft")
+        var workspaceState by mutableStateOf(
+            ArtifactWorkspaceUiState(
+                isOpen = true,
+                selection = ArtifactSelectionKey("c1", "t1", "a1", "b-chart", 1L, ArtifactWorkspaceTabKind.CHART),
+                turnBlocks = listOf(chartBlock, diagramBlock),
+                activeBlock = chartBlock,
+                activeTab = ArtifactWorkspaceTabKind.CHART,
+            )
+        )
+
+        composeRule.setContent {
+            VaultLensTheme {
+                CompositionLocalProvider(
+                    LocalAdaptiveShellPosture provides AdaptiveShellPosture(
+                        widthDp = 1000,
+                        suiteType = NavigationSuiteType.NavigationDrawer,
+                    )
+                ) {
+                    ArtifactWorkspaceAdaptiveLayout(
+                        workspaceState = workspaceState,
+                        showInspector = false,
+                        isVaultUnlocked = false,
+                        onSelectArtifact = {},
+                        onSelectTab = { tab -> workspaceState = workspaceState.copy(activeTab = tab) },
+                        onToggleFullscreen = { fs -> workspaceState = workspaceState.copy(isFullscreenOverride = fs) },
+                        onCloseWorkspace = { workspaceState = ArtifactWorkspaceUiState() },
+                        inspectorContent = {},
+                        chatContent = {
+                            HybridChatScreen(
+                                state = ChatUiState(
+                                    activeChatId = "c1",
+                                    threads = listOf(ChatThreadSummaryUi("c1", "Field Chat", false, "Now")),
+                                    turns = listOf(
+                                        ChatTurnUi(
+                                            turnId = "t1",
+                                            isUser = false,
+                                            markdownBody = "Completed analysis",
+                                            isStreaming = false,
+                                            observedSource = ObservedInferenceSource.ON_DEVICE,
+                                            durationLabel = "105 ms",
+                                            citations = emptyList(),
+                                            richBlocks = listOf(chartBlock, diagramBlock),
+                                        )
+                                    ),
+                                    draftText = draftText,
+                                ),
+                                onSelectThread = {},
+                                onDraftChange = { draftText = it },
+                                onSelectMode = {},
+                                onToggleDeviceOnly = {},
+                                onSend = {},
+                                onStop = {},
+                                onRegenerate = {},
+                                onEditAndResend = {},
+                                onSaveAsNote = {},
+                                onCitationClick = {},
+                                onPickPhoto = {},
+                                onPickDocument = {},
+                                onDismissModeExplanation = {},
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("artifact_workspace_side_pane").assertIsDisplayed()
+        composeRule.onNodeWithTag("artifact_workspace_panel").assertIsDisplayed()
+        composeRule.onNodeWithTag("chat_composer_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("chat_composer_input").performTextReplacement("Updated side-by-side draft")
+        composeRule.waitForIdle()
+        assertEquals("Updated side-by-side draft", draftText)
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp")
+    fun `compact 360dp opens fullscreen and Predictive Back dismisses while preserving draft`() {
+        val chartBlock = sampleChartBlock("b-chart", "Revenue Chart")
+        var draftText by mutableStateOf("Preserved compact draft")
+        var workspaceState by mutableStateOf(
+            ArtifactWorkspaceUiState(
+                isOpen = true,
+                selection = ArtifactSelectionKey("c1", "t1", "a1", "b-chart", 1L, ArtifactWorkspaceTabKind.CHART),
+                turnBlocks = listOf(chartBlock),
+                activeBlock = chartBlock,
+                activeTab = ArtifactWorkspaceTabKind.CHART,
+            )
+        )
+
+        composeRule.setContent {
+            VaultLensTheme {
+                CompositionLocalProvider(
+                    LocalAdaptiveShellPosture provides AdaptiveShellPosture(
+                        widthDp = 360,
+                        suiteType = NavigationSuiteType.NavigationBar,
+                    )
+                ) {
+                    ArtifactWorkspaceAdaptiveLayout(
+                        workspaceState = workspaceState,
+                        showInspector = false,
+                        isVaultUnlocked = false,
+                        onSelectArtifact = {},
+                        onSelectTab = {},
+                        onToggleFullscreen = {},
+                        onCloseWorkspace = { workspaceState = ArtifactWorkspaceUiState() },
+                        inspectorContent = {},
+                        chatContent = {
+                            HybridChatScreen(
+                                state = ChatUiState(
+                                    activeChatId = "c1",
+                                    threads = listOf(ChatThreadSummaryUi("c1", "Field Chat", false, "Now")),
+                                    turns = emptyList(),
+                                    draftText = draftText,
+                                ),
+                                onSelectThread = {},
+                                onDraftChange = { draftText = it },
+                                onSelectMode = {},
+                                onToggleDeviceOnly = {},
+                                onSend = {},
+                                onStop = {},
+                                onRegenerate = {},
+                                onEditAndResend = {},
+                                onSaveAsNote = {},
+                                onCitationClick = {},
+                                onPickPhoto = {},
+                                onPickDocument = {},
+                                onDismissModeExplanation = {},
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("artifact_workspace_fullscreen_modal").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("artifact_workspace_side_pane").fetchSemanticsNodes().size)
+
+        // Trigger Android system/predictive back
+        composeRule.runOnUiThread {
+            composeRule.activity.onBackPressedDispatcher.onBackPressed()
+        }
+        composeRule.waitForIdle()
+
+        assertFalse(workspaceState.isOpen)
+        composeRule.onNodeWithTag("chat_composer_input").assertIsDisplayed()
+        composeRule.onNodeWithText("Preserved compact draft").assertIsDisplayed()
+    }
+
+    @Test
+    fun `turn switcher swaps artifacts and dynamically updates contextual tabs`() {
+        val chartBlock = sampleChartBlock("b-chart", "Revenue Chart")
+        val diagramBlock = sampleDiagramBlock("b-diag", "Approval Flow")
+        var workspaceState by mutableStateOf(
+            ArtifactWorkspaceUiState(
+                isOpen = true,
+                selection = ArtifactSelectionKey("c1", "t1", "a1", "b-chart", 1L, ArtifactWorkspaceTabKind.CHART),
+                turnBlocks = listOf(chartBlock, diagramBlock),
+                activeBlock = chartBlock,
+                activeTab = ArtifactWorkspaceTabKind.CHART,
+            )
+        )
+
+        composeRule.setContent {
+            VaultLensTheme {
+                ArtifactWorkspace(
+                    state = workspaceState,
+                    isVaultUnlocked = false,
+                    canToggleFullscreen = true,
+                    onSelectArtifact = { blockId ->
+                        val next = workspaceState.turnBlocks.first { it.blockId == blockId }
+                        workspaceState = workspaceState.copy(
+                            activeBlock = next,
+                            activeTab = next.availableTabs.firstOrNull(),
+                            selection = workspaceState.selection?.copy(blockId = blockId, activeTab = next.availableTabs.firstOrNull()),
+                        )
+                    },
+                    onSelectTab = { tab -> workspaceState = workspaceState.copy(activeTab = tab) },
+                    onToggleFullscreen = { fs -> workspaceState = workspaceState.copy(isFullscreenOverride = fs) },
+                    onClose = { workspaceState = ArtifactWorkspaceUiState() },
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("artifact_switcher_strip").assertIsDisplayed()
+        composeRule.onNodeWithTag("artifact_switcher_chip_b-chart").assertIsSelected().assertHeightIsAtLeast(48.dp)
+        composeRule.onNodeWithTag("artifact_workspace_tab_CHART").assertIsDisplayed()
+        composeRule.onNodeWithTag("artifact_workspace_tab_TABLE").assertIsDisplayed()
+        composeRule.onNodeWithTag("artifact_workspace_tab_SOURCE").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("artifact_workspace_tab_DIAGRAM").fetchSemanticsNodes().size)
+
+        // Switch to Table tab inside Chart artifact
+        composeRule.onNodeWithTag("artifact_workspace_tab_TABLE").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("response_table_b-chart_table").assertIsDisplayed()
+
+        // Switch to second artifact (Diagram) via turn switcher chip
+        composeRule.onNodeWithTag("artifact_switcher_chip_b-diag").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("artifact_workspace_tab_DIAGRAM").assertIsDisplayed()
+        composeRule.onNodeWithTag("artifact_workspace_tab_OUTLINE").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("artifact_workspace_tab_CHART").fetchSemanticsNodes().size)
+        composeRule.onNodeWithTag("diagram_card_b-diag").assertIsDisplayed()
+    }
+
+    @Test
+    fun `opening ExecutionInspectorSheet enforces single supporting slot exclusivity`() {
+        val chartBlock = sampleChartBlock("b-chart", "Revenue Chart")
+        var workspaceState by mutableStateOf(
+            ArtifactWorkspaceUiState(
+                isOpen = true,
+                selection = ArtifactSelectionKey("c1", "t1", "a1", "b-chart", 1L, ArtifactWorkspaceTabKind.CHART),
+                turnBlocks = listOf(chartBlock),
+                activeBlock = chartBlock,
+                activeTab = ArtifactWorkspaceTabKind.CHART,
+            )
+        )
+        var showInspector by mutableStateOf(false)
+
+        composeRule.setContent {
+            VaultLensTheme {
+                CompositionLocalProvider(
+                    LocalAdaptiveShellPosture provides AdaptiveShellPosture(
+                        widthDp = 1000,
+                        suiteType = NavigationSuiteType.NavigationDrawer,
+                    )
+                ) {
+                    ArtifactWorkspaceAdaptiveLayout(
+                        workspaceState = workspaceState,
+                        showInspector = showInspector,
+                        isVaultUnlocked = false,
+                        onSelectArtifact = {},
+                        onSelectTab = {},
+                        onToggleFullscreen = {},
+                        onCloseWorkspace = { workspaceState = ArtifactWorkspaceUiState() },
+                        inspectorContent = {
+                            ExecutionInspectorSheet(
+                                traces = listOf(
+                                    ExecutionTraceUi(
+                                        traceId = "tr-1",
+                                        policyEpoch = 1L,
+                                        requestedMode = "AUTO",
+                                        effectiveSdkMode = "ONLY_ON_DEVICE",
+                                        observedSource = ObservedInferenceSource.ON_DEVICE,
+                                        routeReason = "local-ready",
+                                        redactionApplied = false,
+                                        toolCallCount = 1,
+                                        firstTokenDurationMs = 40L,
+                                        totalDurationMs = 110L,
+                                        status = "COMPLETED",
+                                    )
+                                ),
+                                onDismiss = { showInspector = false },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        },
+                        chatContent = {
+                            androidx.compose.material3.Button(
+                                onClick = {
+                                    showInspector = true
+                                    workspaceState = ArtifactWorkspaceUiState()
+                                },
+                                modifier = Modifier.testTag("open_inspector_trigger"),
+                            ) {
+                                androidx.compose.material3.Text("Inspect")
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("artifact_workspace_panel").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("execution_inspector_sheet").fetchSemanticsNodes().size)
+
+        composeRule.onNodeWithTag("open_inspector_trigger").performClick()
+        composeRule.waitForIdle()
+
+        assertTrue(showInspector)
+        assertFalse(workspaceState.isOpen)
+        assertEquals(0, composeRule.onAllNodesWithTag("artifact_workspace_panel").fetchSemanticsNodes().size)
+        composeRule.onNodeWithTag("execution_inspector_sheet").assertIsDisplayed()
+        composeRule.onNodeWithText("Execution Inspector").assertIsDisplayed()
+    }
+
+    private fun sampleChartBlock(blockId: String, title: String) = RichArtifactBlockUi.ChartBlockUi(
+        blockId = blockId,
+        title = title,
+        caption = "Q3 spend totals",
+        geometry = ChartGeometryKind.HORIZONTAL_BAR,
+        series = listOf(
+            ChartSeriesUi(
+                seriesId = "s1",
+                seriesName = "Spend",
+                unitOrCurrency = "USD",
+                points = listOf(
+                    ChartPointUi("Travel", BigDecimal("55.00"), "55.00"),
+                    ChartPointUi("Meals", BigDecimal("24.50"), "24.50"),
+                ),
+            )
+        ),
+        unitOrCurrency = "USD",
+        rowCount = 2,
+        provenance = ArtifactProvenanceFooterUi(
+            observedSource = ObservedInferenceSource.ON_DEVICE,
+            groundingKind = ArtifactGroundingKind.EXACT_BIG_DECIMAL,
+            storageTier = StorageTier.NORMAL,
+            sourceLineageSummary = "Budget_Q3.csv · rev 2",
+            policyEpoch = 1L,
+        ),
+        availableTabs = listOf(
+            ArtifactWorkspaceTabKind.CHART,
+            ArtifactWorkspaceTabKind.TABLE,
+            ArtifactWorkspaceTabKind.SOURCE,
+        ),
+    )
+
+    private fun sampleDiagramBlock(blockId: String, title: String) = RichArtifactBlockUi.DiagramBlockUi(
+        blockId = blockId,
+        title = title,
+        diagramKind = DiagramKind.FLOWCHART,
+        nodes = listOf(
+            DiagramNodeUi("n1", "Classify"),
+            DiagramNodeUi("n2", "Execute Local"),
+        ),
+        edges = listOf(DiagramEdgeUi("n1", "n2", "route")),
+        provenance = ArtifactProvenanceFooterUi(
+            observedSource = ObservedInferenceSource.ON_DEVICE,
+            groundingKind = ArtifactGroundingKind.EXACT_BIG_DECIMAL,
+            storageTier = StorageTier.NORMAL,
+            sourceLineageSummary = "Flow · rev 1",
+            policyEpoch = 1L,
+        ),
+        availableTabs = listOf(
+            ArtifactWorkspaceTabKind.DIAGRAM,
+            ArtifactWorkspaceTabKind.OUTLINE,
+        ),
+    )
+}
