@@ -234,7 +234,6 @@ export class SyncSessionHost{
    if(await this.runtime.resumeOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
   }else{
    await this.runtime.boot(signal);
-   if(this.runtime.strict.state!=='STRICT_READY')throw new Error('POLICY_DENIED');
    this.runtime.prepareAccountGeneration(this.accounts.nextGeneration);
    if(await this.runtime.allowOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
   }

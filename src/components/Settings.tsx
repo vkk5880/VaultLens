@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { ConfigStatus } from './ConfigStatus';
 import { DeviceStatus, type DeviceReadiness } from './DeviceStatus';
+import { LiveConsent } from './LiveConsent';
 import { LivePanel } from './LivePanel';
 import { OfflineSetup } from './OfflineSetup';
 import { PrivacyActivity } from './PrivacyActivity';
@@ -91,6 +92,21 @@ export function Settings({
   const [prepareStatus, setPrepareStatus] = useState<'idle' | 'downloading' | 'error'>('idle');
   const [prepareProgress, setPrepareProgress] = useState<number | undefined>(undefined);
   const prepareAbortRef = useRef<AbortController | null>(null);
+  const [liveBusy, setLiveBusy] = useState(false);
+  const [liveStatusMsg, setLiveStatusMsg] = useState('');
+  const liveAbortRef = useRef<AbortController | null>(null);
+  const liveSubscribe = useCallback(
+    (listener: () => void) =>
+      typeof workspace.liveSubscribe === 'function'
+        ? workspace.liveSubscribe(listener)
+        : () => {},
+    [workspace],
+  );
+  const liveGetSnapshot = useCallback(
+    () => (typeof workspace.liveSnapshot === 'function' ? workspace.liveSnapshot() : null),
+    [workspace],
+  );
+  const liveSnap = useSyncExternalStore(liveSubscribe, liveGetSnapshot, liveGetSnapshot);
   const [theme, setTheme] = useState<ThemeOption>('system');
   const [reducedMotion, setReducedMotion] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -125,13 +141,18 @@ export function Settings({
       prepareAbortRef.current = null;
       setPrepareStatus('idle');
       setPrepareProgress(undefined);
+      if (liveSnap?.state === 'CONSENT') {
+        workspace.cancelLiveConsent?.();
+      }
     }
-  }, [activeSection]);
+  }, [activeSection, liveSnap?.state, workspace]);
 
   useEffect(() => {
     return () => {
       prepareAbortRef.current?.abort();
       prepareAbortRef.current = null;
+      liveAbortRef.current?.abort();
+      liveAbortRef.current = null;
     };
   }, [workspace]);
 
@@ -422,7 +443,78 @@ export function Settings({
                   }}
                 />
               )}
-              <LivePanel />
+              {workspace.liveAvailable && liveSnap ? (
+                <>
+                  <LivePanel
+                    state={liveSnap.state}
+                    micActive={liveSnap.micActive}
+                    model={liveSnap.model ?? undefined}
+                    statusDetail={liveStatusMsg || liveSnap.statusDetail || undefined}
+                    startDisabled={busy || liveBusy || !workspace.chatAIIdle}
+                    onStart={() => {
+                      setLiveStatusMsg('');
+                      try {
+                        workspace.requestLiveConsent();
+                      } catch {
+                        setLiveStatusMsg(
+                          'Finish any active workspace session or lock Vault before starting Gemini Live.',
+                        );
+                      }
+                    }}
+                    onToggleMic={enabled => {
+                      void workspace.toggleLiveMic(enabled).catch(() => {
+                        setLiveStatusMsg('Microphone capture unavailable or denied.');
+                      });
+                    }}
+                    onStop={() => {
+                      liveAbortRef.current?.abort();
+                      liveAbortRef.current = null;
+                      setLiveBusy(true);
+                      void workspace
+                        .stopLiveSession()
+                        .catch(() => {})
+                        .finally(() => {
+                          setLiveBusy(false);
+                        });
+                    }}
+                  />
+                  {liveSnap.state === 'CONSENT' && liveSnap.spec ? (
+                    <LiveConsent
+                      spec={liveSnap.spec}
+                      disabled={busy || liveBusy}
+                      onConfirm={() => {
+                        if (liveBusy) return;
+                        liveAbortRef.current?.abort();
+                        const controller = new AbortController();
+                        liveAbortRef.current = controller;
+                        setLiveBusy(true);
+                        setLiveStatusMsg('');
+                        void workspace
+                          .confirmLiveSession(true, controller.signal)
+                          .catch(() => {
+                            if (liveAbortRef.current === controller) {
+                              setLiveStatusMsg(
+                                'Unable to open Gemini Live session. Verify network access and permissions.',
+                              );
+                            }
+                          })
+                          .finally(() => {
+                            if (liveAbortRef.current === controller) {
+                              liveAbortRef.current = null;
+                            }
+                            setLiveBusy(false);
+                          });
+                      }}
+                      onCancel={() => {
+                        setLiveStatusMsg('');
+                        workspace.cancelLiveConsent();
+                      }}
+                    />
+                  ) : null}
+                </>
+              ) : (
+                <LivePanel />
+              )}
             </div>
           )}
 

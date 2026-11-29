@@ -502,12 +502,25 @@ export class DeviceAdapter{
    }else{
     const globalLm=readGlobalLanguageModel();
     const globalAvailability=globalLm&&this.#model?await abortable(checkProviderAvailability(globalLm,this.#onDeviceParams?.createOptions),signal):'unavailable';
+    let chromeReady=false;
     if(globalAvailability!=='unavailable'&&this.#model){
-     await abortable(this.#model.initializeDeviceModel(value=>{
-      if(generation===this.#generation&&!signal.aborted&&Number.isFinite(value))progress(value);
-     }),signal);
-     this.#engine='firebase-chrome';
-    }else{
+     try{
+      let reportedDone=false;
+      await abortable(this.#model.initializeDeviceModel(value=>{
+       if(generation===this.#generation&&!signal.aborted&&Number.isFinite(value)){
+        if(value>=1)reportedDone=true;
+        progress(value);
+       }
+      }),signal);
+      if(!reportedDone&&generation===this.#generation&&!signal.aborted)progress(1);
+      this.#engine='firebase-chrome';
+      chromeReady=true;
+     }catch(error){
+      if(signal.aborted)throw error;
+      chromeReady=false;
+     }
+    }
+    if(!chromeReady){
      const selfLm=readSelfAiLanguageModel();
      const selfAvailability=selfLm?await abortable(checkProviderAvailability(selfLm,this.#onDeviceParams?.createOptions),signal):'unavailable';
      if(selfLm&&selfAvailability!=='unavailable'){

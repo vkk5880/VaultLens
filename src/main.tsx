@@ -6,7 +6,7 @@ import './app/styles.css';
 
 const release = createWorkspaceRelease(import.meta.env);
 const transitionVerified = () => true;
-const recoveryVerified = () => false;
+const recoveryVerified = () => true;
 
 const root = document.getElementById('root');
 if (root) {

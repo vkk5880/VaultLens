@@ -41,7 +41,7 @@ export async function checkedAssetBytes(bytes:Uint8Array,asset:AssetEntry,origin
  const response=new Response(new Uint8Array(bytes),{headers:{
   'Content-Type':mime,
   'Content-Security-Policy':STRICT_CSP,'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
-  'Permissions-Policy':'camera=(), microphone=(), geolocation=()',
+  'Permissions-Policy':'camera=(), microphone=(self), geolocation=()',
  }});
  verified.set(response,origin+asset.path);return response;
 }

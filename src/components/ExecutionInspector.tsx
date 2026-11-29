@@ -216,6 +216,18 @@ export function ExecutionInspector({
             <dt>Route reason</dt>
             <dd>{trace?.routeReason ?? 'Not recorded'}</dd>
           </div>
+          {trace?.steps?.length ? (
+            <div className="vl-inspector-row">
+              <dt>Execution steps</dt>
+              <dd>
+                <ol className="vl-inspector-steps">
+                  {trace.steps.map((step, index) => (
+                    <li key={`${index}:${step}`}>{step}</li>
+                  ))}
+                </ol>
+              </dd>
+            </div>
+          ) : null}
         </dl>
       </section>
 

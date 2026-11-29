@@ -75,6 +75,17 @@ function ConnectedVault({
   onLock?: (() => void) | undefined;
 }) {
   const view = useSyncExternalStore(vault.subscribe, vault.snapshot, vault.snapshot);
+  const subscribeSync =
+    typeof workspace.syncSubscribe === 'function' ? workspace.syncSubscribe : () => () => {};
+  const getVaultSyncReady = () =>
+    workspace.syncSelected === undefined && workspace.syncTiers === undefined
+      ? Boolean(workspace.syncEnabled)
+      : Boolean(workspace.syncEnabled && workspace.syncSelected && workspace.syncTiers?.vault);
+  const vaultSyncEnabled = useSyncExternalStore(
+    subscribeSync,
+    getVaultSyncReady,
+    getVaultSyncReady,
+  );
   const [transition, setTransition] = useState('');
   const [lockNotice, setLockNotice] = useState<VaultLockNotice | null>(null);
   const onLockRef = useRef(onLock);
@@ -110,7 +121,7 @@ function ConnectedVault({
             key={view.generation}
             vault={vault}
             moveEnabled={workspace.vaultMovesEnabled}
-            syncEnabled={workspace.syncEnabled}
+            syncEnabled={vaultSyncEnabled}
             onStatus={message => setTransition(message)}
             onPasswordOutcome={outcome => {
               if (outcome === 'success') {

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const STRICT_CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self' data:; manifest-src 'self'; connect-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'";
+export const STRICT_CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self' data:; manifest-src 'self'; connect-src 'self' https://firebaseappcheck.googleapis.com https://firebaseremoteconfig.googleapis.com https://firebaseinstallations.googleapis.com https://firebasevertexai.googleapis.com https://generativelanguage.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://www.googleapis.com wss://generativelanguage.googleapis.com wss://firebasevertexai.googleapis.com; frame-src 'self' https://demo-vaultlens.firebaseapp.com https://accounts.google.com; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'";
 export const SHELL_PATH='/strict-shell.html';
 export const READY_PATH='/.vaultlens-offline-ready';
 const MAX_ASSET=64*1024*1024, MAX_TOTAL=256*1024*1024;

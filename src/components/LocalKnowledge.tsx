@@ -1152,7 +1152,43 @@ export function LocalKnowledge({
           <ChatSidebar
             records={records}
             selected={selected}
+            disabled={moving}
             onSelect={id => selectRecord(id)}
+            onRename={
+              workspace
+                ? async (id, revision, title) => {
+                    if (moveLease.current || !workspace.chatAIIdle) {
+                      throw new Error('BUSY');
+                    }
+                    await workspace.renameChat(id, revision, title);
+                    await refresh();
+                    setStatus('Chat title saved locally.');
+                  }
+                : undefined
+            }
+            onDelete={
+              workspace
+                ? async (id, revision) => {
+                    if (moveLease.current || !workspace.chatAIIdle) {
+                      throw new Error('BUSY');
+                    }
+                    setArtifactTarget(null);
+                    setFollowUpContext(null);
+                    artifactTriggerRef.current = null;
+                    const result = await workspace.delete(id, revision);
+                    setRecords(old => old.filter(row => row.metadata.id !== id));
+                    setContextIds(old => old.filter(itemId => itemId !== id));
+                    updateRecordDraft(id, null);
+                    if (selectedRef.current === id) applySelection(null);
+                    await refresh();
+                    setStatus(
+                      result.cleanup === 'cleaned'
+                        ? 'Deleted locally.'
+                        : 'Record inaccessible. Cleanup pending.',
+                    );
+                  }
+                : undefined
+            }
           />
         }
       >
@@ -1183,6 +1219,18 @@ export function LocalKnowledge({
                       workspace={workspace}
                       storageError={storageError}
                       busy={moving}
+                      onPrepareModel={
+                        typeof workspace.prepareAI === 'function'
+                          ? () => {
+                              void workspace
+                                .prepareAI(AbortSignal.timeout(120000), pct => {
+                                  setStatus(`Preparing on-device model: ${Math.round(pct * 100)}%`);
+                                })
+                                .then(() => setStatus('On-device model ready.'))
+                                .catch(() => setStatus('On-device model preparation unavailable.'));
+                            }
+                          : undefined
+                      }
                       onAskKnowledge={requestNewChat}
                       onExploreDocument={() => switchSection('knowledge')}
                       onAnalyzeSpreadsheet={() => switchSection('analytics')}

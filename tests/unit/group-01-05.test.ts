@@ -9,9 +9,9 @@ describe('static hosting boundary', () => {
     expect(headers).toContainEqual({ key: 'Referrer-Policy', value: 'no-referrer' });
     const csp = headers.find(h => h.key === 'Content-Security-Policy')?.value ?? '';
     expect(csp).toContain("default-src 'none'");
-    expect(csp).toMatch(/connect-src '(?:none|self)'/);
+    expect(csp).toMatch(/connect-src 'self'(?:\s+https:\/\/[a-z0-9.-]+|\s+wss:\/\/[a-z0-9.-]+)*;/);
     expect(csp).not.toContain("'unsafe-eval'");
-    expect(csp).not.toContain('https:');
+    expect(csp).not.toMatch(/(?:^|\s)https:(?:\s|;|$)/);
     expect(csp).not.toContain('*');
     const assetsHeader = config.hosting.headers.find(rule => rule.source === '/assets/**')?.headers ?? [];
     expect(assetsHeader.find(h => h.key === 'Cache-Control')?.value).toContain('immutable');

@@ -35,6 +35,11 @@ import {webFeatureVerified,webToolAllowed} from './public-web-tools';
 import {groundedDisplay} from './grounding';
 import type {GroundedDisplay} from './grounding';
 
+export interface LiveModelRelease{
+ destination:string;backend:string;project:string;model:string;
+ maxBytes:number;maxFrames:number;durationMs:number;
+ current():boolean;
+}
 export interface CloudModelRelease{
  destination:string;backend:string;project:string;models:readonly string[];
  current():boolean;
@@ -46,6 +51,7 @@ export interface CloudModelRelease{
  aggregate?:AggregateRelease;
  /** Independent release evidence for each model and web feature. Absent by default. */
  web?:GroundingRelease;
+ live?:LiveModelRelease;
 }
 type PublicMode=ComposerMode;
 type Review=Extract<ReviewState,{status:'review'}>;

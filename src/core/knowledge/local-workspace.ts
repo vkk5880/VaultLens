@@ -100,9 +100,9 @@ export class LocalWorkspace {
  private setupTask:Promise<void>|undefined;
  private readonly active=new Map<string,OperationContext>();
  private starting=0;
- private onlineOpening:{kind:'inference'|'sync'|'backup';lease:AbortController;settled:Promise<void>}|undefined;
+ private onlineOpening:{kind:'inference'|'sync'|'backup'|'live';lease:AbortController;settled:Promise<void>}|undefined;
  private get localWorkBusy(){return this.starting>0||this.active.size>0;}
- private async openOnline<T>(kind:'inference'|'sync'|'backup',signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
+ private async openOnline<T>(kind:'inference'|'sync'|'backup'|'live',signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
   if(signal.aborted||this.lifetime.signal.aborted||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline||this.vaultOpening||this.vault?.busy)throw new Error('BUSY');
   const lease=new AbortController();
    let settle!:()=>void;
@@ -643,7 +643,16 @@ export class LocalWorkspace {
   return this.online.downloadDevice(this.inference.device,AbortSignal.any([signal,this.lifetime.signal]),progress);
  }
  get aiAvailable(){return this.inference?.device.enabled===true;}
+ get localSynthesisAvailable(){return !!this.inference;}
  get aiState(){return this.inference?.device.state??'unavailable';}
+ get liveAvailable(){return this.online.liveAvailable;}
+ liveSubscribe=(listener:()=>void)=>this.online.liveSubscribe(listener);
+ liveSnapshot=()=>this.online.liveSnapshot();
+ requestLiveConsent(){if(this.inferenceBusy||this.online.busy||this.onlineAllowed||this.preparingOffline||this.vaultOpening||this.vault?.busy||this.vault?.snapshot().unlocked)throw new Error('BUSY');this.online.requestLiveConsent();}
+ cancelLiveConsent(){this.online.cancelLiveConsent();}
+ confirmLiveSession(confirmed:boolean,signal:AbortSignal){return this.openOnline('live',signal,combined=>this.online.confirmLiveSession(confirmed,combined));}
+ toggleLiveMic(enabled:boolean){return this.online.toggleLiveMic(enabled);}
+ stopLiveSession(){return this.online.stopLiveSession();}
  get deviceSupported(){return hasLocalLanguageModelApi();}
  get deviceReadiness():DeviceState|'unsupported'{return hasLocalLanguageModelApi()?this.aiState:'unsupported';}
  async prepareAI(signal:AbortSignal,progress:(n:number)=>void){
@@ -695,13 +704,13 @@ export class LocalWorkspace {
   if(operationId!==undefined)this.analyticsHandoff.clearOperation(operationId);else this.analyticsHandoff.clearAll();
  }
  get markdownEditorNonce(){const editor=this.release?.markdownEditor;return editor?.current()===true?editor.styleNonce()||null:null;}
- get localSpeechAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localSpeech?.current()===true&&!this.vault?.snapshot().unlocked;}
- get localLanguageAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localLanguage?.current()===true&&!this.vault?.snapshot().unlocked;}
+ get localSpeechAvailable(){return !this.onlineAllowed&&!this.online.busy&&this.release?.localSpeech?.current()===true&&!this.vault?.snapshot().unlocked;}
+ get localLanguageAvailable(){return !this.onlineAllowed&&!this.online.busy&&this.release?.localLanguage?.current()===true&&!this.vault?.snapshot().unlocked;}
  private async localTool<T>(id:string,revision:number,signal:AbortSignal,work:(current:()=>boolean,signal:AbortSignal,row:NormalRecord)=>Promise<T>){
   return this.withLocalAILease(signal,operationSignal=>this.run('retrieve',async ctx=>{
-   const row=await this.repo.read(ctx,id);if(!row||row.metadata.revision!==revision||row.metadata.kind!=='chat')throw new Error('STALE_OPERATION');
+   const row=await this.repo.read(ctx,id);if(!row||row.metadata.revision!==revision||!['chat','note'].includes(row.metadata.kind))throw new Error('STALE_OPERATION');
    const lease=new AbortController(),combined=AbortSignal.any([ctx.signal,operationSignal,lease.signal]);
-   const current=()=>this.isCurrent(ctx)&&!combined.aborted&&this.strictState==='STRICT_READY'&&!this.vault?.snapshot().unlocked;
+   const current=()=>this.isCurrent(ctx)&&!combined.aborted&&!this.onlineAllowed&&!this.online.busy&&!this.vault?.snapshot().unlocked;
    const channel=typeof BroadcastChannel==='function'?new BroadcastChannel('vaultlens:policy-invalidated'):undefined;
    if(channel)channel.onmessage=()=>lease.abort();
    const timer=setInterval(()=>{if(!current())lease.abort();else void this.repo.assertEpoch(ctx).catch(()=>lease.abort());},100);
@@ -718,13 +727,17 @@ export class LocalWorkspace {
  async readResponse(id:string,revision:number,turnId:string,locale:string,signal:AbortSignal){
   const authority=this.release?.localSpeech;if(!authority||!this.localSpeechAvailable)throw new Error('MODEL_UNAVAILABLE');
   return this.localTool(id,revision,signal,async(current,lease,row)=>{
+   if(row.metadata.kind!=='chat')throw new Error('STALE_OPERATION');
    const turn=threadSchema.parse(row.payload.fields).turns.find(t=>t.id===turnId&&t.role==='assistant'&&t.status==='complete');if(!turn)throw new Error('STALE_OPERATION');
    await readLocal(turn.text,locale,{current:()=>current()&&authority.current(),recognitionVerified:locale=>authority.recognitionVerified(locale),voiceVerified:voice=>authority.voiceVerified(voice)},lease);
   });
  }
  async languageDraft(id:string,revision:number,action:LanguageAction,text:string,signal:AbortSignal){
   const authority=this.release?.localLanguage;if(!authority||!this.localLanguageAvailable)throw new Error('MODEL_UNAVAILABLE');
-  return this.localTool(id,revision,signal,(current,lease)=>runLocalLanguage(action,text,{current:()=>current()&&authority.current(),verified:action=>authority.verified(action)},lease));
+  return this.localTool(id,revision,signal,(current,lease,row)=>{
+   if(row.metadata.kind!=='chat')throw new Error('STALE_OPERATION');
+   return runLocalLanguage(action,text,{current:()=>current()&&authority.current(),verified:action=>authority.verified(action)},lease);
+  });
  }
  async resolveChatSource(thread:string,revision:number,turn:string,ref:unknown,signal:AbortSignal){
   return this.run('retrieve',ctx=>resolveChatSource(this.repo,ctx,thread,revision,turn,ref),signal);

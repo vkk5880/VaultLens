@@ -278,12 +278,21 @@ export function LocalChat({
   };
 
   const blocked = busy || cloudActive || setup || !!proposal;
+  const canAnswerLocally = workspace.aiAvailable || workspace.localSynthesisAvailable === true;
   const effectiveMode: ComposerMode =
     workspace.cloudAIAvailable && strict !== 'STRICT_PENDING' ? mode : 'auto';
-  const localRoute = preferLocal(effectiveMode, deviceState === 'ready', workspace.cloudAIAvailable);
+  const localRoute = preferLocal(
+    effectiveMode,
+    deviceState === 'ready' || workspace.localSynthesisAvailable === true,
+    workspace.cloudAIAvailable,
+  );
   const selectedParent = visible.at(-1)?.id ?? null;
   const localReady =
-    localRoute && ready && deviceState === 'ready' && strict !== 'ONLINE_ALLOWED' && hostIdle;
+    localRoute &&
+    ready &&
+    (deviceState === 'ready' || workspace.localSynthesisAvailable === true) &&
+    strict !== 'ONLINE_ALLOWED' &&
+    hostIdle;
   const readiness = workspace.deviceReadiness ?? deviceState;
 
   const updateDraft = (value: string) => {
@@ -436,7 +445,7 @@ export function LocalChat({
     if (
       blocked ||
       !localReady ||
-      !workspace.aiAvailable ||
+      !canAnswerLocally ||
       !draft.trim() ||
       draft.length > CHAT_PROMPT_LIMIT
     ) {
@@ -486,8 +495,8 @@ export function LocalChat({
 
   const handleStarterPrompt = (chip: (typeof STARTER_PROMPTS)[number]) => {
     if (blocked || !ready) return;
-    if (localReady && workspace.aiAvailable) {
-      if (chip.useTools && !tools) {
+    if (localReady && canAnswerLocally) {
+      if (chip.useTools && workspace.aiAvailable && !tools) {
         setTools(true);
       }
       void ask(
@@ -498,7 +507,7 @@ export function LocalChat({
             ? undefined
             : selectedParent,
         fork?.regenerateUserId,
-        chip.useTools ? true : undefined,
+        chip.useTools && workspace.aiAvailable ? true : undefined,
       );
       return;
     }
@@ -515,6 +524,8 @@ export function LocalChat({
     ) : (
       <UiStatusPill tone="warning" icon="info" label="On-device AI setup needed" />
     )
+  ) : workspace.localSynthesisAvailable ? (
+    <UiStatusPill tone="privacy" icon="shield" label="Local workspace chat ready" />
   ) : (
     <UiStatusPill tone="neutral" icon="note" label="Local save only" />
   );
@@ -971,7 +982,7 @@ export function LocalChat({
                   icon="eye"
                   label="Review below to send"
                 />
-              ) : workspace.aiAvailable ? (
+              ) : canAnswerLocally ? (
                 <UiButton
                   variant="primary"
                   icon="shield"

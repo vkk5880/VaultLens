@@ -1,9 +1,10 @@
 import { readFirebaseConfig } from '../../firebase/config';
 import type { PublicFirebaseConfig } from '../../firebase/config';
-import { projectPolicy } from '../../firebase/project-policy';
+import { isLoopbackOrigin, projectPolicy } from '../../firebase/project-policy';
 import type { ProjectPolicy } from '../../firebase/project-policy';
 import type { WorkspaceRelease } from '../../sw/offline-setup';
 import type { Payload } from '../policy/payload';
+import { browserSpeechSupport } from '../tools/local-speech';
 import type { AttachmentFeature } from './attachment-workspace';
 
 const P0_ATTACHMENT_FEATURES: ReadonlySet<AttachmentFeature> = new Set(['original', 'pdf', 'analytics']);
@@ -58,13 +59,16 @@ function parseVerifiedModels(raw: unknown): readonly string[] {
   );
 }
 
+function optionalString(raw: unknown): string | undefined {
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
 function parseProjectPolicy(env: Readonly<Record<string, unknown>>, config: PublicFirebaseConfig): ProjectPolicy | null {
   const origin =
-    typeof env.VITE_FIREBASE_ORIGIN === 'string'
-      ? env.VITE_FIREBASE_ORIGIN
-      : typeof location !== 'undefined' && location.protocol === 'https:'
-        ? location.origin
-        : '';
+    optionalString(env.VITE_FIREBASE_ORIGIN) ??
+    (typeof location !== 'undefined' && (location.protocol === 'https:' || isLoopbackOrigin(location.origin))
+      ? location.origin
+      : '');
   const allowedRaw =
     typeof env.VITE_FIREBASE_ALLOWED_ORIGINS === 'string' && env.VITE_FIREBASE_ALLOWED_ORIGINS.trim()
       ? env.VITE_FIREBASE_ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean)
@@ -74,14 +78,15 @@ function parseProjectPolicy(env: Readonly<Record<string, unknown>>, config: Publ
   return projectPolicy({
     environment: env.VITE_FIREBASE_ENV,
     projects: {
-      dev: env.VITE_FIREBASE_DEV_PROJECT,
-      staging: env.VITE_FIREBASE_STAGING_PROJECT,
-      prod: env.VITE_FIREBASE_PROD_PROJECT,
+      dev: optionalString(env.VITE_FIREBASE_DEV_PROJECT),
+      staging: optionalString(env.VITE_FIREBASE_STAGING_PROJECT),
+      prod: optionalString(env.VITE_FIREBASE_PROD_PROJECT),
     },
+    ...(env.VITE_FIREBASE_ALLOW_SHARED_PROJECT === 'true' ? { allowSharedProject: true } : {}),
     projectId: config.projectId,
     origin,
     allowedOrigins: allowedRaw,
-    siteKey: env.VITE_FIREBASE_APP_CHECK_SITE_KEY,
+    siteKey: optionalString(env.VITE_FIREBASE_APP_CHECK_SITE_KEY),
   });
 }
 
@@ -110,8 +115,13 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
   const hybridFallbackVerified =
     onlineVerified && deviceVerified && isEnvEnabled(env.VITE_VAULTLENS_HYBRID_FALLBACK_VERIFIED);
   const syncVerified = onlineVerified && isEnvEnabled(env.VITE_VAULTLENS_SYNC_VERIFIED);
-  const backupVerified = onlineVerified && isEnvEnabled(env.VITE_VAULTLENS_BACKUP_VERIFIED);
+  const backupVerified = isEnvEnabled(env.VITE_VAULTLENS_BACKUP_VERIFIED);
   const officeVerified = isEnvEnabled(env.VITE_VAULTLENS_OFFICE_VERIFIED);
+  const liveVerified =
+    onlineVerified &&
+    isEnvEnabled(env.VITE_VAULTLENS_PROVIDER_TERMS_VERIFIED) &&
+    isEnvEnabled(env.VITE_VAULTLENS_LIVE_VERIFIED);
+  const speechVerified = isEnvEnabled(env.VITE_VAULTLENS_DEVICE_VERIFIED);
 
   const activeConfig = firebaseConfig.state === 'configured' ? firebaseConfig.config : FAIL_CLOSED_CONFIG;
   const activePolicy = policy ?? FAIL_CLOSED_POLICY;
@@ -126,6 +136,20 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
       ? `https://firestore.googleapis.com/v1/projects/${activePolicy.projectId}/databases/(default)`
       : '',
     backupCurrent: () => backupVerified,
+    ...(speechVerified
+      ? {
+          localSpeech: Object.freeze({
+            current: () => {
+              const support = browserSpeechSupport();
+              return support.recognition || support.synthesis;
+            },
+            recognitionVerified: (locale: string) =>
+              browserSpeechSupport().recognition && /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(locale),
+            voiceVerified: (voice: SpeechSynthesisVoice) =>
+              browserSpeechSupport().synthesis && voice.localService === true,
+          }),
+        }
+      : {}),
 
     target: Object.freeze({
       project: activePolicy,
@@ -172,7 +196,20 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
               ...(hybridFallbackVerified ? { hybridSetupDestination: setupDestination } : {}),
               providerHandling:
                 'Public or synthetic text only. Review exact payload before sending. Ordinary generation is not live search.',
-              // F09 (web), P1 media (05.08), and P1 aggregate (05.09) intentionally omitted (OFF).
+              ...(liveVerified && models[0]
+                ? {
+                    live: Object.freeze({
+                      destination: `https://firebasevertexai.googleapis.com/v1beta/projects/${activePolicy.projectId}`,
+                      backend: 'google-ai',
+                      project: activePolicy.projectId,
+                      model: models[0],
+                      maxBytes: 4 * 1024 * 1024,
+                      maxFrames: 15000,
+                      durationMs: 120000,
+                      current: () => liveVerified,
+                    }),
+                  }
+                : {}),
             }),
           }
         : {}),
@@ -180,7 +217,7 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
       deletionVerified: () => true,
     }),
 
-    transportCurrent: () => onlineVerified,
-    teardownCurrent: () => onlineVerified,
+    transportCurrent: () => onlineVerified || syncVerified,
+    teardownCurrent: () => onlineVerified || syncVerified,
   });
 }

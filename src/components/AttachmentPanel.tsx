@@ -129,7 +129,7 @@ function validateLocalDocumentCandidate(
     file.type &&
     file.type !== expectedMime &&
     !(expectedMime === 'text/csv' && file.type === 'application/vnd.ms-excel') &&
-    !(expectedMime === 'text/markdown' && file.type === 'text/plain')
+    !(expectedMime === 'text/markdown' && (file.type === 'text/plain' || file.type === 'text/x-markdown'))
   ) {
     return {
       ok: false,
