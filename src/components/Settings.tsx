@@ -47,6 +47,7 @@ export interface SettingsProps {
   selected?: NormalRecord | null | undefined;
   lockEpoch?: number | undefined;
   onChanged?: (() => Promise<void>) | undefined;
+  onOpenProductOverview?: (() => void) | undefined;
 }
 
 type ThemeOption = 'system' | 'light' | 'dark';
@@ -75,6 +76,7 @@ export function Settings({
   selected = null,
   lockEpoch,
   onChanged,
+  onOpenProductOverview,
 }: SettingsProps) {
   const baseId = useId();
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
@@ -359,6 +361,26 @@ export function Settings({
                   <dd>No background upload or remote analytics</dd>
                 </div>
               </dl>
+              <div className="vl-settings__actions">
+                <UiButton
+                  variant="outline"
+                  icon="info"
+                  onClick={() => {
+                    workspace.cancelAI?.();
+                    void workspace.cancelCloudAI?.();
+                    if (onOpenProductOverview) {
+                      onOpenProductOverview();
+                    } else if (
+                      typeof window !== 'undefined' &&
+                      window.location.hash !== '#about'
+                    ) {
+                      window.location.hash = '#about';
+                    }
+                  }}
+                >
+                  Product overview
+                </UiButton>
+              </div>
             </section>
           )}
         </div>
