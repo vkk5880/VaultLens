@@ -156,7 +156,7 @@ class UiEnhancementAcceptanceTest {
     val composeRule = createAndroidComposeRule<ComponentActivity>()
 
     @Test
-    fun verifyDefaultOffProductionFeatureFlagsAndStrictPrivacyPosture() {
+    fun verifyDefaultRichResponsesEnabledAndStrictP1PrivacyPosture() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val container = VaultLensAppContainer(
             context,
@@ -169,7 +169,7 @@ class UiEnhancementAcceptanceTest {
             val defaultVm = ViewModelProvider(store, VaultLensWorkspaceViewModel.factory(container))[VaultLensWorkspaceViewModel::class.java]
             val state = defaultVm.state.value
 
-            assertFalse("richResponsesEnabled must default to false in production", state.richResponsesEnabled)
+            assertTrue("richResponsesEnabled must default to true in production", state.richResponsesEnabled)
             assertFalse("syncReleaseEnabled must default to false", container.syncEngine.syncReleaseEnabled)
             assertFalse("speechGateEnabled must default to false", container.offlineSpeechController.canActivate())
             val speechStatus = runBlocking { container.offlineSpeechController.startDictation().value.status }

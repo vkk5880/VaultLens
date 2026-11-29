@@ -175,7 +175,7 @@ class UiEnhancementJourneyTest {
     }
 
     @Test
-    fun `production defaults keep richResponsesEnabled and all P1 gates false under Device Only`() {
+    fun `production defaults enable richResponsesEnabled while keeping all P1 gates false under Device Only`() {
         val app = RuntimeEnvironment.getApplication()
         val container = VaultLensAppContainer(
             app,
@@ -189,7 +189,7 @@ class UiEnhancementJourneyTest {
             drainMain()
             val state = vm.state.value
 
-            assertFalse(state.richResponsesEnabled)
+            assertTrue(state.richResponsesEnabled)
             assertFalse(container.syncEngine.syncReleaseEnabled)
             assertFalse(container.offlineSpeechController.canActivate())
             val speechStatus = runBlocking { container.offlineSpeechController.startDictation().value.status }

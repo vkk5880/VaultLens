@@ -1569,18 +1569,28 @@ class RichResponseBinder(
     }
 
     companion object {
-        private val FENCE_REGEX = Regex("""```vaultlens-rich-v1\s*([\s\S]*?)```""")
+        private val FENCE_REGEX = Regex("""```vaultlens-rich-v1[ \t]*\r?\n?([\s\S]*?)```""")
+        private val UNCLOSED_FENCE_REGEX = Regex("""```vaultlens-rich-v1(?:\s|$)[\s\S]*$""")
         private val MONEY_CODE_REGEX = Regex("""^([A-Z]{3})\s+(-?\d+(?:\.\d+)?)$""")
         private val MONEY_SYMBOL_REGEX = Regex("""^(\$)\s*(-?\d+(?:\.\d+)?)$""")
 
         fun stripRichProposalFence(text: String): String =
-            text.replace(FENCE_REGEX, "").trim()
+            text.replace(FENCE_REGEX, "")
+                .replace(UNCLOSED_FENCE_REGEX, "")
+                .trim()
 
         internal fun extractFence(text: String): Pair<String, String?> {
-            val match = FENCE_REGEX.find(text) ?: return text to null
-            val rawProposal = match.groupValues[1].trim()
-            val cleaned = text.removeRange(match.range).trim()
-            return cleaned to rawProposal
+            val match = FENCE_REGEX.find(text)
+            if (match != null) {
+                val rawProposal = match.groupValues[1].trim()
+                val cleaned = text.removeRange(match.range)
+                    .replace(FENCE_REGEX, "")
+                    .replace(UNCLOSED_FENCE_REGEX, "")
+                    .trim()
+                return cleaned to rawProposal
+            }
+            val cleanedUnclosed = text.replace(UNCLOSED_FENCE_REGEX, "").trim()
+            return cleanedUnclosed to null
         }
     }
 }

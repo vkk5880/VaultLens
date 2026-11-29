@@ -3,6 +3,8 @@ package com.vaultlens.core.ai
 import androidx.room.Room
 import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.contracts.RequestedSdkMode
+import com.vaultlens.core.contracts.RichProposalValidationResult
+import com.vaultlens.core.contracts.RichResponseProposalValidator
 import com.vaultlens.core.policy.DeviceOnlyStore
 import com.vaultlens.core.policy.PolicyEpochStore
 import com.vaultlens.core.policy.NetworkAdmissionBroker
@@ -181,5 +183,45 @@ class HybridChatOrchestratorTest {
             "New question",
         )
         assertTrue(edited is ChatRunEvent.AwaitingApproval)
+    }
+
+    @Test
+    fun `buildHostPrompt wires vaultlens-rich-v1 schema guide when richResponsesEnabled is true`() = runTest {
+        val transport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.ON_DEVICE
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow<HybridStreamChunk> {}
+        }
+        val adapter = HybridInferenceAdapter(broker, nanoMgr, transport, { epochStore.epoch.value })
+        val ramIndex = VaultRamSearchIndex(com.vaultlens.core.crypto.VaultSession(), backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, com.vaultlens.core.crypto.VaultSession())
+        val registry = BoundedToolRegistry(db, writerLock, retrieval, { epochStore.epoch.value })
+        val orchestrator = HybridChatOrchestrator(db, writerLock, adapter, nanoMgr, registry, { epochStore.epoch.value })
+
+        val richPrompt = orchestrator.buildHostPrompt(
+            history = listOf("User: Hi", "Assistant: Hello"),
+            prompt = "Compare SQLite and Firestore",
+            imageInput = null,
+            richResponsesEnabled = true,
+        )
+        assertTrue(richPrompt.contains("```vaultlens-rich-v1"))
+        assertTrue(richPrompt.contains("\"COMPARISON_CALLOUT\""))
+        assertTrue(richPrompt.contains("\"DIAGRAM\""))
+        assertTrue(richPrompt.contains("User: Compare SQLite and Firestore"))
+
+        val plainPrompt = orchestrator.buildHostPrompt(
+            history = listOf("User: Hi"),
+            prompt = "Plain reply",
+            imageInput = null,
+            richResponsesEnabled = false,
+        )
+        assertFalse(plainPrompt.contains("vaultlens-rich-v1"))
+        assertEquals("User: Hi\nUser: Plain reply", plainPrompt)
+
+        // Ensure canonical example shapes from the prompt guide pass strict RichResponseProposalValidator
+        val sampleModelEnvelopeJson = """{"schemaVersion":1,"blocks":[{"kind":"DIAGRAM","blockId":"diag_1","title":"Auth Flow","diagramKind":"FLOWCHART","groundingMode":"ILLUSTRATIVE","nodes":[{"nodeId":"n1","label":"Step 1"},{"nodeId":"n2","label":"Step 2"}],"edges":[{"fromNodeId":"n1","toNodeId":"n2","label":"next","directed":true}]},{"kind":"COMPARISON_CALLOUT","blockId":"cmp_1","title":"Storage Tradeoffs","leftHeader":"SQLite","rightHeader":"Firestore","groundingMode":"ILLUSTRATIVE","rows":[{"criterion":"Offline","leftValue":"Native","rightValue":"Opt-in sync"}]}]}"""
+        val validated = RichResponseProposalValidator.parseAndValidate(sampleModelEnvelopeJson)
+        assertTrue("Sample prompt schema JSON must validate cleanly", validated is RichProposalValidationResult.Valid)
     }
 }

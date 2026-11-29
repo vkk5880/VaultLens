@@ -175,7 +175,7 @@ class RichResponseBinderTest {
         assertTrue(outcome.boundBlocks.isEmpty())
         assertEquals("Q3 spend totaled USD 195.50 across Travel and Meals.", outcome.safeMarkdownBody)
 
-        // Also verify ViewModel default gate (`richResponsesEnabled == false`)
+        // Verify ViewModel enables richResponsesEnabled by default, and setRichResponsesEnabled(false) gates blocks off
         val appContainer = VaultLensAppContainer(
             RuntimeEnvironment.getApplication(),
             FirebaseBootstrap(object : FirebaseBackendPort {
@@ -183,6 +183,8 @@ class RichResponseBinderTest {
             }),
         )
         val vm = VaultLensWorkspaceViewModel(appContainer)
+        assertTrue(vm.state.value.richResponsesEnabled)
+        vm.setRichResponsesEnabled(false)
         assertFalse(vm.state.value.richResponsesEnabled)
         val vmKey = ChatRunKey(appContainer.profileId, chatId, "turn_vm", "att_vm", policyEpoch = 0L)
         vm.onSelectChatThread(chatId)
@@ -209,6 +211,116 @@ class RichResponseBinderTest {
         assertEquals(1, vmTurn.citations.size)
         assertTrue(vm.state.value.richBlocksByTurnId["turn_vm"].orEmpty().isEmpty())
         appContainer.db.close()
+    }
+
+    @Test
+    fun `auto-attaches deterministic KPI Chart Table Sheet and SourcePreview cards when local CSV or note matches live query`() = runTest {
+        val app = RuntimeEnvironment.getApplication()
+        app.deleteDatabase("vaultlens.db")
+        val appContainer = VaultLensAppContainer(
+            app,
+            FirebaseBootstrap(object : FirebaseBackendPort {
+                override fun initialize(context: android.content.Context, pairing: FirebasePairingConfig) = Unit
+            }),
+        )
+        try {
+            val vm = VaultLensWorkspaceViewModel(appContainer)
+            assertTrue(vm.state.value.richResponsesEnabled)
+
+            val epoch = appContainer.epochStore.epoch.value
+            val csvText = "Category,Amount\nTravel,USD 140.50\nMeals,USD 55.00\nLodging,N/A"
+            appContainer.db.normalRecordDao().upsert(
+                NormalRecordEntity(
+                    profileId = appContainer.profileId,
+                    id = csvRecordId,
+                    revision = 1L,
+                    kind = "dataset",
+                    title = "Budget_Q3.csv",
+                    storageTier = "NORMAL",
+                    egressPolicy = "NEVER",
+                    syncPolicy = "NEVER",
+                    policyVersion = 1L,
+                    policyEpoch = epoch,
+                    recordJson = csvText,
+                    payloadBytes = csvText.length.toLong(),
+                    updatedAt = "2026-11-29T10:00:00.000Z",
+                )
+            )
+            appContainer.ftsIndex.indexNormalRecord(
+                profileId = appContainer.profileId,
+                recordId = csvRecordId,
+                title = "Budget_Q3.csv",
+                body = csvText,
+                storageTier = "NORMAL",
+                egressPolicy = "NEVER",
+            )
+            val noteBody = "Q3 field audit confirmed zero policy exceptions."
+            appContainer.db.normalRecordDao().upsert(
+                NormalRecordEntity(
+                    profileId = appContainer.profileId,
+                    id = noteRecordId,
+                    revision = 1L,
+                    kind = "note",
+                    title = "Audit_Field_Note",
+                    storageTier = "NORMAL",
+                    egressPolicy = "NEVER",
+                    syncPolicy = "NEVER",
+                    policyVersion = 1L,
+                    policyEpoch = epoch,
+                    recordJson = noteBody,
+                    payloadBytes = noteBody.length.toLong(),
+                    updatedAt = "2026-11-29T10:05:00.000Z",
+                )
+            )
+            appContainer.ftsIndex.indexNormalRecord(
+                profileId = appContainer.profileId,
+                recordId = noteRecordId,
+                title = "Audit_Field_Note",
+                body = noteBody,
+                storageTier = "NORMAL",
+                egressPolicy = "NEVER",
+            )
+
+            // Verify unclosed streaming fence is stripped cleanly without flashing raw JSON
+            val strippedStreaming = RichResponseBinder.stripRichProposalFence(
+                "Live prose answer\n```vaultlens-rich-v1\n{\"schemaVersion\":1,\"blocks\":["
+            )
+            assertEquals("Live prose answer", strippedStreaming)
+
+            // Dispatch a Completed turn citing both local CSV dataset and note WITHOUT any staged proposal
+            vm.onSelectChatThread(chatId)
+            val ev = EvidenceTable(appContainer.profileId, epoch)
+            ev.register(RetrievedEvidence(csvRecordId, 1L, 1L, StorageTier.NORMAL, "Budget_Q3.csv", "Travel,USD 140.50", 1.0))
+            ev.register(RetrievedEvidence(noteRecordId, 1L, 1L, StorageTier.NORMAL, "Audit_Field_Note", noteBody, 0.9))
+            val liveKey = ChatRunKey(appContainer.profileId, chatId, "turn_auto", "att_auto", epoch)
+
+            vm.processChatEvent(
+                event = ChatRunEvent.Completed(
+                    key = liveKey,
+                    finalText = "Here is the Q3 budget and audit summary.\n```vaultlens-rich-v1\n{\"schemaVersion\":1,\"blocks\":[{\"kind\":\"DIAGRAM\",\"blockId\":\"diag_live\",\"title\":\"Review Flow\",\"diagramKind\":\"FLOWCHART\",\"groundingMode\":\"ILLUSTRATIVE\",\"nodes\":[{\"nodeId\":\"n1\",\"label\":\"Ingest\"},{\"nodeId\":\"n2\",\"label\":\"Verify\"}],\"edges\":[{\"fromNodeId\":\"n1\",\"toNodeId\":\"n2\",\"label\":\"ok\",\"directed\":true}]}]}\n```",
+                    citations = ev.allEntries(),
+                    trace = sampleTrace(liveKey, ObservedInferenceSource.ON_DEVICE),
+                ),
+                proposal = null,
+                evidenceTable = ev,
+            )
+
+            val bound = vm.state.value.richBlocksByTurnId["turn_auto"].orEmpty()
+            assertTrue("Expected KPI + Chart + Table + Sheet + SourcePreviews + Diagram", bound.size >= 6)
+            assertTrue(bound.any { it is RichArtifactBlockUi.KpiMetricsBlockUi })
+            assertTrue(bound.any { it is RichArtifactBlockUi.ChartBlockUi })
+            assertTrue(bound.any { it is RichArtifactBlockUi.DataTableBlockUi })
+            assertTrue(bound.any { it is RichArtifactBlockUi.SheetViewBlockUi })
+            assertTrue(bound.any { it is RichArtifactBlockUi.SourcePreviewBlockUi && it.isEditableNote })
+            assertTrue(bound.any { it is RichArtifactBlockUi.DiagramBlockUi })
+
+            val kpi = bound.filterIsInstance<RichArtifactBlockUi.KpiMetricsBlockUi>().first()
+            assertEquals(ArtifactGroundingKind.EXACT_BIG_DECIMAL, kpi.provenance.groundingKind)
+            assertEquals(0, BigDecimal("195.50").compareTo(kpi.tiles.first().exactValue))
+        } finally {
+            appContainer.db.close()
+            app.deleteDatabase("vaultlens.db")
+        }
     }
 
     @Test

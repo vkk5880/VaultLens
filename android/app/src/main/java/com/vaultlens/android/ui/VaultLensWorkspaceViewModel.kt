@@ -11,19 +11,31 @@ import com.vaultlens.core.ai.ChatRunEvent
 import com.vaultlens.core.ai.ChatRunKey
 import com.vaultlens.core.ai.ChatTurnRequest
 import com.vaultlens.core.ai.ComposerMode
+import com.vaultlens.core.ai.ExecutionTrace
 import com.vaultlens.core.ai.LocalImageInput
+import com.vaultlens.core.ai.LocalRequestClassifier
 import com.vaultlens.core.ai.NanoReadinessState
+import com.vaultlens.core.ai.RequestKind
+import com.vaultlens.core.ai.TraceStatus
+import com.vaultlens.core.contracts.ChartGeometryKind
+import com.vaultlens.core.contracts.EgressPolicy
+import com.vaultlens.core.contracts.KpiTileProposal
 import com.vaultlens.core.contracts.ObservedInferenceSource
+import com.vaultlens.core.contracts.ProposalGroundingMode
 import com.vaultlens.core.contracts.RecordKind
 import com.vaultlens.core.contracts.RecordMetadata
 import com.vaultlens.core.contracts.RecordOrigin
 import com.vaultlens.core.contracts.RecordPolicy
 import com.vaultlens.core.contracts.RecordState
+import com.vaultlens.core.contracts.RequestedSdkMode
+import com.vaultlens.core.contracts.RichProposalCaps
+import com.vaultlens.core.contracts.RichProposalValidationResult
 import com.vaultlens.core.contracts.RichResponseEnvelopeProposal
+import com.vaultlens.core.contracts.RichResponseProposal
+import com.vaultlens.core.contracts.RichResponseProposalValidator
 import com.vaultlens.core.contracts.SourceRef
 import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.SyncPolicy
-import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.crypto.KeyEnvelope
 import com.vaultlens.core.crypto.KeyEnvelopeService
 import com.vaultlens.core.crypto.LockReason
@@ -38,6 +50,7 @@ import com.vaultlens.core.policy.SafeContentPolicy
 import com.vaultlens.core.policy.StrictState
 import com.vaultlens.core.storage.NormalRecordEntity
 import com.vaultlens.core.storage.RetrievalScope
+import com.vaultlens.core.storage.RetrievedEvidence
 import com.vaultlens.core.storage.SettingEntity
 import com.vaultlens.core.storage.TransitionStage
 import com.vaultlens.core.storage.VaultEnvelopeEntity
@@ -48,8 +61,10 @@ import com.vaultlens.core.tools.AnalyticsQueryPlan
 import com.vaultlens.core.tools.ChartDataset
 import com.vaultlens.core.tools.CsvColumnType
 import com.vaultlens.core.tools.CsvDatasetParser
+import com.vaultlens.core.tools.CsvParsedTable
 import com.vaultlens.core.tools.DeterministicAnalyticsEngine
 import com.vaultlens.core.tools.EvidenceTable
+import com.vaultlens.core.tools.OpaqueEvidenceHandle
 import com.vaultlens.core.ui.analytics.ChartSeriesBarUi
 import com.vaultlens.core.ui.analytics.DeterministicChartKind
 import com.vaultlens.core.ui.analytics.DeterministicChartUiState
@@ -159,7 +174,7 @@ data class WorkspaceUiState(
     val traces: List<ExecutionTraceUi> = emptyList(),
     val pendingImageName: String? = null,
     val requireSecureWindow: Boolean = false,
-    val richResponsesEnabled: Boolean = false,
+    val richResponsesEnabled: Boolean = true,
     val richBlocksByTurnId: Map<String, List<RichArtifactBlockUi>> = emptyMap(),
     val artifactWorkspace: ArtifactWorkspaceUiState = ArtifactWorkspaceUiState(),
 ) {
@@ -177,7 +192,7 @@ data class WorkspaceUiState(
  */
 class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private val container: VaultLensAppContainer,
-    initialRichResponsesEnabled: Boolean = false,
+    initialRichResponsesEnabled: Boolean = true,
 ) : ViewModel() {
 
     private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
@@ -192,6 +207,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     private var pendingImageInput: LocalImageInput? = null
     private var lastTurnRequest: ChatTurnRequest? = null
+    private var lastTurnScopedRecordId: String? = null
     private var activeChatRunKey: ChatRunKey? = null
     private var pendingCloudOriginalPrompt: String = ""
     private var pendingCloudMode: ComposerMode = ComposerMode.AUTO
@@ -616,11 +632,13 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             fallbackVerified = false,
             cloudReady = !currentChat.isDeviceOnly,
             imageInput = pendingImageInput,
+            richResponsesEnabled = _state.value.richResponsesEnabled,
         )
         pendingImageInput = null
         draftTaintedByVault = false
         clearScopedMetadata()
         lastTurnRequest = req
+        lastTurnScopedRecordId = capturedScopedSourceId
         pendingCloudOriginalPrompt = prompt
         pendingCloudMode = mode
 
@@ -664,59 +682,140 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 container.orchestrator.runTurn(resolvedReq)
             }
             if (event is ChatRunEvent.Blocked && event.reason == "local-unavailable") {
-                respondWithLocalFtsRetrieval(prompt, access)
+                respondWithLocalFtsRetrieval(resolvedReq, capturedScopedSourceId, access)
             }
         }
     }
 
     private suspend fun respondWithLocalFtsRetrieval(
-        prompt: String,
+        request: ChatTurnRequest,
+        scopedRecordId: String?,
         vaultAccess: com.vaultlens.core.crypto.VaultAccessScope?,
     ) {
-        val hits = withContext(Dispatchers.IO) {
-            container.scopedRetrieval.search(
-                profileId = container.profileId,
-                query = prompt,
-                scope = RetrievalScope.LOCAL_READ,
-                policyEpoch = container.epochStore.epoch.value,
+        val activeEpoch = container.epochStore.epoch.value
+        val runKey = ChatRunKey(
+            profileId = container.profileId,
+            chatId = request.chatId,
+            turnId = request.turnId,
+            attemptId = request.attemptId,
+            policyEpoch = activeEpoch,
+        )
+        val richEnabled = _state.value.richResponsesEnabled
+
+        val (resolution, bindOutcome) = withContext(Dispatchers.IO) {
+            val autoRes = resolveAutoRichTurnData(
+                prompt = request.prompt,
+                scopedRecordId = scopedRecordId,
+                existingCitations = emptyList(),
+                existingEvidenceTable = null,
+                activeEpoch = activeEpoch,
                 vaultAccess = vaultAccess,
-                limit = 5,
             )
-        }
-        val body = buildString {
-            append("On-device Gemini Nano is unavailable on this device right now.\n\n")
-            if (hits.isEmpty()) {
-                append("No local notes matched \"$prompt\" in FTS5 search. Add notes in Knowledge or turn off Device Only Shield in Settings/Trust Pill to use approval-gated Cloud Hybrid.")
-            } else {
-                append("Local FTS5 search found **${hits.size}** matching record(s):\n")
-                hits.forEach { hit ->
-                    append("- **${hit.title}** (${hit.storageTier.name}): ${hit.snippet.take(160)}\n")
+            val prose = buildString {
+                if (autoRes.datasetSummaries.isNotEmpty()) {
+                    append("Computed exact deterministic metrics locally across **${autoRes.datasetSummaries.size}** dataset(s) (Gemini Nano unavailable; zero network egress):\n\n")
+                    autoRes.datasetSummaries.forEach { summary ->
+                        append("- $summary\n")
+                    }
+                    if (autoRes.matchedHits.size > autoRes.datasetSummaries.size) {
+                        append("\nMatching local notes & sources:\n")
+                        autoRes.matchedHits
+                            .filterNot { hit -> autoRes.datasetRecordIds.contains(hit.recordId) }
+                            .forEach { hit ->
+                                append("- **${hit.title}** (${hit.storageTier.name}): ${hit.snippet.take(160)}\n")
+                            }
+                    }
+                } else if (autoRes.matchedHits.isNotEmpty()) {
+                    append("On-device Gemini Nano is unavailable right now. Local search found **${autoRes.matchedHits.size}** matching record(s):\n\n")
+                    autoRes.matchedHits.forEach { hit ->
+                        append("- **${hit.title}** (${hit.storageTier.name}): ${hit.snippet.take(160)}\n")
+                    }
+                } else {
+                    append("On-device Gemini Nano is unavailable on this device right now.\n\n")
+                    append("No local notes or CSV datasets matched \"${request.prompt}\". Add notes or CSVs in Knowledge, or turn off Device Only Shield in Settings/Trust Pill to use approval-gated Cloud Hybrid.")
                 }
+            }.trimEnd()
+
+            val syntheticTrace = ExecutionTrace(
+                traceId = UUID.randomUUID().toString(),
+                attemptId = runKey.attemptId,
+                policyEpoch = activeEpoch,
+                requestedComposerMode = request.mode,
+                effectiveSdkMode = RequestedSdkMode.ONLY_ON_DEVICE,
+                observedSource = ObservedInferenceSource.UNKNOWN,
+                routeReason = "local-fts-deterministic",
+                redactionApplied = false,
+                toolCallCount = if (autoRes.matchedHits.isNotEmpty()) 1 else 0,
+                firstTokenDurationMs = 0L,
+                totalDurationMs = 1L,
+                status = TraceStatus.COMPLETED,
+            )
+            val syntheticCompleted = ChatRunEvent.Completed(
+                key = runKey,
+                finalText = prose,
+                citations = autoRes.verifiedHandles,
+                trace = syntheticTrace,
+            )
+            val envelope = autoRes.blocks.takeIf { it.isNotEmpty() }?.let {
+                RichResponseEnvelopeProposal(
+                    schemaVersion = RichProposalCaps.SUPPORTED_SCHEMA_VERSION,
+                    blocks = it.take(RichProposalCaps.MAX_BLOCKS_PER_TURN),
+                )
             }
+            val bound = richResponseBinder.bind(
+                richResponsesEnabled = richEnabled,
+                event = syntheticCompleted,
+                expectedKey = runKey,
+                proposal = envelope,
+                evidenceTable = autoRes.evidenceTable,
+                datasetBindings = autoRes.datasetBindings,
+                vaultAccess = vaultAccess,
+            )
+            autoRes to bound
         }
-        val citations = hits.map { hit ->
+
+        if (container.epochStore.epoch.value != activeEpoch) return
+        val cur = _state.value
+        if (cur.chat.activeChatId.isNotBlank() && cur.chat.activeChatId != request.chatId) return
+
+        val boundForTurn = if (cur.richResponsesEnabled) bindOutcome.boundBlocks else emptyList()
+        if (boundForTurn.isNotEmpty()) {
+            completedAttemptIdByTurnId[runKey.turnId] = runKey.attemptId
+        }
+        val nextBlocks = if (boundForTurn.isNotEmpty()) {
+            cur.richBlocksByTurnId + (runKey.turnId to boundForTurn)
+        } else {
+            cur.richBlocksByTurnId - runKey.turnId
+        }
+        val citations = resolution.matchedHits.map { hit ->
             CitationChipUi(
                 handle = hit.recordId,
                 label = hit.title,
                 isStaleOrRestricted = false,
             )
         }
-        val cur = _state.value
         val assistantTurn = ChatTurnUi(
-            turnId = UUID.randomUUID().toString(),
+            turnId = runKey.turnId,
             isUser = false,
-            markdownBody = body,
+            markdownBody = bindOutcome.safeMarkdownBody,
             isStreaming = false,
             observedSource = ObservedInferenceSource.UNKNOWN,
             durationLabel = "Local FTS5",
             citations = citations,
+            attemptId = runKey.attemptId,
+            richBlocks = boundForTurn,
         )
+        val secureNow = container.vaultLockCoordinator.requireSecureWindow.value ||
+            bindOutcome.requiresSecureWindow ||
+            hasVaultRichArtifacts(nextBlocks, cur.artifactWorkspace)
         _state.value = cur.copy(
             chat = cur.chat.copy(
                 turns = cur.chat.turns + assistantTurn,
                 isGenerating = false,
-                statusAnnouncement = "Local FTS5 search returned ${hits.size} source(s); Gemini Nano unavailable.",
-            )
+                statusAnnouncement = "Local FTS5 search returned ${resolution.matchedHits.size} source(s); Gemini Nano unavailable.",
+            ),
+            richBlocksByTurnId = nextBlocks,
+            requireSecureWindow = secureNow,
         )
     }
 
@@ -923,6 +1022,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 fallbackVerified = true,
                 cloudReady = true,
                 cloudGrant = grant,
+                richResponsesEnabled = _state.value.richResponsesEnabled,
             )
             lastTurnRequest = req
             withContext(Dispatchers.IO) {
@@ -2365,6 +2465,19 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         }
 
         val normalSources = normalRows.map { row ->
+            if (row.kind.equals("dataset", ignoreCase = true) && row.storageTier == "NORMAL") {
+                registerDatasetBindingFromCsvText(
+                    recordId = row.id,
+                    title = row.title,
+                    revision = row.revision,
+                    storageTier = StorageTier.NORMAL,
+                    csvText = row.recordJson,
+                    policyEpoch = epoch,
+                    overwriteExisting = false,
+                )?.second?.let { chart ->
+                    parsedChartsByRecordId.putIfAbsent(row.id, chart)
+                }
+            }
             KnowledgeSourceUi(
                 sourceId = row.id,
                 title = row.title,
@@ -2392,6 +2505,31 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     VaultPackageCodec.openPackage(access, env.id, env.revision, env.ciphertext)
                 }.getOrNull()
                 if (opened != null) {
+                    if (opened.value.metadata.kind != RecordKind.SECRET &&
+                        opened.value.metadata.state == RecordState.ACTIVE
+                    ) {
+                        container.vaultRamIndex.indexRecord(
+                            access = access,
+                            policyEpoch = epoch,
+                            recordId = env.id,
+                            revision = env.revision,
+                            policyVersion = opened.value.metadata.policy.version,
+                            kind = opened.value.metadata.kind,
+                            title = opened.value.title,
+                            body = opened.value.text,
+                        )
+                        if (opened.value.metadata.kind == RecordKind.DATASET) {
+                            registerDatasetBindingFromCsvText(
+                                recordId = env.id,
+                                title = opened.value.title,
+                                revision = env.revision,
+                                storageTier = StorageTier.VAULT,
+                                csvText = opened.value.text,
+                                policyEpoch = epoch,
+                                overwriteExisting = false,
+                            )
+                        }
+                    }
                     if (opened.value.metadata.kind == RecordKind.SECRET) {
                         decryptedVaultSecretsById[env.id] = opened.value.text
                         val existing = _state.value.vault.secrets.firstOrNull { it.secretId == env.id }
@@ -2575,19 +2713,78 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val expectedKey = preBindActiveKey ?: event.key
                 val stagedProposal = stagedProposalsByTurnId.remove(event.key.turnId)
                 val vaultAccess = container.vaultSession.currentAccess(activeEpoch)
-                val snapshotBindings = datasetBindingsByHandle.toMap()
                 val richEnabled = _state.value.richResponsesEnabled
+                val matchingTurnPrompt = lastTurnRequest
+                    ?.takeIf { it.turnId == event.key.turnId && it.chatId == event.key.chatId }
+                    ?.prompt
+                val matchingScopedId = lastTurnScopedRecordId
+                    ?.takeIf { lastTurnRequest?.turnId == event.key.turnId }
 
-                val bindOutcome = withContext(Dispatchers.IO) {
-                    richResponseBinder.bind(
-                        richResponsesEnabled = richEnabled,
-                        event = event,
-                        expectedKey = expectedKey,
-                        proposal = stagedProposal,
-                        evidenceTable = evidenceTable,
-                        datasetBindings = snapshotBindings,
-                        vaultAccess = vaultAccess,
-                    )
+                val (resolvedEvent, bindOutcome) = withContext(Dispatchers.IO) {
+                    if (stagedProposal != null || !richEnabled) {
+                        val outcome = richResponseBinder.bind(
+                            richResponsesEnabled = richEnabled,
+                            event = event,
+                            expectedKey = expectedKey,
+                            proposal = stagedProposal,
+                            evidenceTable = evidenceTable,
+                            datasetBindings = datasetBindingsByHandle.toMap(),
+                            vaultAccess = vaultAccess,
+                        )
+                        event to outcome
+                    } else {
+                        val (_, fencedRaw) = RichResponseBinder.extractFence(event.finalText)
+                        val modelEnvelope = fencedRaw?.let { raw ->
+                            when (val parsed = RichResponseProposalValidator.parseAndValidate(raw)) {
+                                is RichProposalValidationResult.Valid -> parsed.envelope
+                                is RichProposalValidationResult.Rejected -> null
+                            }
+                        }
+                        val shouldAutoGround = matchingTurnPrompt != null || event.citations.isNotEmpty()
+                        val autoRes = if (shouldAutoGround) {
+                            resolveAutoRichTurnData(
+                                prompt = matchingTurnPrompt.orEmpty(),
+                                scopedRecordId = matchingScopedId,
+                                existingCitations = event.citations,
+                                existingEvidenceTable = evidenceTable,
+                                activeEpoch = activeEpoch,
+                                vaultAccess = vaultAccess,
+                            )
+                        } else {
+                            null
+                        }
+
+                        val mergedCitations = if (autoRes != null && autoRes.verifiedHandles.isNotEmpty()) {
+                            (event.citations + autoRes.verifiedHandles).distinctBy { it.recordId }
+                        } else {
+                            event.citations
+                        }
+                        val enrichedEvent = if (mergedCitations != event.citations) {
+                            event.copy(citations = mergedCitations)
+                        } else {
+                            event
+                        }
+
+                        val combinedProposal = mergeLiveProposals(
+                            modelEnvelope = modelEnvelope,
+                            autoResolution = autoRes,
+                        )
+                        val mergedBindings = if (autoRes != null) {
+                            datasetBindingsByHandle.toMap() + autoRes.datasetBindings
+                        } else {
+                            datasetBindingsByHandle.toMap()
+                        }
+                        val outcome = richResponseBinder.bind(
+                            richResponsesEnabled = true,
+                            event = enrichedEvent,
+                            expectedKey = expectedKey,
+                            proposal = combinedProposal,
+                            evidenceTable = autoRes?.evidenceTable ?: evidenceTable,
+                            datasetBindings = mergedBindings,
+                            vaultAccess = vaultAccess,
+                        )
+                        enrichedEvent to outcome
+                    }
                 }
 
                 // Re-check active run/epoch/chat after suspending canonical verification
@@ -2607,7 +2804,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 activeChatRunKey = null
                 completedAttemptIdByTurnId[event.key.turnId] = event.key.attemptId
 
-                val citations = event.citations.map {
+                val citations = resolvedEvent.citations.map {
                     CitationChipUi(it.recordId, it.evidence.title, isStaleOrRestricted = false)
                 }
                 val boundForTurn = if (latest.richResponsesEnabled) bindOutcome.boundBlocks else emptyList()
@@ -2829,6 +3026,558 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
     }
 
+    private data class AutoTurnRichResolution(
+        val matchedHits: List<RetrievedEvidence>,
+        val verifiedHandles: List<OpaqueEvidenceHandle>,
+        val evidenceTable: EvidenceTable,
+        val datasetBindings: Map<String, DeterministicDatasetBinding>,
+        val blocks: List<RichResponseProposal>,
+        val datasetRecordIds: Set<String>,
+        val datasetSummaries: List<String>,
+    )
+
+    private fun mergeLiveProposals(
+        modelEnvelope: RichResponseEnvelopeProposal?,
+        autoResolution: AutoTurnRichResolution?,
+    ): RichResponseEnvelopeProposal? {
+        val autoBlocks = autoResolution?.blocks.orEmpty()
+        val modelBlocks = modelEnvelope?.blocks.orEmpty()
+        if (autoBlocks.isEmpty() && modelBlocks.isEmpty()) return null
+        if (autoBlocks.isEmpty()) return modelEnvelope
+        if (modelBlocks.isEmpty()) {
+            return RichResponseEnvelopeProposal(
+                schemaVersion = RichProposalCaps.SUPPORTED_SCHEMA_VERSION,
+                blocks = autoBlocks.take(RichProposalCaps.MAX_BLOCKS_PER_TURN),
+            )
+        }
+        val filteredModelBlocks = if (autoResolution != null && autoResolution.datasetRecordIds.isNotEmpty()) {
+            // Keep exact host BigDecimal blocks for matched datasets; allow model conceptual diagrams/comparisons alongside
+            modelBlocks.filter {
+                it is RichResponseProposal.DiagramProposal || it is RichResponseProposal.ComparisonCalloutProposal
+            }
+        } else {
+            modelBlocks
+        }
+        val usedIds = HashSet<String>()
+        val combined = mutableListOf<RichResponseProposal>()
+        for (block in autoBlocks + filteredModelBlocks) {
+            if (combined.size >= RichProposalCaps.MAX_BLOCKS_PER_TURN) break
+            if (usedIds.add(block.blockId)) {
+                combined += block
+            }
+        }
+        return combined.takeIf { it.isNotEmpty() }?.let {
+            RichResponseEnvelopeProposal(
+                schemaVersion = RichProposalCaps.SUPPORTED_SCHEMA_VERSION,
+                blocks = it,
+            )
+        }
+    }
+
+    private fun registerDatasetBindingFromCsvText(
+        recordId: String,
+        title: String,
+        revision: Long,
+        storageTier: StorageTier,
+        csvText: String,
+        policyEpoch: Long,
+        prompt: String = "",
+        overwriteExisting: Boolean = true,
+    ): Pair<DeterministicDatasetBinding, DeterministicChartUiState?>? {
+        val table = runCatching {
+            CsvDatasetParser.parse(csvText.toByteArray(Charsets.UTF_8))
+        }.getOrNull() ?: return null
+        if (table.columns.isEmpty() || table.rows.isEmpty()) return null
+
+        val handle = "ds_${recordId.replace(Regex("[^A-Za-z0-9_-]"), "").take(16)}_$revision"
+        if (!overwriteExisting) {
+            val existing = datasetBindingsByHandle[handle]
+            if (existing != null && existing.policyEpoch == policyEpoch && existing.sourceRevision == revision) {
+                val existingChart = existing.chartDataset?.let { ds ->
+                    mapDatasetToChartUiState(
+                        chartId = recordId,
+                        title = "$title — ${ds.title}",
+                        dataset = ds,
+                    )
+                }
+                return existing to existingChart
+            }
+        }
+
+        val lowerPrompt = prompt.lowercase()
+        val numericCols = table.columns.filter {
+            it.type in setOf(CsvColumnType.MONEY, CsvColumnType.DECIMAL, CsvColumnType.INTEGER)
+        }
+        val metricCol = numericCols.firstOrNull { lowerPrompt.contains(it.name.lowercase()) }
+            ?: numericCols.firstOrNull()
+            ?: table.columns.first()
+        val isNumericMetric = metricCol.type in setOf(CsvColumnType.MONEY, CsvColumnType.DECIMAL, CsvColumnType.INTEGER)
+
+        val candidateGroupCols = table.columns.filter {
+            it.name != metricCol.name && it.type in setOf(CsvColumnType.TEXT, CsvColumnType.DATE_ONLY)
+        }
+        val groupCol = candidateGroupCols.firstOrNull { lowerPrompt.contains(it.name.lowercase()) }
+            ?: candidateGroupCols.firstOrNull()
+
+        val requestedOp = when {
+            !isNumericMetric || metricCol.currency == "MIXED" -> AggregateOp.COUNT
+            lowerPrompt.contains("average") || lowerPrompt.contains("avg") || lowerPrompt.contains("mean") -> AggregateOp.AVG
+            lowerPrompt.contains("minimum") || Regex("""\bmin\b""").containsMatchIn(lowerPrompt) || lowerPrompt.contains("lowest") -> AggregateOp.MIN
+            lowerPrompt.contains("maximum") || Regex("""\bmax\b""").containsMatchIn(lowerPrompt) || lowerPrompt.contains("highest") -> AggregateOp.MAX
+            Regex("""\bcount\b""").containsMatchIn(lowerPrompt) || lowerPrompt.contains("how many") -> AggregateOp.COUNT
+            else -> AggregateOp.SUM
+        }
+
+        val primaryPlan = AnalyticsQueryPlan(
+            datasetRevision = revision,
+            metricColumn = metricCol.name,
+            operation = requestedOp,
+            groupByColumn = groupCol?.name,
+        )
+        val (resolvedPlan, dataset) = runCatching {
+            primaryPlan to DeterministicAnalyticsEngine.evaluate(table, primaryPlan)
+        }.getOrElse {
+            val fallbackPlan = AnalyticsQueryPlan(
+                datasetRevision = revision,
+                metricColumn = metricCol.name,
+                operation = AggregateOp.COUNT,
+                groupByColumn = groupCol?.name,
+            )
+            val fallbackDs = runCatching {
+                DeterministicAnalyticsEngine.evaluate(table, fallbackPlan)
+            }.getOrNull()
+            fallbackPlan to fallbackDs
+        }
+
+        val binding = DeterministicDatasetBinding(
+            handle = handle,
+            profileId = container.profileId,
+            policyEpoch = policyEpoch,
+            sourceRecordId = recordId,
+            sourceTitle = title,
+            sourceRevision = revision,
+            storageTier = storageTier,
+            chartDataset = dataset,
+            parsedTable = table,
+            queryPlan = resolvedPlan,
+        )
+        datasetBindingsByHandle[handle] = binding
+        val chartUi = dataset?.let { ds ->
+            mapDatasetToChartUiState(
+                chartId = recordId,
+                title = "$title — ${ds.title}",
+                dataset = ds,
+            )
+        }
+        return binding to chartUi
+    }
+
+    private suspend fun resolveAutoRichTurnData(
+        prompt: String,
+        scopedRecordId: String?,
+        existingCitations: List<OpaqueEvidenceHandle>,
+        existingEvidenceTable: EvidenceTable?,
+        activeEpoch: Long,
+        vaultAccess: com.vaultlens.core.crypto.VaultAccessScope?,
+    ): AutoTurnRichResolution {
+        val mergedEvTable = EvidenceTable(container.profileId, activeEpoch)
+        val handleByRecordId = LinkedHashMap<String, OpaqueEvidenceHandle>()
+        val hitsByRecordId = LinkedHashMap<String, RetrievedEvidence>()
+
+        existingEvidenceTable?.allEntries()?.forEach { entry ->
+            if (entry.profileId == container.profileId && entry.policyEpoch == activeEpoch) {
+                val h = mergedEvTable.register(entry.evidence)
+                val reg = mergedEvTable.resolve(h, container.profileId, activeEpoch)
+                if (reg != null) {
+                    handleByRecordId[entry.recordId] = reg
+                    hitsByRecordId[entry.recordId] = entry.evidence
+                }
+            }
+        }
+        for (cit in existingCitations) {
+            if (cit.profileId == container.profileId && cit.policyEpoch == activeEpoch && cit.recordId !in handleByRecordId) {
+                val h = mergedEvTable.register(cit.evidence)
+                val reg = mergedEvTable.resolve(h, container.profileId, activeEpoch)
+                if (reg != null) {
+                    handleByRecordId[cit.recordId] = reg
+                    hitsByRecordId[cit.recordId] = cit.evidence
+                }
+            }
+        }
+
+        if (scopedRecordId != null && scopedRecordId !in hitsByRecordId) {
+            loadCanonicalEvidenceForRecord(scopedRecordId, activeEpoch, vaultAccess)?.let { ev ->
+                val h = mergedEvTable.register(ev)
+                mergedEvTable.resolve(h, container.profileId, activeEpoch)?.let { reg ->
+                    handleByRecordId[ev.recordId] = reg
+                    hitsByRecordId[ev.recordId] = ev
+                }
+            }
+        }
+
+        if (prompt.isNotBlank()) {
+            val searched = searchLocalRecordsSmart(
+                prompt = prompt,
+                activeEpoch = activeEpoch,
+                vaultAccess = vaultAccess,
+                limit = 5,
+            )
+            for (ev in searched) {
+                if (ev.recordId !in hitsByRecordId) {
+                    val h = mergedEvTable.register(ev)
+                    mergedEvTable.resolve(h, container.profileId, activeEpoch)?.let { reg ->
+                        handleByRecordId[ev.recordId] = reg
+                        hitsByRecordId[ev.recordId] = ev
+                    }
+                }
+            }
+        }
+
+        val blocks = mutableListOf<RichResponseProposal>()
+        val turnBindings = LinkedHashMap<String, DeterministicDatasetBinding>()
+        val datasetRecordIds = LinkedHashSet<String>()
+        val datasetSummaries = mutableListOf<String>()
+        val lowerPrompt = prompt.lowercase()
+
+        var datasetIdx = 0
+        var noteIdx = 0
+        for ((recordId, evHandle) in handleByRecordId) {
+            if (blocks.size >= RichProposalCaps.MAX_BLOCKS_PER_TURN) break
+            val loaded = loadCanonicalRecordTextAndKind(recordId, activeEpoch, vaultAccess) ?: continue
+            val (title, kind, revision, tier, rawText) = loaded
+            val safeTitle = sanitizeProposalLabel(title, fallback = "Record")
+
+            val looksLikeCsvDataset = kind.equals("dataset", ignoreCase = true) ||
+                title.endsWith(".csv", ignoreCase = true)
+            val builtDataset = if (looksLikeCsvDataset) {
+                registerDatasetBindingFromCsvText(
+                    recordId = recordId,
+                    title = title,
+                    revision = revision,
+                    storageTier = tier,
+                    csvText = rawText,
+                    policyEpoch = activeEpoch,
+                    prompt = prompt,
+                    overwriteExisting = true,
+                )
+            } else {
+                null
+            }
+
+            if (builtDataset != null) {
+                val (binding, _) = builtDataset
+                datasetIdx++
+                datasetRecordIds += recordId
+                turnBindings[binding.handle] = binding
+                val chartDs = binding.chartDataset
+                val table = binding.parsedTable
+
+                if (chartDs != null) {
+                    val unitPrefix = chartDs.currency?.let { "$it " }.orEmpty()
+                    val totalFormatted = chartDs.totalValue?.stripTrailingZeros()?.toPlainString() ?: "0"
+                    datasetSummaries += "**$safeTitle** (${tier.name}): ${chartDs.title} = **$unitPrefix$totalFormatted** across **${chartDs.rowCount}** row(s)" +
+                        if (chartDs.nullCount > 0) " (${chartDs.nullCount} nulls)" else ""
+
+                    val tiles = buildAutoKpiTiles(table, binding.queryPlan, chartDs)
+                    blocks += RichResponseProposal.KpiMetricsProposal(
+                        blockId = "auto_kpi_$datasetIdx",
+                        title = "$safeTitle — Key Metrics".take(RichProposalCaps.MAX_TITLE_LABEL_CHARS),
+                        groundingMode = ProposalGroundingMode.EXACT_BIG_DECIMAL,
+                        evidenceHandle = evHandle.handle,
+                        resultHandle = binding.handle,
+                        tiles = tiles,
+                    )
+
+                    if (chartDs.series.size in 1..RichProposalCaps.MAX_CHART_POINTS &&
+                        blocks.size < RichProposalCaps.MAX_BLOCKS_PER_TURN
+                    ) {
+                        val geometry = inferChartGeometry(lowerPrompt, table, binding.queryPlan)
+                        blocks += RichResponseProposal.ChartProposal(
+                            blockId = "auto_chart_$datasetIdx",
+                            title = "$safeTitle — ${ sanitizeProposalLabel(chartDs.title, "Breakdown") }".take(RichProposalCaps.MAX_TITLE_LABEL_CHARS),
+                            geometry = geometry,
+                            groundingMode = ProposalGroundingMode.EXACT_BIG_DECIMAL,
+                            evidenceHandle = evHandle.handle,
+                            resultHandle = binding.handle,
+                            xAxisLabel = binding.queryPlan?.groupByColumn?.let { sanitizeProposalLabel(it, "Group") },
+                            yAxisLabel = binding.queryPlan?.metricColumn?.let { sanitizeProposalLabel(it, "Value") },
+                        )
+                    }
+                }
+
+                if (blocks.size < RichProposalCaps.MAX_BLOCKS_PER_TURN) {
+                    blocks += RichResponseProposal.DataTableProposal(
+                        blockId = "auto_table_$datasetIdx",
+                        title = "$safeTitle — Data Table".take(RichProposalCaps.MAX_TITLE_LABEL_CHARS),
+                        groundingMode = ProposalGroundingMode.EXACT_BIG_DECIMAL,
+                        evidenceHandle = evHandle.handle,
+                        resultHandle = binding.handle,
+                    )
+                }
+                if (blocks.size < RichProposalCaps.MAX_BLOCKS_PER_TURN) {
+                    blocks += RichResponseProposal.SheetViewProposal(
+                        blockId = "auto_sheet_$datasetIdx",
+                        title = "$safeTitle — Sheet Explorer".take(RichProposalCaps.MAX_TITLE_LABEL_CHARS),
+                        sheetName = safeTitle.take(64),
+                        groundingMode = ProposalGroundingMode.EXACT_BIG_DECIMAL,
+                        evidenceHandle = evHandle.handle,
+                        resultHandle = binding.handle,
+                    )
+                }
+                if (blocks.size < RichProposalCaps.MAX_BLOCKS_PER_TURN) {
+                    blocks += RichResponseProposal.SourcePreviewProposal(
+                        blockId = "auto_src_$datasetIdx",
+                        title = "$safeTitle — Source".take(RichProposalCaps.MAX_TITLE_LABEL_CHARS),
+                        evidenceHandle = evHandle.handle,
+                    )
+                }
+            } else if (noteIdx < 3 && blocks.size < RichProposalCaps.MAX_BLOCKS_PER_TURN) {
+                noteIdx++
+                blocks += RichResponseProposal.SourcePreviewProposal(
+                    blockId = "auto_note_$noteIdx",
+                    title = safeTitle.take(RichProposalCaps.MAX_TITLE_LABEL_CHARS),
+                    evidenceHandle = evHandle.handle,
+                )
+            }
+        }
+
+        return AutoTurnRichResolution(
+            matchedHits = hitsByRecordId.values.toList(),
+            verifiedHandles = handleByRecordId.values.toList(),
+            evidenceTable = mergedEvTable,
+            datasetBindings = turnBindings,
+            blocks = blocks,
+            datasetRecordIds = datasetRecordIds,
+            datasetSummaries = datasetSummaries,
+        )
+    }
+
+    private fun buildAutoKpiTiles(
+        table: CsvParsedTable?,
+        plan: AnalyticsQueryPlan?,
+        chart: ChartDataset,
+    ): List<KpiTileProposal> {
+        val metricCol = plan?.metricColumn?.let { name -> table?.columns?.firstOrNull { it.name == name } }
+            ?: return emptyList()
+        val canAggregateDecimal = metricCol.type in setOf(CsvColumnType.MONEY, CsvColumnType.DECIMAL, CsvColumnType.INTEGER) &&
+            metricCol.currency != "MIXED" &&
+            chart.totalValue != null
+        if (!canAggregateDecimal) {
+            return emptyList()
+        }
+        val cleanMetric = sanitizeProposalLabel(metricCol.name, "Metric")
+        val unit = chart.currency?.let { sanitizeProposalLabel(it, "") }?.takeIf { it.isNotBlank() }
+        return buildList {
+            add(KpiTileProposal(label = "Total $cleanMetric".take(64), metricKey = "sum", unitOrCurrency = unit))
+            add(KpiTileProposal(label = "Average $cleanMetric".take(64), metricKey = "avg", unitOrCurrency = unit))
+            add(KpiTileProposal(label = "Max $cleanMetric".take(64), metricKey = "max", unitOrCurrency = unit))
+            add(KpiTileProposal(label = "Rows", metricKey = "rows"))
+            if (chart.nullCount > 0) {
+                add(KpiTileProposal(label = "Null Cells", metricKey = "nulls"))
+            }
+        }.take(RichProposalCaps.MAX_KPI_TILES)
+    }
+
+    private fun inferChartGeometry(
+        lowerPrompt: String,
+        table: CsvParsedTable?,
+        plan: AnalyticsQueryPlan?,
+    ): ChartGeometryKind {
+        val groupCol = plan?.groupByColumn?.let { g -> table?.columns?.firstOrNull { it.name == g } }
+        return when {
+            lowerPrompt.contains("donut") || lowerPrompt.contains("pie") || lowerPrompt.contains("share") ->
+                ChartGeometryKind.VALIDATED_DONUT
+            lowerPrompt.contains("area") -> ChartGeometryKind.AREA_TREND
+            lowerPrompt.contains("line") || lowerPrompt.contains("trend") || groupCol?.type == CsvColumnType.DATE_ONLY ->
+                ChartGeometryKind.LINE
+            lowerPrompt.contains("vertical") || lowerPrompt.contains("column chart") ->
+                ChartGeometryKind.VERTICAL_BAR
+            else -> ChartGeometryKind.HORIZONTAL_BAR
+        }
+    }
+
+    private fun sanitizeProposalLabel(raw: String, fallback: String): String {
+        val cleaned = raw
+            .replace(Regex("""<\s*/?\s*[A-Za-z!][^>]*>"""), " ")
+            .replace(Regex("""\b(?:javascript|data|vbscript|file|intent|content|https?|ws|wss|ftp)\s*:""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""[=+\-@]+"""), " ")
+            .replace(Regex("""[\p{Cntrl}]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        return cleaned.ifBlank { fallback }.take(120)
+    }
+
+    private data class LoadedCanonicalRecord(
+        val title: String,
+        val kind: String,
+        val revision: Long,
+        val tier: StorageTier,
+        val rawText: String,
+    )
+
+    private suspend fun loadCanonicalRecordTextAndKind(
+        recordId: String,
+        activeEpoch: Long,
+        vaultAccess: com.vaultlens.core.crypto.VaultAccessScope?,
+    ): LoadedCanonicalRecord? {
+        val normalRow = container.db.normalRecordDao().getById(container.profileId, recordId)
+        if (normalRow != null && normalRow.storageTier == "NORMAL" && !normalRow.kind.equals("secret", ignoreCase = true)) {
+            return LoadedCanonicalRecord(
+                title = normalRow.title,
+                kind = normalRow.kind,
+                revision = normalRow.revision,
+                tier = StorageTier.NORMAL,
+                rawText = normalRow.recordJson,
+            )
+        }
+        if (vaultAccess != null && container.vaultSession.isCurrent(vaultAccess, activeEpoch)) {
+            val env = container.db.vaultEnvelopeDao().getById(container.profileId, recordId) ?: return null
+            val opened = runCatching {
+                VaultPackageCodec.openPackage(vaultAccess, env.id, env.revision, env.ciphertext)
+            }.getOrNull() ?: return null
+            if (opened.value.metadata.kind != RecordKind.SECRET &&
+                opened.value.metadata.state == RecordState.ACTIVE
+            ) {
+                return LoadedCanonicalRecord(
+                    title = opened.value.title,
+                    kind = opened.value.metadata.kind.name.lowercase(),
+                    revision = env.revision,
+                    tier = StorageTier.VAULT,
+                    rawText = opened.value.text,
+                )
+            }
+        }
+        return null
+    }
+
+    private suspend fun loadCanonicalEvidenceForRecord(
+        recordId: String,
+        activeEpoch: Long,
+        vaultAccess: com.vaultlens.core.crypto.VaultAccessScope?,
+    ): RetrievedEvidence? {
+        val loaded = loadCanonicalRecordTextAndKind(recordId, activeEpoch, vaultAccess) ?: return null
+        return RetrievedEvidence(
+            recordId = recordId,
+            revision = loaded.revision,
+            policyVersion = 1L,
+            storageTier = loaded.tier,
+            title = loaded.title,
+            snippet = loaded.rawText.take(240),
+            score = 2.0,
+        )
+    }
+
+    private suspend fun searchLocalRecordsSmart(
+        prompt: String,
+        activeEpoch: Long,
+        vaultAccess: com.vaultlens.core.crypto.VaultAccessScope?,
+        limit: Int = 5,
+    ): List<RetrievedEvidence> {
+        val merged = LinkedHashMap<String, RetrievedEvidence>()
+        val directHits = container.scopedRetrieval.search(
+            profileId = container.profileId,
+            query = prompt,
+            scope = RetrievalScope.LOCAL_READ,
+            policyEpoch = activeEpoch,
+            vaultAccess = vaultAccess,
+            limit = limit,
+        )
+        for (hit in directHits) {
+            merged[hit.recordId] = hit
+        }
+
+        val keywords = QUERY_TOKEN_REGEX.findAll(prompt.lowercase())
+            .map { it.value }
+            .filter { it.length >= 3 && it !in CONVERSATIONAL_STOP_WORDS }
+            .distinct()
+            .take(6)
+            .toList()
+
+        if (merged.size < limit) {
+            for (kw in keywords) {
+                val kwHits = container.scopedRetrieval.search(
+                    profileId = container.profileId,
+                    query = kw,
+                    scope = RetrievalScope.LOCAL_READ,
+                    policyEpoch = activeEpoch,
+                    vaultAccess = vaultAccess,
+                    limit = limit,
+                )
+                for (hit in kwHits) {
+                    val prev = merged[hit.recordId]
+                    if (prev == null || hit.score > prev.score) {
+                        merged[hit.recordId] = hit
+                    }
+                }
+            }
+        }
+
+        val classification = LocalRequestClassifier.classify(
+            prompt = prompt,
+            inVaultView = vaultAccess != null,
+        )
+        val wantsDataset = classification.intent == RequestKind.ANALYTICS ||
+            DATASET_QUERY_HINTS.any { prompt.lowercase().contains(it) }
+
+        if (merged.size < limit && (wantsDataset || keywords.isNotEmpty())) {
+            val normalCandidates = container.db.normalRecordDao().listByProfile(container.profileId)
+                .filter { it.storageTier == "NORMAL" && !it.kind.equals("secret", ignoreCase = true) }
+
+            for (row in normalCandidates) {
+                if (row.id in merged) continue
+                val hay = "${row.title} ${row.recordJson.take(512)}".lowercase()
+                val tokenMatch = keywords.any { hay.contains(it) }
+                val isDatasetFallback = wantsDataset &&
+                    (row.kind.equals("dataset", ignoreCase = true) || row.title.endsWith(".csv", ignoreCase = true))
+                if (tokenMatch || isDatasetFallback) {
+                    merged[row.id] = RetrievedEvidence(
+                        recordId = row.id,
+                        revision = row.revision,
+                        policyVersion = row.policyVersion,
+                        storageTier = StorageTier.NORMAL,
+                        title = row.title,
+                        snippet = row.recordJson.take(240),
+                        score = if (tokenMatch) 1.0 else 0.5,
+                    )
+                    if (merged.size >= limit) break
+                }
+            }
+
+            if (merged.size < limit && vaultAccess != null && container.vaultSession.isCurrent(vaultAccess, activeEpoch)) {
+                val vaultEnvs = container.db.vaultEnvelopeDao().listByProfile(container.profileId)
+                for (env in vaultEnvs) {
+                    if (env.id in merged) continue
+                    val opened = runCatching {
+                        VaultPackageCodec.openPackage(vaultAccess, env.id, env.revision, env.ciphertext)
+                    }.getOrNull() ?: continue
+                    if (opened.value.metadata.kind == RecordKind.SECRET ||
+                        opened.value.metadata.state != RecordState.ACTIVE
+                    ) {
+                        continue
+                    }
+                    val hay = "${opened.value.title} ${opened.value.text.take(512)}".lowercase()
+                    val tokenMatch = keywords.any { hay.contains(it) }
+                    val isDatasetFallback = wantsDataset &&
+                        (opened.value.metadata.kind == RecordKind.DATASET || opened.value.title.endsWith(".csv", ignoreCase = true))
+                    if (tokenMatch || isDatasetFallback) {
+                        merged[env.id] = RetrievedEvidence(
+                            recordId = env.id,
+                            revision = env.revision,
+                            policyVersion = opened.value.metadata.policy.version,
+                            storageTier = StorageTier.VAULT,
+                            title = opened.value.title,
+                            snippet = opened.value.text.take(240),
+                            score = if (tokenMatch) 1.0 else 0.5,
+                        )
+                        if (merged.size >= limit) break
+                    }
+                }
+            }
+        }
+
+        return merged.values.sortedByDescending { it.score }.take(limit)
+    }
+
     private fun clearScopedMetadata() {
         scopedContextSourceRecordId = null
         scopedContextEpoch = null
@@ -2930,6 +3679,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         private const val REDUCED_MOTION_KEY = "ui:reduced_motion"
         private const val VAULT_TIMEOUT_MINUTES_KEY = "vault:timeout_minutes"
         private val VALID_VAULT_TIMEOUTS = setOf(1, 5, 15)
+        private val QUERY_TOKEN_REGEX = Regex("""[\p{L}\p{N}_-]+""")
+        private val DATASET_QUERY_HINTS = listOf(
+            "csv", "dataset", "table", "sheet", "spreadsheet", "kpi", "metric", "metrics",
+            "chart", "graph", "plot", "sum", "total", "average", "avg", "breakdown", "ledger",
+        )
+        private val CONVERSATIONAL_STOP_WORDS = setOf(
+            "the", "and", "for", "with", "from", "what", "when", "where", "which", "who",
+            "how", "many", "much", "can", "you", "your", "our", "this", "that", "these",
+            "those", "show", "give", "tell", "list", "make", "draw", "build", "create",
+            "summarize", "summary", "analyze", "analysis", "explain", "compare", "about",
+            "into", "over", "under", "please", "chart", "charts", "table", "tables",
+            "sheet", "kpi", "kpis", "metric", "metrics", "csv", "dataset", "datasets",
+            "note", "notes", "local", "file", "files", "data",
+        )
 
         fun buildComposerModes(isDeviceOnly: Boolean, isVaultUnlocked: Boolean): List<ComposerModeOptionUi> {
             val cloudLockedReason = when {

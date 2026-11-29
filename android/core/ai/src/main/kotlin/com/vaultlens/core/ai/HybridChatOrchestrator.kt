@@ -116,6 +116,7 @@ data class ChatTurnRequest(
     val imageInput: LocalImageInput? = null,
     val cloudGrant: EffectRequest? = null,
     val vaultAccess: VaultAccessScope? = null,
+    val richResponsesEnabled: Boolean = true,
 )
 
 /**
@@ -255,7 +256,12 @@ class HybridChatOrchestrator(
             RecordPolicy(StorageTier.NORMAL, EgressPolicy.APPROVED_CLOUD, SyncPolicy.NEVER, 1L)
         }
 
-        val boundedPrompt = buildHostPrompt(request.hostConversationHistory, request.prompt, request.imageInput)
+        val boundedPrompt = buildHostPrompt(
+            history = request.hostConversationHistory,
+            prompt = request.prompt,
+            imageInput = request.imageInput,
+            richResponsesEnabled = request.richResponsesEnabled,
+        )
         var firstTokenMs: Long? = null
         var observedSource = ObservedInferenceSource.UNKNOWN
 
@@ -380,14 +386,20 @@ class HybridChatOrchestrator(
         return verified
     }
 
-    private fun buildHostPrompt(
+    internal fun buildHostPrompt(
         history: List<String>,
         prompt: String,
         imageInput: LocalImageInput?,
+        richResponsesEnabled: Boolean = true,
     ): String {
         val recent = history.takeLast(6).joinToString("\n")
         val imgNote = imageInput?.let { "[Image:${it.mime} ${it.width}x${it.height}] " } ?: ""
-        return if (recent.isBlank()) "$imgNote$prompt" else "$recent\nUser: $imgNote$prompt"
+        val convoBody = if (recent.isBlank()) "$imgNote$prompt" else "$recent\nUser: $imgNote$prompt"
+        return if (richResponsesEnabled) {
+            "$RICH_RESPONSE_SCHEMA_GUIDE\n\n$convoBody"
+        } else {
+            convoBody
+        }
     }
 
     private fun isActiveAttempt(key: ChatRunKey, runJob: Job): Boolean =
@@ -434,5 +446,18 @@ class HybridChatOrchestrator(
 
     companion object {
         const val MAX_TOOL_HOPS = 4
+
+        const val RICH_RESPONSE_SCHEMA_GUIDE = """[VaultLens Rich Response Schema v1]
+Write clear Markdown prose first. When the answer benefits from a workflow/architecture diagram, side-by-side comparison, structured table, chart, or KPI summary, append ONE fenced JSON block at the very end using ```vaultlens-rich-v1:
+```vaultlens-rich-v1
+{"schemaVersion":1,"blocks":[...]}
+```
+Rules: strict JSON object only; use only the keys shown below; IDs match [A-Za-z0-9_-]{1,64}; finite decimal strings for numbers; plain text only (no HTML tags, URLs, SQL, or leading =/+/-/@ formulas).
+Block shapes:
+- {"kind":"DIAGRAM","blockId":"diag_1","title":"...","diagramKind":"FLOWCHART","groundingMode":"ILLUSTRATIVE","nodes":[{"nodeId":"n1","label":"Step 1"},{"nodeId":"n2","label":"Step 2"}],"edges":[{"fromNodeId":"n1","toNodeId":"n2","label":"next","directed":true}]} (diagramKind: FLOWCHART|SEQUENCE|HIERARCHY|COMPARISON)
+- {"kind":"COMPARISON_CALLOUT","blockId":"cmp_1","title":"...","leftHeader":"Option A","rightHeader":"Option B","groundingMode":"ILLUSTRATIVE","rows":[{"criterion":"Factor","leftValue":"...","rightValue":"..."}]}
+- {"kind":"DATA_TABLE","blockId":"tbl_1","title":"...","groundingMode":"ILLUSTRATIVE","columns":[{"name":"Col","typeHint":"TEXT"}],"illustrativeRows":[["Val"]]} (typeHint: TEXT|INTEGER|DECIMAL|MONEY|DATE_ONLY|BOOLEAN)
+- {"kind":"CHART","blockId":"chart_1","title":"...","geometry":"HORIZONTAL_BAR","groundingMode":"ILLUSTRATIVE","series":[{"seriesName":"Series","points":[{"label":"Item","illustrativeValue":"10.5"}]}]} (geometry: HORIZONTAL_BAR|VERTICAL_BAR|LINE|AREA_TREND|VALIDATED_DONUT)
+- {"kind":"KPI_METRICS","blockId":"kpi_1","title":"...","groundingMode":"ILLUSTRATIVE","tiles":[{"label":"Metric","illustrativeValue":"42","unitOrCurrency":"ms"}]}"""
     }
 }
