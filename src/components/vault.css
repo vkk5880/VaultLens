@@ -547,7 +547,111 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .vl-vault-collapse-btn {
+  .vl-vault-collapse-btn,
+  .vl-vault-strength__fill {
     transition: none;
   }
+}
+
+/* Passphrase Strength, Encrypted File Metadata & Policy Status (RW-09) */
+
+.vl-vault-strength {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.vl-vault-strength__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.vl-vault-strength__label,
+.vl-vault-strength__hint {
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+  color: var(--color-muted);
+}
+
+.vl-vault-strength__bar {
+  height: 6px;
+  border-radius: 9999px;
+  background-color: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  overflow: hidden;
+}
+
+.vl-vault-strength__fill {
+  display: block;
+  height: 100%;
+  border-radius: 9999px;
+  transition: width var(--duration-fast) var(--ease-standard);
+}
+
+.vl-vault-strength__fill--weak {
+  width: 33%;
+  background-color: var(--color-danger);
+}
+
+.vl-vault-strength__fill--fair {
+  width: 66%;
+  background-color: var(--color-warning);
+}
+
+.vl-vault-strength__fill--strong {
+  width: 100%;
+  background-color: var(--color-privacy);
+}
+
+.vl-vault-detail-header-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-vault-doc-meta {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-vault-doc-meta__list {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.vl-vault-doc-meta__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+}
+
+.vl-vault-doc-meta__row dt {
+  color: var(--color-muted);
+  font-weight: var(--font-weight-nav);
+}
+
+.vl-vault-doc-meta__row dd {
+  margin: 0;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-vault-policy-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }

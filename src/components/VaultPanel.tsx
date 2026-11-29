@@ -3,6 +3,7 @@ import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { VaultWorkspace } from '../core/knowledge/vault-workspace';
 import { UiBanner, UiProgress } from './UiFeedback';
 import { VaultDrawer } from './VaultDrawer';
+import type { VaultLockNotice } from './VaultDrawer';
 import { VaultRecords } from './VaultRecords';
 import './vault.css';
 
@@ -75,15 +76,20 @@ function ConnectedVault({
 }) {
   const view = useSyncExternalStore(vault.subscribe, vault.snapshot, vault.snapshot);
   const [transition, setTransition] = useState('');
+  const [lockNotice, setLockNotice] = useState<VaultLockNotice | null>(null);
   const onLockRef = useRef(onLock);
   onLockRef.current = onLock;
 
   useEffect(() => {
-    setTransition('');
+    if (!view.unlocked || view.pending) {
+      setTransition('');
+    } else {
+      setLockNotice(null);
+    }
     if (!view.unlocked) {
       onLockRef.current?.();
     }
-  }, [view.generation, view.unlocked]);
+  }, [view.generation, view.unlocked, view.pending]);
 
   const showUnlocked = view.unlocked && !view.pending;
 
@@ -93,6 +99,8 @@ function ConnectedVault({
       unlocked={view.unlocked}
       pending={view.pending}
       storageReady={true}
+      lockNotice={lockNotice}
+      onClearLockNotice={() => setLockNotice(null)}
       onUnlock={(password, setup) => vault.unlock(password, setup)}
       onLock={() => vault.lock()}
     >
@@ -103,6 +111,24 @@ function ConnectedVault({
             vault={vault}
             moveEnabled={workspace.vaultMovesEnabled}
             syncEnabled={workspace.syncEnabled}
+            onStatus={message => setTransition(message)}
+            onPasswordOutcome={outcome => {
+              if (outcome === 'success') {
+                setTransition('');
+                setLockNotice({
+                  tone: 'info',
+                  message:
+                    'Vault passphrase updated and Vault locked. Unlock with your new passphrase.',
+                });
+              } else if (!vault.snapshot().unlocked) {
+                setTransition('');
+                setLockNotice({
+                  tone: 'danger',
+                  message:
+                    'Current passphrase was incorrect. Your Vault passphrase was not changed.',
+                });
+              }
+            }}
             onSync={async (id, rev) => {
               await workspace.stageVaultSync(id, rev, true);
             }}
