@@ -35,6 +35,7 @@ export interface StorageDashboardProps {
   onRequestPersistence: () => Promise<void>;
   onBackup?: (() => Promise<void>) | undefined;
   onRestore: (file: File) => Promise<void>;
+  view?: 'full' | 'backup' | undefined;
 }
 
 function formatStorageAmount(value: number | null): string {
@@ -99,6 +100,7 @@ export function StorageDashboard({
   maintenanceBusy = false,
   maintenanceStatus,
   maintenanceWarning = false,
+  view = 'full',
 }: StorageDashboardProps) {
   const hasFiniteRatio =
     usage !== null &&
@@ -110,9 +112,10 @@ export function StorageDashboard({
 
   return (
     <section aria-label="Storage and recovery" className="vl-storage-stack">
-      <div className="vl-card vl-storage-card">
-        <div className="vl-storage-card__header">
-          <h2 className="vl-heading-section">Storage and recovery</h2>
+      {view === 'full' ? (
+        <div className="vl-card vl-storage-card">
+          <div className="vl-storage-card__header">
+            <h2 className="vl-heading-section">Storage and recovery</h2>
           <UiStatusPill
             label={persisted ? 'Persistent storage granted' : 'Storage may be evicted'}
             tone={persisted ? 'privacy' : 'warning'}
@@ -178,20 +181,21 @@ export function StorageDashboard({
           data can permanently remove local records.
         </p>
 
-        <div className="vl-settings__actions">
-          <UiButton
-            variant="outline"
-            icon="shield"
-            onClick={() => {
-              void onRequestPersistence().catch(() => {});
-            }}
-          >
-            Request persistent storage
-          </UiButton>
+          <div className="vl-settings__actions">
+            <UiButton
+              variant="outline"
+              icon="shield"
+              onClick={() => {
+                void onRequestPersistence().catch(() => {});
+              }}
+            >
+              Request persistent storage
+            </UiButton>
+          </div>
         </div>
-      </div>
+      ) : null}
 
-      {(onRecoverCleanup || onRepairIndex) && (
+      {view === 'full' && (onRecoverCleanup || onRepairIndex) && (
         <section aria-label="Local maintenance" className="vl-card vl-storage-card">
           <div className="vl-storage-card__header">
             <h3 className="vl-heading-card">Local maintenance</h3>
@@ -281,39 +285,41 @@ export function StorageDashboard({
         )}
       </div>
 
-      <section aria-label="Danger zone" className="vl-card vl-storage-card vl-storage-danger">
-        <div className="vl-storage-card__header">
-          <h3 className="vl-heading-card">Danger zone</h3>
-          <UiStatusPill label="Destructive local action" tone="danger" icon="warning" />
-        </div>
-        <p className="vl-settings__lead">
-          Make an encrypted backup before destructive changes. Private browsing or browser eviction
-          may make storage temporary. Earlier backups retain their original contents.
-        </p>
-        <p className="vl-settings__lead">
-          Use the unlocked Vault drawer to remove protected records. To wipe all site data, use
-          browser site settings after backing up and resolving any remote cleanup. Local removal
-          does not delete Vault records, remote copies, or earlier .vlbak backups.
-        </p>
-        <div className="vl-settings__actions">
-          <UiButton
-            variant="destructive"
-            destructiveTone="subtle"
-            icon="trash"
-            disabled={!onRemoveListed}
-            onClick={() => {
-              void onRemoveListed?.().catch(() => {});
-            }}
-          >
-            Remove listed local Normal records
-          </UiButton>
-        </div>
-        {!onRemoveListed && removeListedDisabledReason ? (
-          <p className="vl-text-meta">{removeListedDisabledReason}</p>
-        ) : null}
-      </section>
+      {view === 'full' && (
+        <section aria-label="Danger zone" className="vl-card vl-storage-card vl-storage-danger">
+          <div className="vl-storage-card__header">
+            <h3 className="vl-heading-card">Danger zone</h3>
+            <UiStatusPill label="Destructive local action" tone="danger" icon="warning" />
+          </div>
+          <p className="vl-settings__lead">
+            Make an encrypted backup before destructive changes. Private browsing or browser eviction
+            may make storage temporary. Earlier backups retain their original contents.
+          </p>
+          <p className="vl-settings__lead">
+            Use the unlocked Vault drawer to remove protected records. To wipe all site data, use
+            browser site settings after backing up and resolving any remote cleanup. Local removal
+            does not delete Vault records, remote copies, or earlier .vlbak backups.
+          </p>
+          <div className="vl-settings__actions">
+            <UiButton
+              variant="destructive"
+              destructiveTone="subtle"
+              icon="trash"
+              disabled={!onRemoveListed}
+              onClick={() => {
+                void onRemoveListed?.().catch(() => {});
+              }}
+            >
+              Remove listed local Normal records
+            </UiButton>
+          </div>
+          {!onRemoveListed && removeListedDisabledReason ? (
+            <p className="vl-text-meta">{removeListedDisabledReason}</p>
+          ) : null}
+        </section>
+      )}
 
-      {(onActivity || activity) && (
+      {view === 'full' && (onActivity || activity) && (
         <div className="vl-card vl-storage-card">
           <div className="vl-settings__actions">
             <UiButton

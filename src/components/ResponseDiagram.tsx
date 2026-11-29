@@ -622,7 +622,7 @@ export function ResponseDiagram({
   function handleFitToView() {
     const el = viewportRef.current;
     const svg = el?.querySelector('svg');
-    const viewBoxWidth = svg?.getAttribute('viewBox')?.split(/\s+/)[2];
+    const viewBoxWidth = svg?.getAttribute('viewBox')?.trim().split(/[\s,]+/)[2];
     const naturalWidth = viewBoxWidth ? Number(viewBoxWidth) : 0;
     if (el && el.clientWidth > 32 && Number.isFinite(naturalWidth) && naturalWidth > 0) {
       const ratio = Math.round(((el.clientWidth - 24) / naturalWidth) * 100);
@@ -761,7 +761,7 @@ export function ResponseDiagram({
             <UiButton variant="outline" onClick={handleFitToView}>
               Fit to view
             </UiButton>
-            <UiButton variant="ghost" onClick={handleReset}>
+            <UiButton variant="ghost" disabled={zoom === 100} onClick={handleReset}>
               Reset
             </UiButton>
           </div>

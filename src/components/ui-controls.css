@@ -241,7 +241,10 @@
   font-size: var(--font-size-meta);
   font-weight: var(--font-weight-nav);
   line-height: var(--line-height-heading);
-  white-space: nowrap;
+  width: max-content;
+  max-width: min(240px, calc(100vw - 24px));
+  white-space: normal;
+  text-align: center;
   pointer-events: none;
   opacity: 0;
   visibility: hidden;
@@ -667,6 +670,8 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  max-width: 100%;
+  min-width: 0;
   min-height: 28px;
   padding: 2px 4px 2px var(--space-2);
   border-radius: 9999px;
@@ -680,6 +685,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  min-width: 0;
   min-height: 28px;
   padding: 3px 10px;
   border-radius: 9999px;
@@ -696,6 +703,7 @@
   background-color: transparent;
   padding: 2px 6px 2px 2px;
   min-height: 24px;
+  flex: 1 1 auto;
 }
 
 .vl-chip__index {
@@ -706,6 +714,7 @@
 
 .vl-chip__label {
   max-width: 14rem;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -714,6 +723,10 @@
 .vl-chip__locator {
   font-family: var(--font-mono);
   color: var(--color-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .vl-chip-group__remove {
@@ -882,6 +895,7 @@
 
 .vl-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-3);
@@ -890,13 +904,20 @@
   border: 1px solid var(--color-border);
   background-color: var(--color-surface-muted);
   color: var(--color-text);
+  min-width: 0;
 }
 
 .vl-banner__main {
   display: flex;
   align-items: flex-start;
   gap: var(--space-2);
+  flex: 1 1 12rem;
   min-width: 0;
+}
+
+.vl-banner__action {
+  flex-shrink: 0;
+  max-width: 100%;
 }
 
 .vl-banner__icon {
@@ -955,15 +976,22 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
+  max-width: 100%;
+  min-width: 0;
   min-height: 32px;
   padding: 6px var(--space-3);
-  border-radius: 9999px;
+  border-radius: var(--radius-control);
   border: 1px solid var(--color-border);
   background-color: var(--color-surface-elevated);
   color: var(--color-text);
   box-shadow: var(--shadow-button);
   font-size: var(--font-size-meta);
   font-weight: var(--font-weight-nav);
+}
+
+.vl-toast-status > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .vl-toast-status--empty {

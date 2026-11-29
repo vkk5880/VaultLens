@@ -135,7 +135,7 @@ export function LocalRecordPolicy({
                   ? 'vault'
                   : 'cloud'
             }
-            label={`Revision ${record.metadata.revision} · Policy v${policy.version}`}
+            label={`Policy v${policy.version} (rev ${record.metadata.revision})`}
           />
         </div>
 

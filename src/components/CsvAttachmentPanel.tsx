@@ -81,11 +81,18 @@ export function CsvAttachmentPanel({
   } | null>(null);
   const active = useRef<AbortController | null>(null);
   const exportReviewRef = useRef<((accepted: boolean) => void) | null>(null);
+  const localExportSessionRef = useRef(false);
+  const [exportSessionActive, setExportSessionActive] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
     exportReviewRef.current?.(false);
     exportReviewRef.current = null;
+    if (localExportSessionRef.current) {
+      localExportSessionRef.current = false;
+      setExportSessionActive(false);
+      void workspace.endExportSession?.().catch(() => {});
+    }
     setExportReview(null);
     setDelimiter(',');
     setHeader(null);
@@ -111,6 +118,10 @@ export function CsvAttachmentPanel({
       active.current = null;
       exportReviewRef.current?.(false);
       exportReviewRef.current = null;
+      if (localExportSessionRef.current) {
+        localExportSessionRef.current = false;
+        void workspace.endExportSession?.().catch(() => {});
+      }
     };
   }, [workspace, id, revision]);
 
@@ -173,10 +184,9 @@ export function CsvAttachmentPanel({
 
   const canInspectCsvDirectly = kind === 'document' && mime === 'text/csv';
   const isWorkbookMime = mime?.endsWith('spreadsheetml.sheet') ?? false;
-  const exportDeniedHint =
-    workspace.strictState === 'STRICT_READY'
-      ? "Device Only is active; authorize an online session and set the record's Allowed transfer to APPROVED_CLOUD to permit CSV export."
-      : "Ensure the record's Allowed transfer (and any ancestor policy) is set to APPROVED_CLOUD to permit CSV export.";
+  const exportDeniedHint = !workspace.onlineAllowed
+    ? "Device Only is active; authorize a local export session (below) and set the record's Allowed transfer to Eligible for reviewed public cloud requests to permit CSV export."
+    : "Ensure the record's Allowed transfer (and any ancestor policy) is set to Eligible for reviewed public cloud requests to permit CSV export.";
 
   return (
     <section aria-label="CSV import and analysis" className="vl-analytics-panel">
@@ -626,6 +636,48 @@ export function CsvAttachmentPanel({
             </div>
           )}
         </fieldset>
+      )}
+
+      {manifest && (
+        <div className="vl-analytics-session-bar">
+          {!workspace.onlineAllowed && typeof workspace.beginExportSession === 'function' ? (
+            <UiButton
+              variant="outline"
+              icon="lock"
+              disabled={busy}
+              onClick={() =>
+                void run(async signal => {
+                  const prevQuery = result?.query;
+                  await workspace.beginExportSession!(true);
+                  localExportSessionRef.current = true;
+                  setExportSessionActive(true);
+                  if (prevQuery && !signal.aborted) {
+                    const refreshed = await workspace.queryAttachmentCsv(manifest, prevQuery, signal);
+                    if (!signal.aborted) setResult(refreshed);
+                  }
+                }, 'Export session active for this tab. Confirm CSV export after calculating.')
+              }
+            >
+              Authorize CSV export session
+            </UiButton>
+          ) : exportSessionActive && typeof workspace.endExportSession === 'function' ? (
+            <UiButton
+              variant="outline"
+              icon="shield"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  localExportSessionRef.current = false;
+                  setExportSessionActive(false);
+                  await workspace.endExportSession!();
+                  setResult(undefined);
+                }, 'Export session closed and Device Only restored.')
+              }
+            >
+              End export session
+            </UiButton>
+          ) : null}
+        </div>
       )}
 
       {manifest && (

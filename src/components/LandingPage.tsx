@@ -310,10 +310,10 @@ export function LandingPage({ onLaunch, repositoryUrl }: LandingPageProps) {
             >
               {TRUST_HIGHLIGHTS.map(item => (
                 <div key={item.label} className="vl-landing__highlight">
+                  <dt className="vl-landing__highlight-label">{item.label}</dt>
                   <dd className="vl-landing__highlight-metric vl-tabular">
                     {item.metric}
                   </dd>
-                  <dt className="vl-landing__highlight-label">{item.label}</dt>
                 </div>
               ))}
             </dl>

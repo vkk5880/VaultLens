@@ -26,6 +26,10 @@ export function CloudDrafts({
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [expanded, setExpanded] = useState(defaultExpanded);
+
+  useEffect(() => {
+    if (defaultExpanded) setExpanded(true);
+  }, [defaultExpanded]);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [hasSavedIntent, setHasSavedIntent] = useState(false);
 

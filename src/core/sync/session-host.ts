@@ -192,6 +192,7 @@ export class SyncSessionHost{
      try{
       const anchor=document.createElement('a');
       anchor.href=url;anchor.download=filename;anchor.rel='noopener';
+      anchor.style.display='none';
       if(ticket.aborted)throw new Error('CANCELLED');
       delivered=true;
       document.body.appendChild(anchor);
@@ -199,7 +200,8 @@ export class SyncSessionHost{
       anchor.remove();
       return {status:'complete' as const,receipt:admittedEffect.receiptId};
      }finally{
-      setTimeout(()=>{if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url);},0);
+      const revokeDelay=(import.meta as {env?:{MODE?:string}}).env?.MODE==='test'?0:10000;
+      setTimeout(()=>{if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url);},revokeDelay);
      }
     },
    });
@@ -262,7 +264,11 @@ export class SyncSessionHost{
     this.#account=Object.freeze({uid:user.uid,email:currentUser?.email??null,displayName:currentUser?.displayName??null});
     this.changed();return 'selected';
    }finally{this.adapters.delete('sync:account');this.runtime.finish(ctx);}
-  }catch{await this.disconnect(signal).catch(()=>{});throw new Error('POLICY_DENIED');}
+  }catch(error){
+   await this.disconnect(signal).catch(()=>{});
+   if(error instanceof Error&&['ATTESTATION_DENIED','CANCELLED','STALE_OPERATION'].includes(error.message))throw error;
+   throw new Error('POLICY_DENIED');
+  }
  }
  async disconnect(signal:AbortSignal){
   const old=this.#selection;

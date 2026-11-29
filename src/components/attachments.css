@@ -79,39 +79,46 @@
 }
 
 .vl-attach-dropzone__control {
+  position: relative;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: var(--space-2);
 }
 
 .vl-attach-dropzone__label {
-  font-size: var(--font-size-button);
-  font-weight: var(--font-weight-button);
-  line-height: var(--line-height-heading);
-  color: var(--color-text);
-}
-
-.vl-attach-dropzone__input {
-  display: block;
-  width: 100%;
-  max-width: 100%;
-  min-height: var(--control-height-input);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--control-height-button);
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--color-border-strong);
   border-radius: var(--radius-control);
-  background-color: var(--color-surface-muted);
+  background-color: var(--color-surface-elevated);
   color: var(--color-text);
-  font-family: var(--font-sans);
   font-size: var(--font-size-button);
+  font-weight: var(--font-weight-button);
+  line-height: var(--line-height-heading);
   cursor: pointer;
 }
 
-.vl-attach-dropzone__input:disabled {
-  cursor: not-allowed;
-  opacity: 0.6;
+.vl-attach-dropzone__label:hover {
+  background-color: var(--color-surface-muted);
 }
 
-.vl-attach-dropzone__input:focus-visible {
+.vl-attach-dropzone__input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.vl-attach-dropzone__control:focus-within .vl-attach-dropzone__label {
   outline: var(--focus-ring-width) solid var(--color-focus);
   outline-offset: var(--focus-ring-offset);
 }
@@ -210,7 +217,7 @@
 
 .vl-attach-range-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
   gap: var(--space-3);
   min-width: 0;
 }
@@ -338,6 +345,8 @@
 }
 
 .vl-attach-table {
+  display: table;
+  overflow: visible;
   width: 100%;
   border-collapse: collapse;
   font-size: var(--font-size-body);
@@ -426,7 +435,7 @@
 
 .vl-workbook-columns {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
   gap: var(--space-3);
   min-width: 0;
 }

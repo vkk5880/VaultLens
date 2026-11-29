@@ -2,6 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CHAT_PROMPT_LIMIT, appendChatPreview } from '../core/contracts/runtime';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { CloudPreview } from '../core/ai/cloud-workspace';
+import { publicQuestion } from '../core/ai/redaction';
+import {
+  exactPublicUrls,
+  publicUrl,
+  type GroundingSelection,
+  type WebFeature,
+} from '../core/ai/public-web-tools';
+import type { GroundedDisplay } from '../core/ai/grounding';
 import type { ComposerMode } from '../core/ai/route-policy';
 import { ChatControls, preferLocal } from './ChatControls';
 import { SafeMarkdown } from './SafeMarkdown';
@@ -13,6 +21,7 @@ import { CloudReview } from './CloudReview';
 import { MediaReview } from './MediaReview';
 import { RedactionReview } from './RedactionReview';
 import { UiButton } from './UiButton';
+import { UiSelect, UiTextInput } from './UiField';
 import { UiBanner, UiToastStatus } from './UiFeedback';
 import { UiStatusPill } from './UiStatus';
 import './chat.css';
@@ -65,23 +74,33 @@ export function CloudComposer({
   const [publicText, setPublicText] = useState('');
   const [partial, setPartial] = useState('');
   const [completedAggregate, setCompletedAggregate] = useState('');
+  const [groundingFeature, setGroundingFeature] = useState<'none' | WebFeature>('none');
+  const [groundingUrlsText, setGroundingUrlsText] = useState('');
+  const [groundedResult, setGroundedResult] = useState<GroundedDisplay | null>(null);
   const controller = useRef<AbortController | null>(null);
   const generation = useRef(0);
   const action = useRef(false);
   const mediaInput = useRef<HTMLInputElement | null>(null);
-  const [routeReady, setRouteReady] = useState(workspace.aiState === 'ready');
+  const [routeReady, setRouteReady] = useState(
+    workspace.aiState === 'ready' || workspace.localSynthesisAvailable === true,
+  );
 
   useEffect(() => {
     const timer = window.setInterval(
-      () => setRouteReady(workspace.aiState === 'ready'),
+      () =>
+        setRouteReady(
+          workspace.aiState === 'ready' ||
+            (mode === 'auto' && workspace.localSynthesisAvailable === true),
+        ),
       250,
     );
     return () => window.clearInterval(timer);
-  }, [workspace]);
+  }, [workspace, mode]);
 
   const localPreferred = preferLocal(
     mode,
-    routeReady,
+    workspace.aiState === 'ready' ||
+      (mode === 'auto' && (routeReady || workspace.localSynthesisAvailable === true)),
     workspace.cloudAIAvailable,
   );
   const current = (ticket: number) =>
@@ -120,9 +139,9 @@ export function CloudComposer({
           action.current = false;
           setBusy(false);
           onActive(false);
-          if (workspace.strictState !== 'STRICT_READY') {
+          if (workspace.onlineAllowed) {
             setStatus(old =>
-              [old, 'Cloud blocked; Device Only teardown is not verified.']
+              [old, 'Cloud session remained active; return to Device Only before retrying.']
                 .filter(Boolean)
                 .join(' '),
             );
@@ -131,10 +150,13 @@ export function CloudComposer({
       });
     setPreview(null);
     setCompletedAggregate('');
+    setGroundedResult(null);
     setAggregateMode(false);
     setAggregate(null);
     setMedia([]);
     setMediaConfirmed(false);
+    setGroundingFeature('none');
+    setGroundingUrlsText('');
     setPartial('');
     setApproved(false);
     setPublicText('');
@@ -150,7 +172,10 @@ export function CloudComposer({
     setAggregate(null);
     setMedia([]);
     setMediaConfirmed(false);
+    setGroundingFeature('none');
+    setGroundingUrlsText('');
     setCompletedAggregate('');
+    setGroundedResult(null);
     if (mediaInput.current) mediaInput.current.value = '';
   }, [thread, revision, mode, parentId, regenerateUserId, cancel]);
 
@@ -158,7 +183,10 @@ export function CloudComposer({
   // unreviewed public file/aggregate selection on every keystroke.
   useEffect(() => {
     if (controller.current) cancel();
-    else setCompletedAggregate('');
+    else {
+      setCompletedAggregate('');
+      setGroundedResult(null);
+    }
   }, [question, cancel]);
 
   useEffect(() => {
@@ -189,11 +217,47 @@ export function CloudComposer({
       mode === 'cloud-only' &&
       parentId === undefined &&
       regenerateUserId === undefined;
+    const groundingAllowed =
+      workspace.cloudGroundingAvailable === true &&
+      mode === 'cloud-only' &&
+      !aggregateMode &&
+      media.length === 0 &&
+      parentId === undefined &&
+      regenerateUserId === undefined;
+    const parsedGroundingUrls = groundingUrlsText
+      .split(/[\s,]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    const groundingSelection: GroundingSelection | undefined =
+      groundingAllowed && groundingFeature !== 'none'
+        ? {
+            feature: groundingFeature,
+            urls: groundingFeature === 'url-context' ? parsedGroundingUrls : [],
+          }
+        : undefined;
     if (
       (mediaAllowed && media.length > 0 && !mediaConfirmed) ||
       (aggregateMode && (!aggregateAllowed || !aggregate))
     ) {
       return;
+    }
+    if (mode !== 'sanitize-cloud' && !publicQuestion(question, [])) {
+      setStatus(
+        'Direct cloud review requires a public question up to 2,048 UTF-8 bytes without emails, phone numbers, secrets, or URL query strings. Switch to Sanitize & cloud or edit the draft.',
+      );
+      return;
+    }
+    if (groundingSelection?.feature === 'url-context') {
+      if (
+        groundingSelection.urls.length === 0 ||
+        !groundingSelection.urls.every(url => publicUrl(url)) ||
+        !exactPublicUrls(question, groundingSelection.urls)
+      ) {
+        setStatus(
+          'URL Context requires valid HTTPS public URLs (no query/hash) matching the exact URLs included in your question.',
+        );
+        return;
+      }
     }
     action.current = true;
     const lease = new AbortController();
@@ -203,6 +267,7 @@ export function CloudComposer({
     onActive(true);
     setStatus('');
     setCompletedAggregate('');
+    setGroundedResult(null);
     try {
       const value = await workspace.prepareCloudAI(
         thread,
@@ -218,14 +283,22 @@ export function CloudComposer({
           : undefined,
         parentId,
         regenerateUserId,
+        groundingSelection,
       );
       if (ticket !== generation.current || lease.signal.aborted) return;
       setPreview(value);
       if (value.kind === 'redaction') setPublicText(value.value.question);
-    } catch {
+    } catch (error) {
       if (current(ticket)) {
+        const code = error instanceof Error ? error.message : '';
         cancel();
-        setStatus('Cloud setup unavailable. Nothing was sent for inference.');
+        if (code === 'ATTESTATION_DENIED') {
+          setStatus('App Check verification failed. Verify App Check configuration before retrying.');
+        } else if (code === 'MODEL_UNAVAILABLE') {
+          setStatus('Cloud model or grounding gate unavailable in the current project configuration.');
+        } else {
+          setStatus('Cloud setup unavailable. Nothing was sent for inference.');
+        }
       }
     } finally {
       if (current(ticket)) {
@@ -337,9 +410,9 @@ export function CloudComposer({
     if (mediaInput.current) mediaInput.current.value = '';
     setStatus(
       message +
-        (workspace.strictState === 'STRICT_READY'
-          ? ''
-          : ' Device Only teardown is not verified; cloud remains blocked.'),
+        (workspace.onlineAllowed
+          ? ' Online session remained open; return to Device Only when finished.'
+          : ''),
     );
     setBusy(false);
     onActive(false);
@@ -402,6 +475,23 @@ export function CloudComposer({
     action.current = true;
     setBusy(true);
     try {
+      let isGrounding = false;
+      if (preview?.kind === 'review') {
+        try {
+          isGrounding = readPayload(preview.value.candidate).purpose === 'grounding';
+        } catch {
+          isGrounding = false;
+        }
+      }
+      if (isGrounding && typeof workspace.sendGroundingAI === 'function') {
+        const sent = await workspace.sendGroundingAI(id);
+        const display = sent ? await workspace.readGroundingAI?.() : null;
+        if (current(ticket)) {
+          if (display) setGroundedResult(display);
+          finish(ticket, display ? 'Grounded public response displayed locally (not saved to chat).' : 'Grounded response unavailable.');
+        }
+        return;
+      }
       await workspace.sendCloudAI(id, value => {
         if (current(ticket)) setPartial(old => appendChatPreview(old, value));
       });
@@ -418,6 +508,8 @@ export function CloudComposer({
         setAggregate(null);
         setMedia([]);
         setMediaConfirmed(false);
+        setGroundingFeature('none');
+        setGroundingUrlsText('');
         if (mediaInput.current) mediaInput.current.value = '';
         let message = 'Response saved locally.';
         try {
@@ -428,9 +520,9 @@ export function CloudComposer({
         }
         setStatus(
           message +
-            (workspace.strictState === 'STRICT_READY'
-              ? ''
-              : ' Device Only teardown is not verified; cloud remains blocked.'),
+            (workspace.onlineAllowed
+              ? ' Online session remained open; return to Device Only when finished.'
+              : ''),
         );
         setBusy(false);
         onActive(false);
@@ -450,16 +542,23 @@ export function CloudComposer({
     }
   }
 
-  if (!workspace.cloudAIAvailable && !preview && !busy && !completedAggregate) {
+  if (
+    !workspace.cloudAIAvailable &&
+    !preview &&
+    !busy &&
+    !completedAggregate &&
+    !groundedResult
+  ) {
     return null;
   }
 
   if (
     controlledMode !== undefined &&
-    localPreferred &&
+    (workspace.strictState === 'STRICT_PENDING' || localPreferred) &&
     !preview &&
     !busy &&
-    !completedAggregate
+    !completedAggregate &&
+    !groundedResult
   ) {
     return null;
   }
@@ -494,7 +593,16 @@ export function CloudComposer({
     workspace.cloudMediaAvailable &&
     mode === 'cloud-only' &&
     !aggregateMode &&
+    groundingFeature === 'none' &&
     regenerateUserId === undefined;
+  const showGroundingOption =
+    workspace.cloudGroundingAvailable === true &&
+    mode === 'cloud-only' &&
+    !aggregateMode &&
+    media.length === 0 &&
+    parentId === undefined &&
+    regenerateUserId === undefined;
+  const includeRewriteStep = mode === 'sanitize-cloud' || preview?.kind === 'redaction';
 
   const activeStep: 'rewrite' | 'review' | 'send' | null = preview
     ? preview.kind === 'redaction'
@@ -596,7 +704,7 @@ export function CloudComposer({
               </summary>
               <div className="vl-cloud-disclosure__body">
                 <label className="vl-cloud-file-label">
-                  <span>Public media (optional)</span>
+                  <span>Select public files (JPEG, PNG, PDF, WAV, MP4)</span>
                   <input
                     ref={mediaInput}
                     type="file"
@@ -624,6 +732,46 @@ export function CloudComposer({
                       nonpersonal and nonconfidential.
                     </span>
                   </label>
+                ) : null}
+              </div>
+            </details>
+          ) : null}
+
+          {showGroundingOption ? (
+            <details className="vl-cloud-disclosure">
+              <summary className="vl-cloud-disclosure__summary">
+                Cloud grounding (optional)
+              </summary>
+              <div className="vl-cloud-disclosure__body">
+                <UiSelect
+                  label="Public web grounding"
+                  value={groundingFeature}
+                  disabled={disabled || busy}
+                  options={[
+                    { value: 'none', label: 'None (standard generation)' },
+                    { value: 'search', label: 'Google Search grounding (ephemeral display)' },
+                    { value: 'url-context', label: 'Public URL Context (ephemeral display)' },
+                  ]}
+                  onChange={event => {
+                    const next = event.target.value;
+                    if (next === 'none' || next === 'search' || next === 'url-context') {
+                      setGroundingFeature(next);
+                      if (next !== 'url-context') setGroundingUrlsText('');
+                      else if (!groundingUrlsText.trim()) {
+                        const detected = question.match(/https:\/\/[^\s<>"']+/gi) ?? [];
+                        if (detected.length > 0) setGroundingUrlsText(detected.join('\n'));
+                      }
+                    }
+                  }}
+                />
+                {groundingFeature === 'url-context' ? (
+                  <UiTextInput
+                    label="Exact public HTTPS URLs (comma or space separated)"
+                    value={groundingUrlsText}
+                    disabled={disabled || busy}
+                    helperText="Must match the exact HTTPS URL(s) written in your prompt above."
+                    onChange={event => setGroundingUrlsText(event.target.value)}
+                  />
                 ) : null}
               </div>
             </details>
@@ -678,16 +826,18 @@ export function CloudComposer({
 
       {activeStep ? (
         <ol className="vl-cloud-stepper" aria-label="Online review steps">
-          <li
-            className={
-              activeStep === 'rewrite'
-                ? 'vl-cloud-step vl-selected'
-                : 'vl-cloud-step'
-            }
-            aria-current={activeStep === 'rewrite' ? 'step' : undefined}
-          >
-            1. Rewrite public question
-          </li>
+          {includeRewriteStep ? (
+            <li
+              className={
+                activeStep === 'rewrite'
+                  ? 'vl-cloud-step vl-selected'
+                  : 'vl-cloud-step'
+              }
+              aria-current={activeStep === 'rewrite' ? 'step' : undefined}
+            >
+              1. Rewrite public question
+            </li>
+          ) : null}
           <li
             className={
               activeStep === 'review'
@@ -696,7 +846,7 @@ export function CloudComposer({
             }
             aria-current={activeStep === 'review' ? 'step' : undefined}
           >
-            2. Exact request review
+            {includeRewriteStep ? '2. Exact request review' : '1. Exact request review'}
           </li>
           <li
             className={
@@ -706,7 +856,7 @@ export function CloudComposer({
             }
             aria-current={activeStep === 'send' ? 'step' : undefined}
           >
-            3. Send approved
+            {includeRewriteStep ? '3. Send approved' : '2. Send approved'}
           </li>
         </ol>
       ) : null}
@@ -911,6 +1061,33 @@ export function CloudComposer({
             />
           </div>
           <SafeMarkdown text={completedAggregate} enhanced />
+        </section>
+      ) : null}
+
+      {groundedResult ? (
+        <section
+          aria-label="Grounded public response"
+          className="vl-cloud-aggregate-result"
+        >
+          <div className="vl-cloud-aggregate-result__header">
+            <UiStatusPill
+              tone="cloud"
+              icon="cloud"
+              label={`Ephemeral grounded display (${groundedResult.feature}) — not saved`}
+            />
+          </div>
+          <SafeMarkdown text={groundedResult.text} enhanced />
+          {groundedResult.sources.length > 0 ? (
+            <ul className="vl-grounded-sources" aria-label="Grounded web sources">
+              {groundedResult.sources.map((src, idx) => (
+                <li key={`${src.url}:${idx}`}>
+                  <a href={src.url} target="_blank" rel="noopener noreferrer">
+                    {src.title || src.url}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </section>
       ) : null}
 

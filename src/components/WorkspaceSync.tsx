@@ -153,7 +153,8 @@ function QueueItemCard({
           {row.state === 'uncertain' ? (
             <p className="vl-sync-card__lead">
               Receipt status is uncertain. Checking the server receipt never authorizes
-              automatic replay.
+              automatic replay; if absent on the server, disconnect the account to quarantine it
+              before staging a fresh revision.
             </p>
           ) : pendingExhausted ? (
             <p className="vl-sync-card__lead">
@@ -187,6 +188,13 @@ function QueueItemCard({
             </UiButton>
           </div>
         </form>
+      ) : null}
+
+      {row.state === 'quarantined' ? (
+        <p className="vl-sync-card__lead">
+          Quarantined after disconnecting or session revocation. Re-stage the current record
+          revision above if you still want to sync it.
+        </p>
       ) : null}
     </li>
   );
@@ -443,6 +451,7 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
       <SyncAccount
         enabled={workspace.syncEnabled}
         selected={workspace.syncSelected}
+        accountLabel={workspace.syncAccountLabel ?? null}
         pending={busy}
         outcome={outcome}
         onSelect={() =>
@@ -687,6 +696,21 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                     minRows={2}
                     className="vl-sync-mono-field"
                   />
+                  <div className="vl-sync-card__actions">
+                    <UiButton
+                      type="button"
+                      variant="outline"
+                      icon="copy"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(retention.secret).then(
+                          () => setStatus('Recovery secret copied to clipboard.'),
+                          () => setStatus('Clipboard unavailable; copy the recovery secret manually.'),
+                        );
+                      }}
+                    >
+                      Copy recovery secret
+                    </UiButton>
+                  </div>
                   <UiTextarea
                     label="Local wrapped key"
                     readOnly
@@ -694,6 +718,21 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                     minRows={4}
                     className="vl-sync-mono-field"
                   />
+                  <div className="vl-sync-card__actions">
+                    <UiButton
+                      type="button"
+                      variant="outline"
+                      icon="copy"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(retention.envelope).then(
+                          () => setStatus('Wrapped key copied to clipboard.'),
+                          () => setStatus('Clipboard unavailable; copy the wrapped key manually.'),
+                        );
+                      }}
+                    >
+                      Copy wrapped key
+                    </UiButton>
+                  </div>
                 </div>
               ) : null}
             </UiDialog>
@@ -942,7 +981,15 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                 variant="outline"
                 icon="refresh"
                 disabled={busy}
-                onClick={() => void run(async () => setQueue(await workspace.syncQueue()))}
+                onClick={() =>
+                  void run(async () => {
+                    const nextQueue = await workspace.syncQueue();
+                    setQueue(nextQueue);
+                    setStatus(
+                      `Encrypted queue refreshed (${nextQueue.length} item${nextQueue.length === 1 ? '' : 's'}).`,
+                    );
+                  })
+                }
               >
                 Refresh encrypted queue
               </UiButton>
@@ -1037,7 +1084,13 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                 icon="refresh"
                 disabled={busy}
                 onClick={() =>
-                  void run(async () => setActions(await workspace.pendingSyncActions()))
+                  void run(async () => {
+                    const nextActions = await workspace.pendingSyncActions();
+                    setActions(nextActions);
+                    setStatus(
+                      `Pending remote actions refreshed (${nextActions.length} item${nextActions.length === 1 ? '' : 's'}).`,
+                    );
+                  })
                 }
               >
                 Refresh pending remote actions
@@ -1090,44 +1143,49 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
               </ul>
             ) : null}
 
-            <form
-              className="vl-sync-form"
-              onSubmit={event => {
-                event.preventDefault();
-                const id = cleanupId;
-                setCleanupId('');
-                if (
-                  !window.confirm(
-                    'Authorize remote cleanup for this pending intent? Previous copies outside this service cannot be erased.',
-                  )
-                ) {
-                  return;
-                }
-                void run(async () => {
-                  setStatus(
-                    (await workspace.cleanupRemote(id, true)) === 'complete'
-                      ? 'Remote deletion acknowledged.'
-                      : 'Remote cleanup remains pending.',
-                  );
-                  setActions(await workspace.pendingSyncActions());
-                });
-              }}
-            >
-              <UiTextInput
-                label="Remote cleanup intent ID"
-                name="cleanup"
-                maxLength={256}
-                required
-                disabled={busy}
-                value={cleanupId}
-                onChange={event => setCleanupId(event.currentTarget.value)}
-              />
-              <div className="vl-sync-card__actions">
-                <UiButton type="submit" variant="outline" disabled={busy}>
-                  Run bounded cleanup
-                </UiButton>
-              </div>
-            </form>
+            <details className="vl-analytics-details">
+              <summary className="vl-analytics-details__summary">
+                Manual cleanup by intent ID
+              </summary>
+              <form
+                className="vl-sync-form"
+                onSubmit={event => {
+                  event.preventDefault();
+                  const id = cleanupId;
+                  setCleanupId('');
+                  if (
+                    !window.confirm(
+                      'Authorize remote cleanup for this pending intent? Previous copies outside this service cannot be erased.',
+                    )
+                  ) {
+                    return;
+                  }
+                  void run(async () => {
+                    setStatus(
+                      (await workspace.cleanupRemote(id, true)) === 'complete'
+                        ? 'Remote deletion acknowledged.'
+                        : 'Remote cleanup remains pending.',
+                    );
+                    setActions(await workspace.pendingSyncActions());
+                  });
+                }}
+              >
+                <UiTextInput
+                  label="Remote cleanup intent ID"
+                  name="cleanup"
+                  maxLength={256}
+                  required
+                  disabled={busy}
+                  value={cleanupId}
+                  onChange={event => setCleanupId(event.currentTarget.value)}
+                />
+                <div className="vl-sync-card__actions">
+                  <UiButton type="submit" variant="outline" disabled={busy}>
+                    Run bounded cleanup
+                  </UiButton>
+                </div>
+              </form>
+            </details>
           </div>
 
           {/* Panel 4: Read-Only Remote Snapshot Recovery */}

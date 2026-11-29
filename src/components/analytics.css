@@ -382,10 +382,36 @@
 }
 
 .vl-analytics-table {
+  display: table;
+  overflow: visible;
   width: 100%;
   border-collapse: collapse;
   font-size: var(--font-size-body);
   line-height: var(--line-height-body);
+}
+
+.vl-chart-callout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  font-size: var(--font-size-meta);
+  color: var(--color-text);
+}
+
+.vl-chart-callout__series {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.vl-analytics-session-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .vl-analytics-table caption {

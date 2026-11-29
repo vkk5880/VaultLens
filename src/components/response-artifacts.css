@@ -196,12 +196,20 @@
 }
 
 .vl-sheet__table {
+  display: table;
+  overflow: visible;
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
   font-size: var(--font-size-body);
   line-height: var(--line-height-body);
   font-variant-numeric: tabular-nums;
+}
+
+.vl-cell-null {
+  color: var(--color-muted);
+  font-style: italic;
+  font-size: var(--font-size-meta);
 }
 
 .vl-sheet__corner {

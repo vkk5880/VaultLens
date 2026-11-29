@@ -17,6 +17,7 @@ export interface WorkspaceStorageProps {
   maintenanceBusy?: boolean | undefined;
   maintenanceStatus?: string | undefined;
   maintenanceWarning?: boolean | undefined;
+  view?: 'full' | 'backup' | undefined;
 }
 
 interface ConfirmDialogState {
@@ -42,6 +43,7 @@ export function WorkspaceStorage({
   maintenanceBusy = false,
   maintenanceStatus,
   maintenanceWarning = false,
+  view = 'full',
 }: WorkspaceStorageProps) {
   const [usage, setUsage] = useState<number | null>(null);
   const [quota, setQuota] = useState<number | null>(null);
@@ -52,6 +54,8 @@ export function WorkspaceStorage({
     useState<Awaited<ReturnType<LocalWorkspace['storageActivity']>> | undefined>();
   const [showBackup, setShowBackup] = useState(false);
   const [file, setFile] = useState<File | null>(null);
+  const [fileHeader, setFileHeader] = useState<{ tier: 'NORMAL' | 'VAULT' } | null>(null);
+  const [restoreVaultUnlockPassword, setRestoreVaultUnlockPassword] = useState('');
   const [restoreBackupPassword, setRestoreBackupPassword] = useState('');
   const [restoreSourcePassword, setRestoreSourcePassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -321,6 +325,7 @@ export function WorkspaceStorage({
         persisted={persisted}
         recoveryEnabled={workspace.recoveryEnabled && !busy}
         metrics={metrics}
+        view={view}
         onRequestPersistence={async () => {
           const storageApi = typeof navigator !== 'undefined' ? navigator.storage : undefined;
           if (!storageApi?.persist) {
@@ -390,9 +395,21 @@ export function WorkspaceStorage({
         onRestore={async selected => {
           setRestoreBackupPassword('');
           setRestoreSourcePassword('');
+          setRestoreVaultUnlockPassword('');
           lastRestoreConflictsRef.current = 0;
           setFile(selected);
+          setFileHeader(null);
           setStatus('');
+          try {
+            const header = workspace.inspectBackup ? await workspace.inspectBackup(selected) : null;
+            if (mountedRef.current && header) {
+              setFileHeader({ tier: header.tier });
+            }
+          } catch {
+            if (mountedRef.current) {
+              setStatus('Selected file is not a valid .vlbak archive.');
+            }
+          }
         }}
       />
 
@@ -411,7 +428,7 @@ export function WorkspaceStorage({
           <div className="vl-storage-card__header">
             <h3 className="vl-heading-card">Verify and restore backup</h3>
             <UiStatusPill
-              label={`${file.name} · ${formatBackupSize(file.size)}`}
+              label={`${file.name} · ${formatBackupSize(file.size)}${fileHeader ? ` · ${fileHeader.tier}` : ''}`}
               tone="neutral"
               icon="lock"
               className="vl-tabular"
@@ -422,6 +439,52 @@ export function WorkspaceStorage({
             tone="info"
             message="Conflict-zero additive restore: Existing records will not be overwritten."
           />
+
+          {fileHeader?.tier === 'VAULT' && metrics?.vaultStatus === 'locked' && (
+            <div className="vl-backup-vault-unlock">
+              <UiBanner
+                tone="warning"
+                message="Destination Vault is locked. Unlock your destination Vault below before restoring a Vault backup."
+              />
+              <div className="vl-backup-step__controls">
+                <UiPasswordInput
+                  label="Destination Vault password"
+                  name="restore-vault-unlock"
+                  autoComplete="off"
+                  disabled={busy}
+                  value={restoreVaultUnlockPassword}
+                  onChange={event => setRestoreVaultUnlockPassword(event.target.value)}
+                />
+                <UiButton
+                  type="button"
+                  variant="secondary"
+                  icon="unlock"
+                  busy={busy}
+                  disabled={busy || !restoreVaultUnlockPassword}
+                  onClick={() => {
+                    const secret = restoreVaultUnlockPassword;
+                    setRestoreVaultUnlockPassword('');
+                    setBusy(true);
+                    setStatus('');
+                    void (async () => {
+                      try {
+                        const vault = await workspace.openVault();
+                        await vault.unlock(secret, false);
+                        await refreshStorageOverview();
+                        setStatus('Destination Vault unlocked for restore.');
+                      } catch {
+                        setStatus('Destination Vault unlock failed. Check your Vault password.');
+                      } finally {
+                        setBusy(false);
+                      }
+                    })();
+                  }}
+                >
+                  Unlock destination Vault
+                </UiButton>
+              </div>
+            </div>
+          )}
 
           <form
             className="vl-backup-form"
@@ -439,6 +502,7 @@ export function WorkspaceStorage({
                 .restoreBackup(file, password, source, confirmRestore)
                 .then(async result => {
                   setFile(null);
+                  setFileHeader(null);
                   await onChanged();
                   void refreshStorageOverview();
                   setStatus(
@@ -461,6 +525,10 @@ export function WorkspaceStorage({
                     setStatus(
                       'Restore refused: one or more records or deletion markers already exist locally (existing records are never overwritten).',
                     );
+                  } else if (code === 'SAME_VAULT_NAMESPACE') {
+                    setStatus(
+                      'Restore refused: Vault backups can only be restored into a different or newly initialized destination Vault, not the same Vault that exported them.',
+                    );
                   } else if (code === 'STORAGE_FULL' || code === 'QUOTA') {
                     setStatus('Restore refused: local storage quota exceeded.');
                   } else {
@@ -481,14 +549,17 @@ export function WorkspaceStorage({
               value={restoreBackupPassword}
               onChange={event => setRestoreBackupPassword(event.target.value)}
             />
-            <UiPasswordInput
-              label="Source Vault password (Vault backups only)"
-              name="source-password"
-              autoComplete="off"
-              disabled={busy}
-              value={restoreSourcePassword}
-              onChange={event => setRestoreSourcePassword(event.target.value)}
-            />
+            {(!fileHeader || fileHeader.tier === 'VAULT') && (
+              <UiPasswordInput
+                label="Source Vault password (Vault backups only)"
+                name="source-password"
+                autoComplete="off"
+                required={fileHeader?.tier === 'VAULT'}
+                disabled={busy}
+                value={restoreSourcePassword}
+                onChange={event => setRestoreSourcePassword(event.target.value)}
+              />
+            )}
             <div className="vl-settings__actions">
               <UiButton type="submit" variant="primary" icon="lock" busy={busy} disabled={busy}>
                 Verify and restore
@@ -499,7 +570,9 @@ export function WorkspaceStorage({
                 onClick={() => {
                   setRestoreBackupPassword('');
                   setRestoreSourcePassword('');
+                  setRestoreVaultUnlockPassword('');
                   setFile(null);
+                  setFileHeader(null);
                   setStatus('');
                 }}
               >

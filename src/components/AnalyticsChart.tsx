@@ -1101,24 +1101,10 @@ export function AnalyticsChart({
           {safeActiveIndex !== null && (
             <div
               data-chart-callout="true"
-              className="vl-tabular"
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 'var(--space-2)',
-                marginBottom: 'var(--space-2)',
-                padding: 'var(--space-2) var(--space-3)',
-                borderRadius: 'var(--radius-control)',
-                border: '1px solid var(--color-border)',
-                backgroundColor: 'var(--color-surface-elevated)',
-                fontSize: 'var(--font-size-meta)',
-                color: 'var(--color-text)',
-              }}
+              className="vl-chart-callout vl-tabular"
             >
               <strong>{activeCategoryLabel}</strong>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-3)' }}>
+              <div className="vl-chart-callout__series">
                 {activeSeriesIndices.map(sIdx => {
                   const s = seriesList[sIdx]!;
                   const pt = s.points[safeActiveIndex];

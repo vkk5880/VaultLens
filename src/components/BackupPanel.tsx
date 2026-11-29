@@ -23,6 +23,9 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
   const [history, setHistory] = useState(false);
   const [secrets, setSecrets] = useState(false);
   const [password, setPassword] = useState('');
+  const [vaultPassword, setVaultPassword] = useState('');
+  const [vaultSnap, setVaultSnap] = useState<{ configured: boolean; unlocked: boolean } | null>(null);
+  const [vaultBusy, setVaultBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [sessionDialogOpen, setSessionDialogOpen] = useState(false);
@@ -46,13 +49,23 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
     void workspace
       .openVault()
       .then(vault => {
-        if (!disposed) unsubscribe = vault.subscribe(clear);
+        if (disposed) return;
+        const syncSnap = () => {
+          const snap = typeof vault.snapshot === 'function' ? vault.snapshot() : null;
+          setVaultSnap(snap ? { configured: snap.configured, unlocked: snap.unlocked } : null);
+        };
+        syncSnap();
+        unsubscribe = vault.subscribe(() => {
+          clear();
+          syncSnap();
+        });
       })
       .catch(() => {});
     return () => {
       disposed = true;
       generation.current++;
       pendingExportPassword.current = '';
+      setVaultPassword('');
       unsubscribe?.();
       unsubSync();
       void workspace.endBackupSession().catch(() => {});
@@ -81,6 +94,9 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
   };
 
   const eligibleItems = items.filter(item => item.kind !== 'secret' || secrets);
+  const passwordTooShort = password.length > 0 && password.trim().length < 12;
+  const passwordTooLong = new TextEncoder().encode(password).length > 1024;
+  const passwordValid = password.trim().length >= 12 && !passwordTooLong;
 
   return (
     <section
@@ -168,6 +184,53 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
               ? 'No export-eligible Vault items found. Unlock Vault and enable encrypted backup permission on the items you want to export.'
               : 'No export-eligible Normal records found. Only records whose privacy policy permits encrypted backup (and eligible deletion markers) appear here.'}
           </p>
+        )}
+
+        {tier === 'VAULT' && vaultSnap && vaultSnap.configured && !vaultSnap.unlocked && (
+          <div className="vl-backup-vault-unlock">
+            <UiBanner
+              tone="warning"
+              message="Starting a backup session locks the Vault. Unlock your Vault below without leaving this screen to list and export Vault records."
+            />
+            <div className="vl-backup-step__controls">
+              <UiPasswordInput
+                label="Vault unlock password"
+                name="backupVaultPassword"
+                autoComplete="off"
+                disabled={busy || vaultBusy}
+                value={vaultPassword}
+                onChange={event => setVaultPassword(event.target.value)}
+              />
+              <UiButton
+                type="button"
+                variant="secondary"
+                icon="unlock"
+                busy={vaultBusy}
+                disabled={busy || vaultBusy || !vaultPassword}
+                onClick={() => {
+                  const secret = vaultPassword;
+                  setVaultPassword('');
+                  setVaultBusy(true);
+                  setStatus('');
+                  void (async () => {
+                    try {
+                      const vault = await workspace.openVault();
+                      await vault.unlock(secret, false);
+                      const snap = typeof vault.snapshot === 'function' ? vault.snapshot() : null;
+                      setVaultSnap(snap ? { configured: snap.configured, unlocked: snap.unlocked } : null);
+                      setStatus('Vault unlocked for backup selection.');
+                    } catch {
+                      setStatus('Vault unlock failed. Check your Vault password.');
+                    } finally {
+                      setVaultBusy(false);
+                    }
+                  })();
+                }}
+              >
+                Unlock Vault for backup
+              </UiButton>
+            </div>
+          </div>
         )}
 
         {items.length > 0 && (
@@ -265,7 +328,7 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
           className="vl-backup-form"
           onSubmit={event => {
             event.preventDefault();
-            if (!sessionAuthorized || busy || !selected.length || !password) return;
+            if (!sessionAuthorized || busy || !selected.length || !passwordValid) return;
             pendingExportPassword.current = password;
             setPassword('');
             setExportDialogOpen(true);
@@ -278,6 +341,14 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
             required
             disabled={busy}
             value={password}
+            helperText="Use at least 12 characters (up to 1,024 UTF-8 bytes)."
+            error={
+              passwordTooShort
+                ? 'Backup password must be at least 12 characters.'
+                : passwordTooLong
+                  ? 'Backup password exceeds 1,024 UTF-8 bytes.'
+                  : undefined
+            }
             onChange={event => setPassword(event.target.value)}
           />
           <div className="vl-settings__actions">
@@ -286,7 +357,7 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
               variant="primary"
               icon="lock"
               busy={busy}
-              disabled={!sessionAuthorized || busy || !selected.length || !password}
+              disabled={!sessionAuthorized || busy || !selected.length || !passwordValid}
             >
               Export selected records
             </UiButton>

@@ -148,6 +148,9 @@
 }
 
 .vl-md-editor__cm-host .cm-editor {
+  position: relative;
+  display: flex;
+  flex-direction: column;
   min-height: 11rem;
   background-color: transparent;
   color: var(--color-text);
@@ -161,15 +164,48 @@
 }
 
 .vl-md-editor__cm-host .cm-scroller {
+  display: flex;
+  align-items: flex-start;
   font-family: var(--font-mono);
   line-height: var(--line-height-relaxed);
   overflow-x: auto;
 }
 
 .vl-md-editor__cm-host .cm-content {
+  flex-grow: 1;
   min-height: 11rem;
   padding: var(--space-3);
   caret-color: var(--color-text);
+  color: var(--color-text);
+}
+
+.vl-md-editor__cm-host .cm-lineWrapping {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.vl-md-editor__cm-host .cm-line {
+  padding: 0;
+}
+
+.vl-md-editor__cm-host .cm-cursor,
+.vl-md-editor__cm-host .cm-dropCursor {
+  border-left: 2px solid var(--color-text);
+}
+
+.vl-md-editor__cm-host .cm-selectionBackground,
+.vl-md-editor__cm-host .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground,
+.vl-md-editor__cm-host .cm-content ::selection {
+  background-color: var(--color-selected);
+}
+
+.vl-md-editor__cm-host .cm-activeLine {
+  background-color: var(--color-surface-muted);
+}
+
+.vl-md-editor__cm-host .cm-announced {
+  position: fixed;
+  top: -10000px;
 }
 
 .vl-md-editor__textarea {

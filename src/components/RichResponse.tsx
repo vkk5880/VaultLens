@@ -371,10 +371,25 @@ function renderDefaultBlockBody(
       );
     case 'sheet':
       return (
-        <p className="vl-text-meta vl-tabular">
-          {block.sheetName ? `${block.sheetName} · ` : ''}
-          Page {block.page} ({block.rows.length} of {block.totalRows} rows)
-        </p>
+        <div className="vl-sheet-inline-preview">
+          <p className="vl-text-meta vl-tabular">
+            {block.sheetName ? `${block.sheetName} · ` : ''}
+            Page {block.page} ({block.rows.length} of {block.totalRows} rows)
+          </p>
+          {block.rows.length > 0 ? (
+            <ResponseTable
+              columns={block.columns.slice(0, 32)}
+              rows={block.rows.slice(0, 8).map(r => r.cells)}
+              totalRows={block.totalRows}
+              mode="inline"
+              onExpand={
+                context.onOpenWorkspace
+                  ? triggerEl => context.onOpenWorkspace?.(context.turnId, block.blockId, triggerEl)
+                  : undefined
+              }
+            />
+          ) : null}
+        </div>
       );
     case 'diagram':
       return <ResponseDiagram block={block} mode="inline" />;

@@ -1,11 +1,12 @@
-/// <reference types="vite/client" />
+import './pdf-worker-shim';
+import { WorkerMessageHandler } from 'pdfjs-dist/build/pdf.worker.mjs';
 import { getDocument,GlobalWorkerOptions } from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { serveWorker } from '../core/contracts/worker-codec';
 import { localBinaryCodec,unpackLocal,encodeResult } from '../core/knowledge/local-processing';
 import { z } from 'zod';
 const selection=z.object({start:z.number().int().min(1).max(100),end:z.number().int().min(1).max(100)}).strict();
-GlobalWorkerOptions.workerSrc=workerUrl;
+(globalThis as {pdfjsWorker?:unknown}).pdfjsWorker={WorkerMessageHandler};
+GlobalWorkerOptions.workerSrc='pdfjs-fake-worker';
 GlobalWorkerOptions.workerPort=null;
 const endpoint=globalThis as unknown as Parameters<typeof serveWorker>[0];
 serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
@@ -14,8 +15,8 @@ serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
  const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new Uint8Array(bytes))),b=>b.toString(16).padStart(2,'0')).join('');
  const options={data:new Uint8Array(bytes),disableAutoFetch:true,disableStream:true,disableRange:true,
   useWorkerFetch:false,useSystemFonts:false,disableFontFace:true,useWasm:false,isEvalSupported:false,
-  stopAtErrors:true,enableXfa:false,verbosity:0};
- GlobalWorkerOptions.workerSrc=workerUrl;
+  disableWorkerRendering:true,stopAtErrors:true,enableXfa:false,verbosity:0};
+ GlobalWorkerOptions.workerSrc='pdfjs-fake-worker';
  GlobalWorkerOptions.workerPort=null;
  const loading=getDocument(options);
  const stop=()=>{void loading.destroy().catch(()=>{});};

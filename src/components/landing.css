@@ -137,7 +137,8 @@
 }
 
 .vl-landing__highlight {
-  display: grid;
+  display: flex;
+  flex-direction: column-reverse;
   gap: 2px;
   min-width: 0;
 }

@@ -77,7 +77,14 @@ export class FirebaseOnlineController{
     const handles=this.#handles;
     if(!handles||ticket.aborted)throw new Error('CANCELLED');
     if(handles.check!==null){
-     const result=await this.prepared.token(handles.check,false);
+     const tokenAbort=AbortSignal.any([ticket,AbortSignal.timeout(10000)]);
+     const result=await new Promise<Awaited<ReturnType<Prepared['token']>>>((resolve,reject)=>{
+      const onAbort=()=>reject(new Error('ATTESTATION_DENIED'));
+      tokenAbort.addEventListener('abort',onAbort,{once:true});
+      this.prepared.token(handles.check!,false).then(resolve,()=>reject(new Error('ATTESTATION_DENIED')))
+       .finally(()=>tokenAbort.removeEventListener('abort',onAbort));
+      if(tokenAbort.aborted)onAbort();
+     });
      if(!result.token||ticket.aborted||handles.registry.signal.aborted||!this.target.current())throw new Error('ATTESTATION_DENIED');
     }else if(ticket.aborted||handles.registry.signal.aborted||!this.target.current()){
      throw new Error('CANCELLED');
@@ -98,7 +105,7 @@ export class FirebaseOnlineController{
    const binding=this.runtime.binding(ctx,[]);
    const snapshot=await dispatchControl(this.runtime,this.adapters,this.control('config'),ctx,binding,explicit,ticket=>{
     if(ticket.aborted||handles.registry.signal.aborted||!this.target.current())throw new Error('CANCELLED');
-    this.#remote??=this.prepared.remote(handles.app,handles.registry);
+    this.#remote??=this.prepared.remote(handles.app,handles.registry,this.target.verifiedModels[0]);
     return this.#remote.begin(ticket);
    });
    if(!snapshot)throw new Error('CONFIG_UNAVAILABLE');

@@ -9,7 +9,7 @@ import {
 } from './ArtifactWorkspace';
 import { RecordActions } from './RecordActions';
 import { VaultPanel } from './VaultPanel';
-import { Settings } from './Settings';
+import { Settings, type ThemeOption } from './Settings';
 import {
   KnowledgeBrowser,
   browserQuery,
@@ -20,7 +20,7 @@ import {
   type BrowserFilters,
 } from './KnowledgeBrowser';
 import { ChatSidebar } from './ChatSidebar';
-import { KnowledgeCapture } from './KnowledgeCapture';
+import { KnowledgeCapture, type ManualKnowledgeKind } from './KnowledgeCapture';
 import { LocalRecordEditor, type RecordEditorDraft } from './LocalRecordEditor';
 import { AttachmentPanel } from './AttachmentPanel';
 import { CsvAttachmentPanel } from './CsvAttachmentPanel';
@@ -204,7 +204,20 @@ export function LocalKnowledge({
   const [contextIds, setContextIds] = useState<string[]>([]);
   const [unsavedDrafts, setUnsavedDrafts] = useState<Record<string, RecordEditorDraft>>({});
   const [creatingNote, setCreatingNote] = useState(false);
+  const [captureDefaultKind, setCaptureDefaultKind] = useState<ManualKnowledgeKind>('note');
+  const [theme, setTheme] = useState<ThemeOption>('system');
   const artifactTriggerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const root = document.documentElement;
+    root.style.colorScheme = theme === 'system' ? 'light dark' : theme;
+    if (theme === 'system') {
+      delete root.dataset.theme;
+    } else {
+      root.dataset.theme = theme;
+    }
+  }, [theme]);
 
   const lastLockStateRef = useRef<string | null>(null);
   const onVaultLock = useCallback(() => setVaultLockEpoch(n => n + 1), []);
@@ -907,6 +920,7 @@ export function LocalKnowledge({
             record={activeRecord}
             onChanged={refresh}
             lockEpoch={vaultLockEpoch}
+            hideInspector={inspectorOpen}
             followUpContext={followUpContext}
             onClearFollowUp={() => setFollowUpContext(null)}
             onBranchSwitch={() => {
@@ -1027,14 +1041,10 @@ export function LocalKnowledge({
       setInspectorOpen(false);
       artifactTriggerRef.current = null;
     };
-    const knowledgeChannel = new BroadcastChannel('vaultlens:knowledge-changed');
     const policyChannel = new BroadcastChannel('vaultlens:policy-invalidated');
-    knowledgeChannel.onmessage = invalidate;
     policyChannel.onmessage = invalidate;
     return () => {
-      knowledgeChannel.onmessage = null;
       policyChannel.onmessage = null;
-      knowledgeChannel.close();
       policyChannel.close();
     };
   }, []);
@@ -1118,7 +1128,11 @@ export function LocalKnowledge({
         onSelectSection={switchSection}
         onNewChat={workspace ? requestNewChat : undefined}
         newChatDisabled={!workspace || moving}
-        onSearch={() => switchSection('knowledge')}
+        onSearch={() => {
+          if (sectionRef.current !== 'knowledge') {
+            switchSection('knowledge');
+          }
+        }}
         vaultUnlocked={vaultUnlocked}
         onLockVault={vault ? () => vault.lock() : undefined}
         inspectorTarget={inspectorTarget}
@@ -1145,6 +1159,10 @@ export function LocalKnowledge({
               storagePolicy={activeItem.metadata.policy.storage}
               returnFocusRef={artifactTriggerRef}
               onAskFollowUp={setFollowUpContext}
+              analyticsResults={workspace.chatAnalyticsResults?.(
+                activeItem.metadata.id,
+                activeItem.metadata.revision,
+              )}
             />
           ) : undefined
         }
@@ -1203,9 +1221,15 @@ export function LocalKnowledge({
               loading={!storageError}
               storageError={storageError}
               onAskKnowledge={requestNewChat}
-              onExploreDocument={() => switchSection('knowledge')}
+              onExploreDocument={() => {
+                setCaptureDefaultKind('document');
+                switchSection('knowledge');
+              }}
               onAnalyzeSpreadsheet={() => switchSection('analytics')}
-              onCaptureKnowledge={() => switchSection('knowledge')}
+              onCaptureKnowledge={() => {
+                setCaptureDefaultKind('note');
+                switchSection('knowledge');
+              }}
             />
           )}
           {workspace && (
@@ -1232,9 +1256,15 @@ export function LocalKnowledge({
                           : undefined
                       }
                       onAskKnowledge={requestNewChat}
-                      onExploreDocument={() => switchSection('knowledge')}
+                      onExploreDocument={() => {
+                        setCaptureDefaultKind('document');
+                        switchSection('knowledge');
+                      }}
                       onAnalyzeSpreadsheet={() => switchSection('analytics')}
-                      onCaptureKnowledge={() => switchSection('knowledge')}
+                      onCaptureKnowledge={() => {
+                        setCaptureDefaultKind('note');
+                        switchSection('knowledge');
+                      }}
                     />
                   )}
                 </section>
@@ -1248,10 +1278,26 @@ export function LocalKnowledge({
                 >
                   <h2>Knowledge</h2>
                   <KnowledgeCapture
+                    defaultKind={captureDefaultKind}
                     lockEpoch={vaultLockEpoch}
                     onCapture={async input => {
                       const result = await workspace.capture(input);
                       await refresh();
+                      if (current.current === workspace) {
+                        const created =
+                          recordsRef.current.find(r => r.metadata.id === result.receipt.id) ??
+                          (typeof workspace.read === 'function'
+                            ? ((await workspace.read(result.receipt.id)) ?? undefined)
+                            : undefined);
+                        if (created && !recordsRef.current.some(r => r.metadata.id === created.metadata.id)) {
+                          const next = [...recordsRef.current, created];
+                          recordsRef.current = next;
+                          setRecords(next);
+                        }
+                        if (input.kind === 'document' && created) {
+                          applySelection(result.receipt.id, created);
+                        }
+                      }
                       setStatus(
                         result.index !== 'READY'
                           ? 'Saved locally. Indexing pending.'
@@ -1414,15 +1460,17 @@ export function LocalKnowledge({
                 <section id="workspace-notes" aria-label="Notes workspace" className="vl-section">
                   <div className="vl-knowledge-section-header">
                     <h2>Notes</h2>
-                    <UiButton
-                      variant="primary"
-                      icon="plus"
-                      busy={creatingNote}
-                      disabled={creatingNote || moving}
-                      onClick={requestNewNote}
-                    >
-                      New note
-                    </UiButton>
+                    {noteRecords.length > 0 ? (
+                      <UiButton
+                        variant="primary"
+                        icon="plus"
+                        busy={creatingNote}
+                        disabled={creatingNote || moving}
+                        onClick={requestNewNote}
+                      >
+                        New note
+                      </UiButton>
+                    ) : null}
                   </div>
                   {listPartial ? (
                     <UiBanner
@@ -1487,7 +1535,10 @@ export function LocalKnowledge({
                         <UiButton
                           variant="primary"
                           icon="plus"
-                          onClick={() => switchSection('knowledge')}
+                          onClick={() => {
+                            setCaptureDefaultKind('document');
+                            switchSection('knowledge');
+                          }}
                         >
                           Import CSV or workbook
                         </UiButton>
@@ -1511,6 +1562,8 @@ export function LocalKnowledge({
                     selected={item ?? null}
                     lockEpoch={vaultLockEpoch}
                     onChanged={refresh}
+                    theme={theme}
+                    onThemeChange={setTheme}
                   />
                 </section>
               )}

@@ -43,15 +43,17 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionItem[] = [
   { id: 'about', label: 'About', icon: 'info' },
 ] as const;
 
+export type ThemeOption = 'system' | 'light' | 'dark';
+
 export interface SettingsProps {
   workspace: LocalWorkspace;
   selected?: NormalRecord | null | undefined;
   lockEpoch?: number | undefined;
   onChanged?: (() => Promise<void>) | undefined;
   onOpenProductOverview?: (() => void) | undefined;
+  theme?: ThemeOption | undefined;
+  onThemeChange?: ((next: ThemeOption) => void) | undefined;
 }
-
-type ThemeOption = 'system' | 'light' | 'dark';
 
 function resolveSettingsDeviceReadiness(workspace: LocalWorkspace): DeviceReadiness {
   const raw = workspace.deviceReadiness ?? workspace.aiState;
@@ -78,6 +80,8 @@ export function Settings({
   lockEpoch,
   onChanged,
   onOpenProductOverview,
+  theme: controlledTheme,
+  onThemeChange,
 }: SettingsProps) {
   const baseId = useId();
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
@@ -107,7 +111,15 @@ export function Settings({
     [workspace],
   );
   const liveSnap = useSyncExternalStore(liveSubscribe, liveGetSnapshot, liveGetSnapshot);
-  const [theme, setTheme] = useState<ThemeOption>('system');
+  const [uncontrolledTheme, setUncontrolledTheme] = useState<ThemeOption>('system');
+  const theme = controlledTheme ?? uncontrolledTheme;
+  const setTheme = (next: ThemeOption) => {
+    if (onThemeChange) {
+      onThemeChange(next);
+    } else {
+      setUncontrolledTheme(next);
+    }
+  };
   const [reducedMotion, setReducedMotion] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -157,6 +169,7 @@ export function Settings({
   }, [workspace]);
 
   useEffect(() => {
+    if (controlledTheme !== undefined) return;
     const root = document.documentElement;
     const previousColorScheme = root.style.colorScheme;
     const previousTheme = root.dataset.theme;
@@ -174,7 +187,7 @@ export function Settings({
         root.dataset.theme = previousTheme;
       }
     };
-  }, [theme]);
+  }, [controlledTheme, theme]);
 
   useEffect(() => {
     if (activeSection !== 'ai') return;
@@ -418,7 +431,7 @@ export function Settings({
             <div className="vl-settings__panel">
               <DeviceStatus
                 readiness={deviceReadiness}
-                deviceOnly={state !== 'ONLINE_ALLOWED'}
+                deviceOnly={state !== 'ONLINE_ALLOWED' && !workspace.aiAvailable}
                 onPrepare={handlePrepareDeviceModel}
               />
               {config && (
@@ -540,11 +553,11 @@ export function Settings({
                   <h3 className="vl-heading-section">Backup &amp; restore</h3>
                 </div>
                 <p className="vl-settings__lead">
-                  Export encrypted `.vlbak` archives or verify and restore local records without
-                  overwriting existing entries.
+                  Export encrypted <code>.vlbak</code> archives or verify and restore local records
+                  without overwriting existing entries.
                 </p>
               </div>
-              <WorkspaceStorage workspace={workspace} onChanged={handleChanged} />
+              <WorkspaceStorage workspace={workspace} onChanged={handleChanged} view="backup" />
             </div>
           )}
 

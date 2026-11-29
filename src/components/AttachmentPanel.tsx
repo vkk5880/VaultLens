@@ -228,6 +228,7 @@ export function AttachmentPanel({
     }
     setStage('ready');
     setStatus('');
+    setBusy(false);
     setText(null);
     setPdf(null);
     setStartRaw('1');
@@ -237,6 +238,7 @@ export function AttachmentPanel({
     return () => {
       active.current?.abort();
       active.current = null;
+      setBusy(false);
     };
   }, [workspace, id, revision]);
 
@@ -278,8 +280,8 @@ export function AttachmentPanel({
     } finally {
       if (active.current === ctrl) {
         active.current = null;
-        if (!ctrl.signal.aborted) setBusy(false);
       }
+      setBusy(false);
     }
   }
 
@@ -814,7 +816,7 @@ export function AttachmentPanel({
         </div>
       )}
 
-      {isSpreadsheetAttachment && (
+      {mime === 'text/csv' && (
         <CsvAttachmentPanel
           workspace={workspace}
           id={id}

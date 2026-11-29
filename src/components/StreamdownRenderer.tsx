@@ -72,7 +72,7 @@ function usePrefersReducedMotion(): boolean {
 }
 
 function CodeBlockWithCopy({ language, codeText }: { language: string; codeText: string }) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'unavailable'>('idle');
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -84,25 +84,29 @@ function CodeBlockWithCopy({ language, codeText }: { language: string; codeText:
   }, []);
 
   async function handleCopy() {
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.clipboard ||
-      typeof navigator.clipboard.writeText !== 'function'
-    ) {
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(codeText);
-      setCopied(true);
+    const showTemporary = (next: 'copied' | 'unavailable') => {
+      setCopyState(next);
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
       }
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
-        setCopied(false);
+        setCopyState('idle');
       }, 1500);
+    };
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.clipboard ||
+      typeof navigator.clipboard.writeText !== 'function'
+    ) {
+      showTemporary('unavailable');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(codeText);
+      showTemporary('copied');
     } catch {
-      // Clipboard denied or unavailable; leave button state calm
+      showTemporary('unavailable');
     }
   }
 
@@ -116,12 +120,12 @@ function CodeBlockWithCopy({ language, codeText }: { language: string; codeText:
         )}
         <UiButton
           variant="ghost"
-          icon={copied ? 'check' : 'copy'}
+          icon={copyState === 'copied' ? 'check' : copyState === 'unavailable' ? 'warning' : 'copy'}
           iconSize={16}
           className="vl-code-block__copy"
           onClick={() => void handleCopy()}
         >
-          {copied ? 'Copied' : 'Copy code'}
+          {copyState === 'copied' ? 'Copied' : copyState === 'unavailable' ? 'Unavailable' : 'Copy code'}
         </UiButton>
       </div>
       <pre className="vl-markdown__pre">

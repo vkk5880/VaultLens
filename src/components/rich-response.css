@@ -164,6 +164,8 @@
 }
 
 .vl-response-table__table {
+  display: table;
+  overflow-x: visible;
   width: 100%;
   border-collapse: collapse;
   font-size: var(--font-size-body);
@@ -387,6 +389,8 @@
 }
 
 .vl-callout__table {
+  display: table;
+  overflow-x: visible;
   width: 100%;
   border-collapse: collapse;
   font-size: var(--font-size-body);

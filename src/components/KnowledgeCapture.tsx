@@ -81,6 +81,17 @@ export function KnowledgeCapture({
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const prevLockEpochRef = useRef(lockEpoch);
+  const prevDefaultKindRef = useRef(defaultKind);
+
+  useEffect(() => {
+    if (prevDefaultKindRef.current === defaultKind) return;
+    prevDefaultKindRef.current = defaultKind;
+    setKind(defaultKind);
+    setExpanded(true);
+    setExtras({});
+    setErrors({});
+    setStatus('');
+  }, [defaultKind]);
 
   useEffect(() => {
     if (prevLockEpochRef.current === lockEpoch) return;
@@ -133,7 +144,7 @@ export function KnowledgeCapture({
     if (!title.trim()) {
       nextErrors.title = 'Title is required.';
     }
-    if (!text.trim()) {
+    if (kind !== 'document' && !text.trim()) {
       nextErrors.text = `${kind === 'note' ? 'Note' : 'Content'} is required.`;
     }
 

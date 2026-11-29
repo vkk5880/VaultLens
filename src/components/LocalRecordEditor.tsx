@@ -217,7 +217,7 @@ export function LocalRecordEditor({
   function handleFormKeyDown(event: ReactKeyboardEvent<HTMLFormElement>) {
     if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 's') {
       event.preventDefault();
-      void saveCurrentDraft();
+      if (!busy && dirty) void saveCurrentDraft();
     }
   }
 
@@ -312,7 +312,7 @@ export function LocalRecordEditor({
           variant="primary"
           icon="check"
           busy={busy}
-          disabled={busy}
+          disabled={busy || !dirty}
         >
           Save revision
         </UiButton>

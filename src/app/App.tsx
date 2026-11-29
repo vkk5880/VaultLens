@@ -33,16 +33,20 @@ export function App({
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const scrollToHash = (hash: string) => {
+      if (hash && hash !== ABOUT_HASH && LANDING_SECTION_HASHES.has(hash) && typeof document !== 'undefined') {
+        const targetId = hash.slice(1);
+        window.requestAnimationFrame(() => {
+          document.getElementById(targetId)?.scrollIntoView({ block: 'start' });
+        });
+      }
+    };
+    scrollToHash(window.location.hash);
     const handleHashChange = () => {
       const hash = window.location.hash;
       if (LANDING_SECTION_HASHES.has(hash)) {
         setShowLanding(true);
-        if (hash !== ABOUT_HASH && typeof document !== 'undefined') {
-          const targetId = hash.slice(1);
-          window.requestAnimationFrame(() => {
-            document.getElementById(targetId)?.scrollIntoView({ block: 'start' });
-          });
-        }
+        scrollToHash(hash);
       } else {
         setShowLanding(false);
       }

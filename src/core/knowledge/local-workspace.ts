@@ -87,7 +87,9 @@ export interface AnalyticsCsvExportReview{
 /** Local capture only: no cloud, Vault content, model execution or sync. */
 export class LocalWorkspace {
  private readonly lifetime=new AbortController();
+ private readonly instanceId=crypto.randomUUID();
  private trace:{id:string;revision:number;value:ExecutionTrace}|undefined;
+ private chatAnalytics:{id:string;revision:number;results:ReadonlyMap<string,AnalyticsResult>}|undefined;
  private vault:VaultWorkspace|undefined;
  private vaultOpening:Promise<VaultWorkspace>|undefined;
  private readonly online:WorkspaceOnlineRuntime;
@@ -100,9 +102,9 @@ export class LocalWorkspace {
  private setupTask:Promise<void>|undefined;
  private readonly active=new Map<string,OperationContext>();
  private starting=0;
- private onlineOpening:{kind:'inference'|'sync'|'backup'|'live';lease:AbortController;settled:Promise<void>}|undefined;
+ private onlineOpening:{kind:'inference'|'sync'|'backup'|'live'|'export';lease:AbortController;settled:Promise<void>}|undefined;
  private get localWorkBusy(){return this.starting>0||this.active.size>0;}
- private async openOnline<T>(kind:'inference'|'sync'|'backup'|'live',signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
+ private async openOnline<T>(kind:'inference'|'sync'|'backup'|'live'|'export',signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
   if(signal.aborted||this.lifetime.signal.aborted||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline||this.vaultOpening||this.vault?.busy)throw new Error('BUSY');
   const lease=new AbortController();
    let settle!:()=>void;
@@ -162,7 +164,11 @@ export class LocalWorkspace {
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);
   this.changes=typeof BroadcastChannel==='function'?new BroadcastChannel('vaultlens:knowledge-changed'):undefined;
-  if(this.changes)this.changes.onmessage=()=>{this.trace=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.cancelAI();onChange();};
+  if(this.changes)this.changes.onmessage=event=>{
+   const senderId=(event?.data as {senderId?:unknown}|null)?.senderId;
+   if(senderId===this.instanceId)return;
+   this.trace=undefined;this.chatAnalytics=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.cancelAI();onChange();
+  };
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
   ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false,recoveryVerified:()=>boolean=()=>false,release?:WorkspaceRelease){
@@ -175,7 +181,7 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.trace=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.onlineOpening?.lease.abort();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes?.close();
+ close(){this.trace=undefined;this.chatAnalytics=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.onlineOpening?.lease.abort();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes?.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async openVault(){
   if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
@@ -188,8 +194,12 @@ export class LocalWorkspace {
  }
  syncSubscribe=(listener:()=>void)=>this.online.sync.subscribe(listener);
  get syncEnabled(){return this.online.sync.enabled;}
+ get syncAccountLabel(){const a=this.online.sync.account;return a?.email??a?.displayName??a?.uid??null;}
  get onlineAllowed(){return this.online.onlineAllowed;}
  routingStatus(){return this.online.routingStatus();}
+ chatAnalyticsResults(id:string,revision:number):ReadonlyMap<string,AnalyticsResult>|undefined{
+  return this.chatAnalytics?.id===id&&this.chatAnalytics.revision===revision?this.chatAnalytics.results:undefined;
+ }
  async executionTrace(id:string,revision:number){return this.run('retrieve',async ctx=>{
   const row=await this.repo.read(ctx,id);await this.repo.assertEpoch(ctx);
   return row?.metadata.revision===revision&&this.trace?.id===id&&this.trace.revision===revision?this.trace.value:null;
@@ -318,6 +328,7 @@ export class LocalWorkspace {
   });
  }
  get recoveryEnabled(){return this.recoveryVerified();}
+ inspectBackup(file:File){return inspectBackup(file);}
  async restoreBackup(file:File,password:string,sourcePassword:string,approve:(count:number,conflicts:number)=>Promise<boolean>){
   if(!this.recoveryVerified())throw new Error('POLICY_DENIED');
   const header=await inspectBackup(file);
@@ -329,7 +340,9 @@ export class LocalWorkspace {
    current:context=>this.isCurrent(context)&&this.recoveryVerified(),
    approve:(_context,count,conflicts)=>approve(count,conflicts)
   }));
-  this.changed();return result;
+  this.changed();
+  await this.repairIndex().catch(()=>{});
+  return result;
  }
  get vaultMovesEnabled(){return this.transitionVerified();}
  async recordPrivacyStatus(id:string,revision:number){
@@ -410,7 +423,7 @@ export class LocalWorkspace {
     return result;
   }finally{if(!registered)this.starting--;this.active.delete(operationId);}
  }
- private changed(){this.attachments.close();this.changes?.postMessage({type:'invalidate'});}
+ private changed(){this.attachments.close();this.changes?.postMessage({type:'invalidate',senderId:this.instanceId});}
  private persistent(ctx:OperationContext){
   return new PersistentIndex(this.db,this.repo,()=>{
    if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
@@ -497,7 +510,17 @@ export class LocalWorkspace {
  ):Promise<DispatchOutcome>{
   if(signal.aborted||this.lifetime.signal.aborted)return {status:'cancelled',potentiallySent:false};
   if(!this.attachmentAvailable('analytics')||!this.onlineAllowed)return {status:'denied',potentiallySent:false};
-  const receipt=await this.resolveAnalyticsExportReceipt(result,signal);
+  let resolvedResult=result;
+  let receipt=await this.resolveAnalyticsExportReceipt(resolvedResult,signal);
+  if(!receipt&&this.chatAnalytics){
+   const matchesChatResult=Array.from(this.chatAnalytics.results.values()).some(r=>r===result);
+   if(matchesChatResult){
+    try{
+     resolvedResult=await this.queryAttachmentCsv(result.manifest,result.query,signal);
+     receipt=await this.resolveAnalyticsExportReceipt(resolvedResult,signal);
+    }catch{receipt=null;}
+   }
+  }
   if(!receipt)return {status:'denied',potentiallySent:false};
   try{
    const eligible=await this.run('retrieve',async ctx=>{
@@ -601,8 +624,15 @@ export class LocalWorkspace {
  }
  get cloudAggregateAvailable(){return this.online.cloudAggregateAvailable;}
  get cloudMediaAvailable(){return this.online.cloudMediaAvailable;}
+ get cloudGroundingAvailable(){return this.online.cloudAvailable&&!!this.release?.inference?.cloud?.web;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
  get configRefreshAvailable(){return this.online.configRefreshAvailable;}
+ get exportActive(){return this.online.backupActive;}
+ beginExportSession(confirmed:boolean){
+  if(!confirmed||!this.attachmentAvailable('analytics'))throw new Error('POLICY_DENIED');
+  return this.openOnline('export',this.lifetime.signal,signal=>this.online.beginBackupSession(confirmed,signal));
+ }
+ endExportSession(){return this.online.endBackupSession();}
  refreshRoutingConfig(signal:AbortSignal){return this.openOnline('inference',signal,combined=>this.online.refreshRoutingConfig(combined));}
  async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:import('../ai/public-web-tools').GroundingSelection){
   if(grounding&&(mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
@@ -679,6 +709,7 @@ export class LocalWorkspace {
      return appendExchange(this.repo,ctx,thread,expected,text,answer,undefined,parentId,regenerateUserId);
     },combined);
     this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
+    this.chatAnalytics=answer.analyticsResults?{id:thread,revision:receipt.revision,results:answer.analyticsResults}:undefined;
     this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
     return answer;
    }catch(error){

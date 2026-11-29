@@ -56,11 +56,13 @@ const STARTER_PROMPTS = [
 function parseAssistantTurnMeta(text: string): {
   partialEvidence: boolean;
   uncitedInference: boolean;
+  cloudNotice: string | null;
   body: string;
 } {
   let remaining = text;
   let partialEvidence = false;
   let uncitedInference = false;
+  let cloudNotice: string | null = null;
   if (remaining.startsWith('[Partial evidence] ')) {
     partialEvidence = true;
     remaining = remaining.slice('[Partial evidence] '.length);
@@ -75,9 +77,33 @@ function parseAssistantTurnMeta(text: string): {
     uncitedInference = true;
     remaining = remaining.slice('[Uncited inference]'.length).trimStart();
   }
+  const cloudPrefixes: ReadonlyArray<readonly [string, string]> = [
+    ['[Ordinary generation; not live research]', 'Ordinary generation · Not live research'],
+    [
+      '[Local synthesis of ordinary public generation; not live research]',
+      'Local synthesis · Not live research',
+    ],
+    [
+      '[Unpersonalized public intermediate; not live research]',
+      'Public cloud response · Not live research',
+    ],
+  ];
+  for (const [prefix, label] of cloudPrefixes) {
+    if (remaining.startsWith(`${prefix} `)) {
+      cloudNotice = label;
+      remaining = remaining.slice(prefix.length + 1);
+      break;
+    }
+    if (remaining.startsWith(prefix)) {
+      cloudNotice = label;
+      remaining = remaining.slice(prefix.length).trimStart();
+      break;
+    }
+  }
   return {
     partialEvidence,
     uncitedInference,
+    cloudNotice,
     body: remaining || text,
   };
 }
@@ -91,6 +117,7 @@ export function LocalChat({
   workspace,
   onChanged,
   lockEpoch = 0,
+  hideInspector = false,
   onOpenWorkspace,
   followUpContext,
   onClearFollowUp,
@@ -100,6 +127,7 @@ export function LocalChat({
   workspace: LocalWorkspace;
   onChanged: () => Promise<void>;
   lockEpoch?: number;
+  hideInspector?: boolean | undefined;
   onOpenWorkspace?: RichResponseOpenHandler | undefined;
   followUpContext?: ArtifactFollowUpContext | null | undefined;
   onClearFollowUp?: (() => void) | undefined;
@@ -249,8 +277,32 @@ export function LocalChat({
     }
   }, [activeFollowUp]);
 
+  const getScrollContainer = useCallback((): HTMLElement | null => {
+    const el = transcriptRef.current;
+    if (!el) return null;
+    const shellScroll = el.closest<HTMLElement>('.vl-shell__scroll');
+    if (shellScroll && shellScroll.scrollHeight > shellScroll.clientHeight) {
+      return shellScroll;
+    }
+    return el;
+  }, []);
+
   useEffect(() => {
     const el = transcriptRef.current;
+    const shellScroll = el?.closest<HTMLElement>('.vl-shell__scroll');
+    if (!shellScroll) return;
+    const onShellScroll = () => {
+      if (shellScroll.scrollHeight <= shellScroll.clientHeight) return;
+      const nearBottom = distanceFromBottom(shellScroll) <= SCROLL_ANCHOR_THRESHOLD_PX;
+      isPinnedToBottom.current = nearBottom;
+      setShowJumpToLatest(!nearBottom);
+    };
+    shellScroll.addEventListener('scroll', onShellScroll, { passive: true });
+    return () => shellScroll.removeEventListener('scroll', onShellScroll);
+  }, []);
+
+  useEffect(() => {
+    const el = getScrollContainer();
     if (!el) return;
     if (isPinnedToBottom.current) {
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
@@ -258,10 +310,10 @@ export function LocalChat({
     } else if (partial || distanceFromBottom(el) > SCROLL_ANCHOR_THRESHOLD_PX) {
       setShowJumpToLatest(true);
     }
-  }, [partial, visible.length, activeBranchTipId]);
+  }, [partial, visible.length, activeBranchTipId, getScrollContainer]);
 
   const handleTranscriptScroll = () => {
-    const el = transcriptRef.current;
+    const el = getScrollContainer();
     if (!el) return;
     const nearBottom = distanceFromBottom(el) <= SCROLL_ANCHOR_THRESHOLD_PX;
     isPinnedToBottom.current = nearBottom;
@@ -269,7 +321,7 @@ export function LocalChat({
   };
 
   const handleJumpToLatest = () => {
-    const el = transcriptRef.current;
+    const el = getScrollContainer();
     if (el) {
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
     }
@@ -283,7 +335,7 @@ export function LocalChat({
     workspace.cloudAIAvailable && strict !== 'STRICT_PENDING' ? mode : 'auto';
   const localRoute = preferLocal(
     effectiveMode,
-    deviceState === 'ready' || workspace.localSynthesisAvailable === true,
+    deviceState === 'ready' || (effectiveMode === 'auto' && workspace.localSynthesisAvailable === true),
     workspace.cloudAIAvailable,
   );
   const selectedParent = visible.at(-1)?.id ?? null;
@@ -482,7 +534,7 @@ export function LocalChat({
         setStatus(
           workspace.strictState === 'STRICT_READY'
             ? 'Device Only active.'
-            : 'Device Only verification is still pending.',
+            : 'Device Only active for this tab. Prepare and reload the offline shell in Settings → Offline setup to enable cloud routing.',
         );
       })
       .catch(() => {
@@ -495,7 +547,11 @@ export function LocalChat({
 
   const handleStarterPrompt = (chip: (typeof STARTER_PROMPTS)[number]) => {
     if (blocked || !ready) return;
-    if (localReady && canAnswerLocally) {
+    const autoSendAllowed =
+      localReady &&
+      canAnswerLocally &&
+      (deviceState === 'ready' || chip.useTools);
+    if (autoSendAllowed) {
       if (chip.useTools && workspace.aiAvailable && !tools) {
         setTools(true);
       }
@@ -544,12 +600,14 @@ export function LocalChat({
             ) : null}
           </div>
         </div>
-        <ExecutionInspector
-          workspace={workspace}
-          id={id}
-          revision={revision}
-          lockEpoch={lockEpoch}
-        />
+        {!hideInspector ? (
+          <ExecutionInspector
+            workspace={workspace}
+            id={id}
+            revision={revision}
+            lockEpoch={lockEpoch}
+          />
+        ) : null}
         {tips.length > 1 && (
           <div className="vl-branch-bar" role="group" aria-label="Conversation branches">
             <UiButton
@@ -683,6 +741,9 @@ export function LocalChat({
                     <UiIcon name="shield" size={20} />
                   </span>
                   <strong className="vl-chat-turn__role">Assistant</strong>
+                  {meta.cloudNotice && (
+                    <UiStatusPill tone="cloud" icon="cloud" label={meta.cloudNotice} />
+                  )}
                   {meta.partialEvidence && <UiStatusPill tone="warning" label="Partial evidence" />}
                   {meta.uncitedInference && <UiStatusPill tone="neutral" label="Uncited inference" />}
                 </div>
@@ -977,11 +1038,17 @@ export function LocalChat({
                   Stop
                 </UiButton>
               ) : isCloudRoute ? (
-                <UiStatusPill
-                  tone="cloud"
+                <UiButton
+                  variant="secondary"
                   icon="eye"
-                  label="Review below to send"
-                />
+                  onClick={() => {
+                    const el = document.querySelector<HTMLElement>('.vl-cloud-composer');
+                    el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    el?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+                  }}
+                >
+                  Review below to send
+                </UiButton>
               ) : canAnswerLocally ? (
                 <UiButton
                   variant="primary"

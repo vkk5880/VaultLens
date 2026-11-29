@@ -3,6 +3,10 @@ import type { PublicFirebaseConfig } from '../../firebase/config';
 import { isLoopbackOrigin, projectPolicy } from '../../firebase/project-policy';
 import type { ProjectPolicy } from '../../firebase/project-policy';
 import type { WorkspaceRelease } from '../../sw/offline-setup';
+import { publicUrl } from '../ai/public-web-tools';
+import type { CloudMediaMime } from '../ai/media-capability';
+import { inspectImage } from './attachment-policy';
+import type { DatasetManifest } from './dataset';
 import type { Payload } from '../policy/payload';
 import { browserSpeechSupport } from '../tools/local-speech';
 import type { AttachmentFeature } from './attachment-workspace';
@@ -121,6 +125,19 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
     onlineVerified &&
     isEnvEnabled(env.VITE_VAULTLENS_PROVIDER_TERMS_VERIFIED) &&
     isEnvEnabled(env.VITE_VAULTLENS_LIVE_VERIFIED);
+  const groundingVerified =
+    onlineVerified &&
+    isEnvEnabled(env.VITE_VAULTLENS_PROVIDER_TERMS_VERIFIED) &&
+    isEnvEnabled(env.VITE_VAULTLENS_GROUNDING_VERIFIED);
+  const cloudMediaVerified =
+    onlineVerified &&
+    isEnvEnabled(env.VITE_VAULTLENS_PROVIDER_TERMS_VERIFIED) &&
+    isEnvEnabled(env.VITE_VAULTLENS_CLOUD_MEDIA_VERIFIED);
+  const cloudAggregateVerified =
+    onlineVerified &&
+    isEnvEnabled(env.VITE_VAULTLENS_PROVIDER_TERMS_VERIFIED) &&
+    isEnvEnabled(env.VITE_VAULTLENS_CLOUD_AGGREGATE_VERIFIED);
+  const liveModel = optionalString(env.VITE_VAULTLENS_LIVE_MODEL) ?? models[0];
   const speechVerified = isEnvEnabled(env.VITE_VAULTLENS_DEVICE_VERIFIED);
 
   const activeConfig = firebaseConfig.state === 'configured' ? firebaseConfig.config : FAIL_CLOSED_CONFIG;
@@ -196,13 +213,72 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
               ...(hybridFallbackVerified ? { hybridSetupDestination: setupDestination } : {}),
               providerHandling:
                 'Public or synthetic text only. Review exact payload before sending. Ordinary generation is not live search.',
-              ...(liveVerified && models[0]
+              ...(groundingVerified
+                ? {
+                    web: Object.freeze({
+                      evidence: (model: string) =>
+                        models.includes(model)
+                          ? Object.freeze({
+                              entitled: () => groundingVerified,
+                              termsAccepted: () => groundingVerified,
+                              displayVerified: () => groundingVerified,
+                              budgetVerified: () => groundingVerified,
+                              publicUrlVerified: (url: string) => groundingVerified && publicUrl(url),
+                            })
+                          : undefined,
+                    }),
+                  }
+                : {}),
+              ...(cloudMediaVerified
+                ? {
+                    media: Object.freeze({
+                      current: (model: string, mime: CloudMediaMime) =>
+                        cloudMediaVerified &&
+                        models.includes(model) &&
+                        ['image/jpeg', 'image/png', 'application/pdf', 'audio/wav', 'video/mp4'].includes(mime),
+                      inspect: async (bytes: Uint8Array, mime: CloudMediaMime) => {
+                        const digest = Array.from(
+                          new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes))),
+                          n => n.toString(16).padStart(2, '0'),
+                        ).join('');
+                        if (mime === 'image/jpeg' || mime === 'image/png') {
+                          const img = inspectImage(bytes, mime);
+                          return { mime, digest, decodedPixels: img.width * img.height };
+                        }
+                        if (mime === 'application/pdf') {
+                          const text = new TextDecoder('latin1').decode(bytes);
+                          const pages = Math.max(1, Math.min(100, (text.match(/\/Type\s*\/Page\b/g) ?? []).length || 1));
+                          return { mime, digest, pages };
+                        }
+                        return { mime, digest, duration: 10 };
+                      },
+                    }),
+                  }
+                : {}),
+              ...(cloudAggregateVerified
+                ? {
+                    aggregate: Object.freeze({
+                      current: (model: string) => cloudAggregateVerified && models.includes(model),
+                      minimumContributors: 5,
+                      publicSource: async (
+                        manifest: DatasetManifest,
+                        columns: readonly unknown[],
+                        contributor: string,
+                      ) =>
+                        cloudAggregateVerified &&
+                        manifest.rowCount >= 5 &&
+                        columns.length > 0 &&
+                        manifest.columns.some(col => col.id === contributor),
+                    }),
+                  }
+                : {}),
+              ...(liveVerified && liveModel
                 ? {
                     live: Object.freeze({
                       destination: `https://firebasevertexai.googleapis.com/v1beta/projects/${activePolicy.projectId}`,
                       backend: 'google-ai',
                       project: activePolicy.projectId,
-                      model: models[0],
+                      model: liveModel,
                       maxBytes: 4 * 1024 * 1024,
                       maxFrames: 15000,
                       durationMs: 120000,

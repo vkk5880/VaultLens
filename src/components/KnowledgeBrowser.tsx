@@ -316,10 +316,15 @@ export function KnowledgeBrowser({
       ) : null}
 
       <div className="vl-knowledge-browser__actions">
-        <UiButton type="submit" variant="primary" icon="search">
+        <UiButton type="submit" variant="primary" icon="search" disabled={Boolean(dateRangeError)}>
           Search
         </UiButton>
-        <UiButton type="button" variant="outline" onClick={onReset}>
+        <UiButton
+          type="button"
+          variant="outline"
+          disabled={!query.trim() && !hasActiveFilters}
+          onClick={onReset}
+        >
           Reset filters
         </UiButton>
       </div>

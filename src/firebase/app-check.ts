@@ -20,6 +20,19 @@ export async function prepareAppCheck() {
     if (!siteKey) {
       return null;
     }
+    const envDebugToken = (
+      (import.meta as { env?: Record<string, unknown> }).env?.VITE_FIREBASE_APP_CHECK_DEBUG_TOKEN ?? ''
+    );
+    if (
+      typeof envDebugToken === 'string' &&
+      envDebugToken.trim() &&
+      runtimeOrigin &&
+      isLoopbackOrigin(runtimeOrigin) &&
+      !(globalThis as { FIREBASE_APPCHECK_DEBUG_TOKEN?: unknown }).FIREBASE_APPCHECK_DEBUG_TOKEN
+    ) {
+      (globalThis as { FIREBASE_APPCHECK_DEBUG_TOKEN?: unknown }).FIREBASE_APPCHECK_DEBUG_TOKEN =
+        envDebugToken.trim() === 'true' ? true : envDebugToken.trim();
+    }
     const hasDebugToken = Boolean(
       (globalThis as { FIREBASE_APPCHECK_DEBUG_TOKEN?: unknown }).FIREBASE_APPCHECK_DEBUG_TOKEN,
     );

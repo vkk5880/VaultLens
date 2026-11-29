@@ -21,8 +21,10 @@ import {assembleLocalContext} from '../knowledge/context';
 import type {ContextEvidence} from '../knowledge/context';
 import {retrieveLocal} from '../knowledge/retrieval';
 import {ToolRegistry} from '../tools/registry';
-import type {AnalyticsDelegate} from '../tools/registry';
+import type {AnalyticsArgs,AnalyticsDelegate} from '../tools/registry';
 import {AnalyticsResultHandoff} from '../tools/analytics-agent-adapter';
+import type {AnalyticsResult} from '../tools/analytics-result';
+import {calculate} from '../tools/query-builder';
 import {BoundedAgent} from './agent';
 import {localAssessmentSchema} from './local-assessment';
 import {validateStructured} from './structured-output';
@@ -49,9 +51,9 @@ export interface InferenceRelease{
  contextChars:number;
  deletionVerified():boolean;
 }
-export type LocalAnswer=Readonly<{text:string;evidence:readonly Source[];epoch:number;partial:boolean;inference:boolean;proposal:MutationPreview|null;trace?:ExecutionTrace;blocks?:readonly BoundResponseBlock[]}>;
+export type LocalAnswer=Readonly<{text:string;evidence:readonly Source[];epoch:number;partial:boolean;inference:boolean;proposal:MutationPreview|null;trace?:ExecutionTrace;blocks?:readonly BoundResponseBlock[];analyticsResults?:ReadonlyMap<string,AnalyticsResult>}>;
 type Proposal=Parameters<MutationReviewSession['prepare']>[0];
-type MatchedWorkspaceItem=Readonly<{source:Source;title:string;text:string;metadata:NormalRecord['metadata'];normalizedText:string;sheetPreview?:HostSheetPreview}>;
+type MatchedWorkspaceItem=Readonly<{source:Source;title:string;text:string;metadata:NormalRecord['metadata'];normalizedText:string;dataset?:DatasetPreview;sheetPreview?:HostSheetPreview}>;
 
 const SEARCHABLE_KINDS=['note','fact','contact','event','task','receipt','project','document','dataset'] as const;
 const STOPWORDS=new Set([
@@ -83,6 +85,101 @@ function hasWorkspaceListIntent(question:string):boolean{
  return /\b(notes?|datasets?|documents?|records?|files?|csv|spreadsheets?|workbooks?|receipts?|tasks?|workspace|everything|all)\b/i.test(question);
 }
 
+function hasAnalyticsIntent(question:string):boolean{
+ return /\b(sum|total|avg|average|mean|min|minimum|lowest|max|maximum|highest|count|rows?|columns?|group|breakdown|by|per|chart|table|csv|dataset|spreadsheet|workbook)\b/i.test(question);
+}
+
+function tryEvaluateLocalMath(question:string):{decimal:string;rounded:boolean;expression:string}|null{
+ const pctMatch=/(-?\d+(?:\.\d+)?)\s*%\s*of\s*(-?\d+(?:\.\d+)?)/i.exec(question);
+ if(pctMatch){
+  const pct=Number(pctMatch[1]),base=Number(pctMatch[2]);
+  if(Number.isFinite(pct)&&Number.isFinite(base)){
+   try{
+    const mult=calculate({left:pct/100,right:base,operator:'multiply'});
+    return {...mult,expression:`${pctMatch[1]}% of ${pctMatch[2]}`};
+   }catch{/* ignore */}
+  }
+ }
+ const binMatch=/(?:^|[\s(])(-?\d+(?:\.\d+)?)\s*([+\-*/x×÷])\s*(-?\d+(?:\.\d+)?)(?=$|[\s)?.!,])/.exec(question);
+ if(!binMatch)return null;
+ const left=Number(binMatch[1]),opRaw=binMatch[2]!,right=Number(binMatch[3]);
+ if(!Number.isFinite(left)||!Number.isFinite(right))return null;
+ const operator=opRaw==='+'?'add':opRaw==='-'?'subtract':opRaw==='/'||opRaw==='÷'?'divide':'multiply';
+ try{
+  const result=calculate({left,right,operator});
+  return {...result,expression:`${binMatch[1]} ${opRaw} ${binMatch[3]}`};
+ }catch{return null;}
+}
+
+function inferDatasetAnalyticsArgs(question:string,manifest:DatasetManifest):Omit<AnalyticsArgs,'handle'>|null{
+ const columns=manifest.columns;
+ if(columns.length===0)return null;
+ const lower=question.toLocaleLowerCase('und');
+ const escapeRe=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+ const matchesCol=(label:string)=>{
+  const l=label.toLocaleLowerCase('und');
+  if(lower.includes(l))return true;
+  const parts=l.match(/[\p{L}\p{M}\p{N}]+/gu)??[];
+  return parts.some(p=>p.length>=3&&lower.includes(p));
+ };
+ const numericCols=columns.filter(c=>c.type==='decimal'||c.type==='integer');
+ const matchedNumeric=numericCols.find(c=>matchesCol(c.label));
+ const explicitGroup=columns.find(c=>{
+  if(c.type!=='string'&&c.type!=='date')return false;
+  const l=escapeRe(c.label.toLocaleLowerCase('und'));
+  if(new RegExp(`\\b(?:by|per|across|each|for each)\\s+(?:the\\s+)?${l}\\b`,'u').test(lower))return true;
+  const parts=c.label.toLocaleLowerCase('und').match(/[\p{L}\p{M}\p{N}]+/gu)??[];
+  return parts.some(p=>p.length>=3&&new RegExp(`\\b(?:by|per|across|each|for each)\\s+(?:the\\s+)?${escapeRe(p)}\\b`,'u').test(lower));
+ });
+ const fallbackGroup=explicitGroup??(/\b(by|per|breakdown|group|chart)\b/.test(lower)
+  ?columns.find(c=>(c.type==='string'||c.type==='date')&&matchesCol(c.label))
+   ??columns.find(c=>c.type==='string'||c.type==='date')
+  :undefined);
+ const explicitOp:'sum'|'avg'|'min'|'max'|'count'|null=
+  /\b(avg|average|mean)\b/.test(lower)?'avg'
+  :/\b(min|minimum|lowest|smallest)\b/.test(lower)?'min'
+  :/\b(max|maximum|highest|largest|top)\b/.test(lower)?'max'
+  :/\b(sum|total)\b/.test(lower)?'sum'
+  :/\b(count|how many)\b/.test(lower)?'count'
+  :null;
+ if(!explicitOp&&!matchedNumeric&&!explicitGroup&&!hasAnalyticsIntent(question))return null;
+ const targetNumeric=matchedNumeric??numericCols[0];
+ const operation:'sum'|'avg'|'min'|'max'|'count'=explicitOp??(targetNumeric?'sum':'count');
+ const column=operation==='count'?(matchedNumeric?.id??explicitGroup?.id??columns[0]!.id):(targetNumeric?.id??columns[0]!.id);
+ if((operation==='sum'||operation==='avg')&&!targetNumeric){
+  return {
+   operation:'count',
+   column:columns[0]!.id,
+   ...(fallbackGroup&&fallbackGroup.id!==columns[0]!.id?{groupBy:fallbackGroup.id}:{}),
+   filters:[],
+  };
+ }
+ return {
+  operation,
+  column,
+  ...(fallbackGroup&&fallbackGroup.id!==column?{groupBy:fallbackGroup.id}:{}),
+  filters:[],
+ };
+}
+
+function rankExcerptSentences(text:string,terms:readonly string[],limit=3):string{
+ const sentences=text.split(/(?<=[.!?])\s+|\r?\n+/).map(s=>s.trim()).filter(Boolean);
+ if(sentences.length===0)return text.slice(0,500);
+ if(terms.length===0)return sentences.slice(0,limit).join(' ').slice(0,500);
+ const scored=sentences.map((sentence,idx)=>{
+  const lower=sentence.toLocaleLowerCase('und');
+  let score=0;
+  for(const term of terms){
+   if(lower.includes(term))score+=1;
+  }
+  return {sentence,idx,score};
+ });
+ scored.sort((a,b)=>b.score-a.score||a.idx-b.idx);
+ const positive=scored.filter(s=>s.score>0);
+ const chosen=(positive.length>0?positive:scored).slice(0,limit).sort((a,b)=>a.idx-b.idx);
+ return chosen.map(c=>c.sentence).join(' ').slice(0,500);
+}
+
 function buildSheetPreview(dataset:DatasetPreview):HostSheetPreview{
  return {
   columns:dataset.manifest.columns.map(col=>({
@@ -109,13 +206,29 @@ function formatDatasetContext(title:string,text:string,dataset:DatasetPreview|nu
  return [`${title} (${dataset.manifest.rowCount} rows)`,text,`Columns: ${cols}`,sample?`Sample rows:\n${sample}`:''].filter(Boolean).join('\n');
 }
 
-function synthesizeExtractiveAnswer(question:string,items:readonly MatchedWorkspaceItem[]):string{
+function synthesizeExtractiveAnswer(
+ question:string,
+ items:readonly MatchedWorkspaceItem[],
+ computedSummaries:ReadonlyMap<string,string>=new Map(),
+ mathResult?:{decimal:string;rounded:boolean;expression:string}|null,
+):string{
  if(items.length===0){
+  if(mathResult){
+   return `Computed locally on device: **${mathResult.expression} = ${mathResult.decimal}**${mathResult.rounded?' (rounded)':''}.`;
+  }
   return 'No matching notes, documents, or datasets were found in your local workspace for this question. Create a note or import a CSV locally, prepare an on-device model, or use an explicit reviewed online route for general questions.';
  }
  const terms=extractSearchTerms(question);
  const lines:string[]=[`Found ${items.length} matching workspace ${items.length===1?'record':'records'}:`];
+ if(mathResult){
+  lines.push('',`**Calculation**: ${mathResult.expression} = **${mathResult.decimal}**${mathResult.rounded?' (rounded)':''}`);
+ }
  for(const item of items){
+  const computed=computedSummaries.get(item.source.id);
+  if(computed){
+   lines.push('',computed);
+   continue;
+  }
   if(item.sheetPreview){
    const cols=item.sheetPreview.columns.map(c=>c.label).join(', ');
    lines.push('',`**${item.title}** (${item.sheetPreview.totalRows} rows; columns: ${cols})`);
@@ -123,9 +236,7 @@ function synthesizeExtractiveAnswer(question:string,items:readonly MatchedWorksp
    if(preview.length>0)lines.push(...preview);
    continue;
   }
-  const sentences=item.normalizedText.split(/\r?\n+/).map(s=>s.trim()).filter(Boolean);
-  const matching=sentences.filter(s=>terms.some(t=>s.toLocaleLowerCase('und').includes(t)));
-  const excerpt=(matching.length>0?matching:sentences).slice(0,3).join(' ').slice(0,500);
+  const excerpt=rankExcerptSentences(item.normalizedText,terms,3);
   lines.push('',`**${item.title}**: ${excerpt||item.normalizedText.slice(0,500)}`);
  }
  return lines.join('\n');
@@ -229,6 +340,33 @@ export class WorkspaceInference{
     const recent=await retrieveLocal(repo,ctx,{text:'',kinds,sort:'updated',limit:5});
     collect(recent.results);
    }
+   // Also score confirmed CSV / workbook dataset manifests against column labels and analytics intent.
+   const manifestRows=await this.db.datasetManifest.where('profileId').equals(ctx.profileId).limit(8).toArray().catch(()=>[]);
+   const analyticsQuery=hasAnalyticsIntent(question);
+   for(const entry of manifestRows){
+    const m=entry?.manifest;
+    if(!m||m.source.profileId!==ctx.profileId)continue;
+    const colHaystack=[
+     m.worksheet?.name??'',
+     ...m.columns.map(c=>`${c.label} ${c.currency??''} ${c.unit??''}`),
+    ].join(' ').toLocaleLowerCase('und');
+    let dsScore=0;
+    for(const term of mergedTerms){
+     if(colHaystack.includes(term))dsScore+=3;
+    }
+    if(dsScore>0||(analyticsQuery&&manifestRows.length<=3)){
+     const bonus=dsScore>0?dsScore:1;
+     const prev=hitById.get(m.source.id);
+     if(!prev||prev.score<bonus){
+      hitById.set(m.source.id,{
+       id:m.source.id,
+       revision:m.source.revision,
+       policyVersion:m.source.policyVersion,
+       score:(prev?.score??0)+bonus,
+      });
+     }
+    }
+   }
   }catch(error){
    if(error instanceof Error&&['STALE_OPERATION','CANCELLED'].includes(error.message))throw error;
    return [];
@@ -260,6 +398,7 @@ export class WorkspaceInference{
     text:formatDatasetContext(row.payload.title,norm,dataset),
     metadata:row.metadata,
     normalizedText:norm,
+    ...(dataset?{dataset}:{}),
     ...(sheetPreview?{sheetPreview}:{}),
    });
   }
@@ -457,14 +596,62 @@ export class WorkspaceInference{
     const started=performance.now();
     const matchedSources=keptEvidence.map(e=>e.source);
     const keptItems=matchedItems.filter(item=>matchedSources.some(s=>matchesSource(s,item.source)));
-    text=synthesizeExtractiveAnswer(question,keptItems);
+    const computedSummaries=new Map<string,string>();
+    const mathResult=tryEvaluateLocalMath(question);
+    let computedCount=0;
+    if(this.release.analytics?.verified()){
+     for(const item of keptItems){
+      if(!item.dataset||computedCount>=2)continue;
+      const inferredArgs=inferDatasetAnalyticsArgs(question,item.dataset.manifest);
+      if(!inferredArgs)continue;
+      try{
+       const handle=crypto.randomUUID();
+       const compact=await this.release.analytics.run(ctx,{handle,...inferredArgs},item.source,ctx.signal) as {
+        filteredRows?:string;
+        rows?:readonly {groups:readonly (string|null)[];value:string|null}[];
+       };
+       const targetCol=item.dataset.manifest.columns.find(c=>c.id===inferredArgs.column);
+       const groupCol=inferredArgs.groupBy?item.dataset.manifest.columns.find(c=>c.id===inferredArgs.groupBy):undefined;
+       const unitSuffix=targetCol?.currency?` ${targetCol.currency}`:targetCol?.unit?` ${targetCol.unit}`:'';
+       const opLabel=inferredArgs.operation.toUpperCase();
+       const colLabel=targetCol?.label??inferredArgs.column;
+       const rowsList=compact?.rows??[];
+       if(rowsList.length>0){
+        computedCount++;
+        if(groupCol){
+         const formattedRows=rowsList.slice(0,6).map(r=>`- **${r.groups.map(g=>g??'—').join(' · ')}**: ${r.value??'—'}${unitSuffix}`);
+         computedSummaries.set(
+          item.source.id,
+          [`**${item.title}** — Exact ${opLabel}(${colLabel}) by ${groupCol.label} (${compact.filteredRows??item.dataset.manifest.rowCount} rows):`,...formattedRows].join('\n'),
+         );
+        }else{
+         const scalar=rowsList[0]?.value??'—';
+         computedSummaries.set(
+          item.source.id,
+          `**${item.title}** — Exact ${opLabel}(${colLabel}): **${scalar}${unitSuffix}** (${compact.filteredRows??item.dataset.manifest.rowCount} rows)`,
+         );
+        }
+       }
+      }catch(err){
+       if(err instanceof Error&&['STALE_OPERATION','CANCELLED'].includes(err.message))throw err;
+      }
+     }
+    }
+    text=synthesizeExtractiveAnswer(question,keptItems,computedSummaries,mathResult);
     if(onChunk)onChunk(text);
     matchedSourcesForBlocks.push(...matchedSources);
     sources=matchedSources;
-    partial||=keptItems.length===0;
+    partial||=keptItems.length===0&&!mathResult;
     inference=false;
     const elapsedMs=Math.max(1,Math.round(performance.now()-started));
     const allRefs=Array.from(new Set(sources.map(s=>s.id)));
+    const steps=[
+     'Verified device-only epoch & policy',
+     matchedSources.length>0?`Retrieved ${matchedSources.length} matching workspace ${matchedSources.length===1?'record':'records'}`:'Searched local workspace (no matching records)',
+    ];
+    if(computedCount>0)steps.push(`Computed ${computedCount} deterministic local dataset ${computedCount===1?'aggregation':'aggregations'}`);
+    if(mathResult)steps.push('Evaluated exact decimal expression locally');
+    steps.push('Synthesized grounded local summary');
     trace=executionTrace({
      requested:'device-only',
      effective:'ONLY_ON_DEVICE',
@@ -472,12 +659,10 @@ export class WorkspaceInference{
      firstChunkMs:onChunk?elapsedMs:null,
      elapsedMs,
      synthesis:false,
-     routeReason:'Local extractive workspace synthesis (on-device LLM unavailable)',
-     steps:[
-      'Verified device-only epoch & policy',
-      matchedSources.length>0?`Retrieved ${matchedSources.length} matching workspace ${matchedSources.length===1?'record':'records'}`:'Searched local workspace (no matching records)',
-      'Synthesized grounded local summary',
-     ],
+     routeReason:computedCount>0
+      ?'Local deterministic analytics & workspace synthesis'
+      :'Local extractive workspace synthesis (on-device LLM unavailable)',
+     steps,
      budgetStatus:'within-budget',
      redactionStatus:'none',
      outcomeStatus:partial?'partial':'complete',
@@ -522,6 +707,7 @@ export class WorkspaceInference{
     }catch(error){if(this.#review?.session===session)this.cancelReview();else this.runtime.finish(mutation);throw error;}
    }
    let blocks:readonly BoundResponseBlock[]|undefined;
+   let boundAnalyticsResults:ReadonlyMap<string,AnalyticsResult>|undefined;
    if(!staged.proposal&&!clarified){
     const handoffEntries=handoff?handoff.completeOperation(ctx.operationId,{profileId:ctx.profileId,policyEpoch:ctx.policyEpoch}):new Map();
     const presentation=parseResponsePresentation({text,role:'assistant',status:'complete',streaming:false,grounded:false,channel:'chat'});
@@ -529,6 +715,7 @@ export class WorkspaceInference{
     sources=cleanSources;
     const allowedSources:Source[]=[...cleanSources];
     const toolResults=new Map<string,HostCapturedToolResult>();
+    const resultBySourceId=new Map<string,AnalyticsResult>();
     for(const [handle,entry] of handoffEntries){
      const row=await repo.read(ctx,entry.source.id);
      const entrySource=cleanSource(entry.source);
@@ -541,6 +728,11 @@ export class WorkspaceInference{
      if(!allowedSources.some(existing=>matchesSource(existing,manifestSource)))allowedSources.push(manifestSource);
      capturedCitations.set(handle,entrySource);
      toolResults.set(handle,{kind:'analytics',result:entry.result});
+     resultBySourceId.set(entrySource.id,entry.result);
+    }
+    const localMath=!promptApiReady?tryEvaluateLocalMath(question):null;
+    if(localMath){
+     toolResults.set('calc-local',{kind:'calculate',decimal:localMath.decimal,rounded:localMath.rounded});
     }
     const cleanCitations=new Map<string,Source>();
     for(const [handle,ref] of capturedCitations)cleanCitations.set(handle,cleanSource(ref));
@@ -549,13 +741,32 @@ export class WorkspaceInference{
      const existing=Array.from(cleanCitations.values()).some(ref=>matchesSource(ref,cleaned));
      if(!existing)cleanCitations.set(`cite-${index+1}`,cleaned);
     });
+    const baseAutoProposals=this.buildAutoProposals(records,handoffEntries,cleanCitations);
+    if(localMath&&baseAutoProposals.length<MAX_RESPONSE_BLOCKS){
+     baseAutoProposals.push({
+      version:1,
+      kind:'metric-strip',
+      title:'Local Calculation',
+      toolHandle:'calc-local',
+      items:[{label:localMath.expression.slice(0,128),rowIndex:0,aggregateIndex:0}],
+     });
+    }
     const proposals=presentation.proposals.length>0
      ?presentation.proposals
-     :this.buildAutoProposals(records,handoffEntries,cleanCitations);
+     :baseAutoProposals;
     if(proposals.length>0){
      const bound=bindResponseBlocks({proposals,context:ctx,observed:'ON_DEVICE',allowedSources,records,citations:cleanCitations,toolResults});
      if(bound.blocks.length>0){
       blocks=bound.blocks;
+      const resultsMap=new Map<string,AnalyticsResult>();
+      for(const block of bound.blocks){
+       const citation=block.sources[0];
+       if(citation){
+        const matchedResult=resultBySourceId.get(citation.id);
+        if(matchedResult)resultsMap.set(block.blockId,matchedResult);
+       }
+      }
+      if(resultsMap.size>0)boundAnalyticsResults=resultsMap;
       const merged=[...cleanSources];
       for(const boundSource of bound.sources){
        const cleaned=cleanSource(boundSource);
@@ -569,7 +780,7 @@ export class WorkspaceInference{
    }else{
     handoff?.clearOperation(ctx.operationId);
    }
-   return {text,evidence:sources,epoch:ctx.policyEpoch,partial,inference,proposal:preview,trace,...(blocks?{blocks}:{})};
+   return {text,evidence:sources,epoch:ctx.policyEpoch,partial,inference,proposal:preview,trace,...(blocks?{blocks}:{}),...(boundAnalyticsResults?{analyticsResults:boundAnalyticsResults}:{})};
   }finally{handoff?.clearOperation(ctx.operationId);budget.clear();this.runtime.finish(ctx);this.#active=undefined;}
  }
  async confirm(id:string,digest:string){
