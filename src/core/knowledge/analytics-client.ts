@@ -11,6 +11,8 @@ import type {DatasetColumn,DatasetManifest,DatasetPreview,TypedRow} from './data
 import {validateDataset} from './dataset-batches';
 import {compileAnalytics} from '../tools/analytics-query';
 import {resultSchema} from '../tools/analytics-result';
+import type {AnalyticsResult} from '../tools/analytics-result';
+import {digestBytes} from '../storage/transactions';
 import {packLocal,decodeResult,runLocalProcessing} from './local-processing';
 import type {SheetCell} from './office-sheet';
 import type {OfficePreview} from './optional-attachment';
@@ -120,11 +122,38 @@ export function sliceWorkbookSheetPage(
  });
 }
 const XLSX='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const MAX_EXPORT_RECEIPTS=16;
+const EXPORT_RECEIPT_TTL_MS=300_000;
 const canonical=(v:unknown):unknown=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?
  Object.fromEntries(Object.entries(v).sort(([a],[b])=>a.localeCompare(b)).map(([k,val])=>[k,canonical(val)])):v;
 const same=(a:unknown,b:unknown)=>JSON.stringify(canonical(a))===JSON.stringify(canonical(b));
+const digestCanonical=(v:unknown)=>digestBytes(new TextEncoder().encode(JSON.stringify(canonical(v))));
+function deepFreeze<T>(value:T):T{
+ if(value&&typeof value==='object'&&!Object.isFrozen(value)){
+  Object.freeze(value);
+  for(const item of Array.isArray(value)?value:Object.values(value))deepFreeze(item);
+ }
+ return value;
+}
+export interface AnalyticsExportReceipt{
+ readonly receiptId:string;
+ readonly profileId:string;
+ readonly source:Source;
+ readonly datasetHash:string;
+ readonly policyEpoch:number;
+ readonly policyVersion:number;
+ readonly lineageDigest:string;
+ readonly policyDigest:string;
+ readonly queryDigest:string;
+ readonly resultDigest:string;
+ readonly result:AnalyticsResult;
+ readonly createdAt:number;
+}
 export class AnalyticsClient{
  #previews=new WeakMap<DatasetManifest,{data:DatasetPreview;epoch:number}>();
+ #receiptsById=new Map<string,AnalyticsExportReceipt>();
+ #receiptOrder:string[]=[];
+ #receiptByResult=new WeakMap<AnalyticsResult,AnalyticsExportReceipt>();
  constructor(private readonly repo:KnowledgeRepository,private readonly blobs:NormalBlobStore,
   private readonly current:(ctx:OperationContext)=>OperationSnapshot,private readonly verified:()=>boolean,
   private readonly store:DatasetStore){}
@@ -199,7 +228,60 @@ export class AnalyticsClient{
    },10000);
   const result=resultSchema.parse(decodeResult(buffer));
   if(!same(result.manifest,preview)||!same(result.query,query))throw new Error('INVALID_INPUT');
+  const fresh=await this.original(ctx,id,revision);
+  const record=await this.repo.read(ctx,id);
+  await this.repo.assertEpoch(ctx);
+  if(!record||record.metadata.revision!==revision||record.metadata.policy.version!==preview.source.policyVersion||
+   record.payload.hash!==preview.hash||fresh.hash!==preview.hash||!isCurrent(ctx,this.current(ctx))){
+   throw new Error('STALE_OPERATION');
+  }
+  const receipt:AnalyticsExportReceipt=deepFreeze({
+   receiptId:crypto.randomUUID(),
+   profileId:ctx.profileId,
+   source:{...fresh.source},
+   datasetHash:fresh.hash,
+   policyEpoch:ctx.policyEpoch,
+   policyVersion:record.metadata.policy.version,
+   lineageDigest:await digestCanonical(record.metadata.lineage),
+   policyDigest:await digestCanonical(record.metadata.policy),
+   queryDigest:await digestCanonical(result.query),
+   resultDigest:await digestCanonical(result),
+   result:structuredClone(result),
+   createdAt:performance.now(),
+  });
+  if(this.#receiptOrder.length>=MAX_EXPORT_RECEIPTS){
+   const oldest=this.#receiptOrder.shift();
+   if(oldest!==undefined)this.#receiptsById.delete(oldest);
+  }
+  this.#receiptOrder.push(receipt.receiptId);
+  this.#receiptsById.set(receipt.receiptId,receipt);
+  this.#receiptByResult.set(result,receipt);
   return result;
  }
- clear(){this.#previews=new WeakMap();}
+ async resolveExportReceipt(ctx:OperationContext,candidate:AnalyticsResult):Promise<AnalyticsExportReceipt|null>{
+  try{
+   if(!this.verified()||!isCurrent(ctx,this.current(ctx)))return null;
+   const receipt=this.#receiptByResult.get(candidate);
+   if(!receipt||this.#receiptsById.get(receipt.receiptId)!==receipt)return null;
+   if(performance.now()-receipt.createdAt>=EXPORT_RECEIPT_TTL_MS){
+    this.#receiptsById.delete(receipt.receiptId);
+    return null;
+   }
+   if(receipt.profileId!==ctx.profileId||receipt.policyEpoch!==ctx.policyEpoch)return null;
+   if((await digestCanonical(candidate))!==receipt.resultDigest||(await digestCanonical(candidate.query))!==receipt.queryDigest)return null;
+   const fresh=await this.original(ctx,receipt.source.id,receipt.source.revision);
+   const record=await this.repo.read(ctx,receipt.source.id);
+   if(!record||record.metadata.revision!==receipt.source.revision||record.metadata.policy.version!==receipt.policyVersion||
+    record.payload.hash!==receipt.datasetHash||fresh.hash!==receipt.datasetHash)return null;
+   if((await digestCanonical(record.metadata.lineage))!==receipt.lineageDigest||
+    (await digestCanonical(record.metadata.policy))!==receipt.policyDigest)return null;
+   const approved=await this.store.read(ctx,receipt.source.id,receipt.source.revision);
+   if(!approved||!same(approved.manifest,receipt.result.manifest))return null;
+   await this.repo.assertEpoch(ctx);
+   if(!isCurrent(ctx,this.current(ctx)))return null;
+   return receipt;
+  }catch{return null;}
+ }
+ clearReceipts(){this.#receiptsById.clear();this.#receiptOrder.length=0;this.#receiptByResult=new WeakMap();}
+ clear(){this.#previews=new WeakMap();this.clearReceipts();}
 }

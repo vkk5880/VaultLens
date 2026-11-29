@@ -6,9 +6,9 @@ import type {AttachmentFeature} from './attachment-workspace';
 import type {TextMime} from './text-import';
 import type {PdfPreview} from './pdf-import';
 import type {DatasetManifest} from './dataset';
-import type {DatasetOptions,DatasetPage,WorkbookSheetPage} from './analytics-client';
+import type {DatasetOptions,DatasetPage,WorkbookSheetPage,AnalyticsExportReceipt} from './analytics-client';
 import {validateSheetPageBounds} from './analytics-client';
-export type {DatasetPage,WorkbookSheetPage,WorkbookSheetPageRow} from './analytics-client';
+export type {DatasetPage,WorkbookSheetPage,WorkbookSheetPageRow,AnalyticsExportReceipt} from './analytics-client';
 import {pendingWorkspaceWrites,storageActivity} from '../storage/storage-management';
 import {LocalAudit} from '../telemetry/audit';
 import {withWriter} from '../storage/writer-lock';
@@ -188,6 +188,7 @@ export class LocalWorkspace {
    if(this.strictTask)return this.strictTask;
    const opening=this.onlineOpening;
    this.analyticsHandoff.clearAll();
+   this.attachments.analytics.clearReceipts();
    opening?.lease.abort();this.localAILease?.abort();this.inference?.stop();
    // Keep new inference and online setup blocked until teardown settles.
    const task=(async()=>{await opening?.settled;return this.online.enforceDeviceOnly(this.lifetime.signal);})();
@@ -473,6 +474,11 @@ export class LocalWorkspace {
   return this.withLocalAILease(signal,combined=>inference.planAnalytics(m,question,combined));
  }
  queryAttachmentCsv(m:DatasetManifest,q:unknown,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvQuery(c,m,q),signal);}
+ async resolveAnalyticsExportReceipt(result:AnalyticsResult,signal?:AbortSignal):Promise<AnalyticsExportReceipt|null>{
+  if(this.lifetime.signal.aborted||signal?.aborted)return null;
+  try{return await this.run('retrieve',ctx=>this.attachments.analytics.resolveExportReceipt(ctx,result),signal);}
+  catch{return null;}
+ }
  analyzeAttachmentImage(id:string,rev:number,mime:'image/png'|'image/jpeg',prompt:string,signal:AbortSignal){
   if(!this.attachmentAvailable('image')||!this.inference)throw new Error('MODEL_UNAVAILABLE');
   const inference=this.inference;
