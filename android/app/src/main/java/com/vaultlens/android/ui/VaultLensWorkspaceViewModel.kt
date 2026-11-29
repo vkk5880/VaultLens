@@ -8,6 +8,7 @@ import com.vaultlens.android.bootstrap.BootstrapOutcome
 import com.vaultlens.android.chat.ChatViewModel
 import com.vaultlens.android.runtime.VaultLensAppContainer
 import com.vaultlens.core.ai.ChatRunEvent
+import com.vaultlens.core.ai.ChatRunKey
 import com.vaultlens.core.ai.ChatTurnRequest
 import com.vaultlens.core.ai.ComposerMode
 import com.vaultlens.core.ai.LocalImageInput
@@ -18,6 +19,7 @@ import com.vaultlens.core.contracts.RecordMetadata
 import com.vaultlens.core.contracts.RecordOrigin
 import com.vaultlens.core.contracts.RecordPolicy
 import com.vaultlens.core.contracts.RecordState
+import com.vaultlens.core.contracts.RichResponseEnvelopeProposal
 import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.SyncPolicy
 import com.vaultlens.core.contracts.EgressPolicy
@@ -41,8 +43,13 @@ import com.vaultlens.core.tools.AnalyticsQueryPlan
 import com.vaultlens.core.tools.CsvColumnType
 import com.vaultlens.core.tools.CsvDatasetParser
 import com.vaultlens.core.tools.DeterministicAnalyticsEngine
+import com.vaultlens.core.tools.EvidenceTable
 import com.vaultlens.core.ui.analytics.ChartSeriesBarUi
 import com.vaultlens.core.ui.analytics.DeterministicChartUiState
+import com.vaultlens.core.ui.artifact.ArtifactSelectionKey
+import com.vaultlens.core.ui.artifact.ArtifactWorkspaceTabKind
+import com.vaultlens.core.ui.artifact.ArtifactWorkspaceUiState
+import com.vaultlens.core.ui.artifact.RichArtifactBlockUi
 import com.vaultlens.core.ui.chat.ChatThreadSummaryUi
 import com.vaultlens.core.ui.chat.ChatTurnUi
 import com.vaultlens.core.ui.chat.ChatUiState
@@ -133,6 +140,9 @@ data class WorkspaceUiState(
     val traces: List<ExecutionTraceUi> = emptyList(),
     val pendingImageName: String? = null,
     val requireSecureWindow: Boolean = false,
+    val richResponsesEnabled: Boolean = false,
+    val richBlocksByTurnId: Map<String, List<RichArtifactBlockUi>> = emptyMap(),
+    val artifactWorkspace: ArtifactWorkspaceUiState = ArtifactWorkspaceUiState(),
 ) {
     val trustSummary: TrustHeaderSummary
         get() = TrustHeaderSummary(
@@ -146,21 +156,31 @@ data class WorkspaceUiState(
  * Coordinates the full adaptive VaultLens Android workspace across Chats, Knowledge, Vault,
  * Sync Hub, and Settings using real local storage, crypto, policy, and Firebase AI adapters.
  */
-class VaultLensWorkspaceViewModel(
+class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private val container: VaultLensAppContainer,
+    initialRichResponsesEnabled: Boolean = false,
 ) : ViewModel() {
 
     private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
-    private val _state = MutableStateFlow(WorkspaceUiState())
+    private val _state = MutableStateFlow(WorkspaceUiState(richResponsesEnabled = initialRichResponsesEnabled))
     val state: StateFlow<WorkspaceUiState> = _state.asStateFlow()
+
+    private val richResponseBinder = RichResponseBinder(
+        db = container.db,
+        vaultSession = container.vaultSession,
+        activeEpochProvider = { container.epochStore.epoch.value },
+    )
 
     private var pendingImageInput: LocalImageInput? = null
     private var lastTurnRequest: ChatTurnRequest? = null
+    private var activeChatRunKey: ChatRunKey? = null
     private var pendingCloudOriginalPrompt: String = ""
     private var pendingCloudMode: ComposerMode = ComposerMode.AUTO
     private var vaultLockFailures: Int = 0
     private var allKnowledgeSources: List<KnowledgeSourceUi> = emptyList()
     private val parsedChartsByRecordId = mutableMapOf<String, DeterministicChartUiState>()
+    private val datasetBindingsByHandle = mutableMapOf<String, DeterministicDatasetBinding>()
+    private val stagedProposalsByTurnId = mutableMapOf<String, RichResponseEnvelopeProposal>()
 
     init {
         viewModelScope.launch {
@@ -175,13 +195,42 @@ class VaultLensWorkspaceViewModel(
 
         viewModelScope.launch {
             container.vaultLockCoordinator.requireSecureWindow.collect { secure ->
-                _state.value = _state.value.copy(requireSecureWindow = secure)
+                val cur = _state.value
+                _state.value = cur.copy(
+                    requireSecureWindow = secure || hasVaultRichArtifacts(cur.richBlocksByTurnId, cur.artifactWorkspace),
+                )
+            }
+        }
+
+        viewModelScope.launch {
+            container.epochStore.epoch.collect { activeEpoch ->
+                pruneRichArtifactsForEpoch(activeEpoch)
             }
         }
 
         viewModelScope.launch {
             container.vaultSession.isUnlocked.collect { unlocked ->
+                if (!unlocked) {
+                    datasetBindingsByHandle.entries.removeIf { it.value.storageTier == StorageTier.VAULT }
+                }
                 val cur = _state.value
+                val prunedBlocks = if (unlocked) {
+                    cur.richBlocksByTurnId
+                } else {
+                    cur.richBlocksByTurnId.mapValues { (_, list) ->
+                        list.filterNot { it.requiresSecureWindow }
+                    }.filterValues { it.isNotEmpty() }
+                }
+                val nextWorkspace = if (!unlocked &&
+                    (cur.artifactWorkspace.activeBlock?.requiresSecureWindow == true ||
+                        cur.artifactWorkspace.turnBlocks.any { it.requiresSecureWindow })
+                ) {
+                    ArtifactWorkspaceUiState()
+                } else {
+                    cur.artifactWorkspace
+                }
+                val secureNow = container.vaultLockCoordinator.requireSecureWindow.value ||
+                    hasVaultRichArtifacts(prunedBlocks, nextWorkspace)
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         isVaultUnlocked = unlocked,
@@ -193,6 +242,9 @@ class VaultLensWorkspaceViewModel(
                     ),
                     knowledge = cur.knowledge.copy(isVaultUnlocked = unlocked),
                     noteEditor = cur.noteEditor?.copy(isLocked = cur.noteEditor.isVaultTier && !unlocked),
+                    richBlocksByTurnId = prunedBlocks,
+                    artifactWorkspace = nextWorkspace,
+                    requireSecureWindow = secureNow,
                 )
                 refreshKnowledgeAndVault()
             }
@@ -218,6 +270,7 @@ class VaultLensWorkspaceViewModel(
             showSyncHub = false,
             showInspector = false,
             noteEditor = null,
+            artifactWorkspace = if (dest == TopLevelDestination.CHATS) _state.value.artifactWorkspace else ArtifactWorkspaceUiState(),
         )
     }
 
@@ -227,7 +280,16 @@ class VaultLensWorkspaceViewModel(
     }
 
     fun onSelectChatThread(chatId: String) {
-        _state.value = _state.value.copy(chat = _state.value.chat.copy(activeChatId = chatId))
+        val cur = _state.value
+        val nextWorkspace = if (cur.artifactWorkspace.selection?.chatId == chatId) {
+            cur.artifactWorkspace
+        } else {
+            ArtifactWorkspaceUiState()
+        }
+        _state.value = cur.copy(
+            chat = cur.chat.copy(activeChatId = chatId),
+            artifactWorkspace = nextWorkspace,
+        )
     }
 
     fun onSelectComposerMode(modeId: String) {
@@ -570,14 +632,25 @@ class VaultLensWorkspaceViewModel(
                 it.type in setOf(CsvColumnType.MONEY, CsvColumnType.DECIMAL, CsvColumnType.INTEGER)
             } ?: return null
             val groupCol = table.columns.firstOrNull { it.name != metricCol.name && it.type == CsvColumnType.TEXT }
-            val dataset = DeterministicAnalyticsEngine.evaluate(
-                table,
-                AnalyticsQueryPlan(
-                    datasetRevision = 1L,
-                    metricColumn = metricCol.name,
-                    operation = AggregateOp.SUM,
-                    groupByColumn = groupCol?.name,
-                ),
+            val plan = AnalyticsQueryPlan(
+                datasetRevision = 1L,
+                metricColumn = metricCol.name,
+                operation = AggregateOp.SUM,
+                groupByColumn = groupCol?.name,
+            )
+            val dataset = DeterministicAnalyticsEngine.evaluate(table, plan)
+            val handle = "ds_${recordId.replace("-", "").take(12)}_1"
+            datasetBindingsByHandle[handle] = DeterministicDatasetBinding(
+                handle = handle,
+                profileId = container.profileId,
+                policyEpoch = container.epochStore.epoch.value,
+                sourceRecordId = recordId,
+                sourceTitle = title,
+                sourceRevision = 1L,
+                storageTier = StorageTier.NORMAL,
+                chartDataset = dataset,
+                parsedTable = table,
+                queryPlan = plan,
             )
             val maxVal = dataset.series.maxOfOrNull { it.value.abs() }?.takeIf { it > BigDecimal.ZERO } ?: BigDecimal.ONE
             val bars = dataset.series.take(10).map { point ->
@@ -694,6 +767,7 @@ class VaultLensWorkspaceViewModel(
                     onEpochBump = { container.epochStore.bump(container.profileId) },
                 )
             }
+            purgeRichArtifactsForRecord(recordId)
             refreshKnowledgeAndVault()
         }
     }
@@ -706,6 +780,7 @@ class VaultLensWorkspaceViewModel(
                 }
                 container.ftsIndex.deleteRecord(container.profileId, recordId)
             }
+            purgeRichArtifactsForRecord(recordId)
             _state.value = _state.value.copy(
                 knowledge = _state.value.knowledge.copy(selectedSource = null)
             )
@@ -848,11 +923,120 @@ class VaultLensWorkspaceViewModel(
     }
 
     fun onToggleShowInspector(show: Boolean) {
-        _state.value = _state.value.copy(showInspector = show)
+        _state.value = _state.value.copy(
+            showInspector = show,
+            artifactWorkspace = if (show) ArtifactWorkspaceUiState() else _state.value.artifactWorkspace,
+        )
     }
 
     fun onToggleShowNanoCard(show: Boolean) {
         _state.value = _state.value.copy(showNanoCard = show)
+    }
+
+    fun setRichResponsesEnabled(enabled: Boolean) {
+        val cur = _state.value
+        val nextBlocks = if (enabled) cur.richBlocksByTurnId else emptyMap()
+        val nextWorkspace = if (enabled) cur.artifactWorkspace else ArtifactWorkspaceUiState()
+        val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
+            hasVaultRichArtifacts(nextBlocks, nextWorkspace)
+        _state.value = cur.copy(
+            richResponsesEnabled = enabled,
+            richBlocksByTurnId = nextBlocks,
+            artifactWorkspace = nextWorkspace,
+            requireSecureWindow = secure,
+        )
+    }
+
+    fun registerDeterministicDatasetBinding(binding: DeterministicDatasetBinding) {
+        datasetBindingsByHandle[binding.handle] = binding
+    }
+
+    fun stageTurnRichProposal(turnId: String, proposal: RichResponseEnvelopeProposal) {
+        stagedProposalsByTurnId[turnId] = proposal
+    }
+
+    fun onOpenArtifactWorkspace(
+        turnId: String,
+        blockId: String,
+        initialTab: ArtifactWorkspaceTabKind? = null,
+    ) {
+        container.vaultLockCoordinator.onUserActivity()
+        val cur = _state.value
+        if (!cur.richResponsesEnabled) return
+        val blocks = cur.richBlocksByTurnId[turnId].orEmpty()
+        val target = blocks.firstOrNull { it.blockId == blockId } ?: return
+        if (target.requiresSecureWindow && !cur.vault.isUnlocked) return
+        val resolvedTab = initialTab?.takeIf { it in target.availableTabs }
+            ?: target.availableTabs.firstOrNull()
+        val nextWorkspace = ArtifactWorkspaceUiState(
+            isOpen = true,
+            selection = ArtifactSelectionKey(
+                chatId = cur.chat.activeChatId,
+                turnId = turnId,
+                attemptId = "",
+                blockId = target.blockId,
+                policyEpoch = target.provenance.policyEpoch,
+                activeTab = resolvedTab,
+            ),
+            turnBlocks = blocks,
+            activeBlock = target,
+            activeTab = resolvedTab,
+            isFullscreenOverride = false,
+        )
+        val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
+            hasVaultRichArtifacts(cur.richBlocksByTurnId, nextWorkspace)
+        _state.value = cur.copy(
+            showInspector = false,
+            artifactWorkspace = nextWorkspace,
+            requireSecureWindow = secure,
+        )
+    }
+
+    fun onSelectArtifactInWorkspace(blockId: String) {
+        val cur = _state.value
+        val ws = cur.artifactWorkspace
+        if (!ws.isOpen) return
+        val nextBlock = ws.turnBlocks.firstOrNull { it.blockId == blockId } ?: return
+        if (nextBlock.requiresSecureWindow && !cur.vault.isUnlocked) return
+        val nextTab = ws.activeTab?.takeIf { it in nextBlock.availableTabs }
+            ?: nextBlock.availableTabs.firstOrNull()
+        val nextWs = ws.copy(
+            selection = ws.selection?.copy(blockId = nextBlock.blockId, activeTab = nextTab),
+            activeBlock = nextBlock,
+            activeTab = nextTab,
+        )
+        val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
+            hasVaultRichArtifacts(cur.richBlocksByTurnId, nextWs)
+        _state.value = cur.copy(artifactWorkspace = nextWs, requireSecureWindow = secure)
+    }
+
+    fun onSelectArtifactWorkspaceTab(tab: ArtifactWorkspaceTabKind) {
+        val cur = _state.value
+        val ws = cur.artifactWorkspace
+        val active = ws.activeBlock ?: return
+        if (tab !in active.availableTabs) return
+        _state.value = cur.copy(
+            artifactWorkspace = ws.copy(
+                selection = ws.selection?.copy(activeTab = tab),
+                activeTab = tab,
+            )
+        )
+    }
+
+    fun onToggleArtifactWorkspaceFullscreen(fullscreen: Boolean) {
+        val ws = _state.value.artifactWorkspace
+        if (!ws.isOpen) return
+        _state.value = _state.value.copy(artifactWorkspace = ws.copy(isFullscreenOverride = fullscreen))
+    }
+
+    fun onCloseArtifactWorkspace() {
+        val cur = _state.value
+        val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
+            hasVaultRichArtifacts(cur.richBlocksByTurnId, ArtifactWorkspaceUiState())
+        _state.value = cur.copy(
+            artifactWorkspace = ArtifactWorkspaceUiState(),
+            requireSecureWindow = secure,
+        )
     }
 
     fun onResolveSyncConflict(choice: ConflictResolutionChoice) {
@@ -880,8 +1064,13 @@ class VaultLensWorkspaceViewModel(
                 container.deviceOnlyStore.setDeviceOnlyEnabled(true, container.epochStore, container.profileId)
             }
             parsedChartsByRecordId.clear()
+            datasetBindingsByHandle.clear()
+            stagedProposalsByTurnId.clear()
+            activeChatRunKey = null
             refreshAllStates()
             _state.value = _state.value.copy(
+                richBlocksByTurnId = emptyMap(),
+                artifactWorkspace = ArtifactWorkspaceUiState(),
                 settings = _state.value.settings.copy(recentActionStatus = "All local data wiped and Device Only restored.")
             )
         }
@@ -1097,35 +1286,115 @@ class VaultLensWorkspaceViewModel(
         )
     }
 
-    private fun applyChatEvent(event: ChatRunEvent) {
-        val cur = _state.value
+    suspend fun processChatEvent(
+        event: ChatRunEvent,
+        proposal: RichResponseEnvelopeProposal? = null,
+        evidenceTable: EvidenceTable? = null,
+    ) {
+        if (proposal != null) {
+            stagedProposalsByTurnId[event.key.turnId] = proposal
+        }
+        applyChatEvent(event, evidenceTable)
+    }
+
+    private suspend fun applyChatEvent(
+        event: ChatRunEvent,
+        evidenceTable: EvidenceTable? = null,
+    ) {
+        val activeEpoch = container.epochStore.epoch.value
+        if (event.key.profileId != container.profileId || event.key.policyEpoch != activeEpoch) {
+            return
+        }
+        val activeChatId = _state.value.chat.activeChatId
+        if (activeChatId.isNotBlank() && event.key.chatId != activeChatId) {
+            return
+        }
+
         when (event) {
+            is ChatRunEvent.Planning,
+            is ChatRunEvent.Retrieving -> {
+                activeChatRunKey = event.key
+            }
             is ChatRunEvent.Generating -> {
+                if (activeChatRunKey != null &&
+                    activeChatRunKey?.turnId == event.key.turnId &&
+                    activeChatRunKey?.attemptId != event.key.attemptId
+                ) {
+                    return
+                }
+                activeChatRunKey = event.key
+                val cleanPreview = RichResponseBinder.stripRichProposalFence(event.previewText)
+                val cur = _state.value
+                val nextBlocks = cur.richBlocksByTurnId - event.key.turnId
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         turns = upsertAssistantTurn(
                             cur.chat.turns,
                             event.key.turnId,
-                            event.previewText,
+                            cleanPreview,
                             streaming = true,
                             source = event.observedSource,
                             durationLabel = null,
                             citations = emptyList(),
                         ),
                         isGenerating = true,
-                    )
+                    ),
+                    richBlocksByTurnId = nextBlocks,
                 )
             }
             is ChatRunEvent.Completed -> {
+                if (activeChatRunKey != null &&
+                    activeChatRunKey?.turnId == event.key.turnId &&
+                    activeChatRunKey != event.key
+                ) {
+                    return
+                }
+                val expectedKey = activeChatRunKey ?: event.key
+                val stagedProposal = stagedProposalsByTurnId.remove(event.key.turnId)
+                val vaultAccess = container.vaultSession.currentAccess(activeEpoch)
+                val snapshotBindings = datasetBindingsByHandle.toMap()
+                val richEnabled = _state.value.richResponsesEnabled
+
+                val bindOutcome = withContext(Dispatchers.IO) {
+                    richResponseBinder.bind(
+                        richResponsesEnabled = richEnabled,
+                        event = event,
+                        expectedKey = expectedKey,
+                        proposal = stagedProposal,
+                        evidenceTable = evidenceTable,
+                        datasetBindings = snapshotBindings,
+                        vaultAccess = vaultAccess,
+                    )
+                }
+
+                // Re-check active run/epoch/chat after suspending canonical verification
+                if (container.epochStore.epoch.value != event.key.policyEpoch) {
+                    return
+                }
+                val latest = _state.value
+                if (latest.chat.activeChatId.isNotBlank() && latest.chat.activeChatId != event.key.chatId) {
+                    return
+                }
+                activeChatRunKey = null
+
                 val citations = event.citations.map {
                     CitationChipUi(it.recordId, it.evidence.title, isStaleOrRestricted = false)
                 }
-                _state.value = cur.copy(
-                    chat = cur.chat.copy(
+                val nextBlocks = if (latest.richResponsesEnabled && bindOutcome.boundBlocks.isNotEmpty()) {
+                    latest.richBlocksByTurnId + (event.key.turnId to bindOutcome.boundBlocks)
+                } else {
+                    latest.richBlocksByTurnId - event.key.turnId
+                }
+                val secureNow = container.vaultLockCoordinator.requireSecureWindow.value ||
+                    bindOutcome.requiresSecureWindow ||
+                    hasVaultRichArtifacts(nextBlocks, latest.artifactWorkspace)
+
+                _state.value = latest.copy(
+                    chat = latest.chat.copy(
                         turns = upsertAssistantTurn(
-                            cur.chat.turns,
+                            latest.chat.turns,
                             event.key.turnId,
-                            event.finalText,
+                            bindOutcome.safeMarkdownBody,
                             streaming = false,
                             source = event.trace.observedSource,
                             durationLabel = "${event.trace.totalDurationMs} ms",
@@ -1134,16 +1403,30 @@ class VaultLensWorkspaceViewModel(
                         isGenerating = false,
                         statusAnnouncement = "Completed via ${event.trace.observedSource.name}",
                     ),
-                    traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
+                    traces = (listOf(event.trace.toUi()) + latest.traces).take(25),
+                    richBlocksByTurnId = nextBlocks,
+                    requireSecureWindow = secureNow,
                 )
             }
             is ChatRunEvent.Cancelled -> {
+                stagedProposalsByTurnId.remove(event.key.turnId)
+                if (activeChatRunKey?.turnId == event.key.turnId) {
+                    activeChatRunKey = null
+                }
+                val cur = _state.value
+                val nextBlocks = cur.richBlocksByTurnId - event.key.turnId
+                val nextWs = if (cur.artifactWorkspace.selection?.turnId == event.key.turnId) {
+                    ArtifactWorkspaceUiState()
+                } else {
+                    cur.artifactWorkspace
+                }
+                val cleanPartial = RichResponseBinder.stripRichProposalFence(event.partialText)
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         turns = upsertAssistantTurn(
                             cur.chat.turns,
                             event.key.turnId,
-                            event.partialText.ifBlank { "[Generation stopped]" },
+                            cleanPartial.ifBlank { "[Generation stopped]" },
                             streaming = false,
                             source = event.trace.observedSource,
                             durationLabel = null,
@@ -1153,15 +1436,21 @@ class VaultLensWorkspaceViewModel(
                         statusAnnouncement = "Generation stopped",
                     ),
                     traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
+                    richBlocksByTurnId = nextBlocks,
+                    artifactWorkspace = nextWs,
+                    requireSecureWindow = container.vaultLockCoordinator.requireSecureWindow.value ||
+                        hasVaultRichArtifacts(nextBlocks, nextWs),
                 )
             }
             is ChatRunEvent.AwaitingApproval -> {
+                val cur = _state.value
                 val valid = PublicQuestionGuard.isPublicQuestionValid(pendingCloudOriginalPrompt, emptyList())
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         isGenerating = false,
                         statusAnnouncement = "Approval required before cloud egress",
                     ),
+                    artifactWorkspace = ArtifactWorkspaceUiState(),
                     pendingConsent = SanitizeConsentUiState(
                         isOpen = true,
                         originalQuestion = pendingCloudOriginalPrompt,
@@ -1174,6 +1463,11 @@ class VaultLensWorkspaceViewModel(
                 )
             }
             is ChatRunEvent.Blocked -> {
+                stagedProposalsByTurnId.remove(event.key.turnId)
+                if (activeChatRunKey?.turnId == event.key.turnId) {
+                    activeChatRunKey = null
+                }
+                val cur = _state.value
                 if (event.reason == "local-unavailable") {
                     _state.value = cur.copy(traces = (listOf(event.trace.toUi()) + cur.traces).take(25))
                 } else {
@@ -1188,6 +1482,11 @@ class VaultLensWorkspaceViewModel(
                 }
             }
             is ChatRunEvent.Failed -> {
+                stagedProposalsByTurnId.remove(event.key.turnId)
+                if (activeChatRunKey?.turnId == event.key.turnId) {
+                    activeChatRunKey = null
+                }
+                val cur = _state.value
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         isGenerating = false,
@@ -1196,10 +1495,64 @@ class VaultLensWorkspaceViewModel(
                     traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
                 )
             }
-            is ChatRunEvent.Planning,
-            is ChatRunEvent.Retrieving -> Unit
         }
     }
+
+    private fun pruneRichArtifactsForEpoch(activeEpoch: Long) {
+        datasetBindingsByHandle.entries.removeIf { it.value.policyEpoch != activeEpoch }
+        if (activeChatRunKey != null && activeChatRunKey?.policyEpoch != activeEpoch) {
+            activeChatRunKey = null
+        }
+        val cur = _state.value
+        val prunedBlocks = cur.richBlocksByTurnId.mapValues { (_, blocks) ->
+            blocks.filter { it.provenance.policyEpoch == activeEpoch }
+        }.filterValues { it.isNotEmpty() }
+        val wsSelection = cur.artifactWorkspace.selection
+        val nextWs = if (wsSelection != null && wsSelection.policyEpoch != activeEpoch) {
+            ArtifactWorkspaceUiState()
+        } else {
+            cur.artifactWorkspace
+        }
+        if (prunedBlocks != cur.richBlocksByTurnId || nextWs != cur.artifactWorkspace) {
+            val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
+                hasVaultRichArtifacts(prunedBlocks, nextWs)
+            _state.value = cur.copy(
+                richBlocksByTurnId = prunedBlocks,
+                artifactWorkspace = nextWs,
+                requireSecureWindow = secure,
+            )
+        }
+    }
+
+    private fun purgeRichArtifactsForRecord(recordId: String) {
+        datasetBindingsByHandle.entries.removeIf { it.value.sourceRecordId == recordId }
+        val cur = _state.value
+        val prunedBlocks = cur.richBlocksByTurnId.mapValues { (_, blocks) ->
+            blocks.filterNot { it.provenance.sourceRecordId == recordId }
+        }.filterValues { it.isNotEmpty() }
+        val nextWs = if (cur.artifactWorkspace.activeBlock?.provenance?.sourceRecordId == recordId ||
+            cur.artifactWorkspace.turnBlocks.any { it.provenance.sourceRecordId == recordId }
+        ) {
+            ArtifactWorkspaceUiState()
+        } else {
+            cur.artifactWorkspace
+        }
+        val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
+            hasVaultRichArtifacts(prunedBlocks, nextWs)
+        _state.value = cur.copy(
+            richBlocksByTurnId = prunedBlocks,
+            artifactWorkspace = nextWs,
+            requireSecureWindow = secure,
+        )
+    }
+
+    private fun hasVaultRichArtifacts(
+        blocksByTurn: Map<String, List<RichArtifactBlockUi>>,
+        workspace: ArtifactWorkspaceUiState,
+    ): Boolean =
+        workspace.activeBlock?.requiresSecureWindow == true ||
+            workspace.turnBlocks.any { it.requiresSecureWindow } ||
+            blocksByTurn.values.any { list -> list.any { it.requiresSecureWindow } }
 
     private fun upsertAssistantTurn(
         turns: List<ChatTurnUi>,
