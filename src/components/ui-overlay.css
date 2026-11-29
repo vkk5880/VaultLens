@@ -281,6 +281,38 @@
   }
 }
 
+.vl-overlay-dialog:focus-visible,
+.vl-drawer:focus-visible,
+.vl-overlay-header button:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+@media (forced-colors: active) {
+  .vl-overlay-dialog,
+  .vl-drawer,
+  .vl-consent-sheet,
+  .vl-consent-pane,
+  .vl-consent-meta,
+  .vl-consent-payload,
+  .vl-consent-attachment {
+    border: 1px solid CanvasText;
+  }
+
+  .vl-split-pane__handle::before,
+  .vl-split-pane__grip {
+    background-color: CanvasText;
+  }
+
+  .vl-split-pane__handle:focus-visible,
+  .vl-consent-details__summary:focus-visible,
+  .vl-overlay-dialog:focus-visible,
+  .vl-drawer:focus-visible {
+    outline: var(--focus-ring-width) solid Highlight;
+    outline-offset: var(--focus-ring-offset);
+  }
+}
+
 /* Consent inspection sheets (UI-06.03) */
 
 .vl-consent-sheet {

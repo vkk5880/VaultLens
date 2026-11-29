@@ -668,3 +668,36 @@ th, td {
     scroll-behavior: auto !important;
   }
 }
+
+@media (forced-colors: active) {
+  button,
+  input,
+  select,
+  textarea,
+  .skip-link,
+  .vl-card,
+  .vl-dialog,
+  .vl-composer {
+    border: 1px solid ButtonBorder;
+    forced-color-adjust: auto;
+  }
+
+  .vl-selected,
+  [aria-selected="true"],
+  [aria-current="page"],
+  [aria-current="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  a:focus-visible,
+  summary:focus-visible,
+  [tabindex]:focus-visible {
+    outline: var(--focus-ring-width) solid Highlight;
+    outline-offset: var(--focus-ring-offset);
+  }
+}

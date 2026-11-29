@@ -278,6 +278,14 @@
     border-style: dotted;
     opacity: 0.85;
   }
+
+  .vl-btn,
+  .vl-tooltip,
+  .vl-field__control,
+  .vl-switch__track,
+  .vl-switch__thumb {
+    transition: none;
+  }
 }
 
 /* Form field primitives (UI-02.02) */
@@ -1205,5 +1213,58 @@
 @media (max-width: 767px), (pointer: coarse) {
   .vl-mode-select__summary {
     min-height: var(--touch-target-min);
+  }
+}
+
+.vl-tab:focus-visible,
+.vl-chip:focus-visible,
+.vl-chip-group__remove:focus-visible,
+.vl-menu__item:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+@media (forced-colors: active) {
+  .vl-btn,
+  .vl-field__control,
+  .vl-switch__row,
+  .vl-switch__track,
+  .vl-tab,
+  .vl-chip,
+  .vl-chip-group,
+  .vl-pill,
+  .vl-menu,
+  .vl-banner,
+  .vl-toast-status,
+  .vl-empty,
+  .vl-mode-select__item {
+    border: 1px solid ButtonBorder;
+  }
+
+  .vl-switch__thumb {
+    background-color: ButtonText;
+  }
+
+  .vl-tab[aria-selected="true"],
+  .vl-tabs--underline .vl-tab[aria-selected="true"] {
+    border: 1px solid Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    color: CanvasText;
+  }
+
+  .vl-progress__bar {
+    border: 1px solid CanvasText;
+  }
+
+  .vl-btn:focus-visible,
+  .vl-field__control:focus-visible,
+  .vl-switch__input:focus-visible + .vl-switch__track,
+  .vl-tab:focus-visible,
+  .vl-chip:focus-visible,
+  .vl-chip-group__remove:focus-visible,
+  .vl-menu__item:focus-visible {
+    outline: var(--focus-ring-width) solid Highlight;
+    outline-offset: var(--focus-ring-offset);
   }
 }
