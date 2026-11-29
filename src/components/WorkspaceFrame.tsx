@@ -8,10 +8,30 @@ import {
 import { UiButton, UiIcon } from './UiButton';
 import './workspace-frame.css';
 
+export type WorkspaceSection =
+  | 'chats'
+  | 'knowledge'
+  | 'vault'
+  | 'notes'
+  | 'analytics'
+  | 'settings';
+
+export const WORKSPACE_SECTIONS: readonly { id: WorkspaceSection; label: string }[] = [
+  { id: 'chats', label: 'Chats' },
+  { id: 'knowledge', label: 'Knowledge' },
+  { id: 'vault', label: 'Vault' },
+  { id: 'notes', label: 'Notes' },
+  { id: 'analytics', label: 'Analytics' },
+  { id: 'settings', label: 'Settings' },
+];
+
 export interface WorkspaceFrameConfig {
   sidebar?: ReactNode | undefined;
+  sidebarBody?: ReactNode | undefined;
   topbar?: ReactNode | undefined;
   title?: string | undefined;
+  activeSection?: WorkspaceSection | undefined;
+  onSelectSection?: ((section: WorkspaceSection) => void) | undefined;
   rightSlot?: ReactNode | undefined;
   rightSlotLabel?: string | undefined;
   sidebarCollapsed?: boolean | undefined;
@@ -30,6 +50,11 @@ interface WorkspaceFrameHostApi {
 
 const WorkspaceFrameHostContext = createContext<WorkspaceFrameHostApi | null>(null);
 
+function sectionTitle(section?: WorkspaceSection): string {
+  const match = WORKSPACE_SECTIONS.find(item => item.id === section);
+  return match?.label ?? 'VaultLens';
+}
+
 export function WorkspaceFrame(props: WorkspaceFrameProps) {
   const host = useContext(WorkspaceFrameHostContext);
   const [overrideConfig, setOverrideConfig] = useState<WorkspaceFrameConfig | null>(null);
@@ -37,8 +62,11 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
 
   const {
     sidebar,
+    sidebarBody,
     topbar,
     title,
+    activeSection,
+    onSelectSection,
     rightSlot,
     rightSlotLabel,
     sidebarCollapsed,
@@ -52,8 +80,11 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     if (!host) return;
     host.updateConfig({
       sidebar,
+      sidebarBody,
       topbar,
       title,
+      activeSection,
+      onSelectSection,
       rightSlot,
       rightSlotLabel,
       sidebarCollapsed,
@@ -64,8 +95,11 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   }, [
     host,
     sidebar,
+    sidebarBody,
     topbar,
     title,
+    activeSection,
+    onSelectSection,
     rightSlot,
     rightSlotLabel,
     sidebarCollapsed,
@@ -97,6 +131,37 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   const hasStudio = Boolean(active.rightSlot);
   const collapsed = Boolean(active.sidebarCollapsed);
 
+  const defaultSidebar = (
+    <div className="vl-shell__sidebar-default">
+      <div className="vl-shell__brand">
+        <UiIcon name="shield" size={24} className="vl-shell__brand-icon" />
+        <span>VaultLens</span>
+      </div>
+      {active.onSelectSection ? (
+        <nav aria-label="Workspace sections" className="vl-nav" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+          {WORKSPACE_SECTIONS.map(section => {
+            const isCurrent = active.activeSection === section.id;
+            return (
+              <button
+                key={section.id}
+                type="button"
+                className={isCurrent ? 'vl-button-block vl-selected' : 'vl-button-block'}
+                aria-current={isCurrent ? 'page' : undefined}
+                onClick={() => {
+                  active.onSelectSection?.(section.id);
+                  setMobileOpen(false);
+                }}
+              >
+                {section.label}
+              </button>
+            );
+          })}
+        </nav>
+      ) : null}
+      {active.sidebarBody}
+    </div>
+  );
+
   return (
     <WorkspaceFrameHostContext.Provider value={{ updateConfig: setOverrideConfig }}>
       <div
@@ -106,14 +171,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
         data-mobile-nav-open={resolvedMobileOpen ? 'true' : 'false'}
       >
         <aside className="vl-shell__sidebar" aria-label="Workspace navigation">
-          {active.sidebar ?? (
-            <div className="vl-shell__sidebar-default">
-              <div className="vl-shell__brand">
-                <UiIcon name="shield" size={24} className="vl-shell__brand-icon" />
-                <span>VaultLens</span>
-              </div>
-            </div>
-          )}
+          {active.sidebar ?? defaultSidebar}
         </aside>
 
         {resolvedMobileOpen ? (
@@ -138,7 +196,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
               />
               {active.topbar ? null : (
                 <span className="vl-shell__topbar-title">
-                  {active.title ?? 'VaultLens'}
+                  {active.title ?? sectionTitle(active.activeSection)}
                 </span>
               )}
             </div>
