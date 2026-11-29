@@ -4,15 +4,11 @@ import type { WorkspaceRelease } from '../core/knowledge/local-workspace';
 import { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { VaultWorkspace } from '../core/knowledge/vault-workspace';
 import { RecordActions } from './RecordActions';
-import { WorkspaceSync } from './WorkspaceSync';
-import { WorkspaceStorage } from './WorkspaceStorage';
 import { VaultPanel } from './VaultPanel';
 import { Settings } from './Settings';
-import { PrivacyActivity } from './PrivacyActivity';
 import { KnowledgeBrowser, browserQuery, defaultBrowserFilters } from './KnowledgeBrowser';
 import type { BrowserFilters } from './KnowledgeBrowser';
 import { ChatSidebar } from './ChatSidebar';
-import { OfflineSetup } from './OfflineSetup';
 import { KnowledgeCapture } from './KnowledgeCapture';
 import { LocalRecordEditor } from './LocalRecordEditor';
 import { AttachmentPanel } from './AttachmentPanel';
@@ -901,16 +897,12 @@ export function LocalKnowledge({
 
             {section === 'settings' && (
               <section id="workspace-settings" aria-label="Settings workspace" className="vl-section">
-                <Settings workspace={workspace} />
-                <OfflineSetup workspace={workspace} />
-                <WorkspaceStorage workspace={workspace} onChanged={refresh} />
-                <WorkspaceSync
+                <Settings
                   workspace={workspace}
                   selected={item ?? null}
                   lockEpoch={vaultLockEpoch}
                   onChanged={refresh}
                 />
-                <PrivacyActivity workspace={workspace} />
               </section>
             )}
           </>
