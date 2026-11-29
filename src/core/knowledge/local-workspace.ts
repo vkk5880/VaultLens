@@ -6,7 +6,9 @@ import type {AttachmentFeature} from './attachment-workspace';
 import type {TextMime} from './text-import';
 import type {PdfPreview} from './pdf-import';
 import type {DatasetManifest} from './dataset';
-import type {DatasetOptions} from './analytics-client';
+import type {DatasetOptions,DatasetPage,WorkbookSheetPage} from './analytics-client';
+import {validateSheetPageBounds} from './analytics-client';
+export type {DatasetPage,WorkbookSheetPage,WorkbookSheetPageRow} from './analytics-client';
 import {pendingWorkspaceWrites,storageActivity} from '../storage/storage-management';
 import {LocalAudit} from '../telemetry/audit';
 import {withWriter} from '../storage/writer-lock';
@@ -436,6 +438,28 @@ export class LocalWorkspace {
  previewAttachmentCsv(id:string,rev:number,opts:DatasetOptions,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvPreview(c,id,rev,opts),signal);}
  confirmAttachmentCsv(m:DatasetManifest,partial:boolean,signal:AbortSignal){return this.run('mutate',c=>this.attachments.csvConfirm(c,m,true,partial),signal);}
  loadAttachmentDataset(id:string,rev:number,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvLoad(c,id,rev),signal);}
+ async readAttachmentDatasetPage(id:string,revision:number,offset:number,limit:number,signal:AbortSignal):Promise<DatasetPage|null>{
+  if(signal.aborted)throw new Error('CANCELLED');
+  if(!this.attachmentAvailable('analytics'))throw new Error('MODEL_UNAVAILABLE');
+  validateSheetPageBounds(offset,limit);
+  return this.run('retrieve',async ctx=>{
+   const page=await this.attachments.datasetPage(ctx,id,revision,offset,limit);
+   if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
+   await this.repo.assertEpoch(ctx);
+   return page;
+  },signal);
+ }
+ async readAttachmentWorkbookSheetPage(id:string,revision:number,sheetName:string|undefined,offset:number,limit:number,signal:AbortSignal):Promise<WorkbookSheetPage>{
+  if(signal.aborted)throw new Error('CANCELLED');
+  if(!this.attachmentAvailable('office')||!this.attachmentAvailable('analytics'))throw new Error('MODEL_UNAVAILABLE');
+  validateSheetPageBounds(offset,limit);
+  return this.run('retrieve',async ctx=>{
+   const page=await this.attachments.workbookSheetPage(ctx,id,revision,sheetName,offset,limit);
+   if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
+   await this.repo.assertEpoch(ctx);
+   return page;
+  },signal);
+ }
  get attachmentPlannerAvailable(){return this.attachmentAvailable('analytics')&&!this.onlineAllowed&&!this.online.busy&&!this.inferenceBusy&&!this.preparingOffline&&this.inference?.analyticsPlannerAvailable===true;}
  private async withLocalAILease<T>(signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
   if(signal.aborted||!this.chatAIIdle)throw new Error('BUSY');
@@ -580,22 +604,27 @@ export class LocalWorkspace {
   const inference=this.inference;
   if(!inference)throw new Error('MODEL_UNAVAILABLE');
   return this.withLocalAILease(signal,async combined=>{
-  if(regenerateUserId!==undefined){
-    const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
-    const user=row?.metadata.kind==='chat'&&row.metadata.revision===expected?threadSchema.parse(row.payload.fields).turns.find(t=>t.id===regenerateUserId):undefined;
-    if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId)throw new Error('STALE_OPERATION');
+   try{
+    if(regenerateUserId!==undefined){
+     const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
+     const user=row?.metadata.kind==='chat'&&row.metadata.revision===expected?threadSchema.parse(row.payload.fields).turns.find(t=>t.id===regenerateUserId):undefined;
+     if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId)throw new Error('STALE_OPERATION');
+    }
+    const answer=await inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
+    if(combined.aborted||await readEpoch(this.db)!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
+    // A pending mutation remains inert; saving the conversation would advance its epoch.
+    if(answer.proposal){this.analyticsHandoff.clearAll();return answer;}
+    const receipt=await this.run('mutate',async ctx=>{
+     if(ctx.policyEpoch!==answer.epoch||combined.aborted||await readEpoch(this.db)!==answer.epoch)throw new Error('STALE_OPERATION');
+     return appendExchange(this.repo,ctx,thread,expected,text,answer,undefined,parentId,regenerateUserId);
+    },combined);
+    this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
+    this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
+    return answer;
+   }catch(error){
+    this.analyticsHandoff.clearAll();
+    throw error;
    }
-   const answer=await inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
-  if(combined.aborted||await readEpoch(this.db)!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
-  // A pending mutation remains inert; saving the conversation would advance its epoch.
-  if(answer.proposal)return answer;
-  const receipt=await this.run('mutate',async ctx=>{
-   if(ctx.policyEpoch!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
-   return appendExchange(this.repo,ctx,thread,expected,text,answer,undefined,parentId,regenerateUserId);
-  },combined);
-  this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
-  this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
-  return answer;
   });
  }
  async confirmAI(id:string,digest:string){

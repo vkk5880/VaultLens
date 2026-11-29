@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { boundResponseBlocksSchema } from '../contracts/response-blocks';
 import { boundedData } from '../contracts/worker-wire';
 import { dateOnly, instant, record, epoch, identity, source, matchesSource } from '../contracts/domain';
 
@@ -13,7 +14,24 @@ const money = z.object({ minor: z.number().int().safe(), currency: z.string().re
 export const turnSchema = z.object({
  id:identity,parentId:identity.nullable(),branchId:identity,role:z.enum(['user','assistant']),
  text:z.string().min(1).max(storedResponseBytes),status:z.literal('complete'),evidence:z.array(source).max(32),
-}).strict().refine(t=>t.role==='user'?t.text.length<=CHAT_DRAFT_LIMIT:new TextEncoder().encode(t.text).length<=storedResponseBytes,'Turn exceeds storage limit');
+ blocks:boundResponseBlocksSchema.optional(),
+}).strict().superRefine((t,ctx)=>{
+ const limitOk=t.role==='user'?t.text.length<=CHAT_DRAFT_LIMIT:new TextEncoder().encode(t.text).length<=storedResponseBytes;
+ if(!limitOk){ctx.addIssue({code:'custom',message:'Turn exceeds storage limit'});return;}
+ if(t.role==='user'&&t.blocks!==undefined){
+  ctx.addIssue({code:'custom',path:['blocks'],message:'User turns cannot contain response blocks'});
+  return;
+ }
+ if(t.blocks){
+  for(const block of t.blocks){
+   const refs=block.kind==='reference-preview'?[block.source,...block.sources]:block.sources;
+   if(refs.some(ref=>!t.evidence.some(ev=>matchesSource(ref,ev)))){
+    ctx.addIssue({code:'custom',path:['blocks'],message:'Response block source must appear in turn evidence'});
+    return;
+   }
+  }
+ }
+});
 export type Turn = z.infer<typeof turnSchema>;
 
 /** A fork does not consume the tip of its parent branch. */

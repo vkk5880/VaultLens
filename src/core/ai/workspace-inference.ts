@@ -12,10 +12,13 @@ import {KnowledgeRepository} from '../knowledge/repository';
 import {readEpoch} from '../storage/transactions';
 import {authorizeResolved} from '../policy/engine';
 import {threadSchema} from '../storage/schema';
+import {matchesSource} from '../contracts/domain';
 import type {Source} from '../contracts/domain';
+import type {BoundResponseBlock} from '../contracts/response-blocks';
 import {assembleLocalContext} from '../knowledge/context';
 import {ToolRegistry} from '../tools/registry';
 import type {AnalyticsDelegate} from '../tools/registry';
+import {AnalyticsResultHandoff} from '../tools/analytics-agent-adapter';
 import {BoundedAgent} from './agent';
 import {localAssessmentSchema} from './local-assessment';
 import {validateStructured} from './structured-output';
@@ -31,6 +34,9 @@ import {MutationReviewSession} from '../tools/mutation-review';
 import type {MutationAuthority} from '../tools/mutation-review';
 import {toolArguments} from './schemas';
 import {normalizedSourceText} from '../knowledge/provenance';
+import {parseResponsePresentation} from './response-presentation';
+import {bindResponseBlocks} from './response-evidence';
+import type {HostCapturedToolResult,HostRecordEvidence} from './response-evidence';
 
 export interface InferenceRelease{
  device:LocalModelRelease;
@@ -39,7 +45,7 @@ export interface InferenceRelease{
  contextChars:number;
  deletionVerified():boolean;
 }
-export type LocalAnswer=Readonly<{text:string;evidence:readonly Source[];epoch:number;partial:boolean;inference:boolean;proposal:MutationPreview|null;trace?:ExecutionTrace}>;
+export type LocalAnswer=Readonly<{text:string;evidence:readonly Source[];epoch:number;partial:boolean;inference:boolean;proposal:MutationPreview|null;trace?:ExecutionTrace;blocks?:readonly BoundResponseBlock[]}>;
 type Proposal=Parameters<MutationReviewSession['prepare']>[0];
 export class WorkspaceInference{
  readonly device:DeviceHost;
@@ -112,6 +118,10 @@ export class WorkspaceInference{
   const ctx=await this.begin(120000,signal);
   const budget=new InferenceBudget(ctx);
   const staged:{proposal?:Proposal}={};
+  const analyticsWithHandoff=this.release.analytics as (AnalyticsDelegate&{readonly handoff?:unknown})|undefined;
+  const handoff=analyticsWithHandoff?.handoff instanceof AnalyticsResultHandoff?analyticsWithHandoff.handoff:undefined;
+  const capturedCitations=new Map<string,Source>();
+  let clarified=false;
   try{
    const repo=this.repository(ctx);
    const thread=await repo.read(ctx,threadId);
@@ -150,6 +160,16 @@ export class WorkspaceInference{
       if(signal.aborted||!target||target.revision!==parsed.expectedRevision)throw new Error('STALE_OPERATION');
       staged.proposal=name==='propose_update'?{action:'update',target,draft:toolArguments.propose_update.parse(args).draft}:{action:'delete',target};
      }},this.release.analytics);
+    const baseCitations=tools.citations.bind(tools);
+    tools.citations=async(handles:readonly string[])=>{
+     const resolved=await baseCitations(handles);
+     const uniqueHandles=[...new Set(handles)];
+     uniqueHandles.forEach((handle,index)=>{
+      const resolvedSource=resolved[index];
+      if(resolvedSource)capturedCitations.set(handle,resolvedSource);
+     });
+     return resolved;
+    };
     budget.dispatch();
     const classified=await this.device.runStructured(ctx,'assessment',JSON.stringify({instruction:'Classify the local request. Never authorize egress.',question}),ctx.signal,budget.stepTimeout(false));
     const assessment=validateStructured(classified,localAssessmentSchema);
@@ -157,7 +177,7 @@ export class WorkspaceInference{
     const planner=(c:OperationContext,p:string,s:AbortSignal,t:number)=>this.device.runStructured(c,'plan',p,s,t);
     const toolStart=performance.now();
     const result=await new BoundedAgent({context:ctx,budget,tools,current:()=>this.current(ctx),local:planner}).run(question);
-    if(result.status==='clarify'){text=result.question;partial=true;}
+    if(result.status==='clarify'){text=result.question;partial=true;clarified=true;}
     else if(result.status==='complete'||result.status==='partial'){text=result.text;sources=result.citations;partial||=result.status==='partial';inference=result.inference;}
     else throw new Error('MODEL_UNAVAILABLE');
     const usedRefs=Array.from(new Set(sources.map(s=>s.id)));
@@ -204,13 +224,19 @@ export class WorkspaceInference{
    // Bind history provenance to its exact canonical revision where history was used.
    // A chat cannot cite itself in its stored lineage, so validate its external ancestors.
    if(!useTools) sources=[...new Map(keptTurns.flatMap(t=>t.evidence).map(s=>[JSON.stringify(s),s])).values()];
+   sources=sources.map(cleanSource);
+   const records=new Map<string,HostRecordEvidence>();
    for(const ref of sources){
-    const row=await repo.read(ctx,ref.id);if(!row||row.metadata.revision!==ref.revision||row.metadata.policy.version!==ref.policyVersion||normalizedSourceText(row,ref)===null)throw new Error('STALE_OPERATION');
+    const row=await repo.read(ctx,ref.id);
+    const normalizedText=row&&row.metadata.revision===ref.revision&&row.metadata.policy.version===ref.policyVersion?normalizedSourceText(row,ref):null;
+    if(!row||normalizedText===null)throw new Error('STALE_OPERATION');
+    records.set(ref.id,{metadata:row.metadata,title:row.payload.title,normalizedText});
    }
    await repo.assertEpoch(ctx);
    if(!await this.current(ctx))throw new Error('STALE_OPERATION');
    let preview:MutationPreview|null=null;
    if(staged.proposal){
+    handoff?.clearOperation(ctx.operationId);
     const proposal=staged.proposal.action==='create'?{...staged.proposal,lineage:sources}:staged.proposal;
     const mutation=await this.runtime.operation('mutate',60000,signal);
     if(!await this.current(ctx)){this.runtime.finish(mutation);throw new Error('STALE_OPERATION');}
@@ -227,8 +253,48 @@ export class WorkspaceInference{
      if(this.#review?.session!==session||!await this.current(ctx))throw new Error('STALE_OPERATION');
     }catch(error){if(this.#review?.session===session)this.cancelReview();else this.runtime.finish(mutation);throw error;}
    }
-   return {text,evidence:sources,epoch:ctx.policyEpoch,partial,inference,proposal:preview,trace};
-  }finally{budget.clear();this.runtime.finish(ctx);this.#active=undefined;}
+   let blocks:readonly BoundResponseBlock[]|undefined;
+   if(!staged.proposal&&!clarified){
+    const handoffEntries=handoff?handoff.completeOperation(ctx.operationId,{profileId:ctx.profileId,policyEpoch:ctx.policyEpoch}):new Map();
+    const presentation=parseResponsePresentation({text,role:'assistant',status:'complete',streaming:false,grounded:false,channel:'chat'});
+    if(presentation.proposals.length>0){
+     const cleanSources=sources.map(cleanSource);
+     sources=cleanSources;
+     const allowedSources:Source[]=[...cleanSources];
+     const toolResults=new Map<string,HostCapturedToolResult>();
+     for(const [handle,entry] of handoffEntries){
+      const row=await repo.read(ctx,entry.source.id);
+      const entrySource=cleanSource(entry.source);
+      const manifestSource=cleanSource(entry.result.manifest.source);
+      const normalizedText=row&&row.metadata.revision===entrySource.revision&&row.metadata.policy.version===entrySource.policyVersion?normalizedSourceText(row,entrySource):null;
+      const manifestText=row&&row.metadata.revision===manifestSource.revision&&row.metadata.policy.version===manifestSource.policyVersion?normalizedSourceText(row,manifestSource):null;
+      if(!row||normalizedText===null||manifestText===null)throw new Error('STALE_OPERATION');
+      if(!records.has(entrySource.id))records.set(entrySource.id,{metadata:row.metadata,title:row.payload.title,normalizedText:manifestText});
+      if(!allowedSources.some(existing=>matchesSource(existing,entrySource)))allowedSources.push(entrySource);
+      if(!allowedSources.some(existing=>matchesSource(existing,manifestSource)))allowedSources.push(manifestSource);
+      capturedCitations.set(handle,entrySource);
+      toolResults.set(handle,{kind:'analytics',result:entry.result});
+     }
+     const cleanCitations=new Map<string,Source>();
+     for(const [handle,ref] of capturedCitations)cleanCitations.set(handle,cleanSource(ref));
+     const bound=bindResponseBlocks({proposals:presentation.proposals,context:ctx,observed:'ON_DEVICE',allowedSources,records,citations:cleanCitations,toolResults});
+     if(bound.blocks.length>0){
+      blocks=bound.blocks;
+      const merged=[...cleanSources];
+      for(const boundSource of bound.sources){
+       const cleaned=cleanSource(boundSource);
+       if(!merged.some(existing=>matchesSource(existing,cleaned)))merged.push(cleaned);
+      }
+      sources=merged;
+     }
+    }
+    await repo.assertEpoch(ctx);
+    if(!await this.current(ctx))throw new Error('STALE_OPERATION');
+   }else{
+    handoff?.clearOperation(ctx.operationId);
+   }
+   return {text,evidence:sources,epoch:ctx.policyEpoch,partial,inference,proposal:preview,trace,...(blocks?{blocks}:{})};
+  }finally{handoff?.clearOperation(ctx.operationId);budget.clear();this.runtime.finish(ctx);this.#active=undefined;}
  }
  async confirm(id:string,digest:string){
   const review=this.#review;if(!review)throw new Error('POLICY_DENIED');
@@ -243,3 +309,13 @@ function canonicalJson(value:unknown):unknown{
   Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>[k,canonicalJson(v)])):value;
 }
 function sameJson(a:unknown,b:unknown){return JSON.stringify(canonicalJson(a))===JSON.stringify(canonicalJson(b));}
+function cleanSource(s:Source):Source{
+ return {
+  id:s.id,profileId:s.profileId,revision:s.revision,policyVersion:s.policyVersion,
+  ...(s.extractionVersion!==undefined?{extractionVersion:s.extractionVersion}:{}),
+  ...(s.chunkVersion!==undefined?{chunkVersion:s.chunkVersion}:{}),
+  ...(s.contentHash!==undefined?{contentHash:s.contentHash}:{}),
+  ...(s.page!==undefined?{page:s.page}:{}),
+  ...(s.offsets!==undefined?{offsets:s.offsets}:{}),
+ };
+}
