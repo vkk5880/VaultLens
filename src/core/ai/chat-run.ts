@@ -4,21 +4,36 @@ import {remainingMs,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
 import type {SafeError} from '../contracts/errors';
 import {failure,errorCode} from '../contracts/errors';
 import type {Source} from '../contracts/domain';
+import type {BoundResponseBlock} from '../contracts/response-blocks';
 import {readPayload} from '../policy/payload';
 import type {AdmissionRequest} from '../policy/egress';
 import type {EgressBroker,PersistResult} from '../policy/dispatch';
 import type {ModelResult} from './adapters/hybrid';
+import {parseResponsePresentation} from './response-presentation';
+import {bindResponseBlocks} from './response-evidence';
 
 const finalSchema=z.object({text:z.string().max(CHAT_RESPONSE_BYTES).refine(text=>new TextEncoder().encode(text).length<=CHAT_RESPONSE_BYTES),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.string().max(64),blocked:z.boolean(),elapsedMs:z.number().int().nonnegative()}).strict();
-export type ChatEvent=Readonly<({kind:'start'}|{kind:'chunk';text:string}|{kind:'final';text:string;observed:ModelResult['observed']}|
+export type ChatEvent=Readonly<({kind:'start'}|{kind:'chunk';text:string}|{kind:'final';text:string;observed:ModelResult['observed'];blocks?:readonly BoundResponseBlock[]}|
  {kind:'error';error:SafeError;partial:boolean}|{kind:'cancel';partial:boolean})&{runId:string;epoch:number;sequence:number}>;
 type EventBody=ChatEvent extends infer E?E extends ChatEvent?Omit<E,'runId'|'epoch'|'sequence'>:never:never;
 export interface ChatAuthority{
  current():Promise<boolean>;
  emit(event:ChatEvent):void;
  /** Canonical local persistence with lineage/revision checks; no unguarded cloud writes. */
- saveLocal(text:string,evidence:readonly Source[]):Promise<void>;
+ saveLocal(text:string,evidence:readonly Source[],blocks?:readonly BoundResponseBlock[]):Promise<void>;
+}
+
+/** Parse and bind inert illustrative response blocks for ordinary chat inference only. */
+export function bindOrdinaryResponseBlocks(
+ context:OperationContext,
+ text:string,
+ observed:ModelResult['observed'],
+):readonly BoundResponseBlock[]|undefined{
+ const presentation=parseResponsePresentation({text,role:'assistant',status:'complete',streaming:false,grounded:false,channel:'chat'});
+ if(presentation.proposals.length===0)return undefined;
+ const bound=bindResponseBlocks({proposals:presentation.proposals,context,observed,allowedSources:[]});
+ return bound.blocks.length>0?bound.blocks:undefined;
 }
 export class ChatRun{
  #sequence=0;#bytes=0;#closed=false;#started=false;#controller=new AbortController();
@@ -53,8 +68,10 @@ export class ChatRun{
    const result=await run(this.signal,text=>this.chunk(text));
    if(!await this.current())return;
    if(!this.valid(result)||result.observed!=='ON_DEVICE')throw new Error('INVALID_INPUT');
-   await this.authority.saveLocal(result.text,evidence);
-   if(await this.current())this.event({kind:'final',text:result.text,observed:result.observed});
+   const blocks=bindOrdinaryResponseBlocks(this.ctx,result.text,result.observed);
+   if(blocks)await this.authority.saveLocal(result.text,evidence,blocks);
+   else await this.authority.saveLocal(result.text,evidence);
+   if(await this.current())this.event({kind:'final',text:result.text,observed:result.observed,...(blocks?{blocks}:{})});
   }catch(error){if(await this.current())this.event({kind:'error',error:this.safeError(error),partial:this.#bytes>0});}
   finally{this.#closed=true;}
  }
@@ -62,7 +79,7 @@ export class ChatRun{
   this.claim();
   try{
    if(request.context!==this.ctx)throw new Error('POLICY_DENIED');
-   const mode=readPayload(request.candidate).config.mode;
+   const payload=readPayload(request.candidate),mode=payload.config.mode,purpose=payload.purpose;
    await this.start();if(!this.alive())return;let final:ModelResult|undefined;
    const cancel=()=>broker.cancelGrant(request.token);
    this.signal.addEventListener('abort',cancel,{once:true});
@@ -80,7 +97,10 @@ export class ChatRun{
      await persist(parsed.data,guard);final=parsed.data;
     });
     if(await this.current()){
-     if(outcome.status==='applied'&&final)this.event({kind:'final',text:final.text,observed:final.observed});
+     if(outcome.status==='applied'&&final){
+      const blocks=purpose==='inference'?bindOrdinaryResponseBlocks(this.ctx,final.text,final.observed):undefined;
+      if(await this.current())this.event({kind:'final',text:final.text,observed:final.observed,...(blocks?{blocks}:{})});
+     }
      else this.event({kind:'error',error:failure(outcome.status==='denied'?'POLICY_DENIED':'MODEL_UNAVAILABLE'),partial:this.#bytes>0});
     }
    }finally{this.signal.removeEventListener('abort',cancel);}
