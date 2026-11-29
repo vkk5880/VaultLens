@@ -1,8 +1,13 @@
 package com.vaultlens.core.sync
 
 import android.content.Context
+import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.NoCredentialException
 import androidx.room.Room
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.vaultlens.core.policy.DeviceOnlyStore
 import com.vaultlens.core.policy.EffectKind
@@ -141,6 +146,8 @@ class AccountScopeTest {
         )
 
         var activeUid = "uid-alice"
+        var activeEmail = "alice@vaultlens.dev"
+        var activeDisplayName = "Alice Carter"
         var simulateCollision = false
         var simulateCancel = false
         val port = object : CredentialAuthPort {
@@ -151,7 +158,13 @@ class AccountScopeTest {
 
             override suspend fun signInFirebaseWithGoogleToken(idToken: String): AuthenticatedGoogleUser {
                 if (simulateCollision) throw FirebaseAuthUserCollisionException("ERROR_ACCOUNT_EXISTS", "collision")
-                return AuthenticatedGoogleUser(activeUid, "google.com", isAnonymous = false)
+                return AuthenticatedGoogleUser(
+                    uid = activeUid,
+                    providerId = "google.com",
+                    isAnonymous = false,
+                    email = activeEmail,
+                    displayName = activeDisplayName,
+                )
             }
 
             override suspend fun clearCredentialAndSignOut(context: Context) {}
@@ -161,6 +174,9 @@ class AccountScopeTest {
         val res1 = adapter.signIn(ctx, "web-client-id", mintAccountGrant("55555555-5555-4555-8555-555555555555"))
         assertTrue(res1 is GoogleSignInOutcome.Authenticated)
         assertEquals("uid-alice", accountScopeManager.state.value.uid)
+        assertEquals("alice@vaultlens.dev", accountScopeManager.state.value.email)
+        assertEquals("Alice Carter", accountScopeManager.state.value.displayName)
+        assertEquals("alice@vaultlens.dev", accountScopeManager.state.value.accountLabel)
         assertEquals(1L, accountScopeManager.state.value.accountGeneration)
         // Opt-in toggles MUST remain OFF by default after sign-in
         assertFalse(accountScopeManager.state.value.normalSyncOptIn)
@@ -174,9 +190,12 @@ class AccountScopeTest {
 
         // Switching UID bumps generation/epoch, clears keys, quarantines old outbox, resets opt-ins
         activeUid = "uid-bob"
+        activeEmail = "bob@vaultlens.dev"
+        activeDisplayName = "Bob Builder"
         val res2 = adapter.signIn(ctx, "web-client-id", mintAccountGrant("77777777-7777-4777-8777-777777777777"))
         assertTrue(res2 is GoogleSignInOutcome.Authenticated)
         assertEquals("uid-bob", accountScopeManager.state.value.uid)
+        assertEquals("bob@vaultlens.dev", accountScopeManager.state.value.email)
         assertEquals(2L, accountScopeManager.state.value.accountGeneration)
         assertFalse(accountScopeManager.state.value.normalSyncOptIn)
         assertEquals(1, clearedKeyCount.get())
@@ -195,6 +214,130 @@ class AccountScopeTest {
 
         adapter.signOut(ctx)
         assertNull(accountScopeManager.state.value.uid)
+        assertNull(accountScopeManager.state.value.email)
         assertEquals(3L, accountScopeManager.state.value.accountGeneration)
+    }
+
+    @Test
+    fun `persisted Google identity, sync opt-in, and monotonic generation survive cold app restart`() = runTest {
+        val ctx = RuntimeEnvironment.getApplication()
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+
+        var currentLiveUser: AuthenticatedGoogleUser? = null
+        val port = object : CredentialAuthPort {
+            override suspend fun requestGoogleIdToken(activityContext: Context, serverClientId: String): String =
+                "tok-alice"
+
+            override suspend fun signInFirebaseWithGoogleToken(idToken: String): AuthenticatedGoogleUser =
+                AuthenticatedGoogleUser(
+                    uid = "uid-alice",
+                    providerId = "google.com",
+                    isAnonymous = false,
+                    email = "alice@vaultlens.dev",
+                    displayName = "Alice",
+                )
+
+            override suspend fun clearCredentialAndSignOut(context: Context) {
+                currentLiveUser = null
+            }
+
+            override fun currentFirebaseUser(): AuthenticatedGoogleUser? = currentLiveUser
+        }
+        val adapter = GoogleCredentialAuthAdapter(broker, accountScopeManager, port)
+
+        val authRes = adapter.signIn(ctx, "web-client-id", mintAccountGrant("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
+        assertTrue(authRes is GoogleSignInOutcome.Authenticated)
+        accountScopeManager.setNormalSyncOptIn(true)
+
+        // Simulate full app process restart against the same Room DB while DeviceOnly / Firebase is inert
+        val restartedEpochStore = PolicyEpochStore(db, writerLock).also { it.load() }
+        val restartedManager = AccountScopeManager(
+            initialProfileId = profileId,
+            db = db,
+            writerLock = writerLock,
+            epochStore = restartedEpochStore,
+        )
+        val restartedAdapter = GoogleCredentialAuthAdapter(broker, restartedManager, port)
+
+        val restoredInert = restartedAdapter.restorePersistedSession()
+        assertTrue(restoredInert.isSignedIn)
+        assertEquals("uid-alice", restoredInert.uid)
+        assertEquals("alice@vaultlens.dev", restoredInert.email)
+        assertEquals("Alice", restoredInert.displayName)
+        assertEquals("alice@vaultlens.dev", restoredInert.accountLabel)
+        assertTrue(restoredInert.normalSyncOptIn)
+        assertEquals(1L, restoredInert.accountGeneration)
+
+        // When Firebase Auth is active for the same UID, metadata refreshes without resetting opt-in
+        currentLiveUser = AuthenticatedGoogleUser(
+            uid = "uid-alice",
+            providerId = "google.com",
+            isAnonymous = false,
+            email = "alice.updated@vaultlens.dev",
+            displayName = "Alice Updated",
+        )
+        val refreshed = restartedAdapter.restorePersistedSession()
+        assertEquals("alice.updated@vaultlens.dev", refreshed.email)
+        assertEquals("Alice Updated", refreshed.displayName)
+        assertTrue(refreshed.normalSyncOptIn)
+
+        // Sign out clears persisted identity & opt-in while preserving monotonic generation across restarts
+        restartedAdapter.signOut(ctx)
+        val thirdManager = AccountScopeManager(
+            initialProfileId = profileId,
+            db = db,
+            writerLock = writerLock,
+            epochStore = restartedEpochStore,
+        )
+        val afterSignOut = thirdManager.loadPersistedAccountState()
+        assertFalse(afterSignOut.isSignedIn)
+        assertNull(afterSignOut.uid)
+        assertNull(afterSignOut.email)
+        assertFalse(afterSignOut.normalSyncOptIn)
+        assertEquals(2L, afterSignOut.accountGeneration)
+    }
+
+    @Test
+    fun `requestGoogleIdToken falls back to GetSignInWithGoogleOption on NoCredentialException`() = runTest {
+        val observedOptions = mutableListOf<String>()
+        val validCredentialBundle = GoogleIdTokenCredential.Builder()
+            .setId("alice@vaultlens.dev")
+            .setIdToken("expected-google-id-token")
+            .build()
+            .data
+
+        val token = AndroidCredentialAuthPort.requestGoogleIdTokenWithExecutor(
+            serverClientId = "server-client-id.apps.googleusercontent.com",
+        ) { request: GetCredentialRequest ->
+            val opt = request.credentialOptions.single()
+            when (opt) {
+                is GetGoogleIdOption -> {
+                    observedOptions += "GetGoogleIdOption"
+                    throw NoCredentialException("No pre-authorized credential")
+                }
+                is GetSignInWithGoogleOption -> {
+                    observedOptions += "GetSignInWithGoogleOption"
+                    validCredentialBundle
+                }
+                else -> error("Unexpected credential option: $opt")
+            }
+        }
+
+        assertEquals("expected-google-id-token", token)
+        assertEquals(listOf("GetGoogleIdOption", "GetSignInWithGoogleOption"), observedOptions)
+
+        // User cancellation on primary sheet must NOT trigger a second prompt
+        val cancelCalls = mutableListOf<String>()
+        var cancelled = false
+        try {
+            AndroidCredentialAuthPort.requestGoogleIdTokenWithExecutor("server-client-id") { req ->
+                cancelCalls += req.credentialOptions.single()::class.java.simpleName
+                throw GetCredentialCancellationException("User dismissed")
+            }
+        } catch (_: GetCredentialCancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+        assertEquals(listOf("GetGoogleIdOption"), cancelCalls)
     }
 }
