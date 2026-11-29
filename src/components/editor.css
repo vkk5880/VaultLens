@@ -98,6 +98,12 @@
   }
 }
 
+@media (max-width: 1023px) {
+  .vl-md-editor__panes--split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .vl-md-editor__write-pane {
   display: grid;
   gap: var(--space-2);
@@ -193,8 +199,11 @@
   display: grid;
   align-content: start;
   gap: var(--space-2);
+  width: 100%;
+  max-width: 100%;
   min-height: 11rem;
   min-width: 0;
+  overflow-x: auto;
   padding: var(--space-4);
   background-color: var(--color-surface);
   border: 1px solid var(--color-border);
@@ -215,8 +224,21 @@
   font-weight: var(--font-weight-button);
 }
 
+@media (max-width: 767px) {
+  .vl-md-editor__budget {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .vl-save-note {
+    padding: var(--space-4);
+  }
+}
+
 @media (max-width: 767px), (pointer: coarse) {
-  .vl-md-toolbar__btn {
+  .vl-md-toolbar__btn,
+  .vl-md-editor__controls .vl-btn,
+  .vl-save-note__actions .vl-btn {
     min-height: var(--touch-target-min);
     min-width: var(--touch-target-min);
     padding: var(--space-2) var(--space-3);

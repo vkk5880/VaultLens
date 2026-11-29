@@ -12,7 +12,7 @@
 
 .vl-knowledge-browser__filters {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
   gap: var(--space-3);
   align-items: start;
   min-width: 0;
@@ -278,7 +278,7 @@
 
 .vl-capture-grid {
   display: grid;
-  grid-template-columns: minmax(11rem, 15rem) minmax(0, 1fr);
+  grid-template-columns: minmax(min(100%, 11rem), 15rem) minmax(0, 1fr);
   gap: var(--space-3);
   align-items: start;
   min-width: 0;
@@ -286,7 +286,7 @@
 
 .vl-capture-extras {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
   gap: var(--space-3);
   align-items: start;
   min-width: 0;
@@ -345,6 +345,8 @@
 
 .vl-record-editor__preview {
   width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
   padding: var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
@@ -372,7 +374,7 @@
 
 .vl-record-policy__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
   gap: var(--space-3);
   align-items: start;
   min-width: 0;
@@ -477,9 +479,12 @@
   gap: var(--space-2);
 }
 
-@media (max-width: 640px) {
-  .vl-capture-grid {
-    grid-template-columns: 1fr;
+@media (max-width: 767px) {
+  .vl-knowledge-browser__filters,
+  .vl-capture-grid,
+  .vl-capture-extras,
+  .vl-record-policy__grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -494,5 +499,6 @@
   .vl-source-chip,
   .vl-source-card__actions .vl-btn {
     min-height: var(--touch-target-min);
+    min-width: var(--touch-target-min);
   }
 }
