@@ -31,7 +31,9 @@ import com.vaultlens.core.crypto.VaultPackageCodec
 import com.vaultlens.core.crypto.VaultPackageEntry
 import com.vaultlens.core.policy.EffectKind
 import com.vaultlens.core.policy.EffectRequest
+import com.vaultlens.core.policy.PolicyScope
 import com.vaultlens.core.policy.PublicQuestionGuard
+import com.vaultlens.core.policy.SafeContentPolicy
 import com.vaultlens.core.policy.StrictState
 import com.vaultlens.core.storage.NormalRecordEntity
 import com.vaultlens.core.storage.RetrievalScope
@@ -56,6 +58,8 @@ import com.vaultlens.core.ui.chat.ChatTurnUi
 import com.vaultlens.core.ui.chat.ChatUiState
 import com.vaultlens.core.ui.chat.CitationChipUi
 import com.vaultlens.core.ui.chat.ComposerModeOptionUi
+import com.vaultlens.core.ui.chat.SafeClipboardPolicyDecision
+import com.vaultlens.core.ui.chat.SafeLinkPolicyDecision
 import com.vaultlens.core.ui.consent.NanoSetupUiState
 import com.vaultlens.core.ui.consent.NanoUiStatus
 import com.vaultlens.core.ui.consent.RedactionTokenUi
@@ -415,6 +419,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             observedSource = ObservedInferenceSource.UNKNOWN,
             durationLabel = null,
             citations = emptyList(),
+            attachedImageLabel = _state.value.pendingImageName,
         )
         val chatId = currentChat.activeChatId.ifBlank { UUID.randomUUID().toString() }
         val vaultAccessFuture = _state.value.vault.isUnlocked
@@ -560,6 +565,96 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 knowledge = _state.value.knowledge.copy(selectedSource = found),
             )
         }
+    }
+
+    fun evaluateSafeUrl(rawUrl: String): SafeLinkPolicyDecision {
+        val evaluated = SafeContentPolicy.evaluateUrl(
+            rawUrl = rawUrl,
+            strictState = container.deviceOnlyStore.state.value,
+            hostConfirmed = true,
+        )
+        return SafeLinkPolicyDecision(
+            displayText = evaluated.displayText,
+            resolvedHref = evaluated.resolvedHref,
+            isInternalSource = evaluated.isInternalSource,
+            isClickable = evaluated.isClickable,
+            blockedReason = evaluated.blockedReason,
+        )
+    }
+
+    fun evaluateSafeClipboardCopy(
+        hasVaultContext: Boolean = _state.value.vault.isUnlocked &&
+            hasVaultRichArtifacts(_state.value.richBlocksByTurnId, _state.value.artifactWorkspace),
+    ): SafeClipboardPolicyDecision {
+        val strictState = container.deviceOnlyStore.state.value
+        val scope = PolicyScope(
+            strict = strictState,
+            vaultUnlocked = _state.value.vault.isUnlocked,
+            chatLocalOnly = _state.value.chat.isDeviceOnly,
+            humanConfirmed = true,
+            publicReviewed = true,
+            capabilityVerified = true,
+            ciphertextVerified = false,
+            ciphertextOptIn = false,
+        )
+        val policy = if (hasVaultContext) {
+            RecordPolicy(StorageTier.VAULT, EgressPolicy.NEVER, SyncPolicy.NEVER, 1L)
+        } else {
+            RecordPolicy(StorageTier.NORMAL, EgressPolicy.APPROVED_CLOUD, SyncPolicy.NEVER, 1L)
+        }
+        val decision = SafeContentPolicy.evaluateClipboardCopy(
+            policy = policy,
+            isSecret = false,
+            scope = scope,
+            explicitSecretRevealConfirmed = false,
+        )
+        return SafeClipboardPolicyDecision(
+            allowed = decision.allowed,
+            osClipboardRetentionWarning = decision.osClipboardRetentionWarning,
+            deniedReason = decision.deniedReason,
+        )
+    }
+
+    fun onCopyChatContent(text: String) {
+        val decision = evaluateSafeClipboardCopy()
+        val announcement = if (decision.allowed && text.isNotEmpty()) {
+            if (decision.osClipboardRetentionWarning) {
+                "Copied to clipboard (OS clipboard retains copied text)."
+            } else {
+                "Copied to clipboard."
+            }
+        } else {
+            "Clipboard copy blocked by policy (${decision.deniedReason ?: "POLICY_DENIED"})."
+        }
+        _state.value = _state.value.copy(
+            chat = _state.value.chat.copy(statusAnnouncement = announcement),
+        )
+    }
+
+    fun onExternalLinkConfirmed(url: String) {
+        val decision = evaluateSafeUrl(url)
+        val announcement = if (decision.isClickable && !decision.isInternalSource && decision.resolvedHref != null) {
+            "External link approved: ${decision.resolvedHref}"
+        } else {
+            "External link blocked (${decision.blockedReason ?: "POLICY_DENIED"})."
+        }
+        _state.value = _state.value.copy(
+            chat = _state.value.chat.copy(statusAnnouncement = announcement),
+        )
+    }
+
+    fun onQuickActionAskLocal() {
+        recordUserActivity()
+        val preferDevice = _state.value.chat.composerModes.firstOrNull {
+            it.id == ComposerMode.PREFER_DEVICE.name && !it.isLocked
+        }?.id ?: ComposerMode.AUTO.name
+        _state.value = _state.value.copy(
+            chat = _state.value.chat.copy(
+                selectedModeId = preferDevice,
+                lockedModeExplanation = null,
+                statusAnnouncement = "Local knowledge query mode ready.",
+            ),
+        )
     }
 
     fun onUpdateSanitizeDraft(edited: String) {
@@ -1775,6 +1870,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                             source = event.trace.observedSource,
                             durationLabel = "${event.trace.totalDurationMs} ms",
                             citations = citations,
+                            requestedModeLabel = event.trace.requestedComposerMode.name,
+                            routeFallbackReason = event.trace.routeReason,
                         ),
                         isGenerating = false,
                         statusAnnouncement = "Completed via ${event.trace.observedSource.name}",
@@ -1940,6 +2037,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         source: ObservedInferenceSource,
         durationLabel: String?,
         citations: List<CitationChipUi>,
+        requestedModeLabel: String? = null,
+        routeFallbackReason: String? = null,
     ): List<ChatTurnUi> {
         val next = ChatTurnUi(
             turnId = turnId,
@@ -1949,6 +2048,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             observedSource = source,
             durationLabel = durationLabel,
             citations = citations,
+            requestedModeLabel = requestedModeLabel,
+            routeFallbackReason = routeFallbackReason,
         )
         val idx = turns.indexOfFirst { it.turnId == turnId }
         return if (idx >= 0) turns.toMutableList().apply { set(idx, next) } else turns + next
