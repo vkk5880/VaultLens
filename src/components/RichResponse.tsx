@@ -1,4 +1,4 @@
-import { Component, Fragment, createElement } from 'react';
+import { Component } from 'react';
 import type { ReactNode } from 'react';
 import {
   MAX_RESPONSE_BLOCKS,
@@ -7,9 +7,10 @@ import {
   type ResponseBlockKind,
   type ResponseGrounding,
 } from '../core/contracts/response-blocks';
+import type { Source } from '../core/contracts/domain';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
-import { safeInline } from '../core/policy/safe-content';
 import type { Turn } from '../core/storage/schema';
+import { ResponseFacts } from './ResponseFacts';
 import { ResponseTable } from './ResponseTable';
 import { SafeMarkdown } from './SafeMarkdown';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
@@ -160,16 +161,6 @@ function groundingBadge(grounding: ResponseGrounding): {
   }
 }
 
-function renderSafeInline(text: string): ReactNode {
-  return safeInline(text).map((part, idx) =>
-    part.kind === 'text' ? (
-      <Fragment key={idx}>{part.text}</Fragment>
-    ) : (
-      createElement(part.kind === 'emphasis' ? 'em' : part.kind, { key: idx }, part.text)
-    ),
-  );
-}
-
 function collectFooterUnitMeta(block: BoundResponseBlock): string {
   if (block.kind === 'chart') {
     const units = new Set<string>();
@@ -246,22 +237,32 @@ function renderCardFooter(block: BoundResponseBlock): ReactNode {
   );
 }
 
+interface RichBlockBodyContext {
+  turnId: string;
+  turnEvidence: readonly Source[];
+  workspace?: LocalWorkspace | undefined;
+  threadId?: string | undefined;
+  revision?: number | undefined;
+  lockEpoch: number;
+  onOpenWorkspace?: RichResponseOpenHandler | undefined;
+}
+
 function renderDefaultBlockBody(
   block: BoundResponseBlock,
-  turnId: string,
-  onOpenWorkspace?: RichResponseOpenHandler | undefined,
+  context: RichBlockBodyContext,
 ): ReactNode {
   switch (block.kind) {
     case 'metric-strip':
       return (
-        <div className="vl-rich-card__summary-list">
-          {block.items.map((item, idx) => (
-            <div key={idx} className="vl-tabular">
-              <strong>{item.label}:</strong> {item.value ?? '—'}
-              {item.currency ? ` ${item.currency}` : item.unit ? ` ${item.unit}` : ''}
-            </div>
-          ))}
-        </div>
+        <ResponseFacts
+          block={block}
+          workspace={context.workspace}
+          threadId={context.threadId}
+          revision={context.revision}
+          turnId={context.turnId}
+          turnEvidence={context.turnEvidence}
+          lockEpoch={context.lockEpoch}
+        />
       );
     case 'chart':
       return (
@@ -279,8 +280,8 @@ function renderDefaultBlockBody(
           block={block}
           mode="inline"
           onExpand={
-            onOpenWorkspace
-              ? triggerEl => onOpenWorkspace(turnId, block.blockId, triggerEl)
+            context.onOpenWorkspace
+              ? triggerEl => context.onOpenWorkspace?.(context.turnId, block.blockId, triggerEl)
               : undefined
           }
         />
@@ -299,38 +300,16 @@ function renderDefaultBlockBody(
         </pre>
       );
     case 'callout':
-      if (block.variant === 'comparison' && block.columns && block.rows) {
-        return (
-          <div className="vl-markdown__table-wrap" style={{ overflowX: 'auto' }}>
-            <table className="vl-markdown__table">
-              <thead>
-                <tr>
-                  {block.columns.map((col, idx) => (
-                    <th key={idx} scope="col">
-                      {renderSafeInline(col)}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {block.rows.map((row, rIdx) => (
-                  <tr key={rIdx}>
-                    {row.map((cell, cIdx) => (
-                      <td key={cIdx}>{renderSafeInline(cell)}</td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        );
-      }
       return (
-        <ul className="vl-rich-card__summary-list">
-          {(block.items ?? []).map((item, idx) => (
-            <li key={idx}>{renderSafeInline(item)}</li>
-          ))}
-        </ul>
+        <ResponseFacts
+          block={block}
+          workspace={context.workspace}
+          threadId={context.threadId}
+          revision={context.revision}
+          turnId={context.turnId}
+          turnEvidence={context.turnEvidence}
+          lockEpoch={context.lockEpoch}
+        />
       );
     case 'reference-preview':
       return <p className="vl-rich-card__excerpt">{block.excerpt}</p>;
@@ -339,14 +318,24 @@ function renderDefaultBlockBody(
 
 interface RichBlockCardProps {
   turnId: string;
+  turnEvidence: readonly Source[];
   block: BoundResponseBlock;
+  workspace?: LocalWorkspace | undefined;
+  threadId?: string | undefined;
+  revision?: number | undefined;
+  lockEpoch: number;
   onOpenWorkspace?: RichResponseOpenHandler | undefined;
   renderBlockBody?: ((block: BoundResponseBlock) => ReactNode) | undefined;
 }
 
 function RichBlockCard({
   turnId,
+  turnEvidence,
   block,
+  workspace,
+  threadId,
+  revision,
+  lockEpoch,
   onOpenWorkspace,
   renderBlockBody,
 }: RichBlockCardProps) {
@@ -389,7 +378,15 @@ function RichBlockCard({
       <div className="vl-rich-card__body">
         {renderBlockBody
           ? renderBlockBody(block)
-          : renderDefaultBlockBody(block, turnId, onOpenWorkspace)}
+          : renderDefaultBlockBody(block, {
+              turnId,
+              turnEvidence,
+              workspace,
+              threadId,
+              revision,
+              lockEpoch,
+              onOpenWorkspace,
+            })}
       </div>
       {renderCardFooter(block)}
     </section>
@@ -400,6 +397,9 @@ export function RichResponse({
   turn,
   displayText,
   streaming = false,
+  workspace,
+  threadId,
+  revision,
   lockEpoch = 0,
   onOpenWorkspace,
   renderBlockBody,
@@ -436,7 +436,12 @@ export function RichResponse({
             <RichBlockErrorBoundary key={blockKey} resetKey={resetKey} blockTitle={block.title}>
               <RichBlockCard
                 turnId={turn.id}
+                turnEvidence={turn.evidence}
                 block={block}
+                workspace={workspace}
+                threadId={threadId}
+                revision={revision}
+                lockEpoch={lockEpoch}
                 onOpenWorkspace={onOpenWorkspace}
                 renderBlockBody={renderBlockBody}
               />

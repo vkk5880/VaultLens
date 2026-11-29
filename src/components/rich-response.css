@@ -278,3 +278,140 @@
     min-height: var(--touch-target-min);
   }
 }
+
+/* UI-19.12 KPI metric strip, comparison callout and source cards */
+
+.vl-facts {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-metric-strip {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  min-width: 0;
+}
+
+.vl-metric-tile {
+  display: grid;
+  gap: var(--space-1);
+  align-content: start;
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-metric-tile__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+}
+
+.vl-metric-tile__label {
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.vl-metric-tile__value-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.vl-metric-tile__value {
+  font-size: 1.375rem;
+  font-weight: 650;
+  line-height: 1.25;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-metric-tile__unit {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-muted);
+}
+
+.vl-metric-tile__caption {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.vl-callout--summary {
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  border-left: 3px solid var(--color-primary);
+  background-color: var(--color-surface-muted);
+}
+
+.vl-callout__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-callout__list {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: grid;
+  gap: var(--space-1);
+}
+
+.vl-callout__item {
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-callout__table-wrap {
+  max-width: 100%;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+}
+
+.vl-callout__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+.vl-callout__table th,
+.vl-callout__table td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.vl-callout__table th {
+  background-color: var(--color-surface-muted);
+  font-size: var(--font-size-button);
+  font-weight: var(--font-weight-card);
+}
+
+.vl-facts-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
