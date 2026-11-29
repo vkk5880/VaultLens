@@ -154,6 +154,9 @@ fun resolveEffectiveChartKind(
 fun DeterministicChartCard(
     state: DeterministicChartUiState,
     modifier: Modifier = Modifier,
+    showHeader: Boolean = true,
+    embedded: Boolean = false,
+    compactHeightDp: Int? = null,
 ) {
     val trust = LocalTrustColors.current
     val haptics = LocalHapticFeedback.current
@@ -200,21 +203,11 @@ fun DeterministicChartCard(
         trust.deviceOnlyAmber,
     )
 
-    Card(
-        shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(containerColor = trust.responseSurface),
-        border = BorderStroke(1.dp, trust.outlineSubtle),
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(8.dp)
-            .testTag("deterministic_chart_${state.chartId}"),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+    val chartBody: @Composable () -> Unit = {
+        if (showHeader) {
             Text(state.title, style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
-            Text(state.summaryStatement, style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
+        }
+        Text(state.summaryStatement, style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
 
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -325,9 +318,10 @@ fun DeterministicChartCard(
                         }
                     }
 
+                    val maxCap = compactHeightDp ?: 240
                     val canvasHeight = when (effectiveKind) {
-                        DeterministicChartKind.HORIZONTAL_BAR -> (activePoints.size * 30).coerceIn(84, 240).dp
-                        else -> 200.dp
+                        DeterministicChartKind.HORIZONTAL_BAR -> (activePoints.size * 30).coerceIn(84, maxCap).dp
+                        else -> (compactHeightDp ?: 200).dp
                     }
 
                     val updateSelection: (Int) -> Unit = { nextIdx ->
@@ -486,6 +480,33 @@ fun DeterministicChartCard(
                         }
                     }
                 }
+            }
+    }
+
+    if (embedded) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag("deterministic_chart_${state.chartId}"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            chartBody()
+        }
+    } else {
+        Card(
+            shape = MaterialTheme.shapes.medium,
+            colors = CardDefaults.cardColors(containerColor = trust.responseSurface),
+            border = BorderStroke(1.dp, trust.outlineSubtle),
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(8.dp)
+                .testTag("deterministic_chart_${state.chartId}"),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                chartBody()
             }
         }
     }

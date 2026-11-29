@@ -52,6 +52,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,6 +68,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.contracts.ObservedInferenceSource
+import com.vaultlens.core.contracts.RichProposalCaps
+import com.vaultlens.core.ui.artifact.ArtifactSelectionKey
+import com.vaultlens.core.ui.artifact.RichArtifactBlockUi
 import com.vaultlens.core.ui.theme.LocalReducedMotion
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
@@ -109,6 +113,8 @@ data class ChatTurnUi(
     val requestedModeLabel: String? = null,
     val routeFallbackReason: String? = null,
     val attachedImageLabel: String? = null,
+    val attemptId: String = "",
+    val richBlocks: List<RichArtifactBlockUi> = emptyList(),
 )
 
 @Immutable
@@ -161,6 +167,7 @@ fun HybridChatScreen(
     onRemoveAttachment: (String) -> Unit = {},
     onRemoveScopedContext: () -> Unit = {},
     onStartDictation: () -> Unit = {},
+    onOpenArtifactWorkspace: (ArtifactSelectionKey) -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val density = LocalDensity.current
@@ -487,6 +494,7 @@ fun HybridChatScreen(
                                     } else {
                                         AssistantEditorialTurn(
                                             turn = turn,
+                                            activeChatId = state.activeChatId,
                                             isDeviceOnly = state.isDeviceOnly,
                                             onStop = onStop,
                                             onRegenerate = { onRegenerate(turn.turnId) },
@@ -497,6 +505,7 @@ fun HybridChatScreen(
                                             onCopyCodeOrTurn = onCopyTurnOrCode,
                                             evaluateUrlPolicy = evaluateUrlPolicy,
                                             evaluateClipboardPolicy = evaluateClipboardPolicy,
+                                            onOpenArtifactWorkspace = onOpenArtifactWorkspace,
                                         )
                                     }
                                 }
@@ -760,6 +769,7 @@ private fun UserTurnBubble(turn: ChatTurnUi) {
 @Composable
 private fun AssistantEditorialTurn(
     turn: ChatTurnUi,
+    activeChatId: String,
     isDeviceOnly: Boolean,
     onStop: () -> Unit,
     onRegenerate: () -> Unit,
@@ -770,6 +780,7 @@ private fun AssistantEditorialTurn(
     onCopyCodeOrTurn: (String) -> Unit,
     evaluateUrlPolicy: ((String, Boolean) -> SafeLinkPolicyDecision)?,
     evaluateClipboardPolicy: (() -> SafeClipboardPolicyDecision)?,
+    onOpenArtifactWorkspace: (ArtifactSelectionKey) -> Unit,
 ) {
     val trust = LocalTrustColors.current
     val (sourceContent, sourceContainer, sourceBorder) = when (turn.observedSource) {
@@ -840,6 +851,37 @@ private fun AssistantEditorialTurn(
             evaluateUrlPolicy = evaluateUrlPolicy,
             evaluateClipboardPolicy = evaluateClipboardPolicy,
         )
+
+        if (!turn.isStreaming && turn.richBlocks.isNotEmpty()) {
+            val boundedBlocks = turn.richBlocks.take(RichProposalCaps.MAX_BLOCKS_PER_TURN)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("turn_rich_blocks_${turn.turnId}"),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                boundedBlocks.forEach { block ->
+                    key("${turn.turnId}_${block.blockId}") {
+                        RichResponseCard(
+                            block = block,
+                            onOpenWorkspace = { selected ->
+                                onOpenArtifactWorkspace(
+                                    ArtifactSelectionKey(
+                                        chatId = activeChatId,
+                                        turnId = turn.turnId,
+                                        attemptId = turn.attemptId,
+                                        blockId = selected.blockId,
+                                        policyEpoch = selected.provenance.policyEpoch,
+                                        activeTab = selected.availableTabs.firstOrNull(),
+                                    )
+                                )
+                            },
+                            onInspectSource = onCitationClick,
+                        )
+                    }
+                }
+            }
+        }
 
         if (turn.citations.isNotEmpty()) {
             FlowRow(

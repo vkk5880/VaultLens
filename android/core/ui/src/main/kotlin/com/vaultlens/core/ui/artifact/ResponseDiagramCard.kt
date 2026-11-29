@@ -91,6 +91,8 @@ fun ResponseDiagramCard(
     showProvenanceFooter: Boolean = true,
     isCompactPreview: Boolean = true,
     initialOutlineMode: Boolean? = null,
+    showHeader: Boolean = true,
+    embedded: Boolean = false,
 ) {
     val trust = LocalTrustColors.current
     val layoutPlan = remember(block) { buildDiagramLayoutPlan(block) }
@@ -115,6 +117,8 @@ fun ResponseDiagramCard(
         title = block.title,
         caption = block.caption,
         modifier = modifier,
+        showHeader = showHeader,
+        embedded = embedded,
     ) {
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
