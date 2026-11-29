@@ -580,3 +580,113 @@
     min-height: var(--touch-target-min);
   }
 }
+
+/* AI memory MutationReview (UI-06.05) */
+
+.vl-mutation-review {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  box-shadow: var(--shadow-button);
+}
+
+.vl-mutation-review__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-mutation-review__title-group {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-mutation-review__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-mutation-diff {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+@media (min-width: 768px) {
+  .vl-mutation-diff {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.vl-mutation-pane {
+  display: grid;
+  gap: var(--space-2);
+  align-content: start;
+  padding: var(--space-3);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-mutation-pane--before {
+  background-color: var(--color-surface-muted);
+}
+
+.vl-mutation-pane--after {
+  background-color: var(--color-selected);
+  border-color: var(--color-primary);
+}
+
+.vl-mutation-pane--delete {
+  background-color: var(--color-danger-surface);
+  border-color: var(--color-danger);
+  color: var(--color-danger-text);
+}
+
+.vl-mutation-pane__title {
+  margin: 0;
+  font-size: var(--font-size-body);
+  font-weight: var(--font-weight-card);
+  overflow-wrap: anywhere;
+}
+
+.vl-mutation-pane__pre {
+  margin: 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 18rem;
+  overflow-y: auto;
+}
+
+.vl-mutation-pane__empty {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.vl-mutation-pane--delete .vl-mutation-pane__empty {
+  color: var(--color-danger-text);
+}
+
+.vl-mutation-review__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
