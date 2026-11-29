@@ -1,4 +1,4 @@
-import { CloudReview } from './CloudReview';
+import { CloudReview, decodedByteLength } from './CloudReview';
 import type { FrozenPayload } from '../core/policy/payload';
 import { readPayload } from '../core/policy/payload';
 import { UiButton } from './UiButton';
@@ -80,7 +80,7 @@ export function MediaReview({
               <div className="vl-consent-attachment__meta">
                 <strong>{item.filename}</strong>
                 <span className="vl-text-meta vl-tabular">
-                  {item.mime} · {atob(item.base64).length} decoded bytes
+                  {item.mime} · {decodedByteLength(item.base64)} decoded bytes
                 </span>
               </div>
             </li>

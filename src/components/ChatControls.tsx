@@ -1,4 +1,6 @@
+import { useState } from 'react';
 import type { ComposerMode } from '../core/ai/route-policy';
+import { UiButton } from './UiButton';
 import { UiSelect } from './UiField';
 import { UiBanner } from './UiFeedback';
 import { UiStatusPill } from './UiStatus';
@@ -68,6 +70,7 @@ export interface ChatControlsProps {
   onChange: (mode: ComposerMode) => void;
   strictState?: 'STRICT_PENDING' | 'STRICT_READY' | 'ONLINE_ALLOWED' | undefined;
   cloudAvailable?: boolean | undefined;
+  onVerifyDeviceOnly?: (() => Promise<void> | void) | undefined;
 }
 
 export function ChatControls({
@@ -76,7 +79,9 @@ export function ChatControls({
   onChange,
   strictState = 'STRICT_READY',
   cloudAvailable = true,
+  onVerifyDeviceOnly,
 }: ChatControlsProps) {
+  const [verifying, setVerifying] = useState(false);
   const lockedByPrivacy = !cloudAvailable || strictState === 'STRICT_PENDING';
   const selected: ComposerMode = lockedByPrivacy ? 'auto' : mode;
   const activeMode =
@@ -85,6 +90,16 @@ export function ChatControls({
     strictState === 'STRICT_PENDING'
       ? 'Cloud routing modes disabled while Device Only verification is pending.'
       : 'Cloud routing modes disabled while Device Only has no verified online release.';
+
+  async function handleVerifyDeviceOnly() {
+    if (!onVerifyDeviceOnly || verifying) return;
+    setVerifying(true);
+    try {
+      await onVerifyDeviceOnly();
+    } finally {
+      setVerifying(false);
+    }
+  }
 
   return (
     <div className="vl-mode-select">
@@ -125,6 +140,19 @@ export function ChatControls({
           icon={strictState === 'STRICT_PENDING' ? 'warning' : 'shield'}
           message={lockedReason}
           className="vl-mode-select__lock"
+          action={
+            strictState === 'STRICT_PENDING' && onVerifyDeviceOnly ? (
+              <UiButton
+                variant="outline"
+                icon="shield"
+                busy={verifying}
+                disabled={disabled || verifying}
+                onClick={() => void handleVerifyDeviceOnly()}
+              >
+                Verify Device Only
+              </UiButton>
+            ) : undefined
+          }
         />
       ) : null}
 

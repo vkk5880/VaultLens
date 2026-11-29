@@ -13,6 +13,64 @@
   min-width: 0;
 }
 
+.vl-chat-header__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-chat-header__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-chat-empty {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.vl-chat-empty__copy {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.vl-chat-starter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-chat-starter-chip {
+  cursor: pointer;
+  min-height: 34px;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--font-size-button);
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.vl-chat-starter-chip:hover:not(:disabled) {
+  background-color: var(--color-selected);
+  border-color: var(--color-primary);
+}
+
+.vl-chat-starter-chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
 .vl-chat-transcript {
   position: relative;
   padding-block: var(--space-4);
@@ -170,6 +228,10 @@
   .vl-chat-partial__dot {
     animation: none;
   }
+
+  .vl-chat-starter-chip {
+    transition: none;
+  }
 }
 
 /* Chat composer dock (UI-05.02) */
@@ -276,9 +338,22 @@
   color: var(--color-muted);
 }
 
+.vl-composer__hint,
+.vl-cloud-composer__hint {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 767px), (pointer: coarse) {
   .vl-composer-dock {
     padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .vl-chat-starter-chip {
+    min-height: var(--touch-target-min);
   }
 }
 

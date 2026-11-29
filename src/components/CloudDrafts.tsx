@@ -12,6 +12,7 @@ export function CloudDrafts({
   revision,
   turns,
   disabled,
+  defaultExpanded = true,
   onDeferred,
 }: {
   workspace: LocalWorkspace;
@@ -19,11 +20,12 @@ export function CloudDrafts({
   revision: number;
   turns: readonly string[];
   disabled: boolean;
+  defaultExpanded?: boolean | undefined;
   onDeferred?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [hasSavedIntent, setHasSavedIntent] = useState(false);
 

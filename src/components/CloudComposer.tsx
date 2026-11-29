@@ -235,6 +235,36 @@ export function CloudComposer({
     }
   }
 
+  async function backToPublicEdit() {
+    if (
+      mode !== 'sanitize-cloud' ||
+      disabled ||
+      action.current ||
+      !controller.current ||
+      controller.current.signal.aborted
+    ) {
+      cancel();
+      return;
+    }
+    const ticket = generation.current;
+    action.current = true;
+    setBusy(true);
+    try {
+      const value = await workspace.editPublicQuestion(publicText);
+      if (current(ticket)) {
+        setApproved(false);
+        setPreview(value);
+      }
+    } catch {
+      if (current(ticket)) cancel();
+    } finally {
+      if (current(ticket)) {
+        action.current = false;
+        setBusy(false);
+      }
+    }
+  }
+
   async function reviewPublic() {
     if (
       disabled ||
@@ -376,18 +406,34 @@ export function CloudComposer({
         if (current(ticket)) setPartial(old => appendChatPreview(old, value));
       });
       if (current(ticket)) {
+        // Detach the completed lease before refreshing parent revision so the
+        // revision prop update does not trigger a spurious cancel().
+        generation.current++;
+        controller.current = null;
+        action.current = false;
         setPreview(null);
         setPartial('');
         setApproved(false);
+        setAggregateMode(false);
+        setAggregate(null);
+        setMedia([]);
+        setMediaConfirmed(false);
+        if (mediaInput.current) mediaInput.current.value = '';
+        let message = 'Response saved locally.';
         try {
           await onChanged();
-          finish(ticket, 'Response saved locally.');
         } catch {
-          finish(
-            ticket,
-            'Response saved locally; refresh the conversation to display it.',
-          );
+          message =
+            'Response saved locally; refresh the conversation to display it.';
         }
+        setStatus(
+          message +
+            (workspace.strictState === 'STRICT_READY'
+              ? ''
+              : ' Device Only teardown is not verified; cloud remains blocked.'),
+        );
+        setBusy(false);
+        onActive(false);
       }
     } catch {
       if (current(ticket)) {
@@ -407,6 +453,37 @@ export function CloudComposer({
   if (!workspace.cloudAIAvailable && !preview && !busy && !completedAggregate) {
     return null;
   }
+
+  if (
+    controlledMode !== undefined &&
+    localPreferred &&
+    !preview &&
+    !busy &&
+    !completedAggregate
+  ) {
+    return null;
+  }
+
+  const onlineSessionLocked =
+    !workspace.chatAIIdle &&
+    workspace.strictState === 'ONLINE_ALLOWED' &&
+    !preview &&
+    !busy;
+  const reviewDisabledHint = localPreferred
+    ? ''
+    : onlineSessionLocked
+      ? 'An online session is already open. Return to Device Only to start a new review.'
+      : !workspace.chatAIIdle || canStart?.() === false
+        ? 'Finish the active operation before opening online review.'
+        : !question.trim()
+          ? 'Enter a question in the draft above to open explicit online review.'
+          : question.length > CHAT_PROMPT_LIMIT
+            ? `Shorten your question to ${CHAT_PROMPT_LIMIT.toLocaleString()} characters or fewer for cloud review.`
+            : media.length > 0 && !mediaConfirmed
+              ? 'Confirm the public media attestation checkbox above to continue.'
+              : aggregateMode && !aggregate
+                ? 'Select a public dataset column above to continue.'
+                : '';
 
   const showAggregateOption =
     workspace.cloudAggregateAvailable &&
@@ -476,7 +553,7 @@ export function CloudComposer({
             <UiBanner
               tone="privacy"
               icon="shield"
-              message="On-device model ready. Use Ask on device; no cloud review is needed."
+              message="On-device model ready. Use Send privately; no cloud review is needed."
             />
           ) : null}
 
@@ -572,6 +649,29 @@ export function CloudComposer({
             >
               Open explicit online review
             </UiButton>
+            {onlineSessionLocked &&
+            typeof workspace.enforceDeviceOnly === 'function' ? (
+              <UiButton
+                variant="outline"
+                icon="shield"
+                disabled={disabled || busy}
+                onClick={() => {
+                  setBusy(true);
+                  void workspace
+                    .enforceDeviceOnly()
+                    .then(() => setStatus('Returned to Device Only.'))
+                    .catch(() => setStatus('Device Only teardown pending.'))
+                    .finally(() => setBusy(false));
+                }}
+              >
+                Return to Device Only
+              </UiButton>
+            ) : null}
+            {!disabled && reviewDisabledHint ? (
+              <span className="vl-cloud-composer__hint">
+                {reviewDisabledHint}
+              </span>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -704,7 +804,9 @@ export function CloudComposer({
               onApprove={() => {
                 if (!busy) void approve(preview.value.id);
               }}
-              onEdit={cancel}
+              onEdit={() => {
+                if (!busy) void backToPublicEdit();
+              }}
               onCancel={cancel}
             />
           )}
