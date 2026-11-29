@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { KeyboardEvent } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import { threadSchema, threadBranchTips } from '../core/storage/schema';
 import { CHAT_PROMPT_LIMIT, CHAT_DRAFT_LIMIT, appendChatPreview } from '../core/contracts/runtime';
@@ -16,10 +17,13 @@ import { MutationReview } from './MutationReview';
 import type { MutationPreview } from '../core/tools/mutation-review';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { UiButton, UiIcon } from './UiButton';
+import { UiTextarea } from './UiField';
+import { UiMenu, UiToastStatus } from './UiFeedback';
 import { UiStatusPill } from './UiStatus';
 import './chat.css';
 
 const SCROLL_ANCHOR_THRESHOLD_PX = 80;
+const PROMPT_BUDGET_WARN_THRESHOLD = Math.floor(CHAT_PROMPT_LIMIT * 0.85);
 
 function parseAssistantTurnMeta(text: string): {
   partialEvidence: boolean;
@@ -263,6 +267,79 @@ export function LocalChat({
     }
   };
 
+  const handleSaveDraft = () => {
+    void saveLocal(async () => {
+      try {
+        await workspace.draft(id, revision, draft);
+        setStatus('Draft saved.');
+      } catch {
+        setStatus('Draft not saved.');
+      }
+    });
+  };
+
+  const handleSaveMessage = () => {
+    const parentId = fork ? fork.parentId : selectedParent;
+    const parent = turns.find(t => t.id === parentId);
+    const branchId =
+      !fork &&
+      parent &&
+      !turns.some(t => t.branchId === parent.branchId && t.parentId === parent.id)
+        ? parent.branchId
+        : crypto.randomUUID();
+    void saveLocal(async () => {
+      try {
+        await workspace.addUserTurn(id, revision, draft, parentId, branchId);
+        setDraft('');
+        setFork(null);
+        setBranchTip(null);
+        await onChanged();
+      } catch {
+        setStatus('Message not saved.');
+      }
+    });
+  };
+
+  const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== 'Enter') return;
+    if (event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+      return;
+    }
+    const isMobileOrCoarse =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      (window.matchMedia('(max-width: 767px)').matches ||
+        window.matchMedia('(pointer: coarse)').matches);
+    if (isMobileOrCoarse) return;
+    if (
+      blocked ||
+      !localReady ||
+      !workspace.aiAvailable ||
+      !draft.trim() ||
+      draft.length > CHAT_PROMPT_LIMIT
+    ) {
+      return;
+    }
+    event.preventDefault();
+    void ask(
+      draft,
+      fork ? fork.parentId : selectedParent === last?.id ? undefined : selectedParent,
+      fork?.regenerateUserId,
+    );
+  };
+
+  const overPromptLimit = draft.length > CHAT_PROMPT_LIMIT;
+  const nearPromptLimit = !overPromptLimit && draft.length >= PROMPT_BUDGET_WARN_THRESHOLD;
+  const promptError = overPromptLimit
+    ? `Inference prompts are limited to ${CHAT_PROMPT_LIMIT.toLocaleString()} characters (${draft.length.toLocaleString()} / ${CHAT_PROMPT_LIMIT.toLocaleString()}). Longer text can still be saved as a draft.`
+    : undefined;
+  const promptHelper = nearPromptLimit
+    ? `${draft.length.toLocaleString()} / ${CHAT_PROMPT_LIMIT.toLocaleString()} characters`
+    : undefined;
+
+  const isLocalGenerating = busy && active.current !== null && !setup;
+  const isCloudRoute = !localRoute && workspace.cloudAIAvailable && strict !== 'STRICT_PENDING';
+
   return (
     <section aria-label="Local chat history" className="vl-chat">
       <div className="vl-chat-header">
@@ -284,13 +361,6 @@ export function LocalChat({
               ? 'off — authorized online session'
               : 'on — pending host verification; cloud blocked'}
         </p>
-        <ChatControls
-          mode={effectiveMode}
-          disabled={blocked}
-          strictState={strict}
-          cloudAvailable={workspace.cloudAIAvailable}
-          onChange={setMode}
-        />
         {tips.length > 1 && (
           <label>
             Conversation branch
@@ -453,302 +523,368 @@ export function LocalChat({
         )}
       </div>
 
-      <VoiceControls
-        workspace={workspace}
-        id={id}
-        revision={revision}
-        lastResponse={
-          visible.filter(t => t.role === 'assistant' && t.status === 'complete').at(-1)?.id
-        }
-        disabled={!ready || busy || cloudActive || setup || !!proposal}
-        onTranscript={text => {
-          setDraft(old => [old, text].filter(Boolean).join(' ').slice(0, CHAT_DRAFT_LIMIT));
-          setFork(old => (old?.regenerateUserId !== undefined ? { parentId: old.parentId } : old));
-        }}
-      />
-      <label>
-        Draft
-        <textarea
-          value={draft}
-          onChange={e => updateDraft(e.target.value)}
-          maxLength={CHAT_DRAFT_LIMIT}
-          disabled={!ready || blocked}
-        />
-      </label>
-      <button
-        type="button"
-        disabled={!ready || blocked}
-        onClick={() =>
-          void saveLocal(async () => {
-            try {
-              await workspace.draft(id, revision, draft);
-              setStatus('Draft saved.');
-            } catch {
-              setStatus('Draft not saved.');
-            }
-          })
-        }
-      >
-        Save draft
-      </button>
-      <button
-        type="button"
-        disabled={!ready || blocked || !draft.trim() || fork?.regenerateUserId !== undefined}
-        onClick={() => {
-          const parentId = fork ? fork.parentId : selectedParent;
-          const parent = turns.find(t => t.id === parentId);
-          const branchId =
-            !fork &&
-            parent &&
-            !turns.some(t => t.branchId === parent.branchId && t.parentId === parent.id)
-              ? parent.branchId
-              : crypto.randomUUID();
-          void saveLocal(async () => {
-            try {
-              await workspace.addUserTurn(id, revision, draft, parentId, branchId);
-              setDraft('');
-              setFork(null);
-              setBranchTip(null);
+      <div className="vl-container vl-composer-dock">
+        <div className="vl-composer">
+          {fork && (
+            <div className="vl-composer__context">
+              <span>
+                {fork.regenerateUserId
+                  ? 'Regeneration creates a new assistant branch after the existing user message.'
+                  : 'Editing a previous message creates a separate local branch.'}
+              </span>
+              <UiButton
+                variant="ghost"
+                icon="close"
+                iconSize={16}
+                disabled={blocked}
+                onClick={() => setFork(null)}
+              >
+                Cancel edit
+              </UiButton>
+            </div>
+          )}
+
+          <UiTextarea
+            label="Draft"
+            value={draft}
+            onChange={e => updateDraft(e.target.value)}
+            onKeyDown={handleComposerKeyDown}
+            minRows={2}
+            maxHeight={200}
+            maxLength={CHAT_DRAFT_LIMIT}
+            disabled={!ready || blocked}
+            fieldClassName="vl-composer__field"
+            className="vl-composer__textarea"
+            helperText={promptHelper}
+            error={promptError}
+          />
+
+          <div className="vl-composer__toolbar">
+            <div className="vl-composer__left">
+              <ChatControls
+                mode={effectiveMode}
+                disabled={blocked}
+                strictState={strict}
+                cloudAvailable={workspace.cloudAIAvailable}
+                onChange={setMode}
+              />
+              {workspace.aiAvailable && (
+                <label
+                  className={
+                    tools
+                      ? 'vl-chip vl-selected vl-composer__tool-toggle'
+                      : 'vl-chip vl-composer__tool-toggle'
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    checked={tools}
+                    disabled={blocked}
+                    onChange={e => setTools(e.target.checked)}
+                  />
+                  <UiIcon name="search" size={14} />
+                  <span>Use local knowledge tools</span>
+                </label>
+              )}
+              {workspace.aiAvailable && deviceState !== 'ready' && (
+                <UiButton
+                  variant="outline"
+                  disabled={blocked || !hostIdle}
+                  onClick={() => {
+                    if (!canStartCloud() || blocked) return;
+                    const controller = new AbortController();
+                    active.current = controller;
+                    setBusy(true);
+                    void workspace
+                      .prepareAI(controller.signal, n => {
+                        if (active.current === controller && !controller.signal.aborted) {
+                          setStatus('Preparing local model: ' + Math.round(n * 100) + '%');
+                        }
+                      })
+                      .then(() => {
+                        if (active.current === controller && !controller.signal.aborted) {
+                          setStatus('Local model ready.');
+                        }
+                      })
+                      .catch(() => {
+                        if (active.current === controller && !controller.signal.aborted) {
+                          setStatus('Model preparation unavailable.');
+                        }
+                      })
+                      .finally(() => {
+                        if (active.current === controller) {
+                          setDeviceState(workspace.aiState);
+                          active.current = null;
+                          setBusy(false);
+                        }
+                      });
+                  }}
+                >
+                  Prepare on-device model
+                </UiButton>
+              )}
+            </div>
+
+            <div className="vl-composer__right">
+              <UiMenu
+                label="More actions"
+                triggerVariant="outline"
+                triggerIcon="more"
+                align="end"
+                items={[
+                  {
+                    id: 'save-draft',
+                    label: 'Save draft',
+                    icon: 'note',
+                    disabled: !ready || blocked,
+                    disabledReason: !ready ? 'Loading draft…' : blocked ? 'Busy' : undefined,
+                    onSelect: handleSaveDraft,
+                  },
+                  {
+                    id: 'save-message',
+                    label: 'Save message',
+                    icon: 'check',
+                    disabled:
+                      !ready ||
+                      blocked ||
+                      !draft.trim() ||
+                      fork?.regenerateUserId !== undefined,
+                    disabledReason: !draft.trim()
+                      ? 'Enter a message first'
+                      : fork?.regenerateUserId !== undefined
+                        ? 'Cancel regeneration edit first'
+                        : undefined,
+                    onSelect: handleSaveMessage,
+                  },
+                ]}
+              />
+
+              {isLocalGenerating ? (
+                <UiButton
+                  variant="destructive"
+                  icon="stop"
+                  onClick={() => {
+                    active.current?.abort();
+                    workspace.cancelAI();
+                    setPartial('');
+                    setStatus('Stop requested. Any already committed response remains saved.');
+                  }}
+                >
+                  Stop
+                </UiButton>
+              ) : isCloudRoute ? (
+                <UiStatusPill
+                  tone="cloud"
+                  icon="eye"
+                  label="Online route — use explicit online review below"
+                />
+              ) : workspace.aiAvailable ? (
+                <UiButton
+                  variant="primary"
+                  icon="shield"
+                  disabled={
+                    blocked || !localReady || !draft.trim() || draft.length > CHAT_PROMPT_LIMIT
+                  }
+                  onClick={() =>
+                    void ask(
+                      draft,
+                      fork
+                        ? fork.parentId
+                        : selectedParent === last?.id
+                          ? undefined
+                          : selectedParent,
+                      fork?.regenerateUserId,
+                    )
+                  }
+                >
+                  Send privately
+                </UiButton>
+              ) : (
+                <UiStatusPill
+                  tone="neutral"
+                  label="Local save only — use More actions"
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="vl-composer__aux">
+            <VoiceControls
+              workspace={workspace}
+              id={id}
+              revision={revision}
+              lastResponse={
+                visible
+                  .filter(t => t.role === 'assistant' && t.status === 'complete')
+                  .at(-1)?.id
+              }
+              disabled={!ready || busy || cloudActive || setup || !!proposal}
+              onTranscript={text => {
+                setDraft(old =>
+                  [old, text].filter(Boolean).join(' ').slice(0, CHAT_DRAFT_LIMIT),
+                );
+                setFork(old =>
+                  old?.regenerateUserId !== undefined ? { parentId: old.parentId } : old,
+                );
+              }}
+            />
+
+            {workspace.modelDownloadAvailable && deviceState !== 'ready' && (
+              <section aria-label="Model download">
+                {!setup ? (
+                  <UiButton
+                    variant="outline"
+                    disabled={blocked || !hostIdle}
+                    onClick={() => {
+                      if (!canStartCloud() || blocked) return;
+                      const controller = new AbortController();
+                      active.current = controller;
+                      setBusy(true);
+                      void workspace
+                        .openModelSetup(controller.signal)
+                        .then(() => {
+                          if (active.current === controller && !controller.signal.aborted) {
+                            setSetup(true);
+                            setStatus('Model download permission opened. No prompt was sent.');
+                          }
+                        })
+                        .catch(() => {
+                          if (active.current === controller) {
+                            active.current = null;
+                            setStatus('Model setup unavailable.');
+                          }
+                        })
+                        .finally(() => setBusy(false));
+                    }}
+                  >
+                    Authorize model download setup
+                  </UiButton>
+                ) : (
+                  <>
+                    <UiButton
+                      variant="primary"
+                      disabled={busy}
+                      onClick={() => {
+                        const controller = active.current;
+                        if (!controller) return;
+                        setBusy(true);
+                        void workspace
+                          .downloadDevice(controller.signal, n => {
+                            if (active.current === controller && !controller.signal.aborted) {
+                              setStatus('Preparing model: ' + Math.round(n * 100) + '%');
+                            }
+                          })
+                          .then(() => {
+                            if (active.current === controller && !controller.signal.aborted) {
+                              setStatus(
+                                'Preparation finished. Offline verification is still required.',
+                              );
+                            }
+                          })
+                          .catch(() => {
+                            if (active.current === controller && !controller.signal.aborted) {
+                              setStatus('Preparation unavailable.');
+                            }
+                          })
+                          .finally(() => {
+                            if (active.current === controller) {
+                              setSetup(false);
+                              setDeviceState(workspace.aiState);
+                              active.current = null;
+                              setBusy(false);
+                            }
+                          });
+                      }}
+                    >
+                      Start authorized download
+                    </UiButton>
+                    <UiButton
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => {
+                        const lease = active.current;
+                        if (!lease) return;
+                        lease.abort();
+                        setBusy(true);
+                        void workspace
+                          .cancelCloudAI()
+                          .then(() => {
+                            if (active.current === lease) {
+                              setStatus(
+                                workspace.strictState === 'STRICT_READY'
+                                  ? 'Setup cancelled. Device Only ready.'
+                                  : 'Setup cancelled; teardown pending.',
+                              );
+                            }
+                          })
+                          .catch(() => {
+                            if (active.current === lease) {
+                              setStatus('Device Only teardown pending.');
+                            }
+                          })
+                          .finally(() => {
+                            if (active.current === lease) {
+                              active.current = null;
+                              setSetup(false);
+                              setBusy(false);
+                            }
+                          });
+                      }}
+                    >
+                      Cancel download setup
+                    </UiButton>
+                  </>
+                )}
+              </section>
+            )}
+          </div>
+        </div>
+
+        {proposal && (
+          <MutationReview
+            preview={proposal}
+            onConfirm={async (mutationId, digest) => {
+              await workspace.confirmAI(mutationId, digest);
+              setProposal(null);
               await onChanged();
-            } catch {
-              setStatus('Message not saved.');
-            }
-          });
-        }}
-      >
-        Save message
-      </button>
-      {fork && (
-        <p>
-          {fork.regenerateUserId
-            ? 'Regeneration creates a new assistant branch after the existing user message.'
-            : 'Editing a previous message creates a separate local branch.'}{' '}
-          <button type="button" disabled={blocked} onClick={() => setFork(null)}>
-            Cancel edit
-          </button>
-        </p>
-      )}
-      {draft.length > CHAT_PROMPT_LIMIT && (
-        <p>
-          Inference prompts are limited to {CHAT_PROMPT_LIMIT.toLocaleString()} characters. Longer
-          text can still be saved as a draft.
-        </p>
-      )}
-      {workspace.modelDownloadAvailable && deviceState !== 'ready' && (
-        <section aria-label="Model download">
-          {!setup ? (
-            <button
-              type="button"
-              disabled={blocked || !hostIdle}
-              onClick={() => {
-                if (!canStartCloud() || blocked) return;
-                const controller = new AbortController();
-                active.current = controller;
-                setBusy(true);
-                void workspace
-                  .openModelSetup(controller.signal)
-                  .then(() => {
-                    if (active.current === controller && !controller.signal.aborted) {
-                      setSetup(true);
-                      setStatus('Model download permission opened. No prompt was sent.');
-                    }
-                  })
-                  .catch(() => {
-                    if (active.current === controller) {
-                      active.current = null;
-                      setStatus('Model setup unavailable.');
-                    }
-                  })
-                  .finally(() => setBusy(false));
-              }}
-            >
-              Authorize model download setup
-            </button>
-          ) : (
-            <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  const controller = active.current;
-                  if (!controller) return;
-                  setBusy(true);
-                  void workspace
-                    .downloadDevice(controller.signal, n => {
-                      if (active.current === controller && !controller.signal.aborted) {
-                        setStatus('Preparing model: ' + Math.round(n * 100) + '%');
-                      }
-                    })
-                    .then(() => {
-                      if (active.current === controller && !controller.signal.aborted) {
-                        setStatus('Preparation finished. Offline verification is still required.');
-                      }
-                    })
-                    .catch(() => {
-                      if (active.current === controller && !controller.signal.aborted) {
-                        setStatus('Preparation unavailable.');
-                      }
-                    })
-                    .finally(() => {
-                      if (active.current === controller) {
-                        setSetup(false);
-                        setDeviceState(workspace.aiState);
-                        active.current = null;
-                        setBusy(false);
-                      }
-                    });
-                }}
-              >
-                Start authorized download
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  const lease = active.current;
-                  if (!lease) return;
-                  lease.abort();
-                  setBusy(true);
-                  void workspace
-                    .cancelCloudAI()
-                    .then(() => {
-                      if (active.current === lease) {
-                        setStatus(
-                          workspace.strictState === 'STRICT_READY'
-                            ? 'Setup cancelled. Device Only ready.'
-                            : 'Setup cancelled; teardown pending.',
-                        );
-                      }
-                    })
-                    .catch(() => {
-                      if (active.current === lease) setStatus('Device Only teardown pending.');
-                    })
-                    .finally(() => {
-                      if (active.current === lease) {
-                        active.current = null;
-                        setSetup(false);
-                        setBusy(false);
-                      }
-                    });
-                }}
-              >
-                Cancel download setup
-              </button>
-            </>
-          )}
-        </section>
-      )}
-      {workspace.aiAvailable && (
-        <>
-          <button
-            type="button"
-            disabled={blocked || !hostIdle || deviceState === 'ready'}
-            onClick={() => {
-              if (!canStartCloud() || blocked) return;
-              const controller = new AbortController();
-              active.current = controller;
-              setBusy(true);
-              void workspace
-                .prepareAI(controller.signal, n => {
-                  if (active.current === controller && !controller.signal.aborted) {
-                    setStatus('Preparing local model: ' + Math.round(n * 100) + '%');
-                  }
-                })
-                .then(() => {
-                  if (active.current === controller && !controller.signal.aborted) {
-                    setStatus('Local model ready.');
-                  }
-                })
-                .catch(() => {
-                  if (active.current === controller && !controller.signal.aborted) {
-                    setStatus('Model preparation unavailable.');
-                  }
-                })
-                .finally(() => {
-                  if (active.current === controller) {
-                    setDeviceState(workspace.aiState);
-                    active.current = null;
-                    setBusy(false);
-                  }
-                });
             }}
-          >
-            Prepare on-device model
-          </button>
-          <label>
-            <input
-              type="checkbox"
-              checked={tools}
-              disabled={blocked}
-              onChange={e => setTools(e.target.checked)}
-            />
-            Use local knowledge tools
-          </label>
-          <button
-            type="button"
-            disabled={blocked || !localReady || !draft.trim() || draft.length > CHAT_PROMPT_LIMIT}
-            onClick={() =>
-              void ask(
-                draft,
-                fork ? fork.parentId : selectedParent === last?.id ? undefined : selectedParent,
-                fork?.regenerateUserId,
-              )
-            }
-          >
-            Ask on device
-          </button>
-          {busy && active.current && (
-            <button
-              type="button"
-              onClick={() => {
-                active.current?.abort();
-                workspace.cancelAI();
-                setPartial('');
-                setStatus('Stop requested. Any already committed response remains saved.');
-              }}
-            >
-              Stop
-            </button>
-          )}
-          {proposal && (
-            <MutationReview
-              preview={proposal}
-              onConfirm={async (mutationId, digest) => {
-                await workspace.confirmAI(mutationId, digest);
-                setProposal(null);
-                await onChanged();
-              }}
-              onCancel={() => {
-                workspace.cancelAI();
-                setProposal(null);
-              }}
-            />
-          )}
-        </>
-      )}
-      <CloudComposer
-        workspace={workspace}
-        thread={id}
-        revision={revision}
-        question={draft}
-        mode={effectiveMode}
-        parentId={
-          fork ? fork.parentId : selectedParent === last?.id || !last ? undefined : selectedParent
-        }
-        regenerateUserId={fork?.regenerateUserId}
-        canStart={canStartCloud}
-        disabled={busy || setup || !!proposal || !ready}
-        onActive={onCloudActive}
-        onChanged={onChanged}
-      />
-      <CloudDrafts
-        workspace={workspace}
-        thread={id}
-        revision={revision}
-        turns={turns.map(turn => turn.id)}
-        disabled={busy || cloudActive || setup || !!proposal}
-      />
-      <p role="status">{status}</p>
+            onCancel={() => {
+              workspace.cancelAI();
+              setProposal(null);
+            }}
+          />
+        )}
+
+        <CloudComposer
+          workspace={workspace}
+          thread={id}
+          revision={revision}
+          question={draft}
+          mode={effectiveMode}
+          parentId={
+            fork
+              ? fork.parentId
+              : selectedParent === last?.id || !last
+                ? undefined
+                : selectedParent
+          }
+          regenerateUserId={fork?.regenerateUserId}
+          canStart={canStartCloud}
+          disabled={busy || setup || !!proposal || !ready}
+          onActive={onCloudActive}
+          onChanged={onChanged}
+        />
+
+        <CloudDrafts
+          workspace={workspace}
+          thread={id}
+          revision={revision}
+          turns={turns.map(turn => turn.id)}
+          disabled={busy || cloudActive || setup || !!proposal}
+        />
+
+        <UiToastStatus message={status} />
+      </div>
     </section>
   );
 }
