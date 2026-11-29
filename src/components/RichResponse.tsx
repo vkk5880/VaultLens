@@ -14,6 +14,7 @@ import type { Turn } from '../core/storage/schema';
 import { AnalyticsChart } from './AnalyticsChart';
 import { ResponseDiagram } from './ResponseDiagram';
 import { ResponseFacts } from './ResponseFacts';
+import { ResponsePreview } from './ResponsePreview';
 import { ResponseTable, type ResponseTableCell } from './ResponseTable';
 import { SafeMarkdown } from './SafeMarkdown';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
@@ -389,7 +390,23 @@ function renderDefaultBlockBody(
         />
       );
     case 'reference-preview':
-      return <p className="vl-rich-card__excerpt">{block.excerpt}</p>;
+      return (
+        <ResponsePreview
+          block={block}
+          workspace={context.workspace}
+          threadId={context.threadId}
+          revision={context.revision}
+          turnId={context.turnId}
+          turnEvidence={context.turnEvidence}
+          lockEpoch={context.lockEpoch}
+          mode="inline"
+          onOpenWorkspace={
+            context.onOpenWorkspace
+              ? triggerEl => context.onOpenWorkspace?.(context.turnId, block.blockId, triggerEl)
+              : undefined
+          }
+        />
+      );
   }
 }
 
