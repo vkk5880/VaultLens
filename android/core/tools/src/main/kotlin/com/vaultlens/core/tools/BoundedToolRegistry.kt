@@ -12,12 +12,15 @@ import com.vaultlens.core.storage.ScopedRetrieval
 import com.vaultlens.core.storage.VaultLensDatabase
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
 import java.math.BigDecimal
 import java.math.MathContext
 import java.math.RoundingMode
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class OpaqueEvidenceHandle(
     val handle: String,
@@ -36,10 +39,12 @@ class EvidenceTable(
     val policyEpoch: Long,
 ) {
     private val entries = ConcurrentHashMap<String, OpaqueEvidenceHandle>()
-    private var counter = 0
+    private val sequenceByHandle = ConcurrentHashMap<String, Int>()
+    private val counter = AtomicInteger(0)
 
     fun register(evidence: RetrievedEvidence): String {
-        val handle = "ev_${counter++}_${evidence.revision}"
+        val seq = counter.getAndIncrement()
+        val handle = "ev_${seq}_${evidence.revision}"
         entries[handle] = OpaqueEvidenceHandle(
             handle = handle,
             profileId = profileId,
@@ -48,6 +53,7 @@ class EvidenceTable(
             policyEpoch = policyEpoch,
             evidence = evidence,
         )
+        sequenceByHandle[handle] = seq
         return handle
     }
 
@@ -57,7 +63,8 @@ class EvidenceTable(
         return entry
     }
 
-    fun allEntries(): List<OpaqueEvidenceHandle> = entries.values.toList()
+    fun allEntries(): List<OpaqueEvidenceHandle> =
+        entries.values.sortedBy { sequenceByHandle[it.handle] ?: Int.MAX_VALUE }
 }
 
 sealed class ToolExecutionResult {
@@ -76,7 +83,7 @@ class BoundedToolRegistry(
     private val writerLock: ProfileWriterLock,
     private val retrieval: ScopedRetrieval,
     private val activeEpochProvider: () -> Long,
-    private val datasetLoader: suspend (recordId: String, profileId: String) -> CsvParsedTable? = { _, _ -> null },
+    private val datasetLoader: (suspend (recordId: String, profileId: String) -> CsvParsedTable?)? = null,
 ) {
     suspend fun execute(
         ctx: OperationContext,
@@ -97,12 +104,12 @@ class BoundedToolRegistry(
         return when (toolName) {
             "search_memory" -> executeSearchMemory(ctx, args, retrievalScope, evidenceTable, currentEpoch, vaultAccess)
             "get_record" -> executeGetRecord(ctx, args, retrievalScope, evidenceTable, currentEpoch)
-            "list_related" -> executeListRelated(ctx, args, evidenceTable, currentEpoch)
+            "list_related" -> executeListRelated(ctx, args, retrievalScope, evidenceTable, currentEpoch)
             "query_records" -> executeQueryRecords(ctx, args, retrievalScope, evidenceTable, currentEpoch)
-            "aggregate_dataset" -> executeAggregateDataset(ctx, args, evidenceTable, currentEpoch)
+            "aggregate_dataset" -> executeAggregateDataset(ctx, args, retrievalScope, evidenceTable, currentEpoch)
             "calculate" -> executeCalculate(args)
             "propose_save", "propose_update", "propose_delete" ->
-                executeProposeMemory(ctx, toolName, args, currentEpoch)
+                executeProposeMemory(ctx, toolName, args, evidenceTable, currentEpoch)
             else -> ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
         }
     }
@@ -118,7 +125,7 @@ class BoundedToolRegistry(
         val query = (args["query"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.take(256)
             ?: return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
         val safeQuery = NormalFtsIndex.escapeFtsQuery(query)
-            ?: return ToolExecutionResult.Success(mapOf("hits" to "[]", "count" to "0"))
+            ?: return ToolExecutionResult.Success(mapOf("hits" to "[]", "handles" to "", "count" to "0"))
         val limit = ((args["limit"] as? JsonPrimitive)?.intOrNull ?: 10).coerceIn(1, 20)
 
         val hits = retrieval.search(
@@ -162,6 +169,8 @@ class BoundedToolRegistry(
             if (scope == RetrievalScope.CLOUD_ELIGIBLE && currentRow.egressPolicy != "APPROVED_CLOUD") {
                 return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
             }
+        } else if (scope == RetrievalScope.CLOUD_ELIGIBLE) {
+            return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
         }
         return ToolExecutionResult.Success(
             mapOf(
@@ -176,6 +185,7 @@ class BoundedToolRegistry(
     private suspend fun executeListRelated(
         ctx: OperationContext,
         args: Map<String, JsonElement>,
+        scope: RetrievalScope,
         evidenceTable: EvidenceTable,
         currentEpoch: Long,
     ): ToolExecutionResult {
@@ -183,6 +193,19 @@ class BoundedToolRegistry(
             ?: return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
         val resolved = evidenceTable.resolve(handleStr, ctx.profileId, currentEpoch)
             ?: return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
+
+        if (resolved.evidence.storageTier == StorageTier.NORMAL) {
+            val currentRow = db.normalRecordDao().getById(ctx.profileId, resolved.recordId)
+                ?: return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
+            if (currentRow.revision != resolved.revision || currentRow.kind == "secret") {
+                return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
+            }
+            if (scope == RetrievalScope.CLOUD_ELIGIBLE && currentRow.egressPolicy != "APPROVED_CLOUD") {
+                return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
+            }
+        } else if (scope == RetrievalScope.CLOUD_ELIGIBLE) {
+            return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
+        }
 
         val ancestors = db.lineageDao().getAncestors(ctx.profileId, resolved.recordId)
         return ToolExecutionResult.Success(
@@ -227,6 +250,7 @@ class BoundedToolRegistry(
     private suspend fun executeAggregateDataset(
         ctx: OperationContext,
         args: Map<String, JsonElement>,
+        scope: RetrievalScope,
         evidenceTable: EvidenceTable,
         currentEpoch: Long,
     ): ToolExecutionResult {
@@ -239,9 +263,37 @@ class BoundedToolRegistry(
 
         val resolved = evidenceTable.resolve(handleStr, ctx.profileId, currentEpoch)
             ?: return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
-        val table = datasetLoader(resolved.recordId, ctx.profileId)
-            ?: return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
-        val op = runCatching { AggregateOp.valueOf(opStr.uppercase()) }.getOrElse {
+
+        if (resolved.evidence.storageTier == StorageTier.VAULT && scope == RetrievalScope.CLOUD_ELIGIBLE) {
+            return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
+        }
+
+        val canonicalNormalRow = if (resolved.evidence.storageTier == StorageTier.NORMAL) {
+            val row = db.normalRecordDao().getById(ctx.profileId, resolved.recordId)
+            if (row != null) {
+                if (row.revision != resolved.revision || row.kind == "secret") {
+                    return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
+                }
+                if (scope == RetrievalScope.CLOUD_ELIGIBLE && row.egressPolicy != "APPROVED_CLOUD") {
+                    return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
+                }
+            }
+            row
+        } else {
+            null
+        }
+
+        val table = if (datasetLoader != null) {
+            datasetLoader.invoke(resolved.recordId, ctx.profileId)
+                ?: return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
+        } else {
+            val csvSource = canonicalNormalRow?.recordJson
+                ?: return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
+            runCatching { CsvDatasetParser.parse(csvSource.toByteArray(Charsets.UTF_8)) }
+                .getOrNull() ?: return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
+        }
+
+        val op = runCatching { AggregateOp.valueOf(opStr.trim().uppercase()) }.getOrElse {
             return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
         }
 
@@ -256,12 +308,21 @@ class BoundedToolRegistry(
                 ),
             )
             ToolExecutionResult.Success(
-                mapOf(
-                    "total" to (result.totalValue?.toPlainString() ?: "null"),
-                    "currency" to (result.currency ?: ""),
-                    "rowCount" to result.rowCount.toString(),
-                    "nullCount" to result.nullCount.toString(),
-                )
+                buildMap {
+                    put("total", result.totalValue?.toPlainString() ?: "null")
+                    put("currency", result.currency ?: "")
+                    put("rowCount", result.rowCount.toString())
+                    put("nullCount", result.nullCount.toString())
+                    put("zeroCount", result.zeroCount.toString())
+                    if (groupBy != null && result.series.isNotEmpty()) {
+                        put(
+                            "series",
+                            result.series.take(50).joinToString("|") { pt ->
+                                "${pt.label}=${pt.value.toPlainString()} (${pt.count})"
+                            },
+                        )
+                    }
+                }
             )
         } catch (_: AnalyticsException) {
             ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
@@ -269,18 +330,27 @@ class BoundedToolRegistry(
     }
 
     private fun executeCalculate(args: Map<String, JsonElement>): ToolExecutionResult {
-        val op = (args["op"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
+        val rawOp = (args["op"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase()
+            ?: return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
         val leftRaw = (args["a"] as? JsonPrimitive)?.content ?: return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
         val rightRaw = (args["b"] as? JsonPrimitive)?.content ?: return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
 
-        val a = runCatching { BigDecimal(leftRaw) }.getOrElse { return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT") }
-        val b = runCatching { BigDecimal(rightRaw) }.getOrElse { return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT") }
+        val (a, leftCurrency) = parseOperand(leftRaw) ?: return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
+        val (b, rightCurrency) = parseOperand(rightRaw) ?: return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
 
-        val res = when (op) {
-            "add" -> a.add(b)
-            "sub" -> a.subtract(b)
-            "mul" -> a.multiply(b)
-            "div" -> {
+        if ((rawOp in setOf("add", "+", "sum", "sub", "-", "subtract")) &&
+            leftCurrency != null &&
+            rightCurrency != null &&
+            leftCurrency != rightCurrency
+        ) {
+            return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
+        }
+
+        val res = when (rawOp) {
+            "add", "+", "sum" -> a.add(b)
+            "sub", "-", "subtract" -> a.subtract(b)
+            "mul", "*", "multiply" -> a.multiply(b)
+            "div", "/", "divide" -> {
                 if (b.compareTo(BigDecimal.ZERO) == 0) {
                     return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
                 }
@@ -291,6 +361,19 @@ class BoundedToolRegistry(
         return ToolExecutionResult.Success(mapOf("result" to res.stripTrailingZeros().toPlainString()))
     }
 
+    private fun parseOperand(raw: String): Pair<BigDecimal, String?>? {
+        CsvDatasetParser.parseMoneyCell(raw)?.let { (amount, currency) ->
+            return amount to currency
+        }
+        CsvDatasetParser.parsePlainNumericCell(raw)?.let { (amount, _) ->
+            return amount to null
+        }
+        CsvDatasetParser.parsePercentageCell(raw)?.let { pct ->
+            return pct to null
+        }
+        return runCatching { BigDecimal(raw.trim()) }.getOrNull()?.let { it to null }
+    }
+
     /**
      * Inert proposal tool: creates a reviewable ProposalEntity ONLY, never auto-mutating canonical DB tables.
      */
@@ -298,21 +381,38 @@ class BoundedToolRegistry(
         ctx: OperationContext,
         toolName: String,
         args: Map<String, JsonElement>,
+        evidenceTable: EvidenceTable,
         currentEpoch: Long,
     ): ToolExecutionResult {
         val proposalId = UUID.randomUUID().toString()
         val summary = (args["summary"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.take(2048)
             ?: args.toString().take(2048)
+        val title = (args["title"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.take(256)
+        val handleStr = (args["handle"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val resolvedRecordId = handleStr?.let { h ->
+            evidenceTable.resolve(h, ctx.profileId, currentEpoch)?.recordId
+        } ?: UUID.randomUUID().toString()
+
+        val serializedProposal = buildJsonObject {
+            put("action", toolName)
+            put("summary", summary)
+            if (!title.isNullOrBlank()) {
+                put("title", title)
+            }
+            if (handleStr != null) {
+                put("handle", handleStr)
+            }
+        }.toString()
 
         writerLock.withProfileTransaction(db, ctx.profileId) {
             db.proposalDao().upsert(
                 ProposalEntity(
                     profileId = ctx.profileId,
                     id = proposalId,
-                    recordId = UUID.randomUUID().toString(),
+                    recordId = resolvedRecordId,
                     revision = 1L,
                     policyEpoch = currentEpoch,
-                    valueJson = """{"action":"$toolName","summary":"${summary.replace("\"", "\\\"")}"}""",
+                    valueJson = serializedProposal,
                 )
             )
         }

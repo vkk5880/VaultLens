@@ -91,7 +91,7 @@ object DeterministicAnalyticsEngine {
                 nullCount++
                 continue
             }
-            val num = parseNumeric(metricCol.type, raw, currenciesSeen)
+            val num = parseNumeric(metricCol, raw, currenciesSeen)
             if (num.compareTo(BigDecimal.ZERO) == 0) {
                 zeroCount++
             }
@@ -133,19 +133,26 @@ object DeterministicAnalyticsEngine {
             is AnalyticsFilter.DateRange -> {
                 val idx = table.columns.indexOfFirst { it.name == filter.column }
                 if (idx < 0) throw AnalyticsException("INVALID_INPUT")
-                val raw = row[idx] ?: return false
                 val zone = runCatching { ZoneId.of(filter.zoneId) }
                     .getOrElse { throw AnalyticsException("INVALID_INPUT") }
+                val fromLocal = runCatching { LocalDate.parse(filter.fromInclusive) }
+                    .getOrElse { throw AnalyticsException("INVALID_INPUT") }
+                val toLocal = runCatching { LocalDate.parse(filter.toInclusive) }
+                    .getOrElse { throw AnalyticsException("INVALID_INPUT") }
+                if (toLocal.isBefore(fromLocal)) {
+                    throw AnalyticsException("INVALID_INPUT")
+                }
+                val raw = row[idx] ?: return false
                 val valueDate = runCatching { LocalDate.parse(raw).atStartOfDay(zone) }
                     .getOrElse { return false }
-                val fromDate = ZonedDateTime.of(LocalDate.parse(filter.fromInclusive).atStartOfDay(), zone)
-                val toDate = ZonedDateTime.of(LocalDate.parse(filter.toInclusive).atStartOfDay(), zone)
+                val fromDate = ZonedDateTime.of(fromLocal.atStartOfDay(), zone)
+                val toDate = ZonedDateTime.of(toLocal.atStartOfDay(), zone)
                 !valueDate.isBefore(fromDate) && !valueDate.isAfter(toDate)
             }
         }
 
     private fun parseNumeric(
-        type: CsvColumnType,
+        column: CsvColumnSchema,
         raw: String,
         currenciesSeen: MutableSet<String>,
     ): BigDecimal {
@@ -153,9 +160,15 @@ object DeterministicAnalyticsEngine {
             currenciesSeen.add(currency)
             return amount
         }
-        return when (type) {
-            CsvColumnType.INTEGER, CsvColumnType.DECIMAL ->
-                runCatching { BigDecimal(raw) }.getOrElse { throw AnalyticsException("INVALID_INPUT") }
+        if (column.isPercentage) {
+            CsvDatasetParser.parsePercentageCell(raw)?.let { return it }
+        }
+        return when (column.type) {
+            CsvColumnType.INTEGER, CsvColumnType.DECIMAL -> {
+                CsvDatasetParser.parsePlainNumericCell(raw)?.first
+                    ?: CsvDatasetParser.parsePercentageCell(raw)
+                    ?: runCatching { BigDecimal(raw) }.getOrElse { throw AnalyticsException("INVALID_INPUT") }
+            }
             else -> throw AnalyticsException("INVALID_INPUT")
         }
     }

@@ -1,6 +1,7 @@
 package com.vaultlens.core.tools
 
 import android.graphics.Bitmap
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.crypto.KeyEnvelopeService
 import com.vaultlens.core.crypto.KeyUsageBudget
@@ -130,11 +131,16 @@ class DocumentIngestorTest {
     }
 
     @Test
-    fun `extracts multi-page PDF with 1-based PageLocators and deduplicates SHA-256 blobs`() = runTest {
+    fun `extracts multi-page PDF with 1-based PageLocators, idempotent PDFBox init, and deduplicates SHA-256 blobs`() = runTest {
+        val ctx = RuntimeEnvironment.getApplication()
+        DocumentIngestor.ensurePdfBoxInitialized(ctx)
+        DocumentIngestor.ensurePdfBoxInitialized(ctx)
+        assertTrue(PDFBoxResourceLoader.isReady())
+
         val pdfBytes = createTwoPagePdf()
         val res1 = ingestor.ingest(
             rawFilename = "report.pdf",
-            claimedMime = "application/pdf",
+            claimedMime = "application/octet-stream",
             bytes = pdfBytes,
             tier = StorageTier.NORMAL,
             recordId = "33333333-3333-4333-8333-333333333333",
@@ -163,6 +169,98 @@ class DocumentIngestorTest {
             revision = 1L,
         )
         assertEquals(res1.blob.checksumSha256, res2.blob.checksumSha256)
+    }
+
+    @Test
+    fun `ingests md, txt, json, csv, and tsv cleanly under real-world Android ContentResolver MIME types`() = runTest {
+        val mdDoc = ingestor.ingest(
+            rawFilename = "Architecture.md",
+            claimedMime = "application/octet-stream",
+            bytes = "\uFEFF# VaultLens\r\nOffline-first notes".toByteArray(Charsets.UTF_8),
+            tier = StorageTier.NORMAL,
+            recordId = "66666666-6666-4666-8666-666666666661",
+            revision = 1L,
+        )
+        assertEquals("text/markdown", mdDoc.detectedMime)
+        assertEquals("# VaultLens\nOffline-first notes", mdDoc.normalizedText)
+
+        val txtDoc = ingestor.ingest(
+            rawFilename = "journal.txt",
+            claimedMime = "text/plain; charset=utf-8",
+            bytes = "Daily log entry".toByteArray(Charsets.UTF_8),
+            tier = StorageTier.NORMAL,
+            recordId = "66666666-6666-4666-8666-666666666662",
+            revision = 1L,
+        )
+        assertEquals("text/plain", txtDoc.detectedMime)
+
+        val jsonDoc = ingestor.ingest(
+            rawFilename = "export.json",
+            claimedMime = "application/octet-stream",
+            bytes = """{"items":[1,2,3]}""".toByteArray(Charsets.UTF_8),
+            tier = StorageTier.NORMAL,
+            recordId = "66666666-6666-4666-8666-666666666663",
+            revision = 1L,
+        )
+        assertEquals("application/json", jsonDoc.detectedMime)
+
+        val csvFromCommaMime = ingestor.ingest(
+            rawFilename = "bank_statement.csv",
+            claimedMime = "text/comma-separated-values",
+            bytes = "Date,Amount\r\n2026-11-01,$42.50\r\n".toByteArray(Charsets.UTF_8),
+            tier = StorageTier.NORMAL,
+            recordId = "66666666-6666-4666-8666-666666666664",
+            revision = 1L,
+        )
+        assertEquals("text/csv", csvFromCommaMime.detectedMime)
+
+        val csvFromPlainMime = ingestor.ingest(
+            rawFilename = "quickbooks.CSV",
+            claimedMime = "text/plain",
+            bytes = "Category,Total\nMeals,($18.00)\n".toByteArray(Charsets.UTF_8),
+            tier = StorageTier.NORMAL,
+            recordId = "66666666-6666-4666-8666-666666666665",
+            revision = 1L,
+        )
+        assertEquals("text/csv", csvFromPlainMime.detectedMime)
+
+        val tsvDoc = ingestor.ingest(
+            rawFilename = "metrics.tsv",
+            claimedMime = "application/octet-stream",
+            bytes = "Month\tRevenue\nNov\t$1,200.00\n".toByteArray(Charsets.UTF_8),
+            tier = StorageTier.NORMAL,
+            recordId = "66666666-6666-4666-8666-666666666666",
+            revision = 1L,
+        )
+        assertEquals("text/tab-separated-values", tsvDoc.detectedMime)
+
+        // Binary NUL-containing payload disguised as .txt under application/octet-stream still fails closed
+        assertThrows(IngestionRejectedException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                ingestor.ingest(
+                    rawFilename = "disguised.txt",
+                    claimedMime = "application/octet-stream",
+                    bytes = byteArrayOf('A'.code.toByte(), 0x00, 'B'.code.toByte()),
+                    tier = StorageTier.NORMAL,
+                    recordId = "66666666-6666-4666-8666-666666666667",
+                    revision = 1L,
+                )
+            }
+        }
+
+        // Unknown binary extension under application/octet-stream still fails closed
+        assertThrows(IngestionRejectedException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                ingestor.ingest(
+                    rawFilename = "payload.apk",
+                    claimedMime = "application/octet-stream",
+                    bytes = "PK-fake".toByteArray(Charsets.UTF_8),
+                    tier = StorageTier.NORMAL,
+                    recordId = "66666666-6666-4666-8666-666666666668",
+                    revision = 1L,
+                )
+            }
+        }
     }
 
     @Test
