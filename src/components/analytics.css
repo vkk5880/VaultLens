@@ -293,3 +293,126 @@
   border-bottom: 1.75px solid currentColor;
   transform: translateY(-2px) rotate(45deg);
 }
+
+/* Deterministic chart and exact results (UI-11.03) */
+
+.vl-analytics-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.vl-analytics-result__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-analytics-result__summary {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-body);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.vl-analytics-chart-figure {
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-analytics-chart-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 240px;
+}
+
+.vl-analytics-chart-fallback {
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  color: var(--color-muted);
+}
+
+.vl-analytics-table-wrap {
+  width: 100%;
+  max-height: 24rem;
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+  min-width: 0;
+}
+
+.vl-analytics-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+.vl-analytics-table caption {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  text-align: left;
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+}
+
+.vl-analytics-table th,
+.vl-analytics-table td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.vl-analytics-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background-color: var(--color-surface-muted);
+  color: var(--color-text);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+}
+
+.vl-analytics-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.vl-analytics-table th.vl-analytics-cell--num,
+.vl-analytics-table td.vl-analytics-cell--num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.vl-analytics-cell--null {
+  color: var(--color-muted);
+  font-style: italic;
+}
+
+.vl-analytics-result__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-width: 0;
+}
