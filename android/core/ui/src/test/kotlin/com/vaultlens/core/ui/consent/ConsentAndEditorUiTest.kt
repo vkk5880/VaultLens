@@ -14,8 +14,11 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.Density
+import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.ui.editor.MarkdownNoteEditorScreen
 import com.vaultlens.core.ui.editor.NoteEditorUiState
+import com.vaultlens.core.ui.inspector.ExecutionInspectorSheet
+import com.vaultlens.core.ui.inspector.ExecutionTraceUi
 import com.vaultlens.core.ui.theme.VaultLensTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -141,5 +144,44 @@ class ConsentAndEditorUiTest {
         composeRule.onNodeWithTag("editor_save_btn").performClick()
         assertTrue(saved)
         assertEquals(true, preview)
+    }
+
+    @Test
+    fun `ExecutionInspectorSheet formats redaction posture and first-token latency without raw debug jargon`() {
+        var cleared = false
+
+        composeRule.setContent {
+            VaultLensTheme {
+                ExecutionInspectorSheet(
+                    traces = listOf(
+                        ExecutionTraceUi(
+                            traceId = "tr_cloud_1",
+                            policyEpoch = 2L,
+                            requestedMode = "SANITIZE_AND_CLOUD",
+                            effectiveSdkMode = "IN_CLOUD_ONLY",
+                            observedSource = ObservedInferenceSource.IN_CLOUD,
+                            routeReason = "user_approved_sanitized_prompt",
+                            redactionApplied = true,
+                            toolCallCount = 0,
+                            firstTokenDurationMs = 140L,
+                            totalDurationMs = 420L,
+                            status = "COMPLETED",
+                        ),
+                    ),
+                    onDismiss = {},
+                    onClearTraces = { cleared = true },
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("execution_inspector_trace_list").assertIsDisplayed()
+        composeRule.onNodeWithText("IN_CLOUD").assertIsDisplayed()
+        composeRule.onNodeWithText("Sanitized payload", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("140 ms first token", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("redacted=", substring = true).assertDoesNotExist()
+
+        composeRule.onNodeWithTag("execution_inspector_clear_btn").performClick()
+        assertTrue(cleared)
     }
 }

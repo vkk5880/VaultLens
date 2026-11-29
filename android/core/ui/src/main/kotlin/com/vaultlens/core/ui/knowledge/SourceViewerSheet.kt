@@ -2,7 +2,6 @@ package com.vaultlens.core.ui.knowledge
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +18,7 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -44,7 +44,7 @@ import com.vaultlens.core.ui.theme.VaultIcons
 
 /**
  * Inspectable document/note/dataset sheet with policy badges, validated UTF-16 span highlighting,
- * 1-based PDF page stepper/coverage notice, stale-source fallback, and Move-to-Vault control.
+ * 1-based PDF page stepper/coverage notice, stale-source fallback, Edit Note, Ask AI, and Move-to-Vault controls.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -57,6 +57,8 @@ fun SourceViewerSheet(
     modifier: Modifier = Modifier,
     onPageChange: ((Int) -> Unit)? = null,
     showCloseAction: Boolean = true,
+    onEditNote: ((String) -> Unit)? = null,
+    onAskAboutSource: ((KnowledgeSourceUi) -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
     val isSealed = source.isVault && !isVaultUnlocked
@@ -80,6 +82,11 @@ fun SourceViewerSheet(
         source.sensitivity == "NEVER" -> "Never Egress"
         source.isVault -> "VAULT"
         else -> "NORMAL"
+    }
+    val policyPostureSummary = when {
+        source.sensitivity == "NEVER" -> "Local Only · Never sent to cloud"
+        source.isVault -> "Encrypted Vault · On-device RAM only"
+        else -> "Hybrid Cloud AI eligible"
     }
 
     Card(
@@ -110,17 +117,30 @@ fun SourceViewerSheet(
                         style = MaterialTheme.typography.headlineSmall,
                         color = trust.primaryInk,
                     )
-                    Surface(
-                        shape = MaterialTheme.shapes.extraSmall,
-                        color = policyBg,
-                        border = BorderStroke(1.dp, policyBorder),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text(
-                            text = policyLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = policyFg,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
+                        Surface(
+                            shape = MaterialTheme.shapes.extraSmall,
+                            color = policyBg,
+                            border = BorderStroke(1.dp, policyBorder),
+                        ) {
+                            Text(
+                                text = policyLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = policyFg,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                        if (!isSealed) {
+                            Text(
+                                text = policyPostureSummary,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = trust.mutedMetadata,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            )
+                        }
                     }
                 }
                 if (showCloseAction) {
@@ -378,10 +398,47 @@ fun SourceViewerSheet(
                 )
             }
 
+            val canAskAi = !source.sourceKind.equals("SECRET", ignoreCase = true) && onAskAboutSource != null
+            val canEditNote = source.sourceKind.equals("NOTE", ignoreCase = true) && onEditNote != null
+
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (canAskAi) {
+                    Button(
+                        onClick = { onAskAboutSource?.invoke(source) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = trust.onDeviceTeal,
+                            contentColor = trust.canvasBackground,
+                        ),
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("source_viewer_ask_ai_btn"),
+                    ) {
+                        Icon(
+                            imageVector = VaultIcons.Sparkle,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text("Ask AI", modifier = Modifier.padding(start = 6.dp))
+                    }
+                }
+                if (canEditNote) {
+                    OutlinedButton(
+                        onClick = { onEditNote?.invoke(source.sourceId) },
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("source_viewer_edit_note_btn"),
+                    ) {
+                        Icon(
+                            imageVector = VaultIcons.Edit,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text("Edit Note", modifier = Modifier.padding(start = 6.dp))
+                    }
+                }
                 if (source.canMoveToVault) {
                     OutlinedButton(
                         onClick = onMoveToVault,
