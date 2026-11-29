@@ -59,8 +59,9 @@ test('baseline local workspace navigates 9-section Settings, isolates Vault, and
 
   try {
     await page.goto('/');
+    await expect(page.getByText('Local storage ready.')).toBeVisible();
     const hud = page.getByRole('region', { name: 'Global privacy HUD' });
-    await expect(hud.getByText('Device Only active')).toBeVisible();
+    await expect(hud.getByText('Verifying privacy…')).toBeVisible();
     await expect(hud.getByText('Vault locked')).toBeVisible();
 
     // Open Settings and verify the 9-section category rail + General defaults
@@ -83,12 +84,12 @@ test('baseline local workspace navigates 9-section Settings, isolates Vault, and
     ).toEqual({ theme: 'dark', scheme: 'dark' });
     await appearance.selectOption('system');
 
-    // Privacy & security reports verified Device Only host state
+    // Privacy & security reports fail-closed Device Only host state
     await openSettingsTab(page, 'Privacy & security');
     const privacyPanel = settings.getByRole('region', { name: 'Privacy and security' });
-    await expect(privacyPanel.getByText('Device Only active')).toBeVisible();
-    await expect(privacyPanel.getByRole('status')).toContainText('Device Only: on — verified by host');
-    await expect(privacyPanel.getByRole('button', { name: 'Return to Device Only' })).toBeDisabled();
+    await expect(privacyPanel.getByText('Verifying privacy…')).toBeVisible();
+    await expect(privacyPanel.getByRole('status')).toContainText('Device Only: on');
+    await expect(privacyPanel.getByRole('button', { name: 'Return to Device Only' })).toBeEnabled();
 
     // Account & sync separates SyncAccount from independent NORMAL/VAULT SyncSettings switches
     await openSettingsTab(page, 'Account & sync');

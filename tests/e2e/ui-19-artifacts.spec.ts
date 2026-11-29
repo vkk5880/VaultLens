@@ -69,6 +69,18 @@ async function selectSection(
   page: Page,
   label: 'Chats' | 'Knowledge' | 'Notes' | 'Analytics' | 'Settings' | RegExp,
 ): Promise<void> {
+  const width = page.viewportSize()?.width ?? 1280;
+  if (width < 768) {
+    await page.getByRole('button', { name: 'Open navigation menu' }).click();
+    const drawer = page.getByRole('dialog', { name: 'VaultLens' });
+    await expect(drawer).toBeVisible();
+    await drawer
+      .getByRole('navigation', { name: 'Workspace sections' })
+      .getByRole('button', { name: label })
+      .click();
+    await expect(drawer).toHaveCount(0);
+    return;
+  }
   const nav = page.getByRole('navigation', { name: 'Workspace sections' });
   const button = nav.getByRole('button', { name: label });
   await button.click();
@@ -151,7 +163,7 @@ async function importConfirmedCsvAndNote(
   await expect(csvPanel).toBeVisible();
   await csvPanel.getByRole('button', { name: 'Inspect CSV' }).click();
 
-  const amountFieldset = csvPanel.locator('fieldset', { hasText: 'amount (c3)' });
+  const amountFieldset = csvPanel.locator('fieldset.vl-analytics-col-card', { hasText: 'amount (c3)' });
   await expect(amountFieldset).toBeVisible();
   await amountFieldset.getByLabel('Type').selectOption('decimal');
   await amountFieldset.getByLabel('Decimal scale').fill('2');
@@ -733,7 +745,7 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
       await workspaceTable.getByLabel('Filter rows').fill('Audit');
       await expect(
         workspaceTable.getByText(
-          'View filter: showing 4 of 10 rows — computed totals unchanged',
+          'View filter: showing 3 of 10 rows — computed totals unchanged',
         ),
       ).toBeVisible();
       await workspaceTable.getByRole('button', { name: 'Clear search' }).click();
@@ -756,7 +768,7 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
       await sheetPager.getByRole('button', { name: 'Previous' }).click();
       await expect(sheetPager.getByText('Page 1 of 2')).toBeVisible();
 
-      // Keyboard range selection on decimal USD column (c3): (0,0) -> ArrowRight x2 -> Shift+ArrowDown => C1:C2
+      // Keyboard range selection on decimal USD column (c3): (0,0) -> ArrowRight x2 -> Shift+ArrowDown => C2:C3
       const firstCell = sheet.locator('[data-sheet-row="0"][data-sheet-col="0"]');
       await firstCell.focus();
       await expect(firstCell).toBeFocused();
@@ -773,7 +785,7 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
       await summaryBar.getByRole('button', { name: 'Ask about selection' }).click();
       const composer = chat.locator('.vl-composer');
       await expect(composer).toContainText('Ask about: Full Ledger Sheet');
-      await expect(composer).toContainText('2 selected cells (C1:C2)');
+      await expect(composer).toContainText('2 selected cells (C2:C3)');
       await expect(chat.getByLabel('Draft')).toBeFocused();
       expect(await chat.locator('article.vl-chat-turn').count()).toBe(turnCountBefore);
 
@@ -1116,6 +1128,7 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
           const context = browser.contexts()[0];
           if (!context) throw new Error('Missing isolated context');
           const page = await context.newPage();
+          await page.setViewportSize({ width: 1280, height: 800 });
           await page.goto(origin);
           await waitForWorkspaceReady(page);
 

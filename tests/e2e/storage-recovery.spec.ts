@@ -36,6 +36,7 @@ async function deleteSelectedRecord(page: Page): Promise<void> {
   const dialog = page.getByRole('dialog', { name: 'Delete selected record' });
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: 'Confirm delete' }).click();
+  await expect(dialog).toHaveCount(0);
 }
 
 test('reopening the same real browser store does not restore a deleted record or share it across profiles', async ({

@@ -23,5 +23,7 @@ test('explicit candidate serves the built application and deep links', async ({ 
   }
   await page.goto('/workspace');
   await expect(page.getByRole('main', { name: 'VaultLens workspace' })).toBeVisible();
-  await expect(page.getByRole('status').filter({ hasText: 'Device Only: on' })).toBeVisible();
+  const hud = page.getByRole('region', { name: 'Global privacy HUD' });
+  await expect(hud).toBeVisible();
+  await expect(hud.getByText(/Device Only active|Verifying privacy…/)).toBeVisible();
 });

@@ -555,18 +555,8 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
         </div>
 
         {useAsideStudio ? (
-          <aside
-            className="vl-shell__studio"
-            data-inspector-studio={showInspectorStudio ? 'true' : undefined}
-            aria-label={
-              activeRightSlot
-                ? (active.rightSlotLabel ?? 'Detail panel')
-                : 'Execution inspector'
-            }
-          >
-            {activeRightSlot ? (
-              activeRightSlot
-            ) : active.workspace && activeInspectorTarget ? (
+          showInspectorStudio && active.workspace && activeInspectorTarget ? (
+            <aside className="vl-shell__studio" data-inspector-studio="true" role="none">
               <ExecutionInspector
                 workspace={active.workspace}
                 id={activeInspectorTarget.id}
@@ -577,8 +567,15 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 drawerMode="docked"
                 returnFocusRef={inspectorTriggerRef}
               />
-            ) : null}
-          </aside>
+            </aside>
+          ) : activeRightSlot ? (
+            <aside
+              className="vl-shell__studio"
+              aria-label={active.rightSlotLabel ?? 'Detail panel'}
+            >
+              {activeRightSlot}
+            </aside>
+          ) : null
         ) : null}
 
         {useOverlayStudio ? (

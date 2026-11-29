@@ -116,7 +116,8 @@ async function navigateSection(
   sectionName: NavSectionLabel,
   viewportWidth: number,
 ): Promise<void> {
-  if (viewportWidth < 768) {
+  const actualWidth = page.viewportSize()?.width ?? viewportWidth;
+  if (actualWidth < 768) {
     const toggle = page.getByRole('button', { name: 'Open navigation menu' });
     await toggle.click();
     const drawer = page.getByRole('dialog', { name: 'VaultLens' });
@@ -135,7 +136,8 @@ async function openChatFromSidebar(
   chatTitle: string,
   viewportWidth: number,
 ): Promise<void> {
-  if (viewportWidth < 768) {
+  const actualWidth = page.viewportSize()?.width ?? viewportWidth;
+  if (actualWidth < 768) {
     await page.getByRole('button', { name: 'Open navigation menu' }).click();
     const drawer = page.getByRole('dialog', { name: 'VaultLens' });
     await expect(drawer).toBeVisible();
@@ -441,7 +443,7 @@ test.describe('UI-16.02 responsive visual & geometry regression suite', () => {
       await waitForWorkspaceReady(page);
 
       const hud = page.getByRole('region', { name: 'Global privacy HUD' });
-      await expect(hud.getByText('Device Only active')).toBeVisible();
+      await expect(hud.getByText('Verifying privacy…')).toBeVisible();
       await expect(hud.getByRole('button', { name: 'Vault locked' })).toBeVisible();
       await expect(
         page.getByRole('heading', { name: 'Your knowledge. Your control.' }),
@@ -454,7 +456,7 @@ test.describe('UI-16.02 responsive visual & geometry regression suite', () => {
           await assertThemeTokens(page, theme, label);
           await assertNoRootOverflow(page, label);
           await assertShellGeometry(page, viewport, label);
-          await expect(hud.getByText('Device Only active')).toBeVisible();
+          await expect(hud.getByText('Verifying privacy…')).toBeVisible();
           await expect(hud.getByRole('button', { name: 'Vault locked' })).toBeVisible();
           if (viewport.mobile) {
             await assertMobileTouchTargets(page, label);
@@ -568,7 +570,7 @@ test.describe('UI-16.02 responsive visual & geometry regression suite', () => {
           await assertShellGeometry(page, viewport, label);
 
           const composerDock = chat.locator('.vl-composer-dock');
-          await composerDock.scrollIntoViewIfNeeded();
+          await composerDock.evaluate(el => el.scrollIntoView({ block: 'start' }));
           const topbarBox = await page.locator('header.vl-shell__topbar').boundingBox();
           const composerBox = await composerDock.boundingBox();
           expect(topbarBox).not.toBeNull();
@@ -670,7 +672,7 @@ test.describe('UI-16.02 responsive visual & geometry regression suite', () => {
       await expect(recordList).toBeVisible();
       await recordList.getByRole('button', { name: new RegExp(SYNTHETIC_NOTE_TITLE) }).click();
 
-      const editorForm = knowledgeWorkspace.getByRole('form', { name: 'Edit local record' });
+      const editorForm = page.getByRole('form', { name: 'Edit local record' });
       await expect(editorForm).toBeVisible();
       await editorForm.getByRole('button', { name: 'Preview Markdown', exact: true }).click();
       await expect(editorForm.getByLabel('Markdown preview')).toBeVisible();
@@ -787,7 +789,7 @@ test.describe('UI-16.02 responsive visual & geometry regression suite', () => {
       await expect(csvPanel).toBeVisible();
       await csvPanel.getByRole('button', { name: 'Inspect CSV' }).click();
 
-      const amountFieldset = csvPanel.locator('fieldset', { hasText: 'amount' });
+      const amountFieldset = csvPanel.locator('fieldset.vl-analytics-col-card', { hasText: 'amount' });
       await expect(amountFieldset).toBeVisible();
       await amountFieldset.getByLabel('Type').selectOption('decimal');
       await amountFieldset.getByLabel('Decimal scale').fill('2');

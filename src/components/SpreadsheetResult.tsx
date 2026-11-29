@@ -451,19 +451,27 @@ export function SpreadsheetResult({
     void (async () => {
       try {
         if (preferWorkbook && workspace.readAttachmentWorkbookSheetPage) {
-          const wbPage = await workspace.readAttachmentWorkbookSheetPage(
-            datasetId,
-            datasetRevision,
-            requestedSheet,
-            offset,
-            pageSize,
-            controller.signal,
-          );
-          if (controller.signal.aborted) return;
-          setWorkbookPageEntry({ scopeKey, value: wbPage });
-          setDatasetPageEntry(null);
-          setLoading(false);
-          return;
+          try {
+            const wbPage = await workspace.readAttachmentWorkbookSheetPage(
+              datasetId,
+              datasetRevision,
+              requestedSheet,
+              offset,
+              pageSize,
+              controller.signal,
+            );
+            if (controller.signal.aborted) return;
+            setWorkbookPageEntry({ scopeKey, value: wbPage });
+            setDatasetPageEntry(null);
+            setLoading(false);
+            return;
+          } catch (wbErr) {
+            if (controller.signal.aborted) return;
+            const wbMsg = wbErr instanceof Error ? wbErr.message : '';
+            if (wbMsg === 'STALE_OPERATION' || !canReadDataset || Boolean(preferredSheetName)) {
+              throw wbErr;
+            }
+          }
         }
 
         if (canReadDataset && workspace.readAttachmentDatasetPage) {

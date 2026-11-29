@@ -8,7 +8,7 @@ async function selectSection(
   label: 'Chats' | 'Knowledge' | 'Notes' | 'Analytics' | 'Settings' | RegExp,
 ) {
   const button = page
-    .getByRole('navigation', { name: 'Workspace sections' })
+    .getByRole('complementary', { name: 'Workspace navigation' })
     .getByRole('button', { name: label });
   await button.click();
   await expect(button).toHaveAttribute('aria-current', 'page');
@@ -81,7 +81,7 @@ test('Topbar Global Privacy HUD never styles STRICT_PENDING as verified, keeps c
       'Prefer cloud',
       'Cloud only',
     ]) {
-      await expect(chat.getByText(modeLabel, { exact: true })).toBeVisible();
+      await expect(chat.locator('.vl-mode-select__item-title', { hasText: modeLabel })).toBeVisible();
     }
 
     // Switching sections mid-chat leaves zero orphaned cloud review state or outbound requests
@@ -112,7 +112,7 @@ test('landing #about, theme switch, and Settings -> About transitions emit zero 
     const overview = page.getByRole('main', { name: 'VaultLens product overview' });
     await expect(overview).toBeVisible();
     await expect(overview.getByRole('heading', { name: 'Your knowledge. Your AI. Your control.' })).toBeVisible();
-    await expect(overview.getByText('Device Only by default')).toBeVisible();
+    await expect(overview.getByText('Device Only by default', { exact: true })).toBeVisible();
     await expect(page.getByRole('main', { name: 'VaultLens workspace' })).toHaveCount(0);
 
     const dbNamesBeforeLaunch = await page.evaluate(async () => {
@@ -140,7 +140,7 @@ test('landing #about, theme switch, and Settings -> About transitions emit zero 
     await expect(knowledge.getByRole('button', { name: new RegExp(privateTitle) })).toBeVisible();
 
     await selectSection(page, 'Settings');
-    const appearance = page.getByLabel('Appearance');
+    const appearance = page.getByLabel('Appearance', { exact: true });
     await appearance.selectOption('dark');
     expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark');
     expect(await page.evaluate(() => document.documentElement.style.colorScheme)).toBe('dark');

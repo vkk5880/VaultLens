@@ -500,7 +500,7 @@ export function LocalKnowledge({
     if (!workspace) return null;
     return (
       <div
-        key={activeRecord.metadata.id + ':' + activeRecord.metadata.revision}
+        key={activeRecord.metadata.id}
         className="vl-section"
       >
         <RecordActions
