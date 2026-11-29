@@ -32,28 +32,40 @@ sealed class ConfigValidationResult {
 
 object FirebaseConfigValidator {
     fun validate(config: FirebasePairingConfig): ConfigValidationResult {
-        if (config.projectId.isBlank()) {
+        val projectId = config.projectId.trim()
+        val applicationId = config.applicationId.trim()
+        val apiKey = config.apiKey.trim()
+
+        if (projectId.isBlank() || isUnreplacedPlaceholder(projectId)) {
             return ConfigValidationResult.Invalid(ConfigDiagnosticCode.MISSING_PROJECT_ID)
         }
-        if (config.applicationId.isBlank()) {
+        if (applicationId.isBlank() || isUnreplacedPlaceholder(applicationId)) {
             return ConfigValidationResult.Invalid(ConfigDiagnosticCode.MISSING_APPLICATION_ID)
         }
-        if (config.apiKey.isBlank()) {
+        if (apiKey.isBlank() || isUnreplacedPlaceholder(apiKey)) {
             return ConfigValidationResult.Invalid(ConfigDiagnosticCode.MISSING_API_KEY)
         }
 
-        val expectedForEnv = config.expectedProjectByEnv[config.environment]
-        if (!expectedForEnv.isNullOrBlank() && expectedForEnv != config.projectId) {
+        val expectedForEnv = config.expectedProjectByEnv[config.environment]?.trim()
+        if (!expectedForEnv.isNullOrBlank() && expectedForEnv != projectId) {
             return ConfigValidationResult.Invalid(ConfigDiagnosticCode.ENV_PROJECT_MISMATCH)
         }
 
         val conflictingEnvEntry = config.expectedProjectByEnv.entries.any { (env, id) ->
-            env != config.environment && id.isNotBlank() && id == config.projectId
+            val trimmedId = id.trim()
+            env != config.environment && trimmedId.isNotBlank() && trimmedId == projectId
         }
         if (conflictingEnvEntry) {
             return ConfigValidationResult.Invalid(ConfigDiagnosticCode.NON_ISOLATED_DEV_PROJECT)
         }
 
         return ConfigValidationResult.Valid
+    }
+
+    private fun isUnreplacedPlaceholder(value: String): Boolean {
+        val upper = value.uppercase()
+        return upper.startsWith("REPLACE_WITH_") ||
+            upper.startsWith("YOUR_") ||
+            (value.startsWith("<") && value.endsWith(">"))
     }
 }
