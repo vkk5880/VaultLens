@@ -372,7 +372,8 @@
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  scroll-padding-bottom: var(--space-16);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  scroll-padding-bottom: calc(var(--space-16) + env(safe-area-inset-bottom, 0px));
 }
 
 .vl-shell__studio {
@@ -514,14 +515,111 @@
   line-height: var(--line-height-body);
 }
 
-.vl-shell__backdrop {
-  display: none;
+.vl-shell__nav-drawer {
+  margin-right: auto;
+  border-left: 0;
+  border-right: 1px solid var(--color-border);
+  background-color: var(--color-sidebar);
+}
+
+.vl-shell__nav-drawer .vl-overlay-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+}
+
+@media (min-width: 1440px) {
+  .vl-shell {
+    grid-template-columns: 264px minmax(0, 1fr);
+  }
+
+  .vl-shell[data-has-studio="true"] {
+    grid-template-columns: 264px minmax(0, 1fr) 340px;
+  }
+
+  .vl-shell[data-sidebar-collapsed="true"] {
+    grid-template-columns: 64px minmax(0, 1fr);
+  }
+
+  .vl-shell[data-sidebar-collapsed="true"][data-has-studio="true"] {
+    grid-template-columns: 64px minmax(0, 1fr) 340px;
+  }
+}
+
+@media (min-width: 1024px) and (max-width: 1439px) {
+  .vl-shell,
+  .vl-shell[data-has-studio="true"] {
+    grid-template-columns: 264px minmax(0, 1fr);
+  }
+
+  .vl-shell[data-sidebar-collapsed="true"],
+  .vl-shell[data-sidebar-collapsed="true"][data-has-studio="true"] {
+    grid-template-columns: 64px minmax(0, 1fr);
+  }
+
+  .vl-shell__studio {
+    position: fixed;
+    top: 64px;
+    right: 0;
+    bottom: 0;
+    width: min(90vw, 520px);
+    z-index: 40;
+    box-shadow: var(--vl-overlay-shadow, 0 12px 32px rgba(12, 15, 23, 0.14));
+  }
+
+  .vl-shell__studio[data-inspector-studio="true"] {
+    width: min(90vw, 340px);
+  }
 }
 
 @media (max-width: 1023px) {
   .vl-shell,
-  .vl-shell[data-has-studio="true"] {
+  .vl-shell[data-has-studio="true"],
+  .vl-shell[data-sidebar-collapsed="true"],
+  .vl-shell[data-sidebar-collapsed="true"][data-has-studio="true"] {
     grid-template-columns: 64px minmax(0, 1fr);
+  }
+
+  .vl-shell__mobile-toggle {
+    display: inline-flex;
+    min-width: var(--touch-target-min);
+    min-height: var(--touch-target-min);
+  }
+
+  .vl-shell__sidebar .vl-shell__sidebar-brand {
+    justify-content: center;
+    padding: 0 var(--space-2);
+  }
+
+  .vl-shell__sidebar .vl-shell__brand-title,
+  .vl-shell__sidebar .vl-shell__collapse-toggle,
+  .vl-shell__sidebar .vl-nav-item__label,
+  .vl-shell__sidebar .vl-nav-item__shortcut,
+  .vl-shell__sidebar .vl-shell__sidebar-scroll,
+  .vl-shell__sidebar .vl-shell__sidebar-cta .vl-btn__label {
+    display: none;
+  }
+
+  .vl-shell__sidebar .vl-shell__sidebar-cta,
+  .vl-shell__sidebar .vl-shell__sidebar-footer {
+    display: flex;
+    justify-content: center;
+    padding: var(--space-2);
+  }
+
+  .vl-shell__sidebar .vl-nav-item,
+  .vl-shell__sidebar .vl-shell__sidebar-cta .vl-btn {
+    justify-content: center;
+    width: var(--touch-target-min);
+    min-width: var(--touch-target-min);
+    min-height: var(--touch-target-min);
+    padding: var(--space-2);
+  }
+
+  .vl-shell__sidebar .vl-shell__nav-list {
+    align-items: center;
+    padding: var(--space-2);
   }
 
   .vl-shell__studio {
@@ -562,8 +660,7 @@
     height: auto;
     min-height: 64px;
     flex-wrap: wrap;
-    padding-top: var(--space-2);
-    padding-bottom: var(--space-2);
+    padding: var(--space-2) var(--space-3);
   }
 
   .vl-shell,
@@ -585,36 +682,13 @@
     display: none;
   }
 
-  .vl-shell[data-mobile-nav-open="true"] .vl-shell__sidebar {
-    display: flex;
-    position: fixed;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    width: min(85vw, 300px);
-    z-index: 50;
-    box-shadow: var(--vl-overlay-shadow, 0 12px 32px rgba(12, 15, 23, 0.14));
-  }
-
-  .vl-shell[data-mobile-nav-open="true"] .vl-shell__backdrop {
-    display: block;
-    position: fixed;
-    inset: 0;
-    z-index: 45;
-    background-color: rgba(12, 15, 23, 0.44);
-    border: 0;
-    border-radius: 0;
-    padding: 0;
-    min-height: 0;
-    box-shadow: none;
-  }
-
   .vl-shell__studio {
     top: 0;
     left: 0;
     right: 0;
     bottom: 0;
     width: 100dvw;
+    max-width: 100dvw;
     height: 100dvh;
     border-left: 0;
     z-index: 60;
