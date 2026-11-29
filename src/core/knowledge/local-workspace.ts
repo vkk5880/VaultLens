@@ -6,9 +6,9 @@ import type {AttachmentFeature} from './attachment-workspace';
 import type {TextMime} from './text-import';
 import type {PdfPreview} from './pdf-import';
 import type {DatasetManifest} from './dataset';
-import type {DatasetOptions,DatasetPage,WorkbookSheetPage} from './analytics-client';
+import type {DatasetOptions,DatasetPage,WorkbookSheetPage,AnalyticsExportReceipt} from './analytics-client';
 import {validateSheetPageBounds} from './analytics-client';
-export type {DatasetPage,WorkbookSheetPage,WorkbookSheetPageRow} from './analytics-client';
+export type {DatasetPage,WorkbookSheetPage,WorkbookSheetPageRow,AnalyticsExportReceipt} from './analytics-client';
 import {pendingWorkspaceWrites,storageActivity} from '../storage/storage-management';
 import {LocalAudit} from '../telemetry/audit';
 import {withWriter} from '../storage/writer-lock';
@@ -71,8 +71,18 @@ import {indexRecord} from './indexing';
 import {recoverNormalBlob} from '../storage/recovery';
 import {repairCanonicalBudget} from '../storage/canonical-budget';
 import {authorizeResolved} from '../policy/engine';
+import {allowsTransfer} from '../policy/transfer';
+import type {DispatchOutcome} from '../policy/dispatch';
+import type {Source} from '../contracts/domain';
 import {allowsNormalPolicyChange} from '../policy/policy-change';
 import type {NormalPermission,PolicyChangeReview} from '../policy/policy-change';
+
+export interface AnalyticsCsvExportReview{
+ readonly filename:string;
+ readonly csv:string;
+ readonly bytes:number;
+ readonly source:Source;
+}
 
 /** Local capture only: no cloud, Vault content, model execution or sync. */
 export class LocalWorkspace {
@@ -188,6 +198,7 @@ export class LocalWorkspace {
    if(this.strictTask)return this.strictTask;
    const opening=this.onlineOpening;
    this.analyticsHandoff.clearAll();
+   this.attachments.analytics.clearReceipts();
    opening?.lease.abort();this.localAILease?.abort();this.inference?.stop();
    // Keep new inference and online setup blocked until teardown settles.
    const task=(async()=>{await opening?.settled;return this.online.enforceDeviceOnly(this.lifetime.signal);})();
@@ -473,6 +484,45 @@ export class LocalWorkspace {
   return this.withLocalAILease(signal,combined=>inference.planAnalytics(m,question,combined));
  }
  queryAttachmentCsv(m:DatasetManifest,q:unknown,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvQuery(c,m,q),signal);}
+ async resolveAnalyticsExportReceipt(result:AnalyticsResult,signal?:AbortSignal):Promise<AnalyticsExportReceipt|null>{
+  if(this.lifetime.signal.aborted||signal?.aborted)return null;
+  try{return await this.run('retrieve',ctx=>this.attachments.analytics.resolveExportReceipt(ctx,result),signal);}
+  catch{return null;}
+ }
+ async exportAttachmentCsv(
+  result:AnalyticsResult,
+  approve:(review:AnalyticsCsvExportReview)=>Promise<boolean>|boolean,
+  signal:AbortSignal,
+ ):Promise<DispatchOutcome>{
+  if(signal.aborted||this.lifetime.signal.aborted)return {status:'cancelled',potentiallySent:false};
+  if(!this.attachmentAvailable('analytics')||!this.onlineAllowed)return {status:'denied',potentiallySent:false};
+  const receipt=await this.resolveAnalyticsExportReceipt(result,signal);
+  if(!receipt)return {status:'denied',potentiallySent:false};
+  try{
+   const eligible=await this.run('retrieve',async ctx=>{
+    const row=await this.repo.read(ctx,receipt.source.id);
+    if(!row||row.metadata.revision!==receipt.source.revision||
+     row.metadata.policy.version!==receipt.policyVersion||row.payload.hash!==receipt.datasetHash)return false;
+    return allowsTransfer({
+     operation:'file-export',
+     policy:row.metadata.policy,
+     secret:false,
+     scope:{strict:this.strictState,vaultUnlocked:false,chatLocalOnly:true,humanConfirmed:true,
+      publicReviewed:false,capabilityVerified:true,ciphertextVerified:false,ciphertextOptIn:false},
+     encrypted:false,
+    });
+   },signal);
+   if(!eligible)return {status:'denied',potentiallySent:false};
+   return await this.online.sync.exportDerivedAnalytics(
+    receipt,
+    approve,
+    ()=>!this.lifetime.signal.aborted&&this.onlineAllowed&&this.attachmentAvailable('analytics'),
+    AbortSignal.any([signal,this.lifetime.signal]),
+   );
+  }catch{
+   return {status:'denied',potentiallySent:false};
+  }
+ }
  analyzeAttachmentImage(id:string,rev:number,mime:'image/png'|'image/jpeg',prompt:string,signal:AbortSignal){
   if(!this.attachmentAvailable('image')||!this.inference)throw new Error('MODEL_UNAVAILABLE');
   const inference=this.inference;

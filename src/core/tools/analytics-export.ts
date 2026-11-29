@@ -1,3 +1,5 @@
+import type {Source} from '../contracts/domain';
+import {identity,revision,source as sourceSchema} from '../contracts/domain';
 import type {AnalyticsResult} from './analytics-result';
 import {resultSchema} from './analytics-result';
 
@@ -34,4 +36,49 @@ export function prepareAnalyticsCsv(input:unknown,authorized:boolean):string{
  const csv=lines.join('\r\n')+'\r\n';
  if(new TextEncoder().encode(csv).length>180000)throw new Error('QUOTA');
  return csv;
+}
+
+export interface DerivedAnalyticsCsvReceipt{
+ readonly receiptId:string;
+ readonly profileId:string;
+ readonly source:Source;
+ readonly datasetHash:string;
+ readonly policyEpoch:number;
+ readonly policyVersion:number;
+ readonly resultDigest:string;
+ readonly result:AnalyticsResult;
+}
+
+const sha256Hex=/^[a-f0-9]{64}$/;
+
+/** Purely serializes exact formula-neutral CSV only from a host-verified analytics receipt. */
+export function prepareDerivedAnalyticsCsv(receipt:DerivedAnalyticsCsvReceipt):string{
+ if(!receipt||typeof receipt!=='object')throw new Error('POLICY_DENIED');
+ if(!identity.safeParse(receipt.receiptId).success||!identity.safeParse(receipt.profileId).success||
+  !sourceSchema.safeParse(receipt.source).success||!sha256Hex.test(receipt.datasetHash)||
+  !Number.isSafeInteger(receipt.policyEpoch)||receipt.policyEpoch<0||
+  !revision.safeParse(receipt.policyVersion).success||!sha256Hex.test(receipt.resultDigest)){
+  throw new Error('POLICY_DENIED');
+ }
+ const result=resultSchema.parse(receipt.result);
+ if(receipt.source.id!==result.manifest.source.id||receipt.source.profileId!==result.manifest.source.profileId||
+  receipt.source.revision!==result.manifest.source.revision||
+  receipt.source.policyVersion!==result.manifest.source.policyVersion||
+  receipt.datasetHash!==result.manifest.hash||receipt.profileId!==result.manifest.source.profileId||
+  receipt.policyVersion!==result.manifest.source.policyVersion){
+  throw new Error('POLICY_DENIED');
+ }
+ return prepareAnalyticsCsv(result,true);
+}
+
+/** Builds an exact derived-analytics export effect payload from a verified host receipt. */
+export function createDerivedAnalyticsExportEffect(receipt:DerivedAnalyticsCsvReceipt){
+ return Object.freeze({
+  purpose:'user-transfer' as const,
+  operation:'file-export' as const,
+  encoding:'derived-analytics-csv' as const,
+  receiptId:receipt.receiptId,
+  resultDigest:receipt.resultDigest,
+  content:prepareDerivedAnalyticsCsv(receipt),
+ });
 }

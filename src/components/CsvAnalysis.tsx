@@ -3,7 +3,7 @@ import type { DatasetManifest } from '../core/knowledge/dataset';
 import type { AnalyticsQuery } from '../core/tools/analytics-query';
 import type { AnalyticsResult } from '../core/tools/analytics-result';
 import { AnalyticsChart } from './AnalyticsChart';
-import type { ChartKind } from './AnalyticsChart';
+import type { AnalyticsExportOutcome, ChartKind } from './AnalyticsChart';
 import './ui-controls.css';
 import './analytics.css';
 
@@ -12,6 +12,9 @@ export interface CsvAnalysisProps {
   result?: AnalyticsResult | undefined;
   busy: boolean;
   onQuery: (query: AnalyticsQuery) => void;
+  onExport?:
+    | ((result: AnalyticsResult, signal: AbortSignal) => Promise<AnalyticsExportOutcome>)
+    | undefined;
 }
 
 type OperationKind = 'countRows' | 'countNonNull' | 'sum' | 'avg' | 'min' | 'max';
@@ -51,6 +54,7 @@ export function CsvAnalysis({
   result,
   busy,
   onQuery,
+  onExport,
 }: CsvAnalysisProps) {
   const baseId = useId();
   const [column, setColumn] = useState(manifest.columns[0]?.id ?? '');
@@ -247,7 +251,13 @@ export function CsvAnalysis({
         </form>
       </div>
 
-      {current && <AnalyticsChart result={current} kind={kind} />}
+      {current && (
+        <AnalyticsChart
+          result={current}
+          kind={kind}
+          {...(onExport ? { onExport } : {})}
+        />
+      )}
     </section>
   );
 }
