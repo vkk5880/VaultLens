@@ -10,6 +10,7 @@ import { CloudDrafts } from './CloudDrafts';
 import { CloudComposer } from './CloudComposer';
 import type { ComposerMode } from '../core/ai/route-policy';
 import { ChatControls, preferLocal } from './ChatControls';
+import { RichResponse, type RichResponseOpenHandler } from './RichResponse';
 import { SafeMarkdown } from './SafeMarkdown';
 import { SourceViewer } from './SourceViewer';
 import { SaveNote } from './SaveNote';
@@ -63,11 +64,13 @@ export function LocalChat({
   workspace,
   onChanged,
   lockEpoch = 0,
+  onOpenWorkspace,
 }: {
   record: NormalRecord;
   workspace: LocalWorkspace;
   onChanged: () => Promise<void>;
   lockEpoch?: number;
+  onOpenWorkspace?: RichResponseOpenHandler | undefined;
 }) {
   const { turns } = threadSchema.parse(record.payload.fields);
   const [draft, setDraft] = useState('');
@@ -492,7 +495,15 @@ export function LocalChat({
                   {meta.uncitedInference && <UiStatusPill tone="neutral" label="Uncited inference" />}
                 </div>
                 <div className="vl-chat-assistant-body vl-text-chat">
-                  <SafeMarkdown text={meta.body} enhanced={turn.status === 'complete'} />
+                  <RichResponse
+                    turn={turn}
+                    displayText={meta.body}
+                    workspace={workspace}
+                    threadId={id}
+                    revision={revision}
+                    lockEpoch={lockEpoch}
+                    onOpenWorkspace={onOpenWorkspace}
+                  />
                 </div>
                 {turn.evidence.length > 0 && (
                   <div className="vl-chat-citations" aria-label="Citations">
