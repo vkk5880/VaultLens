@@ -255,4 +255,59 @@ class ChatTranscriptAndMarkdownUiTest {
         assertEquals("https://example.org/guide", confirmedExternalUrl)
         assertTrue(confirmedExternalUrl != null)
     }
+
+    @Test
+    fun `local search UNKNOWN badge displays Local Search and markdown renders italics and dividers`() {
+        composeRule.setContent {
+            VaultLensTheme {
+                HybridChatScreen(
+                    state = ChatUiState(
+                        isDeviceOnly = true,
+                        nanoReady = false,
+                        threads = listOf(ChatThreadSummaryUi("c1", "Field Chat", false, "Now")),
+                        activeChatId = "c1",
+                        turns = listOf(
+                            ChatTurnUi(
+                                turnId = "a_local",
+                                isUser = false,
+                                markdownBody = "Summary with *emphasized* note.\n\n---\n\nDone.",
+                                isStreaming = false,
+                                observedSource = ObservedInferenceSource.UNKNOWN,
+                                durationLabel = "Local FTS5",
+                                citations = emptyList(),
+                            ),
+                            ChatTurnUi(
+                                turnId = "a_cloud",
+                                isUser = false,
+                                markdownBody = "Cloud summary",
+                                isStreaming = false,
+                                observedSource = ObservedInferenceSource.IN_CLOUD,
+                                durationLabel = "420 ms",
+                                citations = emptyList(),
+                            ),
+                        ),
+                    ),
+                    onSelectThread = {},
+                    onDraftChange = {},
+                    onSelectMode = {},
+                    onToggleDeviceOnly = {},
+                    onSend = {},
+                    onStop = {},
+                    onRegenerate = {},
+                    onEditAndResend = {},
+                    onSaveAsNote = {},
+                    onCitationClick = {},
+                    onPickPhoto = {},
+                    onPickDocument = {},
+                    onDismissModeExplanation = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Local Search").assertIsDisplayed()
+        composeRule.onNodeWithText("Gemini Cloud").assertIsDisplayed()
+        composeRule.onNodeWithText("Summary with emphasized note.").assertIsDisplayed()
+        composeRule.onNodeWithText("Done.").assertIsDisplayed()
+    }
 }

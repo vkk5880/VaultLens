@@ -2,7 +2,7 @@ package com.vaultlens.core.ui.chat
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,7 +21,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
@@ -99,10 +98,12 @@ fun ChatComposerCard(
     pendingAttachments: List<PendingAttachmentChipUi> = emptyList(),
     scopedContext: ScopedContextChipUi? = null,
     speechGateEnabled: Boolean = false,
-    speechDisabledReason: String = "Offline dictation disabled pending A08.01 device verification.",
+    speechDisabledReason: String = "Voice dictation unavailable on this device",
     onRemoveAttachment: (String) -> Unit = {},
     onRemoveScopedContext: () -> Unit = {},
     onStartDictation: () -> Unit = {},
+    isDictating: Boolean = false,
+    onStopDictation: () -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val motion = LocalVaultMotion.current
@@ -115,6 +116,9 @@ fun ChatComposerCard(
         ?: composerModes.firstOrNull()
         ?: ComposerModeOptionUi("AUTO", "Auto", isCloudCapable = false, isLocked = false, lockReason = null)
 
+    val canSend = draftText.isNotBlank() || pendingAttachments.isNotEmpty()
+    val micActive = speechGateEnabled && isDictating
+
     val borderColor by animateColorAsState(
         targetValue = if (isFocused) trust.outlineStrong else trust.outlineSubtle,
         animationSpec = motion.statusSpec(),
@@ -124,7 +128,7 @@ fun ChatComposerCard(
     val ctaContainer by animateColorAsState(
         targetValue = when {
             isGenerating -> trust.blockedCrimson
-            draftText.isBlank() -> trust.surfaceContainerHighest
+            !canSend -> trust.surfaceContainerHighest
             selectedMode.isCloudCapable && !isDeviceOnly && !isVaultUnlocked -> trust.approvedCloudSky
             else -> trust.onDeviceTeal
         },
@@ -254,7 +258,11 @@ fun ChatComposerCard(
                     onValueChange = onDraftChange,
                     placeholder = {
                         Text(
-                            text = if (isDeviceOnly) "Ask VaultLens privately..." else "Ask VaultLens...",
+                            text = when {
+                                pendingAttachments.isNotEmpty() -> "Ask about attachment or press send..."
+                                isDeviceOnly -> "Ask VaultLens privately..."
+                                else -> "Ask VaultLens..."
+                            },
                             color = trust.mutedMetadata,
                         )
                     },
@@ -263,7 +271,7 @@ fun ChatComposerCard(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(
                         onSend = {
-                            if (draftText.isNotBlank() && !isGenerating) {
+                            if (canSend && !isGenerating) {
                                 onSend()
                             }
                         }
@@ -295,28 +303,19 @@ fun ChatComposerCard(
                 }
             }
 
-            if (composerModes.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+            if (micActive) {
+                Surface(
+                    shape = CircleShape,
+                    color = trust.onDeviceContainer,
+                    border = BorderStroke(1.dp, trust.onDeviceBorder),
+                    modifier = Modifier.testTag("composer_dictating_indicator"),
                 ) {
-                    composerModes.forEach { mode ->
-                        FilterChip(
-                            selected = mode.id == selectedModeId,
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSelectMode(mode.id)
-                            },
-                            label = {
-                                Text(if (mode.isLocked) "Locked · ${mode.label}" else mode.label)
-                            },
-                            modifier = Modifier
-                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                .testTag("mode_chip_${mode.id}"),
-                        )
-                    }
+                    Text(
+                        text = "Listening on-device — tap mic to stop",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = trust.onDeviceTeal,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
                 }
             }
 
@@ -387,7 +386,8 @@ fun ChatComposerCard(
                     IconButton(
                         onClick = {
                             if (speechGateEnabled) {
-                                onStartDictation()
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (isDictating) onStopDictation() else onStartDictation()
                             } else {
                                 showSpeechNotice = !showSpeechNotice
                             }
@@ -395,11 +395,18 @@ fun ChatComposerCard(
                         enabled = speechGateEnabled,
                         modifier = Modifier
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .semantics {
-                                contentDescription = if (speechGateEnabled) {
-                                    "Offline dictation"
+                            .then(
+                                if (micActive) {
+                                    Modifier.background(trust.onDeviceContainer, CircleShape)
                                 } else {
-                                    "Offline dictation disabled: $speechDisabledReason"
+                                    Modifier
+                                }
+                            )
+                            .semantics {
+                                contentDescription = when {
+                                    micActive -> "Stop voice dictation"
+                                    speechGateEnabled -> "Start voice dictation"
+                                    else -> "Voice dictation unavailable: $speechDisabledReason"
                                 }
                             }
                             .testTag("composer_mic_btn"),
@@ -407,7 +414,11 @@ fun ChatComposerCard(
                         Icon(
                             imageVector = ComposerIcons.Mic,
                             contentDescription = null,
-                            tint = if (speechGateEnabled) trust.primaryInk else trust.mutedMetadata.copy(alpha = 0.5f),
+                            tint = when {
+                                micActive -> trust.onDeviceTeal
+                                speechGateEnabled -> trust.primaryInk
+                                else -> trust.mutedMetadata.copy(alpha = 0.5f)
+                            },
                         )
                     }
                 }
@@ -417,11 +428,11 @@ fun ChatComposerCard(
                         if (isGenerating) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             onStop()
-                        } else if (draftText.isNotBlank()) {
+                        } else if (canSend) {
                             onSend()
                         }
                     },
-                    enabled = isGenerating || draftText.isNotBlank(),
+                    enabled = isGenerating || canSend,
                     shape = CircleShape,
                     color = ctaContainer,
                     modifier = Modifier
@@ -432,7 +443,7 @@ fun ChatComposerCard(
                         Icon(
                             imageVector = if (isGenerating) ComposerIcons.Stop else ComposerIcons.Send,
                             contentDescription = if (isGenerating) "Stop generation" else "Send prompt",
-                            tint = if (isGenerating || draftText.isNotBlank()) trust.canvasBackground else trust.mutedMetadata,
+                            tint = if (isGenerating || canSend) trust.canvasBackground else trust.mutedMetadata,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -462,15 +473,20 @@ private fun RouteModeBottomSheet(
     onDismiss: () -> Unit,
 ) {
     val trust = LocalTrustColors.current
+    val fallbackLockReason = when {
+        isDeviceOnly -> "Locked while Device Only shield is active."
+        isVaultUnlocked -> "Cloud modes are disabled while Vault is unlocked."
+        else -> null
+    }
     val resolvedModes = if (modes.isNotEmpty()) {
         modes
     } else {
         listOf(
             ComposerModeOptionUi("AUTO", "Auto", false, false, null),
             ComposerModeOptionUi("PREFER_DEVICE", "Prefer Device", false, false, null),
-            ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Cloud", true, isDeviceOnly || isVaultUnlocked, "Locked by active privacy posture."),
-            ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", true, isDeviceOnly || isVaultUnlocked, "Locked by active privacy posture."),
-            ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", true, isDeviceOnly || isVaultUnlocked, "Locked by active privacy posture."),
+            ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Cloud", true, fallbackLockReason != null, fallbackLockReason),
+            ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", true, fallbackLockReason != null, fallbackLockReason),
+            ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", true, fallbackLockReason != null, fallbackLockReason),
         )
     }
 

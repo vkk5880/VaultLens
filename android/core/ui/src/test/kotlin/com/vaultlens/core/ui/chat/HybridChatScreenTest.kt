@@ -111,8 +111,10 @@ class HybridChatScreenTest {
         // Stale citation disabled
         composeRule.onNodeWithTag("citation_chip_h1").assertIsNotEnabled()
 
-        // Locked cloud mode chip explains reason when tapped
-        composeRule.onNodeWithTag("mode_chip_CLOUD_ONLY").performClick()
+        // Locked cloud mode option in route sheet explains reason when tapped
+        composeRule.onNodeWithTag("composer_mode_pill").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("mode_sheet_option_CLOUD_ONLY").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("locked_mode_explanation").assertIsDisplayed()
 
@@ -121,6 +123,85 @@ class HybridChatScreenTest {
         composeRule.waitForIdle()
         assertTrue(stopped)
         composeRule.onNodeWithTag("observed_source_badge_t1").assertIsDisplayed()
+        composeRule.onNodeWithText("On-Device Nano").assertIsDisplayed()
         assertEquals(ObservedInferenceSource.ON_DEVICE, turnSource)
+    }
+
+    @Test
+    fun `offline without Nano shows one-tap Switch to Hybrid Online chip in status bar and trust sheet`() {
+        var isDeviceOnly by mutableStateOf(true)
+
+        composeRule.setContent {
+            VaultLensTheme {
+                HybridChatScreen(
+                    state = ChatUiState(
+                        isDeviceOnly = isDeviceOnly,
+                        nanoReady = false,
+                        threads = listOf(ChatThreadSummaryUi("c1", "Field Chat", false, "Now")),
+                        activeChatId = "c1",
+                    ),
+                    onSelectThread = {},
+                    onDraftChange = {},
+                    onSelectMode = {},
+                    onToggleDeviceOnly = { isDeviceOnly = it },
+                    onSend = {},
+                    onStop = {},
+                    onRegenerate = {},
+                    onEditAndResend = {},
+                    onSaveAsNote = {},
+                    onCitationClick = {},
+                    onPickPhoto = {},
+                    onPickDocument = {},
+                    onDismissModeExplanation = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("status_switch_hybrid_chip").assertIsDisplayed()
+        composeRule.onNodeWithTag("trust_pill").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("trust_sheet_switch_hybrid_chip").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(false, isDeviceOnly)
+    }
+
+    @Test
+    fun `thread delete button invokes onDeleteThread with thread id`() {
+        var deletedChatId: String? = null
+
+        composeRule.setContent {
+            VaultLensTheme {
+                HybridChatScreen(
+                    state = ChatUiState(
+                        isDeviceOnly = true,
+                        nanoReady = true,
+                        threads = listOf(
+                            ChatThreadSummaryUi("c1", "Old Budget Thread", false, "Now"),
+                        ),
+                        activeChatId = "",
+                    ),
+                    onSelectThread = {},
+                    onDraftChange = {},
+                    onSelectMode = {},
+                    onToggleDeviceOnly = {},
+                    onSend = {},
+                    onStop = {},
+                    onRegenerate = {},
+                    onEditAndResend = {},
+                    onSaveAsNote = {},
+                    onCitationClick = {},
+                    onPickPhoto = {},
+                    onPickDocument = {},
+                    onDismissModeExplanation = {},
+                    onDeleteThread = { deletedChatId = it },
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("delete_thread_c1").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals("c1", deletedChatId)
     }
 }
