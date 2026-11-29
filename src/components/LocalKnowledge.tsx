@@ -23,6 +23,7 @@ import type { LocalSearchView, LocalSearchHit } from './LocalSearchResults';
 import { UiButton } from './UiButton';
 import { UiDialog } from './UiOverlay';
 import { WorkspaceFrame, type WorkspaceSection } from './WorkspaceFrame';
+import { WorkspaceWelcome } from './WorkspaceWelcome';
 
 type VaultSnapshot = ReturnType<VaultWorkspace['snapshot']>;
 
@@ -64,6 +65,7 @@ export function LocalKnowledge({
   const [records, setRecords] = useState<NormalRecord[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [status, setStatus] = useState('Opening local storage…');
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [section, setSection] = useState<WorkspaceSection>('chats');
   const [filters, setFilters] = useState<BrowserFilters>(defaultBrowserFilters);
   const [query, setQuery] = useState('');
@@ -165,6 +167,7 @@ export function LocalKnowledge({
       const next = additional ? [...result.records, additional] : result.records;
       recordsRef.current = next;
       setRecords(next);
+      setStorageError(null);
       if (selectedRef.current && !next.some(row => row.metadata.id === selectedRef.current)) {
         applySelection(null);
       }
@@ -176,7 +179,9 @@ export function LocalKnowledge({
         recordsRef.current = [];
         setRecords([]);
         applySelection(null);
-        setStatus('Storage unavailable or changed. Reload to retry.');
+        const message = 'Storage unavailable or changed. Reload to retry.';
+        setStorageError(message);
+        setStatus(message);
       }
     }
   }, [applySelection]);
@@ -187,6 +192,7 @@ export function LocalKnowledge({
     setWorkspace(null);
     setVault(null);
     setVaultSnap(null);
+    setStorageError(null);
     lastLockStateRef.current = null;
     recordsRef.current = [];
     setRecords([]);
@@ -254,7 +260,11 @@ export function LocalKnowledge({
           });
       })
       .catch(() => {
-        if (!disposed) setStatus('Local storage unavailable. No records were changed.');
+        if (!disposed) {
+          const message = 'Local storage unavailable. No records were changed.';
+          setStorageError(message);
+          setStatus(message);
+        }
       });
     return () => {
       disposed = true;
@@ -562,15 +572,32 @@ export function LocalKnowledge({
         data-vault-lock-epoch={vaultLockEpoch}
       >
         <p role="status">{status}</p>
+        {!workspace && section === 'chats' && (
+          <WorkspaceWelcome
+            loading={!storageError}
+            storageError={storageError}
+            onAskKnowledge={requestNewChat}
+            onExploreDocument={() => switchSection('knowledge')}
+            onAnalyzeSpreadsheet={() => switchSection('analytics')}
+            onCaptureKnowledge={() => switchSection('knowledge')}
+          />
+        )}
         {workspace && (
           <>
             {section === 'chats' && (
               <section id="workspace-chats" aria-label="Chats workspace" className="vl-section">
-                <h2>Ask anything</h2>
-                <button type="button" onClick={requestNewChat}>
-                  Start a chat
-                </button>
-                {activeItem && renderSelectedDetails(activeItem)}
+                {activeItem ? (
+                  renderSelectedDetails(activeItem)
+                ) : (
+                  <WorkspaceWelcome
+                    storageError={storageError}
+                    busy={moving}
+                    onAskKnowledge={requestNewChat}
+                    onExploreDocument={() => switchSection('knowledge')}
+                    onAnalyzeSpreadsheet={() => switchSection('analytics')}
+                    onCaptureKnowledge={() => switchSection('knowledge')}
+                  />
+                )}
               </section>
             )}
 

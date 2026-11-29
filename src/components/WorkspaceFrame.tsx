@@ -2,6 +2,7 @@ import {
   createContext,
   useContext,
   useLayoutEffect,
+  useMemo,
   useState,
   type ReactNode,
 } from 'react';
@@ -299,8 +300,13 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     </div>
   );
 
+  const hostApi = useMemo<WorkspaceFrameHostApi>(
+    () => ({ updateConfig: setOverrideConfig }),
+    [],
+  );
+
   return (
-    <WorkspaceFrameHostContext.Provider value={{ updateConfig: setOverrideConfig }}>
+    <WorkspaceFrameHostContext.Provider value={hostApi}>
       <div
         className="vl-shell"
         data-has-studio={hasStudio ? 'true' : 'false'}
