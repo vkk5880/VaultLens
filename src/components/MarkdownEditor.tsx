@@ -452,9 +452,11 @@ export function MarkdownEditor({
                 </div>
               </>
             ) : (
-              <label htmlFor={textareaId} className="vl-md-editor__label-wrap">
-                <span className="vl-md-editor__label">{label}</span>
-                <span className="vl-md-editor__surface">
+              <div className="vl-md-editor__label-wrap">
+                <label htmlFor={textareaId} className="vl-md-editor__label">
+                  {label}
+                </label>
+                <div className="vl-md-editor__surface">
                   <textarea
                     ref={textareaRef}
                     id={textareaId}
@@ -464,8 +466,8 @@ export function MarkdownEditor({
                     disabled={disabled}
                     onChange={event => onChange(event.target.value)}
                   />
-                </span>
-              </label>
+                </div>
+              </div>
             )}
           </div>
         ) : null}
