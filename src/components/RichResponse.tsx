@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, useState } from 'react';
+import { Component, Suspense, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   MAX_RESPONSE_BLOCKS,
@@ -18,9 +18,10 @@ import { ResponsePreview } from './ResponsePreview';
 import { ResponseTable, type ResponseTableCell } from './ResponseTable';
 import { SafeMarkdown } from './SafeMarkdown';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
-import { UiBanner } from './UiFeedback';
+import { UiBanner, UiSkeleton } from './UiFeedback';
 import { UiStatusPill, UiTabs, type UiStatusTone } from './UiStatus';
 import './rich-response.css';
+import './response-artifacts.css';
 
 export type RichResponseOpenHandler = (
   turnId: string,
@@ -422,6 +423,24 @@ interface RichBlockCardProps {
   renderBlockBody?: ((block: BoundResponseBlock) => ReactNode) | undefined;
 }
 
+function ArtifactCardSkeleton({ kind }: { kind: ResponseBlockKind }) {
+  const mod =
+    kind === 'chart'
+      ? 'chart'
+      : kind === 'diagram'
+        ? 'diagram'
+        : kind === 'sheet'
+          ? 'sheet'
+          : kind === 'table'
+            ? 'table'
+            : 'preview';
+  return (
+    <div className={`vl-artifact-skeleton vl-artifact-skeleton--${mod}`}>
+      <UiSkeleton lines={3} />
+    </div>
+  );
+}
+
 function RichBlockCard({
   turnId,
   turnEvidence,
@@ -438,7 +457,7 @@ function RichBlockCard({
   const expandable = isExpandableResponseBlock(block);
 
   return (
-    <section className="vl-card vl-rich-card" aria-label={block.title}>
+    <section className="vl-card vl-rich-card vl-artifact-card" aria-label={block.title}>
       <header className="vl-rich-card__header">
         <div className="vl-rich-card__title-group">
           <UiIcon name={blockCategoryIcon(block.kind)} size={18} />
@@ -470,17 +489,19 @@ function RichBlockCard({
         )}
       </header>
       <div className="vl-rich-card__body">
-        {renderBlockBody
-          ? renderBlockBody(block)
-          : renderDefaultBlockBody(block, {
-              turnId,
-              turnEvidence,
-              workspace,
-              threadId,
-              revision,
-              lockEpoch,
-              onOpenWorkspace,
-            })}
+        <Suspense fallback={<ArtifactCardSkeleton kind={block.kind} />}>
+          {renderBlockBody
+            ? renderBlockBody(block)
+            : renderDefaultBlockBody(block, {
+                turnId,
+                turnEvidence,
+                workspace,
+                threadId,
+                revision,
+                lockEpoch,
+                onOpenWorkspace,
+              })}
+        </Suspense>
       </div>
       {renderCardFooter(block)}
     </section>

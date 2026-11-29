@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react';
 import type { Source } from '../core/contracts/domain';
 import {
   MAX_CHART_POINTS,
@@ -25,9 +34,10 @@ import {
   type SheetSelectionSummary,
 } from './SpreadsheetResult';
 import { UiButton, type UiIconName } from './UiButton';
-import { UiToastStatus } from './UiFeedback';
+import { UiSkeleton, UiToastStatus } from './UiFeedback';
 import { UiDialog } from './UiOverlay';
 import { UiStatusPill, UiTabs, type UiStatusTone, type UiTabItem } from './UiStatus';
+import './response-artifacts.css';
 
 export type ArtifactWorkspaceTabId =
   | 'chart'
@@ -280,6 +290,7 @@ export function ArtifactWorkspace({
   onAskFollowUp,
   onExportCsv,
 }: ArtifactWorkspaceProps) {
+  const studioId = useId();
   const rootRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -304,8 +315,14 @@ export function ArtifactWorkspace({
   const activeBlock = turnBlocks[activeIndex] ?? null;
 
   const applicableTabs = useMemo(
-    () => (activeBlock ? getApplicableTabs(activeBlock) : []),
-    [activeBlock],
+    () =>
+      activeBlock
+        ? getApplicableTabs(activeBlock).map(tab => ({
+            ...tab,
+            panelId: `${studioId}-panel`,
+          }))
+        : [],
+    [activeBlock, studioId],
   );
 
   const [activeTab, setActiveTab] = useState<string>(applicableTabs[0]?.id ?? 'preview');
@@ -891,7 +908,22 @@ export function ArtifactWorkspace({
         />
       </header>
 
-      <div className="vl-artifact-studio__body">{renderActiveTabBody()}</div>
+      <div
+        id={`${studioId}-panel`}
+        role="tabpanel"
+        aria-label={`${activeBlock.title} ${resolvedTab} view`}
+        className="vl-artifact-studio__body"
+      >
+        <Suspense
+          fallback={
+            <div className="vl-artifact-skeleton vl-artifact-skeleton--sheet">
+              <UiSkeleton lines={4} />
+            </div>
+          }
+        >
+          {renderActiveTabBody()}
+        </Suspense>
+      </div>
 
       {exportReview && (
         <UiDialog

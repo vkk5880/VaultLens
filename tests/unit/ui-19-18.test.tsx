@@ -53,6 +53,7 @@ function makeAnalyticsResult(src: Source): AnalyticsResult {
       filters: [],
       groups: ['c1'],
       aggregates: [{ op: 'sum', column: 'c2' }],
+      order: [],
       limit: 50,
     },
     rows: [
@@ -65,7 +66,6 @@ function makeAnalyticsResult(src: Source): AnalyticsResult {
     filteredRows: '1',
     groupCount: '1',
     truncated: false,
-    partial: false,
   };
 }
 

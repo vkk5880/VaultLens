@@ -1,0 +1,432 @@
+/* Scoped responsive & WCAG 2.2 AA artifact studio stylesheet (UI-19.20) */
+
+.vl-artifact-card {
+  border-radius: var(--radius-card);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  min-width: 0;
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+
+.vl-artifact-card:hover {
+  border-color: var(--color-border-strong);
+}
+
+.vl-artifact-skeleton {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-artifact-skeleton--chart,
+.vl-artifact-skeleton--diagram {
+  min-height: 220px;
+}
+
+.vl-artifact-skeleton--table,
+.vl-artifact-skeleton--sheet {
+  min-height: 240px;
+}
+
+.vl-artifact-skeleton--preview,
+.vl-artifact-skeleton--callout,
+.vl-artifact-skeleton--metric-strip {
+  min-height: 112px;
+}
+
+/* ArtifactWorkspace right studio */
+.vl-artifact-studio {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  color: var(--color-text);
+}
+
+.vl-artifact-studio__header {
+  display: grid;
+  gap: var(--space-3);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-artifact-studio__title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-artifact-studio__title-group {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-artifact-studio__title {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.vl-artifact-studio__badges,
+.vl-artifact-studio__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-artifact-studio__switcher {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-artifact-studio__pills {
+  display: flex;
+  flex: 1 1 0%;
+  align-items: center;
+  gap: var(--space-2);
+  overflow-x: auto;
+  padding: 2px;
+  min-width: 0;
+}
+
+.vl-artifact-studio__pills .vl-chip {
+  flex-shrink: 0;
+}
+
+.vl-artifact-studio__body {
+  flex: 1 1 0%;
+  display: grid;
+  align-content: start;
+  gap: var(--space-3);
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.vl-studio-sources {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-studio-meta-dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-studio-meta-row {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vl-studio-meta-row dt {
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+}
+
+.vl-studio-meta-row dd {
+  margin: 0;
+  font-size: var(--font-size-body);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+/* Interactive Spreadsheet Explorer (UI-19.17) */
+.vl-sheet {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-sheet__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-sheet__filter {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.vl-sheet__badges,
+.vl-sheet__filter-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-sheet__viewport {
+  max-width: 100%;
+  max-height: 28rem;
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+  min-width: 0;
+}
+
+.vl-sheet__table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  font-variant-numeric: tabular-nums;
+}
+
+.vl-sheet__corner {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 3;
+  min-width: 44px;
+  padding: var(--space-2);
+  text-align: center;
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-muted);
+  background-color: var(--color-surface-muted);
+  border-right: 1px solid var(--color-border-strong);
+  border-bottom: 1px solid var(--color-border-strong);
+}
+
+.vl-sheet__col-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: var(--space-2) var(--space-3);
+  text-align: left;
+  vertical-align: bottom;
+  background-color: var(--color-surface-muted);
+  border-right: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border-strong);
+  min-width: 112px;
+}
+
+.vl-sheet__col-header--numeric {
+  text-align: right;
+}
+
+.vl-sheet__coord {
+  display: block;
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-primary);
+}
+
+.vl-sheet__col-label {
+  display: block;
+  font-size: var(--font-size-button);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-sheet__col-type {
+  display: block;
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-regular);
+  color: var(--color-muted);
+}
+
+.vl-sheet__row-num {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  padding: var(--space-2);
+  text-align: right;
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-nav);
+  color: var(--color-muted);
+  background-color: var(--color-surface-muted);
+  border-right: 1px solid var(--color-border-strong);
+  border-bottom: 1px solid var(--color-border);
+  user-select: none;
+}
+
+.vl-sheet__cell {
+  padding: var(--space-2) var(--space-3);
+  border-right: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-text);
+  background-color: var(--color-surface);
+  cursor: cell;
+  user-select: none;
+  overflow-wrap: anywhere;
+}
+
+.vl-sheet__cell--numeric {
+  text-align: right;
+  font-family: var(--font-mono);
+}
+
+.vl-sheet__cell--selected {
+  background-color: var(--color-selected);
+  box-shadow: inset 0 0 0 1px var(--color-primary);
+}
+
+.vl-sheet__cell:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.vl-sheet__empty-cell {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+  font-style: italic;
+}
+
+.vl-sheet__cached-tag {
+  display: inline-block;
+  margin-left: var(--space-1);
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-warning-surface);
+  color: var(--color-warning-text);
+  font-size: var(--font-size-meta);
+}
+
+.vl-sheet__empty-row {
+  padding: var(--space-4);
+  text-align: center;
+  color: var(--color-muted);
+}
+
+.vl-sheet__sheets {
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  padding: 2px;
+  min-width: 0;
+}
+
+.vl-sheet__footer {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-sheet__pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-sheet__summary-bar {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface-elevated);
+  font-size: var(--font-size-meta);
+  color: var(--color-text);
+  min-width: 0;
+}
+
+.vl-sheet__summary-math {
+  font-family: var(--font-mono);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+}
+
+/* HTML chart callout bar (UI-19.11 / UI-19.20) */
+[data-chart-callout="true"] {
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  padding: var(--space-2) var(--space-3);
+}
+
+/* Focus rings on all artifact studio controls */
+.vl-artifact-studio button:focus-visible,
+.vl-artifact-studio__pills .vl-chip:focus-visible,
+.vl-artifact-card button:focus-visible,
+.vl-sheet button:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-artifact-studio button,
+  .vl-artifact-studio__pills .vl-chip,
+  .vl-artifact-studio .vl-tab,
+  .vl-artifact-card button,
+  .vl-sheet button,
+  .vl-sheet .vl-tab,
+  .vl-split-pane__handle {
+    min-height: var(--touch-target-min);
+    min-width: var(--touch-target-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-artifact-card,
+  .vl-artifact-studio,
+  .vl-artifact-studio button,
+  .vl-artifact-studio .vl-tab,
+  .vl-sheet__cell {
+    transition: none;
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .vl-artifact-card,
+  .vl-artifact-studio,
+  .vl-sheet__viewport,
+  .vl-sheet__summary-bar,
+  [data-chart-callout="true"],
+  .vl-cell-null {
+    border: 1px solid CanvasText;
+  }
+
+  .vl-sheet__cell--selected {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .vl-artifact-studio__pills .vl-chip[aria-pressed="true"],
+  .vl-artifact-studio .vl-tab[aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+}

@@ -358,7 +358,7 @@ describe('UI-19.17 interactive spreadsheet explorer and selection summary', () =
       observed: 'ON_DEVICE',
       grounding: 'cited-source',
       sources: [src],
-      columns: ledgerPage.columns,
+      columns: [...ledgerPage.columns],
       rows: [{ rowNumber: 1, cells: ['Fallback', '0'] }],
       page: 1,
       pageSize: 100,

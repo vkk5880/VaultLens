@@ -166,7 +166,7 @@ describe('UI-19.19 artifact lifecycle and protected Vault compatibility', () => 
     // Ensure branch 1 is the active default tip or switchable
     let currentRecords: NormalRecord[] = [chatRecord];
     let pendingDatasetResolve: ((page: DatasetPage | null) => void) | null = null;
-    let abortedSignals: AbortSignal[] = [];
+    const abortedSignals: AbortSignal[] = [];
 
     const vaultListeners = new Set<() => void>();
     let vaultUnlocked = true;
@@ -573,7 +573,10 @@ describe('UI-19.19 artifact lifecycle and protected Vault compatibility', () => 
           reveal: vi.fn(async () => vaultRecord),
           lock: vi.fn(),
         } as unknown as Parameters<typeof VaultRecords>[0]['vault'],
-        onChanged: async () => {},
+        onReverse: async () => {},
+        onResume: async () => {},
+        syncEnabled: false,
+        onSync: async () => {},
       }),
     );
     try {

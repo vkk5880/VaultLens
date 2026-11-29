@@ -16,6 +16,7 @@ import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiSearchInput } from './UiField';
 import { UiStatusPill, UiTabs } from './UiStatus';
+import './response-artifacts.css';
 
 export type SheetCellValue = string | boolean | null;
 
