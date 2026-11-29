@@ -23,7 +23,9 @@ export type {WorkspaceRelease} from '../../sw/offline-setup';
 export {createWorkspaceRelease} from './workspace-release';
 import {hasLocalLanguageModelApi} from './workspace-release';
 import type {DeviceState} from '../ai/adapters/device';
-import {resultSchema} from '../tools/analytics-result';
+import type {AnalyticsResult} from '../tools/analytics-result';
+import {AnalyticsResultHandoff,createWorkspaceAnalyticsDelegate} from '../tools/analytics-agent-adapter';
+import type {CapturedAnalyticsEntry} from '../tools/analytics-agent-adapter';
 import type {AnalyticsDelegate} from '../tools/registry';
 import type {ReviewConflict} from '../sync/conflict-review';
 import {prepareNormalSync} from '../sync/sync-crypto';
@@ -105,6 +107,7 @@ export class LocalWorkspace {
  private readonly policyReviews=new Map<string,PolicyChangeReview>();
  private readonly repo:KnowledgeRepository;
  private readonly attachments:AttachmentWorkspace;
+ private readonly analyticsHandoff:AnalyticsResultHandoff;
  private readonly drafts:ChatDrafts;
  private readonly index:IndexJobs;
  private readonly ingestion:IngestionJobs;
@@ -129,27 +132,25 @@ export class LocalWorkspace {
     return current(ctx)&&!!review&&allowsNormalPolicyChange(before,after,review);
    }});
   this.attachments=new AttachmentWorkspace(db,this.repo,current,release?.attachments);
-  const analyticsDelegate:AnalyticsDelegate|undefined=release?.inference?.analytics??(release?.attachments?.current('analytics')?{
-   verified:()=>this.attachments.available('analytics'),
-   run:async(ctx,args,source,signal)=>{
-    if(signal.aborted||!this.attachments.available('analytics'))throw new Error('MODEL_UNAVAILABLE');
-    const manifest=await this.attachments.csvLoad(ctx,source.id,source.revision);
-    if(!manifest)throw new Error('STALE_OPERATION');
-    const res=await this.attachments.csvQuery(ctx,manifest,{
-     version:1,datasetId:source.id,revision:source.revision,filters:[],groups:args.groupBy?[args.groupBy]:[],
-     aggregates:[args.operation==='count'?{op:'countRows'}:{op:args.operation,column:args.column}],order:[],limit:50,
-    });
-    return {handle:args.handle,revision:source.revision,complete:!res.truncated&&!res.manifest.partial,
-     filteredRows:res.filteredRows,rows:res.rows.map(r=>({groups:r.groups,value:r.aggregates[0]?.value??null,denominator:r.aggregates[0]?.denominator??'0'}))};
-   },
-   validate:value=>typeof value==='object'&&value!==null&&'handle' in value&&'filteredRows' in value&&'rows' in value&&Array.isArray((value as {rows:unknown}).rows)&&resultSchema!==undefined,
-  }:undefined);
+  const externalHandoff=(release?.inference?.analytics as {readonly handoff?:unknown}|undefined)?.handoff;
+  this.analyticsHandoff=externalHandoff instanceof AnalyticsResultHandoff?externalHandoff:new AnalyticsResultHandoff();
+  const runDatasetRetrieve=<T>(ctx:OperationContext,work:(c:OperationContext)=>Promise<T>):Promise<T>=>
+   current(ctx)?work(ctx):this.run('retrieve',async rCtx=>{
+    if(rCtx.policyEpoch!==ctx.policyEpoch||ctx.profileId!==profileId)throw new Error('STALE_OPERATION');
+    return work(rCtx);
+   },ctx.signal);
+  const analyticsDelegate:AnalyticsDelegate|undefined=release?.inference?.analytics??(release?.attachments?.current('analytics')?createWorkspaceAnalyticsDelegate({
+   available:()=>this.attachments.available('analytics'),
+   current:async ctx=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&!ctx.signal.aborted&&performance.now()<ctx.deadline&&(await readEpoch(this.db))===ctx.policyEpoch,
+   loadManifest:(ctx,id,revision)=>runDatasetRetrieve(ctx,rCtx=>this.attachments.csvLoad(rCtx,id,revision)),
+   queryDataset:(ctx,manifest,query)=>runDatasetRetrieve(ctx,rCtx=>this.attachments.csvQuery(rCtx,manifest,query)),
+  },this.analyticsHandoff):undefined);
   this.inference=release?.inference?new WorkspaceInference(db,this.online.inferenceRuntime(),{...release.inference,...(analyticsDelegate?{analytics:analyticsDelegate}:{})},async receipt=>this.cleanup(receipt.operationId)):undefined;
   this.drafts=new ChatDrafts(db,this.repo,current);
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);
   this.changes=new BroadcastChannel('vaultlens:knowledge-changed');
-  this.changes.onmessage=()=>{this.trace=undefined;this.attachments.close();this.cancelAI();onChange();};
+  this.changes.onmessage=()=>{this.trace=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.cancelAI();onChange();};
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
   ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false,recoveryVerified:()=>boolean=()=>false,release?:WorkspaceRelease){
@@ -161,7 +162,7 @@ export class LocalWorkspace {
   }
   catch(error){db.close();throw error;}
  }
- close(){this.trace=undefined;this.attachments.close();this.onlineOpening?.lease.abort();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
+ close(){this.trace=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.onlineOpening?.lease.abort();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async openVault(){
   if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
@@ -184,6 +185,7 @@ export class LocalWorkspace {
  async enforceDeviceOnly(){
    if(this.strictTask)return this.strictTask;
    const opening=this.onlineOpening;
+   this.analyticsHandoff.clearAll();
    opening?.lease.abort();this.localAILease?.abort();this.inference?.stop();
    // Keep new inference and online setup blocked until teardown settles.
    const task=(async()=>{await opening?.settled;return this.online.enforceDeviceOnly(this.lifetime.signal);})();
@@ -600,7 +602,18 @@ export class LocalWorkspace {
   if(!this.inference)throw new Error('POLICY_DENIED');
   const result=await this.inference.confirm(id,digest);this.changed();return result;
  }
- cancelAI(){this.localAILease?.abort();this.inference?.stop();void this.cancelCloudAI().catch(()=>{});}
+ cancelAI(){this.analyticsHandoff.clearAll();this.localAILease?.abort();this.inference?.stop();void this.cancelCloudAI().catch(()=>{});}
+ readAnalyticsHandoff(operationId:string,handle:string,revision:number,policyEpoch?:number):AnalyticsResult|null{
+  if(this.lifetime.signal.aborted)return null;
+  return this.analyticsHandoff.read(operationId,handle,revision,{profileId:this.profileId,...(policyEpoch!==undefined?{policyEpoch}:{})});
+ }
+ consumeAnalyticsHandoff(operationId:string,policyEpoch?:number):ReadonlyMap<string,CapturedAnalyticsEntry>{
+  if(this.lifetime.signal.aborted)return new Map();
+  return this.analyticsHandoff.completeOperation(operationId,{profileId:this.profileId,...(policyEpoch!==undefined?{policyEpoch}:{})});
+ }
+ clearAnalyticsHandoff(operationId?:string):void{
+  if(operationId!==undefined)this.analyticsHandoff.clearOperation(operationId);else this.analyticsHandoff.clearAll();
+ }
  get markdownEditorNonce(){const editor=this.release?.markdownEditor;return editor?.current()===true?editor.styleNonce()||null:null;}
  get localSpeechAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localSpeech?.current()===true&&!this.vault?.snapshot().unlocked;}
  get localLanguageAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localLanguage?.current()===true&&!this.vault?.snapshot().unlocked;}
