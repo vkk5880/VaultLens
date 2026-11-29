@@ -13,6 +13,8 @@ import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.PolicyEpochStore
 import com.vaultlens.core.storage.ProfileWriterLock
 import com.vaultlens.core.storage.VaultLensDatabase
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -25,6 +27,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
@@ -100,6 +103,56 @@ class GroundedAndLiveGateTest {
     }
 
     @Test
+    fun `GroundedCloudAdapter rejects PII prompts and extracts sanitized Firebase grounding metadata`() = runTest {
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+        val cloudPolicy = RecordPolicy(StorageTier.NORMAL, EgressPolicy.APPROVED_CLOUD, SyncPolicy.NEVER, 1L)
+
+        // Default constructors preserve gated defaults while supplying production ports
+        val defaultGrounded = GroundedCloudAdapter(broker)
+        assertFalse(defaultGrounded.groundingGateEnabled)
+        val defaultLive = LiveVoiceSessionController(broker)
+        assertFalse(defaultLive.liveGateEnabled)
+
+        val called = AtomicBoolean(false)
+        val adapter = GroundedCloudAdapter(
+            broker = broker,
+            port = object : GroundedSearchPort {
+                override suspend fun queryWithGrounding(modelId: String, publicPrompt: String): GroundedQueryResult {
+                    called.set(true)
+                    return GroundedQueryResult("ok", emptyList())
+                }
+            },
+            groundingGateEnabled = true,
+        )
+        var rejectedPii = false
+        try {
+            adapter.query("gemini-3-flash-preview", "Email alice@example.com for details", cloudPolicy, mintGrant())
+        } catch (e: PolicyDeniedException) {
+            rejectedPii = e.message == "INVALID_INPUT"
+        }
+        assertTrue(rejectedPii)
+        assertFalse(called.get())
+
+        val extracted = FirebaseGroundedSearchPort.buildGroundedResult(
+            answerText = "Taxes are due April 15.",
+            webSearchQueries = listOf("federal tax deadlines 2026"),
+            chunks = listOf(
+                FirebaseGroundedSearchPort.RawWebChunk("https://irs.gov/filing", "IRS Filing Deadlines", "irs.gov"),
+                FirebaseGroundedSearchPort.RawWebChunk("https://irs.gov/filing", "Duplicate URL", "irs.gov"),
+                FirebaseGroundedSearchPort.RawWebChunk("javascript:alert(1)", "Unsafe Scheme", "bad.test"),
+            ),
+            searchEntryPointHtml = "<div class=\"chips\">Search</div>",
+        )
+        assertFalse(extracted.allowLocalRehydrationOrIndexing)
+        assertEquals(listOf("federal tax deadlines 2026"), extracted.webSearchQueries)
+        assertEquals("<div class=\"chips\">Search</div>", extracted.searchEntryPointHtml)
+        assertEquals(1, extracted.suggestions.size)
+        assertEquals("https://irs.gov/filing", extracted.suggestions.single().attributionUrl)
+        assertEquals("IRS Filing Deadlines", extracted.suggestions.single().title)
+        assertEquals("irs.gov", extracted.suggestions.single().domain)
+    }
+
+    @Test
     fun `enterStrict and stop close Live session and discard late tool callbacks`() = runTest {
         deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
         val closedCount = AtomicInteger(0)
@@ -138,5 +191,42 @@ class GroundedAndLiveGateTest {
         broker.enterStrict(profileId)
         assertEquals(LiveSessionState.CLOSED, controller.state.value)
         assertEquals(1, closedCount.get())
+    }
+
+    @Test
+    fun `Live connect failure and in-flight enterStrict transition safely to CLOSED`() = runTest {
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+        val closedCount = AtomicInteger(0)
+        val connectEntered = CompletableDeferred<Unit>()
+        val allowConnectFinish = CompletableDeferred<Unit>()
+
+        val racingTransport = object : LiveTransportHandle {
+            override suspend fun connect(publicOnlyDisclosureAccepted: Boolean) {
+                connectEntered.complete(Unit)
+                allowConnectFinish.await()
+            }
+            override suspend fun sendToolResult(callId: String, payload: String) {}
+            override suspend fun closeMicAndSocket() {
+                closedCount.incrementAndGet()
+            }
+        }
+        val controller = LiveVoiceSessionController(broker, racingTransport, liveGateEnabled = true)
+        controller.requestConsent()
+
+        val startError = CompletableDeferred<Throwable?>()
+        val job = launch {
+            val outcome = runCatching {
+                controller.startSession(publicOnlyConsentConfirmed = true, vaultActive = false, grant = mintGrant())
+            }
+            startError.complete(outcome.exceptionOrNull())
+        }
+        connectEntered.await()
+        broker.enterStrict(profileId)
+        allowConnectFinish.complete(Unit)
+        job.join()
+
+        assertEquals(LiveSessionState.CLOSED, controller.state.value)
+        assertEquals("STALE_OPERATION", startError.await()?.message)
+        assertTrue(closedCount.get() >= 1)
     }
 }

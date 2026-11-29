@@ -3,16 +3,11 @@ package com.vaultlens.core.ai
 import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.contracts.OperationContext
 import com.vaultlens.core.policy.PolicyDeniedException
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import java.math.BigDecimal
 
 sealed class StructuredProposal {
@@ -39,8 +34,9 @@ sealed class StructuredValidationResult {
 /**
  * Fail-closed bounded JSON validator for model outputs:
  * - Pre-parse byte cap <= 16 KiB
+ * - Tolerates optional markdown JSON code fences (` ```json ... ``` `) emitted by Gemini 3+ models
  * - Nesting depth <= 8, array length <= 50, string length <= 4 KiB
- * - Rejects duplicate object keys, unknown properties, and NaN/Infinity
+ * - Rejects duplicate object keys, unknown properties, blank tool/question fields, and NaN/Infinity
  * - Normalizes legacy aliases (`save_memory` -> `propose_save`, etc.)
  * - Permits at most ONE same-privacy repair attempt within the shared OperationContext deadline.
  */
@@ -58,18 +54,45 @@ object StructuredOutputValidator {
 
     private val ALLOWED_TOP_KEYS = setOf("kind", "tool", "arguments", "answer", "citations", "question")
 
+    internal fun unwrapMarkdownCodeFence(trimmed: String): String? {
+        if (!trimmed.startsWith("```")) return trimmed
+        if (!trimmed.endsWith("```") || trimmed.length < 6) return null
+        val afterOpeningFence = trimmed.substring(3, trimmed.length - 3)
+        val newlineIdx = afterOpeningFence.indexOf('\n')
+        val body = if (newlineIdx >= 0) {
+            val langTag = afterOpeningFence.substring(0, newlineIdx).trim()
+            if (langTag.isNotEmpty() && !langTag.equals("json", ignoreCase = true)) {
+                return null
+            }
+            afterOpeningFence.substring(newlineIdx + 1).trim()
+        } else {
+            val single = afterOpeningFence.trimStart()
+            if (single.startsWith("json", ignoreCase = true) &&
+                (single.length == 4 || single[4].isWhitespace())
+            ) {
+                single.substring(4).trim()
+            } else if (single.startsWith("{")) {
+                single.trim()
+            } else {
+                return null
+            }
+        }
+        return body.takeIf { it.isNotEmpty() }
+    }
+
     fun parseStrict(rawJson: String): StructuredValidationResult {
         val bytes = rawJson.toByteArray(Charsets.UTF_8)
         if (bytes.isEmpty() || bytes.size > MAX_JSON_BYTES) {
             return StructuredValidationResult.Rejected("QUOTA")
         }
-        val trimmed = rawJson.trim()
-        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+        val unwrapped = unwrapMarkdownCodeFence(rawJson.trim())
+            ?: return StructuredValidationResult.Rejected("INVALID_INPUT")
+        if (!unwrapped.startsWith("{") || !unwrapped.endsWith("}")) {
             return StructuredValidationResult.Rejected("INVALID_INPUT")
         }
 
         val parsedElement = try {
-            StrictJsonScanner(trimmed).parseRootObject()
+            StrictJsonScanner(unwrapped).parseRootObject()
         } catch (e: StrictScanException) {
             return StructuredValidationResult.Rejected(e.code)
         }
@@ -88,6 +111,7 @@ object StructuredOutputValidator {
                     return StructuredValidationResult.Rejected("INVALID_INPUT")
                 }
                 val rawTool = (obj["tool"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?.takeIf { it.isNotBlank() }
                     ?: return StructuredValidationResult.Rejected("INVALID_INPUT")
                 val normalizedTool = ALIASES[rawTool] ?: rawTool
                 val argsObj = obj["arguments"] as? JsonObject
@@ -112,6 +136,7 @@ object StructuredOutputValidator {
                     return StructuredValidationResult.Rejected("INVALID_INPUT")
                 }
                 val q = (obj["question"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?.takeIf { it.isNotBlank() }
                     ?: return StructuredValidationResult.Rejected("INVALID_INPUT")
                 StructuredValidationResult.Valid(StructuredProposal.Clarify(q))
             }
@@ -137,6 +162,9 @@ object StructuredOutputValidator {
         val (repairedRaw, observedSource) = repairCall(
             "Return ONLY valid strict JSON matching {kind:'tool_call'|'finish'|'clarify', ...} within bounds."
         )
+        if (!ctx.isCurrent(activeEpoch(), ctx.profileId, nowElapsedMs(), cancelled = false)) {
+            return StructuredValidationResult.Rejected("STALE_OPERATION")
+        }
         if (expectedSamePrivacySource == ObservedInferenceSource.ON_DEVICE &&
             observedSource != ObservedInferenceSource.ON_DEVICE
         ) {

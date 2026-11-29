@@ -82,6 +82,89 @@ class RedactionReviewSessionTest {
     }
 
     @Test
+    fun `deterministic sanitizePromptForCloudReview scrubs PII, secrets, URLs, and omissions offline`() {
+        val raw = "Email alice@acme.com or call +1 (415) 555-0199 about https://portal.acme.com/bill?token=abc " +
+            "using AIzaSyAbcdef1234567890123456, sk-proj-9876543210abcdef, Bearer tok_xyz123, " +
+            "card 4111-2222-3333-4444, SSN 123-45-6789, amount $1,250.00, account #987654321 for ＡｃｍｅＣｏｒｐ\u200B."
+
+        val summary = RedactionReviewSession.sanitizePromptForCloudReview(raw, listOf("AcmeCorp"))
+
+        assertTrue(summary.isPublicQuestionValid)
+        assertTrue(PublicQuestionGuard.isPublicQuestionValid(summary.sanitizedPrompt, listOf("AcmeCorp")))
+        assertTrue(summary.sanitizedPrompt.contains("[EMAIL_1]"))
+        assertTrue(summary.sanitizedPrompt.contains("[PHONE_1]"))
+        assertTrue(summary.sanitizedPrompt.contains("[URL_1]"))
+        assertTrue(summary.sanitizedPrompt.contains("[SECRET_1]"))
+        assertTrue(summary.sanitizedPrompt.contains("[SECRET_2]"))
+        assertTrue(summary.sanitizedPrompt.contains("[SECRET_3]"))
+        assertTrue(summary.sanitizedPrompt.contains("[CARD_1]"))
+        assertTrue(summary.sanitizedPrompt.contains("[SSN_1]"))
+        assertTrue(summary.sanitizedPrompt.contains("[AMOUNT_1]"))
+        assertTrue(summary.sanitizedPrompt.contains("[ACCOUNT_1]"))
+        assertTrue(summary.sanitizedPrompt.contains("[REDACTED_1]"))
+        assertFalse(summary.sanitizedPrompt.contains("alice@acme.com"))
+        assertFalse(summary.sanitizedPrompt.contains("AIzaSy"))
+        assertFalse(summary.sanitizedPrompt.contains("sk-proj-"))
+        assertFalse(summary.sanitizedPrompt.contains("tok_xyz123"))
+        assertFalse(summary.sanitizedPrompt.contains("4111-2222-3333-4444"))
+        assertFalse(summary.sanitizedPrompt.contains("123-45-6789"))
+        assertFalse(summary.sanitizedPrompt.contains("\u200B"))
+        assertEquals(11, summary.spans.size)
+        assertTrue(summary.spans.all { it.startIndex < it.endIndex && it.placeholder.startsWith("[") })
+    }
+
+    @Test
+    fun `prepareSanitizedReview works offline without Nano and upgrades cleanly when Nano returns fenced JSON`() = runTest {
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+        val currentEpoch = epochStore.epoch.value
+        val ctx = OperationContext("22222222-2222-4222-8222-222222222222", profileId, currentEpoch, 1L, 1L, OperationPurpose.INFER)
+
+        val unavailableNanoMgr = NanoReadinessManager(
+            broker,
+            object : OnDeviceStatusPort {
+                override suspend fun checkAvailability() = RawOnDeviceAvailability.UNAVAILABLE
+                override fun downloadModel(): Flow<RawModelDownloadEvent> = flow {}
+            },
+        )
+        unavailableNanoMgr.refreshStatus()
+        val unavailableAdapter = HybridInferenceAdapter(
+            broker,
+            unavailableNanoMgr,
+            object : HybridTransportPort {
+                override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                    error("Should not invoke transport when Nano is unavailable")
+                override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow<HybridStreamChunk> {}
+            },
+            { epochStore.epoch.value },
+        )
+
+        val session = RedactionReviewSession(ctx, { true }, {})
+        val offlineSummary = session.prepareSanitizedReview(
+            privateText = "Email bob@example.com regarding account #12345678",
+            adapter = unavailableAdapter,
+        )
+        assertFalse(offlineSummary.usedOnDeviceRewrite)
+        assertTrue(offlineSummary.isPublicQuestionValid)
+        assertTrue(offlineSummary.sanitizedPrompt.contains("[EMAIL_1]"))
+        assertTrue(offlineSummary.sanitizedPrompt.contains("[ACCOUNT_1]"))
+        assertEquals(2, session.preview()?.spans?.size)
+
+        // When Nano is ready and emits markdown-fenced JSON, prepareSanitizedReview uses the Nano rewrite
+        val fencedNanoTransport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "```json\n{\"question\":\"How do I update account recovery settings?\",\"independent\":true,\"uncertain\":false}\n```" to ObservedInferenceSource.ON_DEVICE
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow<HybridStreamChunk> {}
+        }
+        val readyAdapter = HybridInferenceAdapter(broker, nanoMgr, fencedNanoTransport, { epochStore.epoch.value })
+        val nanoSummary = session.prepareSanitizedReview(
+            privateText = "Email bob@example.com regarding account #12345678",
+            adapter = readyAdapter,
+        )
+        assertTrue(nanoSummary.usedOnDeviceRewrite)
+        assertEquals("How do I update account recovery settings?", nanoSummary.sanitizedPrompt)
+    }
+
+    @Test
     fun `Pass 1 rejects non-ON_DEVICE responses and edit() invalidates prior approval grants`() = runTest {
         deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
         val currentEpoch = epochStore.epoch.value
