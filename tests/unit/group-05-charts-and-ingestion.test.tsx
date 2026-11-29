@@ -143,36 +143,35 @@ describe('Group 05 — Deterministic Charts & CsvAnalysis UI', () => {
     expect(headers[0]!.endsWith('…')).toBe(true);
   });
 
-  it('neutralizes formula cells in authorized CSV export triggered from AnalyticsChart', async () => {
+  it('blocks unauthorized CSV export from AnalyticsChart and preserves formula neutralization in prepareAnalyticsCsv', () => {
     const manifest = makeManifest();
     const result = makeResult(manifest, [['=cmd|"/C calc"!A0', '42.00']]);
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     const originalCreateObjectUrl = URL.createObjectURL;
-    const originalRevokeObjectUrl = URL.revokeObjectURL;
-    let capturedBlob: Blob | undefined;
-    URL.createObjectURL = vi.fn((blob: Blob) => {
-      capturedBlob = blob;
-      return 'blob:local-export-test';
-    });
-    URL.revokeObjectURL = vi.fn();
+    const createSpy = vi.fn(() => 'blob:should-not-happen');
+    URL.createObjectURL = createSpy;
     try {
       const container = mount(<AnalyticsChart result={result} kind="table" />);
-      const exportBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Export formula-neutral CSV'))!;
-      act(() => { exportBtn.click(); });
-      expect(confirmSpy).toHaveBeenCalledTimes(1);
-      expect(clickSpy).toHaveBeenCalledTimes(1);
-      expect(capturedBlob).toBeDefined();
+      const exportBtn = Array.from(container.querySelectorAll('button')).find(b =>
+        b.textContent?.includes('Export formula-neutral CSV'),
+      ) as HTMLButtonElement | undefined;
+      expect(exportBtn).toBeDefined();
+      expect(exportBtn!.disabled).toBe(true);
+      act(() => {
+        exportBtn!.click();
+      });
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(clickSpy).not.toHaveBeenCalled();
+      expect(container.textContent).toContain('CSV export unavailable');
+
       const csv = prepareAnalyticsCsv(result, true);
       expect(csv).toContain("\"'=cmd");
-      expect(container.textContent).toContain('Formula-neutral CSV exported locally.');
-      await new Promise(resolve => setTimeout(resolve, 10));
-      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:local-export-test');
     } finally {
       confirmSpy.mockRestore();
       clickSpy.mockRestore();
       URL.createObjectURL = originalCreateObjectUrl;
-      URL.revokeObjectURL = originalRevokeObjectUrl;
     }
   });
 

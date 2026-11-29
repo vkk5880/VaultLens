@@ -147,9 +147,10 @@ describe('UI-11.03 deterministic chart and results', () => {
     }
   });
 
-  it('creates zero Blob URLs when CSV export confirmation is cancelled', () => {
+  it('renders CSV export unavailable with zero Blob URLs or downloads when no host callback exists', () => {
     const result = makeResult([['Ops', '10.00']]);
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     const originalCreateObjectUrl = URL.createObjectURL;
     const createSpy = vi.fn(() => 'blob:should-not-happen');
     URL.createObjectURL = createSpy;
@@ -162,13 +163,15 @@ describe('UI-11.03 deterministic chart and results', () => {
       const exportBtn = Array.from(view.host.querySelectorAll('button')).find(
         b => b.textContent?.includes('Export formula-neutral CSV'),
       ) as HTMLButtonElement;
+      expect(exportBtn.disabled).toBe(true);
       act(() => {
         exportBtn.click();
       });
 
-      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(confirmSpy).not.toHaveBeenCalled();
       expect(createSpy).not.toHaveBeenCalled();
-      expect(view.host.textContent).toContain('CSV export cancelled');
+      expect(clickSpy).not.toHaveBeenCalled();
+      expect(view.host.textContent).toContain('CSV export unavailable');
     } finally {
       URL.createObjectURL = originalCreateObjectUrl;
       view.unmount();

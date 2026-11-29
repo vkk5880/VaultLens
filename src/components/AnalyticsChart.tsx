@@ -7,7 +7,7 @@ import {
   type BoundResponseBlock,
   type ResponseChartKind,
 } from '../core/contracts/response-blocks';
-import { prepareAnalyticsCsv, resultHeaders } from '../core/tools/analytics-export';
+import { resultHeaders } from '../core/tools/analytics-export';
 import type { AnalyticsResult } from '../core/tools/analytics-result';
 import './ui-controls.css';
 import './analytics.css';
@@ -259,7 +259,6 @@ export function AnalyticsChart({
   aggregate,
   compact = false,
 }: AnalyticsChartProps) {
-  const [exportStatus, setExportStatus] = useState('');
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [liveReadout, setLiveReadout] = useState('');
   const [hiddenSeries, setHiddenSeries] = useState<ReadonlySet<number>>(() => new Set());
@@ -588,41 +587,6 @@ export function AnalyticsChart({
     const groupId = result.query.groups[colIndex];
     const groupCol = result.manifest.columns.find(c => c.id === groupId);
     return groupCol?.type === 'integer' || groupCol?.type === 'decimal';
-  }
-
-  function exportCsv() {
-    if (!result) return;
-    if (
-      !window.confirm(
-        'Export these exact analytics results to a local formula-neutral CSV file? Nothing leaves this device.',
-      )
-    ) {
-      setExportStatus('CSV export cancelled — no file was created.');
-      return;
-    }
-    try {
-      const csv = prepareAnalyticsCsv(result, true);
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      try {
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = 'analytics-rev-' + result.manifest.source.revision + '.csv';
-        link.rel = 'noopener';
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        setExportStatus('Formula-neutral CSV exported locally.');
-      } finally {
-        window.setTimeout(() => {
-          if (typeof URL.revokeObjectURL === 'function') {
-            URL.revokeObjectURL(url);
-          }
-        }, 0);
-      }
-    } catch {
-      setExportStatus('CSV export unavailable or exceeds local export limits.');
-    }
   }
 
   function renderCartesianMarks() {
@@ -1316,11 +1280,11 @@ export function AnalyticsChart({
 
       {result && (
         <div className="vl-analytics-result__footer">
-          <button type="button" className="vl-btn vl-btn--outline" onClick={exportCsv}>
+          <button type="button" className="vl-btn vl-btn--outline" disabled>
             Export formula-neutral CSV
           </button>
           <p role="status" aria-live="polite" className="vl-analytics-status">
-            {exportStatus}
+            CSV export unavailable — requires host transfer authorization.
           </p>
         </div>
       )}
