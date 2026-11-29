@@ -1,44 +1,370 @@
-import {useEffect,useRef,useState} from 'react';
-import type {LocalWorkspace} from '../core/knowledge/local-workspace';
-type Tier='NORMAL'|'VAULT';
-type Item=Awaited<ReturnType<LocalWorkspace['backupCandidates']>>[number];
-export function BackupPanel({workspace,onClose}:{workspace:LocalWorkspace;onClose:()=>void}){
- const [tier,setTier]=useState<Tier>('NORMAL'),[items,setItems]=useState<Item[]>([]),[selected,setSelected]=useState<string[]>([]);
- const [history,setHistory]=useState(false),[secrets,setSecrets]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('');
- const generation=useRef(0);
- useEffect(()=>{
-  let disposed=false,unsubscribe:(()=>void)|undefined;
-  const clear=()=>{generation.current++;setItems([]);setSelected([]);setSecrets(false);};
-  const unsubSync=workspace.syncSubscribe(clear);
-  void workspace.openVault().then(vault=>{if(!disposed)unsubscribe=vault.subscribe(clear);}).catch(()=>{});
-  return()=>{disposed=true;generation.current++;unsubscribe?.();unsubSync();void workspace.endBackupSession().catch(()=>{});};
- },[workspace]);
- const run=async(action:()=>Promise<void>)=>{setBusy(true);setStatus('');try{await action();}catch{setStatus('Backup unavailable, locked, or permission denied.');}finally{setBusy(false);}};
- return <section aria-label="Encrypted backup selection">
-  <h3>Portable encrypted backup</h3>
-  <p>Only explicitly permitted records and eligible deletion markers are available. Select all exact source records for derived content. History and secrets require separate approval. Device Only must be explicitly paused for export.</p>
-  <button type="button" disabled={busy} onClick={()=>void run(async()=>{
-   if(!window.confirm('Pause Device Only for this explicitly authorized backup session? No account is required.'))return;
-   await workspace.beginBackupSession(true);setItems([]);setSelected([]);setStatus('Backup session ready. Unlock Vault again if needed.');
-  })}>Start backup session</button>
-  <label>Storage tier<select value={tier} disabled={busy} onChange={e=>{setTier(e.target.value==='VAULT'?'VAULT':'NORMAL');setItems([]);setSelected([]);setSecrets(false);}}>
-   <option value="NORMAL">Normal</option><option value="VAULT">Vault</option>
-  </select></label>
-  <button type="button" disabled={busy} onClick={()=>void run(async()=>{const ticket=++generation.current,rows=await workspace.backupCandidates(tier);if(ticket===generation.current){setItems(rows);setSelected([]);}})}>Load eligible selection</button>
-  {items.map(item=><label key={item.id}><input type="checkbox" checked={selected.includes(item.id)} disabled={busy||(item.kind==='secret'&&!secrets)}
-   onChange={e=>setSelected(before=>e.target.checked?[...before,item.id]:before.filter(id=>id!==item.id))}/>{item.title||'Untitled'} ({item.kind}, revision {item.revision})</label>)}
-  <label><input type="checkbox" checked={history} disabled={busy} onChange={e=>setHistory(e.target.checked)}/>Include authorized revision history</label>
-  {tier==='VAULT'&&<label><input type="checkbox" checked={secrets} disabled={busy} onChange={e=>{setSecrets(e.target.checked);if(!e.target.checked)setSelected(before=>before.filter(id=>items.find(item=>item.id===id)?.kind!=='secret'));}}/>Separately authorize encrypted secret backup</label>}
-  <form onSubmit={e=>{
-   e.preventDefault();if(busy||!selected.length)return;
-   const form=e.currentTarget,data=new FormData(form),password=String(data.get('password')??'');form.reset();
-   if(!window.confirm('Export the selected exact records and deletion markers as an encrypted backup? Keep this password and the backup safely.'))return;
-   void run(async()=>{const selection=items.filter(item=>selected.includes(item.id)).map(({id,revision})=>({id,revision}));if(selection.length!==selected.length)throw new Error('STALE_OPERATION');await workspace.exportBackup(tier,selection,password,secrets,history,true);setStatus('Encrypted backup export requested.');});
-  }}>
-   <label>Backup password<input name="password" type="password" autoComplete="new-password" required disabled={busy}/></label>
-   <button disabled={busy||!selected.length}>Export selected records</button>
-  </form>
-  <button type="button" disabled={busy} onClick={()=>void run(async()=>{await workspace.endBackupSession();onClose();})}>Close and return to Device Only</button>
-  <p role="status">{status}</p>
- </section>;
+import { useEffect, useRef, useState } from 'react';
+import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import { UiButton } from './UiButton';
+import { UiBanner, UiToastStatus } from './UiFeedback';
+import { UiPasswordInput, UiSelect } from './UiField';
+import { UiDialog } from './UiOverlay';
+import { UiStatusPill } from './UiStatus';
+import './settings.css';
+
+type Tier = 'NORMAL' | 'VAULT';
+type Item = Awaited<ReturnType<LocalWorkspace['backupCandidates']>>[number];
+
+export interface BackupPanelProps {
+  workspace: LocalWorkspace;
+  onClose: () => void;
+}
+
+export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
+  const [tier, setTier] = useState<Tier>('NORMAL');
+  const [items, setItems] = useState<Item[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [history, setHistory] = useState(false);
+  const [secrets, setSecrets] = useState(false);
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState('');
+  const [sessionDialogOpen, setSessionDialogOpen] = useState(false);
+  const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [sessionAuthorized, setSessionAuthorized] = useState(false);
+
+  const generation = useRef(0);
+  const pendingExportPassword = useRef('');
+
+  useEffect(() => {
+    let disposed = false;
+    let unsubscribe: (() => void) | undefined;
+    const clear = () => {
+      generation.current++;
+      setItems([]);
+      setSelected([]);
+      setSecrets(false);
+    };
+    const unsubSync = workspace.syncSubscribe(clear);
+    void workspace
+      .openVault()
+      .then(vault => {
+        if (!disposed) unsubscribe = vault.subscribe(clear);
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      generation.current++;
+      pendingExportPassword.current = '';
+      unsubscribe?.();
+      unsubSync();
+      void workspace.endBackupSession().catch(() => {});
+    };
+  }, [workspace]);
+
+  const run = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setStatus('');
+    try {
+      await action();
+    } catch {
+      setStatus('Backup unavailable, locked, or permission denied.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const eligibleItems = items.filter(item => item.kind !== 'secret' || secrets);
+
+  return (
+    <section
+      aria-label="Encrypted backup selection"
+      className="vl-card vl-storage-card vl-backup-stepper"
+    >
+      <div className="vl-storage-card__header">
+        <h3 className="vl-heading-card">Portable encrypted backup</h3>
+        <UiStatusPill
+          label={sessionAuthorized ? 'Backup session active' : 'Device Only active'}
+          tone={sessionAuthorized ? 'warning' : 'privacy'}
+          icon={sessionAuthorized ? 'lock' : 'shield'}
+        />
+      </div>
+
+      <p className="vl-settings__lead">
+        Only explicitly permitted records and eligible deletion markers are available. Select all
+        exact source records for derived content. History and secrets require separate approval.
+        Device Only must be explicitly paused for export.
+      </p>
+
+      <div className="vl-backup-step">
+        <div className="vl-backup-step__header">
+          <span className="vl-backup-step__num vl-tabular">1</span>
+          <h4 className="vl-heading-card">Authorize session</h4>
+        </div>
+        <div className="vl-settings__actions">
+          <UiButton
+            variant="secondary"
+            icon="lock"
+            disabled={busy}
+            onClick={() => setSessionDialogOpen(true)}
+          >
+            Start backup session
+          </UiButton>
+        </div>
+      </div>
+
+      <div className="vl-backup-step">
+        <div className="vl-backup-step__header">
+          <span className="vl-backup-step__num vl-tabular">2</span>
+          <h4 className="vl-heading-card">Select tier &amp; eligible records</h4>
+        </div>
+
+        <div className="vl-backup-step__controls">
+          <UiSelect
+            label="Storage tier"
+            value={tier}
+            disabled={busy}
+            onChange={event => {
+              setTier(event.target.value === 'VAULT' ? 'VAULT' : 'NORMAL');
+              setItems([]);
+              setSelected([]);
+              setSecrets(false);
+            }}
+            options={[
+              { value: 'NORMAL', label: 'Normal' },
+              { value: 'VAULT', label: 'Vault' },
+            ]}
+          />
+          <UiButton
+            variant="outline"
+            icon="refresh"
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const ticket = ++generation.current;
+                const rows = await workspace.backupCandidates(tier);
+                if (ticket === generation.current) {
+                  setItems(rows);
+                  setSelected([]);
+                }
+              })
+            }
+          >
+            Load eligible selection
+          </UiButton>
+        </div>
+
+        {items.length > 0 && (
+          <div className="vl-backup-checklist">
+            <div className="vl-settings__actions">
+              <UiButton
+                variant="ghost"
+                disabled={busy || eligibleItems.length === 0}
+                onClick={() => setSelected(eligibleItems.map(item => item.id))}
+              >
+                Select all eligible
+              </UiButton>
+              <UiButton
+                variant="ghost"
+                disabled={busy || selected.length === 0}
+                onClick={() => setSelected([])}
+              >
+                Clear
+              </UiButton>
+            </div>
+            <div className="vl-backup-items">
+              {items.map(item => (
+                <label key={item.id} className="vl-backup-check">
+                  <input
+                    type="checkbox"
+                    checked={selected.includes(item.id)}
+                    disabled={busy || (item.kind === 'secret' && !secrets)}
+                    onChange={event =>
+                      setSelected(before =>
+                        event.target.checked
+                          ? [...before, item.id]
+                          : before.filter(id => id !== item.id),
+                      )
+                    }
+                  />
+                  <span>
+                    {item.title || 'Untitled'} ({item.kind}, revision {item.revision})
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="vl-backup-gates">
+          <label className="vl-backup-check">
+            <input
+              type="checkbox"
+              checked={history}
+              disabled={busy}
+              onChange={event => setHistory(event.target.checked)}
+            />
+            <span>Include authorized revision history</span>
+          </label>
+          {tier === 'VAULT' && (
+            <label className="vl-backup-check">
+              <input
+                type="checkbox"
+                checked={secrets}
+                disabled={busy}
+                onChange={event => {
+                  const checked = event.target.checked;
+                  setSecrets(checked);
+                  if (!checked) {
+                    setSelected(before =>
+                      before.filter(id => items.find(item => item.id === id)?.kind !== 'secret'),
+                    );
+                  }
+                }}
+              />
+              <span>Separately authorize encrypted secret backup</span>
+            </label>
+          )}
+        </div>
+      </div>
+
+      <div className="vl-backup-step">
+        <div className="vl-backup-step__header">
+          <span className="vl-backup-step__num vl-tabular">3</span>
+          <h4 className="vl-heading-card">Encrypt &amp; export</h4>
+        </div>
+
+        <UiBanner
+          tone="warning"
+          message="Keep your backup password and exported .vlbak archive safely. Earlier backups retain their original contents."
+        />
+
+        <form
+          className="vl-backup-form"
+          onSubmit={event => {
+            event.preventDefault();
+            if (busy || !selected.length || !password) return;
+            pendingExportPassword.current = password;
+            setPassword('');
+            setExportDialogOpen(true);
+          }}
+        >
+          <UiPasswordInput
+            label="Backup password"
+            name="password"
+            autoComplete="new-password"
+            required
+            disabled={busy}
+            value={password}
+            onChange={event => setPassword(event.target.value)}
+          />
+          <div className="vl-settings__actions">
+            <UiButton
+              type="submit"
+              variant="primary"
+              icon="lock"
+              busy={busy}
+              disabled={busy || !selected.length || !password}
+            >
+              Export selected records
+            </UiButton>
+            <UiButton
+              variant="outline"
+              icon="shield"
+              disabled={busy}
+              onClick={() => {
+                setPassword('');
+                pendingExportPassword.current = '';
+                void run(async () => {
+                  await workspace.endBackupSession();
+                  setSessionAuthorized(false);
+                  onClose();
+                });
+              }}
+            >
+              Close and return to Device Only
+            </UiButton>
+          </div>
+        </form>
+      </div>
+
+      <UiToastStatus message={status} tone="neutral" />
+
+      <UiDialog
+        open={sessionDialogOpen}
+        onClose={() => setSessionDialogOpen(false)}
+        title="Pause Device Only for backup session?"
+        description="Temporarily pause Device Only for this explicitly authorized encrypted backup session? No account is required."
+        footer={
+          <>
+            <UiButton variant="outline" onClick={() => setSessionDialogOpen(false)}>
+              Cancel
+            </UiButton>
+            <UiButton
+              variant="primary"
+              icon="lock"
+              onClick={() => {
+                setSessionDialogOpen(false);
+                void run(async () => {
+                  await workspace.beginBackupSession(true);
+                  setSessionAuthorized(true);
+                  setItems([]);
+                  setSelected([]);
+                  setStatus('Backup session ready. Unlock Vault again if needed.');
+                });
+              }}
+            >
+              Pause Device Only
+            </UiButton>
+          </>
+        }
+      />
+
+      <UiDialog
+        open={exportDialogOpen}
+        onClose={() => {
+          pendingExportPassword.current = '';
+          setExportDialogOpen(false);
+        }}
+        title="Export encrypted backup?"
+        description="Export the selected exact records and deletion markers as an encrypted .vlbak backup? Keep this password and the backup safely."
+        footer={
+          <>
+            <UiButton
+              variant="outline"
+              onClick={() => {
+                pendingExportPassword.current = '';
+                setExportDialogOpen(false);
+              }}
+            >
+              Cancel
+            </UiButton>
+            <UiButton
+              variant="primary"
+              icon="lock"
+              onClick={() => {
+                const exportPassword = pendingExportPassword.current;
+                pendingExportPassword.current = '';
+                setExportDialogOpen(false);
+                void run(async () => {
+                  const selection = items
+                    .filter(item => selected.includes(item.id))
+                    .map(({ id, revision }) => ({ id, revision }));
+                  if (selection.length !== selected.length) {
+                    throw new Error('STALE_OPERATION');
+                  }
+                  await workspace.exportBackup(
+                    tier,
+                    selection,
+                    exportPassword,
+                    secrets,
+                    history,
+                    true,
+                  );
+                  setStatus('Encrypted backup export requested.');
+                });
+              }}
+            >
+              Confirm export
+            </UiButton>
+          </>
+        }
+      />
+    </section>
+  );
 }
