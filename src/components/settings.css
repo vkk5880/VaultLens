@@ -334,3 +334,52 @@
 .vl-update-notice {
   min-width: 0;
 }
+
+/* Gemini Live Panel & Consent (UI-14.02) */
+
+.vl-live-panel,
+.vl-live-consent {
+  border-color: var(--color-border-strong);
+}
+
+.vl-live-panel__status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-live-panel__status-text {
+  margin: 0;
+  font-size: var(--font-size-body);
+  color: var(--color-text);
+}
+
+.vl-live-dot {
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 9999px;
+  background-color: var(--color-muted);
+  flex-shrink: 0;
+}
+
+.vl-live-dot--active {
+  background-color: var(--color-cloud);
+  animation: vl-live-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes vl-live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-live-dot--active {
+    animation: none;
+  }
+}

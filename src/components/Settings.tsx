@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useState } from 'react';
-import type { NormalRecord } from '../core/contracts/records';
+import type { NormalRecord } from '../core/storage/schema';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { ConfigStatus } from './ConfigStatus';
 import { DeviceStatus, type DeviceReadiness } from './DeviceStatus';
