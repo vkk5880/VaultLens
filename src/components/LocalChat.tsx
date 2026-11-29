@@ -332,7 +332,7 @@ export function LocalChat({
   const blocked = busy || cloudActive || setup || !!proposal;
   const canAnswerLocally = workspace.aiAvailable || workspace.localSynthesisAvailable === true;
   const effectiveMode: ComposerMode =
-    workspace.cloudAIAvailable && strict !== 'STRICT_PENDING' ? mode : 'auto';
+    workspace.cloudAIAvailable && (strict !== 'STRICT_PENDING' || cloudActive) ? mode : 'auto';
   const localRoute = preferLocal(
     effectiveMode,
     deviceState === 'ready' || (effectiveMode === 'auto' && workspace.localSynthesisAvailable === true),

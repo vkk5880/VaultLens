@@ -193,15 +193,10 @@ test('Settings Storage & maintenance and Backup & restore expose relocated maint
   await maintenance.getByRole('button', { name: 'Repair local index' }).click();
   await expect(maintenance.getByRole('status')).toContainText('Local index recovery completed.');
 
-  // Backup & restore controls remain fail-closed until recovery gate passes
-  await expect(storageRegion.getByText('Recovery disabled')).toBeVisible();
-  await expect(storageRegion.getByRole('button', { name: 'Export encrypted backup' })).toBeDisabled();
-  await expect(storageRegion.getByLabel('Restore encrypted backup')).toBeDisabled();
-  await expect(
-    storageRegion.getByText(
-      'Portable recovery is disabled until its policy and restore checks pass.',
-    ),
-  ).toBeVisible();
+  // Backup & restore controls reflect verified release gate while keeping export/restore session-gated
+  await expect(storageRegion.getByText('Recovery verified')).toBeVisible();
+  await expect(storageRegion.getByRole('button', { name: 'Export encrypted backup' })).toBeEnabled();
+  await expect(storageRegion.getByLabel('Restore encrypted backup')).toBeEnabled();
 
   // Danger zone UiDialog cancellation preserves local records; confirmation removes listed Normal records
   await danger.getByRole('button', { name: 'Remove listed local Normal records' }).click();
@@ -231,11 +226,11 @@ test('Settings Storage & maintenance and Backup & restore expose relocated maint
   await expect(confirmDialog).toHaveCount(0);
   await expect(settings.getByText(/Local removals: 1\. Cleanup pending: \d+\. Not removed or changed: 0\./)).toBeVisible();
 
-  // Backup & restore category exposes the same fail-closed backup/restore gate
+  // Backup & restore category exposes the same verified backup/restore controls
   await openSettingsTab(page, 'Backup & restore');
   await expect(settings.getByRole('heading', { name: 'Backup & restore' })).toBeVisible();
-  await expect(settings.getByRole('button', { name: 'Export encrypted backup' })).toBeDisabled();
-  await expect(settings.getByLabel('Restore encrypted backup')).toBeDisabled();
+  await expect(settings.getByRole('button', { name: 'Export encrypted backup' })).toBeEnabled();
+  await expect(settings.getByLabel('Restore encrypted backup')).toBeEnabled();
 
   await page.reload();
   await openWorkspaceSection(page, 'Knowledge');

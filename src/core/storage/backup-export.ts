@@ -4,6 +4,7 @@ import {DEVICE_ONLY} from './db';
 import {identity,revision} from '../contracts/domain';
 import type {OperationContext} from '../contracts/runtime';
 import type {EffectAdapter,EffectRequest,ScopedEffect} from '../policy/scoped-effect';
+import {canonicalEffect} from '../policy/scoped-effect';
 import type {BackupAuthority} from './backup-snapshot';
 import {snapshotNormalBackup} from './backup-snapshot';
 import {snapshotVaultBackup} from './vault-backup';
@@ -45,7 +46,7 @@ export class BackupExports{
   if(blob.size<1||blob.size>MAX_BACKUP_BYTES||ctx.signal.aborted||!authority.current(ctx))throw new Error('POLICY_DENIED');
   const bytes=new Uint8Array(await blob.arrayBuffer());
   try{
-   const effect:ExportEffect={purpose:'backup-export',artifactId:crypto.randomUUID(),byteLength:blob.size,digest:await digestBytes(bytes)};
+   const effect:ExportEffect={purpose:'backup-export',artifactId:crypto.randomUUID(),digest:await digestBytes(bytes),byteLength:blob.size};
    const proof:Proof={ctx,effect,blob,authority,tier:options.tier,revisions,delivered:false};
    if(!await this.current(proof))throw new Error('STALE_OPERATION');
    this.#proof=proof;return Object.freeze({...effect});
@@ -66,13 +67,13 @@ export class BackupExports{
  async verify(request:EffectRequest,effect:ScopedEffect){
   const proof=this.#proof;
   return !!proof&&proof.ctx===request.context&&effect.purpose==='backup-export'&&
-   JSON.stringify(effect)===JSON.stringify(proof.effect)&&request.binding.sources.length===0&&await this.current(proof);
+   canonicalEffect(effect)===canonicalEffect(proof.effect)&&request.binding.sources.length===0&&await this.current(proof);
  }
  adapter():EffectAdapter{
   return {purpose:'backup-export',maxBytes:4096,begin:async(effect,signal)=>{
    const proof=this.#proof;
    if(!proof||proof.delivered||signal.aborted||effect.purpose!=='backup-export'||
-    JSON.stringify(effect)!==JSON.stringify(proof.effect)||!proof.authority.current(proof.ctx))throw new Error('POLICY_DENIED');
+    canonicalEffect(effect)!==canonicalEffect(proof.effect)||!proof.authority.current(proof.ctx))throw new Error('POLICY_DENIED');
    // Broker verified the exact immutable Blob under the admission lock immediately before begin.
    const url=URL.createObjectURL(proof.blob),anchor=document.createElement('a');
    try{

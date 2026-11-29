@@ -20,9 +20,10 @@ test('fresh local shell and reload do not request third parties', async ({ page,
     await settings.getByRole('tab', { name: 'AI models' }).click();
     await expect(settings.getByRole('region', { name: 'Routing configuration' }).getByText('disabled', { exact: true })).toBeVisible();
     await settings.getByRole('tab', { name: 'Account & sync' }).click();
-    await expect(settings.getByRole('button', { name: 'Select Google account' })).toBeDisabled();
+    await expect(settings.getByRole('button', { name: 'Select Google account' })).toBeEnabled();
+    await expect(settings.getByRole('checkbox', { name: 'Normal chats and notes' })).toBeDisabled();
     await settings.getByRole('tab', { name: 'Storage & maintenance' }).click();
-    await expect(settings.getByRole('button', { name: 'Export encrypted backup' })).toBeDisabled();
+    await expect(settings.getByRole('button', { name: 'Export encrypted backup' })).toBeEnabled();
 
     await page.reload();
     await expect(page.getByRole('main', { name: 'VaultLens workspace' })).toBeVisible();

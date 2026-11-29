@@ -219,7 +219,7 @@ export function LocalKnowledge({
     }
   }, [theme]);
 
-  const lastLockStateRef = useRef<string | null>(null);
+  const lastVaultUnlockedRef = useRef<boolean | null>(null);
   const onVaultLock = useCallback(() => setVaultLockEpoch(n => n + 1), []);
   const current = useRef<LocalWorkspace | null>(null);
   const generation = useRef(0);
@@ -301,66 +301,79 @@ export function LocalKnowledge({
     const ticket = ++generation.current;
     searchGeneration.current++;
     setSearchView(null);
-    try {
-      const result = await w.list();
-      if (ticket !== generation.current || current.current !== w) return;
-      const selectedId = selectedRef.current;
-      let additional =
-        result.partial && selectedId && !result.records.some(r => r.metadata.id === selectedId)
-          ? await w.read(selectedId)
-          : null;
-      if (ticket !== generation.current || current.current !== w) return;
-      // The user can select a different record while the bounded list is loading.
-      const latestSelection = selectedRef.current;
-      if (
-        result.partial &&
-        latestSelection &&
-        latestSelection !== selectedId &&
-        !result.records.some(r => r.metadata.id === latestSelection)
-      ) {
-        additional = await w.read(latestSelection);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const result = await w.list();
         if (ticket !== generation.current || current.current !== w) return;
-      }
-      const next = additional ? [...result.records, additional] : result.records;
-      recordsRef.current = next;
-      setRecords(next);
-      setListPartial(result.partial);
-      setStorageError(null);
-
-      // Prune context selections and stale drafts for removed or externally updated records.
-      const byId = new Map(next.map(row => [row.metadata.id, row]));
-      setContextIds(prev => prev.filter(id => byId.has(id)));
-      setUnsavedDrafts(prev => {
-        let changed = false;
-        const filtered: Record<string, RecordEditorDraft> = {};
-        for (const [id, draft] of Object.entries(prev)) {
-          const match = byId.get(id);
-          if (match && match.metadata.revision === draft.baseRevision) {
-            filtered[id] = draft;
-          } else {
-            changed = true;
-          }
+        const selectedId = selectedRef.current;
+        let additional =
+          result.partial && selectedId && !result.records.some(r => r.metadata.id === selectedId)
+            ? await w.read(selectedId)
+            : null;
+        if (ticket !== generation.current || current.current !== w) return;
+        // The user can select a different record while the bounded list is loading.
+        const latestSelection = selectedRef.current;
+        if (
+          result.partial &&
+          latestSelection &&
+          latestSelection !== selectedId &&
+          !result.records.some(r => r.metadata.id === latestSelection)
+        ) {
+          additional = await w.read(latestSelection);
+          if (ticket !== generation.current || current.current !== w) return;
         }
-        return changed ? filtered : prev;
-      });
+        const next = additional ? [...result.records, additional] : result.records;
+        recordsRef.current = next;
+        setRecords(next);
+        setListPartial(result.partial);
+        setStorageError(null);
 
-      if (selectedRef.current && !byId.has(selectedRef.current)) {
-        applySelection(null);
-      }
-      setStatus(
-        result.partial ? 'Showing a bounded subset of saved records.' : 'Local storage ready.',
-      );
-    } catch {
-      if (ticket === generation.current && current.current === w) {
-        recordsRef.current = [];
-        setRecords([]);
-        setListPartial(false);
-        setContextIds([]);
-        setUnsavedDrafts({});
-        applySelection(null);
-        const message = 'Storage unavailable or changed. Reload to retry.';
-        setStorageError(message);
-        setStatus(message);
+        // Prune context selections and stale drafts for removed or externally updated records.
+        const byId = new Map(next.map(row => [row.metadata.id, row]));
+        setContextIds(prev => prev.filter(id => byId.has(id)));
+        setUnsavedDrafts(prev => {
+          let changed = false;
+          const filtered: Record<string, RecordEditorDraft> = {};
+          for (const [id, draft] of Object.entries(prev)) {
+            const match = byId.get(id);
+            if (match && match.metadata.revision === draft.baseRevision) {
+              filtered[id] = draft;
+            } else {
+              changed = true;
+            }
+          }
+          return changed ? filtered : prev;
+        });
+
+        if (selectedRef.current && !byId.has(selectedRef.current)) {
+          applySelection(null);
+        }
+        setStatus(
+          result.partial ? 'Showing a bounded subset of saved records.' : 'Local storage ready.',
+        );
+        return;
+      } catch (error) {
+        if (
+          attempt < 2 &&
+          error instanceof Error &&
+          error.message === 'STALE_OPERATION' &&
+          ticket === generation.current &&
+          current.current === w
+        ) {
+          continue;
+        }
+        if (ticket === generation.current && current.current === w) {
+          recordsRef.current = [];
+          setRecords([]);
+          setListPartial(false);
+          setContextIds([]);
+          setUnsavedDrafts({});
+          applySelection(null);
+          const message = 'Storage unavailable or changed. Reload to retry.';
+          setStorageError(message);
+          setStatus(message);
+        }
+        return;
       }
     }
   }, [applySelection]);
@@ -373,7 +386,7 @@ export function LocalKnowledge({
     setVaultSnap(null);
     setStorageError(null);
     setRecoveryAttention(false);
-    lastLockStateRef.current = null;
+    lastVaultUnlockedRef.current = null;
     recordsRef.current = [];
     setRecords([]);
     setContextIds([]);
@@ -487,12 +500,10 @@ export function LocalKnowledge({
     const syncVaultSnapshot = () => {
       const next = vault.snapshot();
       setVaultSnap(next);
-      const lockKey = `${next.generation}:${next.unlocked}`;
-      if (!next.unlocked && lastLockStateRef.current !== lockKey) {
-        lastLockStateRef.current = lockKey;
+      const wasUnlocked = lastVaultUnlockedRef.current;
+      lastVaultUnlockedRef.current = next.unlocked;
+      if (wasUnlocked === true && !next.unlocked) {
         onVaultLock();
-      } else if (next.unlocked) {
-        lastLockStateRef.current = lockKey;
       }
     };
     syncVaultSnapshot();
@@ -1134,7 +1145,13 @@ export function LocalKnowledge({
           }
         }}
         vaultUnlocked={vaultUnlocked}
-        onLockVault={vault ? () => vault.lock() : undefined}
+        onLockVault={
+          vault
+            ? () => {
+                if (vault.snapshot().unlocked) return vault.lock();
+              }
+            : undefined
+        }
         inspectorTarget={inspectorTarget}
         inspectorOpen={inspectorOpen}
         onInspectorOpenChange={handleInspectorOpenChange}
@@ -1444,12 +1461,9 @@ export function LocalKnowledge({
                     onChanged={refresh}
                     onLock={() => {
                       const snap = vault?.snapshot();
-                      if (snap && !snap.unlocked) {
-                        const lockKey = `${snap.generation}:${snap.unlocked}`;
-                        if (lastLockStateRef.current !== lockKey) {
-                          lastLockStateRef.current = lockKey;
-                          onVaultLock();
-                        }
+                      if (snap && !snap.unlocked && lastVaultUnlockedRef.current === true) {
+                        lastVaultUnlockedRef.current = false;
+                        onVaultLock();
                       }
                     }}
                   />

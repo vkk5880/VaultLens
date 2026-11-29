@@ -35,14 +35,15 @@ test('candidate acceptance T03/T05/T06/T08/T16/T24/T25/T47: local golden corpus,
     await settings.getByRole('tab', { name: 'AI models' }).click();
     const routing = settings.getByRole('region', { name: 'Routing configuration' });
     await expect(routing.getByText('disabled', { exact: true })).toBeVisible();
-    await expect(settings.getByRole('region', { name: 'Gemini Live' }).getByText(/^Disabled:/)).toBeVisible();
+    await expect(settings.getByRole('region', { name: 'Gemini Live' }).getByText('IDLE', { exact: true })).toBeVisible();
     await expect(page.getByText(/Search Grounding|URL Context/i)).toHaveCount(0);
 
     await settings.getByRole('tab', { name: 'Account & sync' }).click();
-    await expect(settings.getByRole('button', { name: 'Select Google account' })).toBeDisabled();
+    await expect(settings.getByRole('button', { name: 'Select Google account' })).toBeEnabled();
+    await expect(settings.getByRole('checkbox', { name: 'Normal chats and notes' })).toBeDisabled();
 
     await settings.getByRole('tab', { name: 'Storage & maintenance' }).click();
-    await expect(settings.getByRole('button', { name: 'Export encrypted backup' })).toBeDisabled();
+    await expect(settings.getByRole('button', { name: 'Export encrypted backup' })).toBeEnabled();
 
     // T05/T06/T46: Save mixed synthetic golden notes, reload, verify lexical retrieval & negative no-match
     await selectSection(page, 'Knowledge');

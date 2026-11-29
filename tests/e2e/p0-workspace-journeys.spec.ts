@@ -137,14 +137,15 @@ test('cold start keeps P1/F09 gates off, meets WCAG shell basics, and sanitizes 
     await expect(routingConfig.getByText('urlContext: off')).toBeVisible();
     await expect(routingConfig.getByText('live: off')).toBeVisible();
     await expect(routingConfig.getByText('sync: off')).toBeVisible();
-    await expect(page.getByRole('region', { name: 'Gemini Live' }).getByText(/^Disabled:/)).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Gemini Live' }).getByText('IDLE', { exact: true })).toBeVisible();
     await expect(page.getByText(/Search Grounding|URL Context/i)).toHaveCount(0);
 
     await page.getByRole('tab', { name: 'Account & sync' }).click();
-    await expect(page.getByRole('button', { name: 'Select Google account' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Select Google account' })).toBeEnabled();
+    await expect(page.getByRole('checkbox', { name: 'Normal chats and notes' })).toBeDisabled();
 
     await page.getByRole('tab', { name: 'Storage & maintenance' }).click();
-    await expect(page.getByRole('button', { name: 'Export encrypted backup' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Export encrypted backup' })).toBeEnabled();
 
     // SafeMarkdown preview blocks script, javascript: URI, and remote images with zero network requests
     await selectWorkspaceSection(page, 'Knowledge');
@@ -319,21 +320,21 @@ test('document PDF extraction, local image verification, and unsupported file re
     await expect(attachments.getByText('Local image verified (image/png).')).toBeVisible();
     await expect(attachments.getByRole('button', { name: 'Analyze image on device' })).toBeDisabled();
 
-    // Unsupported P1 Office extension rejected cleanly prior to attachment storage
+    // Unsupported file extension rejected cleanly prior to attachment storage
     await capture.getByLabel('Record type').selectOption('document');
-    await capture.getByLabel('Title', { exact: true }).fill('Blocked Office');
-    await capture.getByLabel('Content', { exact: true }).fill('Office rejection fixture');
+    await capture.getByLabel('Title', { exact: true }).fill('Blocked Binary');
+    await capture.getByLabel('Content', { exact: true }).fill('Unsupported rejection fixture');
     await capture.getByRole('button', { name: 'Save document' }).click();
-    await knowledge.getByRole('button', { name: /Blocked Office/ }).click();
+    await knowledge.getByRole('button', { name: /Blocked Binary/ }).click();
 
     await attachments.getByLabel('Select local file').setInputFiles({
-      name: 'blocked.docx',
-      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      buffer: Buffer.from([80, 75, 3, 4, 0, 0]),
+      name: 'blocked.exe',
+      mimeType: 'application/octet-stream',
+      buffer: Buffer.from([77, 90, 0, 0]),
     });
     await expect(
       attachments.getByText(
-        'Office (.docx, .xlsx) import is unavailable on this device until local Office processing is verified.',
+        'Unsupported file format. Choose a supported local document, dataset, or image file.',
       ),
     ).toBeVisible();
     await expect(attachments.getByRole('button', { name: 'Attach original' })).toBeDisabled();
@@ -409,6 +410,7 @@ test('chat lifecycle, inspector metadata, RecordActions dialogs, CAS cross-tab s
     await knowledge.getByLabel('Title', { exact: true }).fill('Cross-tab note');
     await knowledge.getByLabel('Note', { exact: true }).fill('initial version');
     await knowledge.getByRole('button', { name: 'Save note' }).click();
+    await expect(knowledge.getByRole('button', { name: /Cross-tab note/ })).toBeVisible();
 
     await knowledge.getByLabel('Search local knowledge').fill('initial');
     await knowledge.getByRole('button', { name: 'Search', exact: true }).click();

@@ -95,15 +95,12 @@ test('baseline local workspace navigates 9-section Settings, isolates Vault, and
     await openSettingsTab(page, 'Account & sync');
     const account = settings.getByRole('region', { name: 'Optional sync account' });
     const sync = settings.getByRole('region', { name: 'Encrypted sync' });
-    await expect(account.getByText('Release gate closed')).toBeVisible();
-    await expect(account.getByRole('button', { name: 'Select Google account' })).toBeDisabled();
-    await expect(
-      account.getByText('Online account selection is disabled until the sync release gate passes.'),
-    ).toBeVisible();
+    await expect(account.getByText('Local only')).toBeVisible();
+    await expect(account.getByRole('button', { name: 'Select Google account' })).toBeEnabled();
 
-    await expect(sync.getByText('Verification required')).toBeVisible();
+    await expect(sync.getByText('Sign in required')).toBeVisible();
     await expect(sync.getByRole('status')).toContainText(
-      'Sync unavailable until recovery and security verification passes.',
+      'Connect your Google account above to configure Normal and Vault encrypted sync tiers.',
     );
     for (const name of ['Normal chats and notes', 'Vault chats and notes']) {
       const option = sync.getByRole('checkbox', { name });
@@ -161,7 +158,7 @@ test('baseline local workspace navigates 9-section Settings, isolates Vault, and
     ).toBeVisible();
 
     await openSettingsTab(page, 'Account & sync');
-    await expect(account.getByRole('button', { name: 'Select Google account' })).toBeDisabled();
+    await expect(account.getByRole('button', { name: 'Select Google account' })).toBeEnabled();
     for (const name of ['Normal chats and notes', 'Vault chats and notes']) {
       const option = sync.getByRole('checkbox', { name });
       await expect(option).not.toBeChecked();
@@ -218,7 +215,7 @@ test('Settings keyboard tab navigation, gated sections, and About overview stay 
     await openSettingsTab(page, 'AI models');
     await expect(settings.getByRole('region', { name: 'Device model' })).toBeVisible();
     await expect(
-      settings.getByRole('region', { name: 'Gemini Live' }).getByText(/^Disabled:/),
+      settings.getByRole('region', { name: 'Gemini Live' }).getByText('IDLE', { exact: true }),
     ).toBeVisible();
 
     await openSettingsTab(page, 'Offline setup');
@@ -226,8 +223,8 @@ test('Settings keyboard tab navigation, gated sections, and About overview stay 
 
     await openSettingsTab(page, 'Backup & restore');
     await expect(settings.getByRole('heading', { name: 'Backup & restore' })).toBeVisible();
-    await expect(settings.getByRole('button', { name: 'Export encrypted backup' })).toBeDisabled();
-    await expect(settings.getByLabel('Restore encrypted backup')).toBeDisabled();
+    await expect(settings.getByRole('button', { name: 'Export encrypted backup' })).toBeEnabled();
+    await expect(settings.getByLabel('Restore encrypted backup')).toBeEnabled();
 
     await openSettingsTab(page, 'About');
     const about = settings.getByRole('region', { name: 'About VaultLens' });
