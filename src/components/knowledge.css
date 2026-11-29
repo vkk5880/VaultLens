@@ -1,0 +1,47 @@
+/* Scoped Knowledge Browser, Results, Capture, Editor, Policy & SourceViewer styles — consumes /src/app/styles.css tokens */
+
+.vl-knowledge-browser {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.vl-knowledge-browser__search {
+  min-width: 0;
+}
+
+.vl-knowledge-browser__filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: var(--space-3);
+  align-items: start;
+  min-width: 0;
+}
+
+.vl-knowledge-browser__active-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-knowledge-browser__active-label {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-button);
+  color: var(--color-muted);
+}
+
+.vl-knowledge-browser__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-knowledge-browser__actions .vl-btn {
+    min-height: var(--touch-target-min);
+  }
+}
