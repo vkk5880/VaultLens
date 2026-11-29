@@ -1,0 +1,409 @@
+/* Scoped static product landing styles — consumes /src/app/styles.css tokens */
+
+.vl-landing {
+  display: grid;
+  gap: var(--space-12);
+  width: 100%;
+  min-width: 0;
+  background-color: var(--color-canvas);
+  color: var(--color-text);
+}
+
+.vl-landing__header {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  width: 100%;
+  min-height: var(--space-16);
+  background-color: var(--color-surface);
+  border-bottom: 1px solid var(--color-border);
+  display: flex;
+  align-items: center;
+}
+
+.vl-landing__header-inner {
+  width: 100%;
+  max-width: 72rem;
+  min-width: 0;
+  margin-inline: auto;
+  padding: var(--space-2) var(--space-4);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.vl-landing__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--color-text);
+  font-size: var(--font-size-chat);
+  font-weight: var(--font-weight-page);
+  letter-spacing: -0.015em;
+}
+
+.vl-landing__brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-control);
+  background-color: var(--color-selected);
+  border: 1px solid var(--color-border);
+  color: var(--color-primary);
+  flex-shrink: 0;
+}
+
+.vl-landing__nav {
+  gap: var(--space-1);
+}
+
+.vl-landing__nav-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--control-height-button);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid transparent;
+  color: var(--color-muted);
+  font-size: var(--font-size-nav);
+  font-weight: var(--font-weight-nav);
+  text-decoration: none;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.vl-landing__nav-link:hover,
+.vl-landing__nav-link:focus-visible {
+  background-color: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.vl-landing__content {
+  width: 100%;
+  max-width: 72rem;
+  min-width: 0;
+  margin-inline: auto;
+  padding-inline: var(--space-4);
+  display: grid;
+  gap: var(--space-12);
+}
+
+.vl-landing__section {
+  display: grid;
+  gap: var(--space-6);
+  min-width: 0;
+  scroll-margin-top: calc(var(--space-16) + var(--space-4));
+}
+
+.vl-landing__hero {
+  display: grid;
+  gap: var(--space-8);
+  padding-top: var(--space-8);
+  min-width: 0;
+}
+
+.vl-landing__hero-copy {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-4);
+  max-width: 48rem;
+  min-width: 0;
+}
+
+.vl-landing__hero-title {
+  font-size: clamp(2.25rem, 4vw, 2.75rem);
+  font-weight: var(--font-weight-welcome);
+  line-height: var(--line-height-heading);
+  letter-spacing: -0.02em;
+}
+
+.vl-landing__hero-lead {
+  font-size: var(--font-size-chat);
+  line-height: var(--line-height-relaxed);
+  color: var(--color-muted);
+  max-width: 44rem;
+}
+
+.vl-landing__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-landing__secondary-link {
+  text-decoration: none;
+}
+
+.vl-landing__architecture {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  scroll-margin-top: calc(var(--space-16) + var(--space-4));
+}
+
+.vl-landing__architecture-header {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.vl-landing__diagram-figure {
+  margin: 0;
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.vl-landing__diagram-svg-wrap {
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+}
+
+.vl-landing__diagram-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.vl-landing__pillars {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.vl-landing__pillar {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-landing__pillar-desc {
+  color: var(--color-muted);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+.vl-landing__section-header {
+  display: grid;
+  gap: var(--space-2);
+  max-width: 48rem;
+  min-width: 0;
+}
+
+.vl-landing__section-lead {
+  color: var(--color-muted);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+.vl-landing__bento-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.vl-landing__bento-card {
+  display: grid;
+  align-content: start;
+  gap: var(--space-3);
+  padding: var(--space-6);
+  min-width: 0;
+}
+
+.vl-landing__bento-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-landing__bento-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  color: var(--color-primary);
+  flex-shrink: 0;
+}
+
+.vl-landing__bento-copy {
+  color: var(--color-muted);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+.vl-landing__matrix-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.vl-landing__matrix-wrap {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.vl-landing__matrix-table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.vl-landing__matrix-table th {
+  background-color: var(--color-surface-muted);
+  color: var(--color-text);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  padding: var(--space-3) var(--space-4);
+}
+
+.vl-landing__matrix-table td {
+  vertical-align: top;
+  padding: var(--space-4);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+.vl-landing__matrix-capability {
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+}
+
+.vl-landing__matrix-detail {
+  color: var(--color-muted);
+}
+
+.vl-landing__faq-list {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-landing__faq-item {
+  padding: 0;
+}
+
+.vl-landing__faq-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: var(--touch-target-min);
+  padding: var(--space-4);
+  cursor: pointer;
+  border-radius: var(--radius-card);
+}
+
+.vl-landing__faq-summary::-webkit-details-marker {
+  display: none;
+}
+
+.vl-landing__faq-chevron {
+  color: var(--color-muted);
+  flex-shrink: 0;
+  transition: transform var(--duration-fast) var(--ease-standard);
+}
+
+.vl-landing__faq-item[open] .vl-landing__faq-chevron {
+  transform: rotate(180deg);
+}
+
+.vl-landing__faq-answer {
+  padding: 0 var(--space-4) var(--space-4);
+  color: var(--color-muted);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  border-top: 1px solid var(--color-border);
+  padding-top: var(--space-3);
+}
+
+.vl-landing__footer {
+  width: 100%;
+  border-top: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  padding-block: var(--space-8);
+}
+
+.vl-landing__footer-inner {
+  width: 100%;
+  max-width: 72rem;
+  min-width: 0;
+  margin-inline: auto;
+  padding-inline: var(--space-4);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.vl-landing__footer-copy {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-landing__nav-link,
+  .vl-landing__secondary-link,
+  .vl-landing__faq-summary {
+    min-height: var(--touch-target-min);
+    min-width: var(--touch-target-min);
+  }
+}
+
+@media (max-width: 640px) {
+  .vl-landing__header-inner,
+  .vl-landing__content,
+  .vl-landing__footer-inner {
+    padding-inline: var(--space-3);
+  }
+
+  .vl-landing__hero {
+    padding-top: var(--space-4);
+  }
+
+  .vl-landing__bento-card {
+    padding: var(--space-4);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-landing,
+  .vl-landing__nav-link,
+  .vl-landing__faq-chevron {
+    transition: none;
+    scroll-behavior: auto;
+  }
+}
