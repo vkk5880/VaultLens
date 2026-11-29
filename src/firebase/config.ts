@@ -10,9 +10,10 @@ const publicConfig = z.object({
 
 const environment = z.object({
   mode: z.enum(['dev', 'staging', 'prod']),
-  devProject: project,
+  devProject: project.optional(),
   stagingProject: project.optional(),
-  prodProject: project,
+  prodProject: project.optional(),
+  allowSharedProject: z.boolean().optional(),
   config: publicConfig,
 }).strict();
 
@@ -24,23 +25,32 @@ export type FirebaseConfigResult =
 export function validateFirebaseConfig(input: unknown): FirebaseConfigResult {
   const parsed = environment.safeParse(input);
   if (!parsed.success) return { state: 'disabled', reason: 'INVALID_CONFIG' };
-  const { mode, devProject, stagingProject, prodProject, config } = parsed.data;
+  const { mode, devProject, stagingProject, prodProject, allowSharedProject, config } = parsed.data;
   const expected = mode === 'dev' ? devProject : mode === 'staging' ? stagingProject : prodProject;
-  const projects = stagingProject ? [devProject, stagingProject, prodProject] : [devProject, prodProject];
-  if (!expected || new Set(projects).size !== projects.length || config.projectId !== expected ||
-      config.authDomain !== expected + '.firebaseapp.com') {
+  const providedProjects = [devProject, stagingProject, prodProject].filter((p): p is string => Boolean(p));
+  if (
+    !expected ||
+    (!allowSharedProject && new Set(providedProjects).size !== providedProjects.length) ||
+    config.projectId !== expected ||
+    config.authDomain !== expected + '.firebaseapp.com'
+  ) {
     return { state: 'disabled', reason: 'PROJECT_MISMATCH' };
   }
   return { state: 'configured', config: Object.freeze(config) };
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
 /** Reads only the expected public Vite fields; never forwards arbitrary environment values. */
 export function readFirebaseConfig(env: Readonly<Record<string, unknown>>): FirebaseConfigResult {
   return validateFirebaseConfig({
     mode: env.VITE_FIREBASE_ENV,
-    devProject: env.VITE_FIREBASE_DEV_PROJECT,
-    stagingProject: env.VITE_FIREBASE_STAGING_PROJECT || undefined,
-    prodProject: env.VITE_FIREBASE_PROD_PROJECT,
+    devProject: optionalString(env.VITE_FIREBASE_DEV_PROJECT),
+    stagingProject: optionalString(env.VITE_FIREBASE_STAGING_PROJECT),
+    prodProject: optionalString(env.VITE_FIREBASE_PROD_PROJECT),
+    ...(env.VITE_FIREBASE_ALLOW_SHARED_PROJECT === 'true' ? { allowSharedProject: true } : {}),
     config: {
       projectId: env.VITE_FIREBASE_PROJECT_ID,
       apiKey: env.VITE_FIREBASE_API_KEY,
@@ -48,4 +58,10 @@ export function readFirebaseConfig(env: Readonly<Record<string, unknown>>): Fire
       authDomain: env.VITE_FIREBASE_AUTH_DOMAIN,
     },
   });
+}
+
+/** Reads public Firebase configuration from the Vite runtime environment (`import.meta.env`). */
+export function readRuntimeFirebaseConfig(): FirebaseConfigResult {
+  const env = (import.meta as { readonly env?: Readonly<Record<string, unknown>> }).env ?? {};
+  return readFirebaseConfig(env);
 }

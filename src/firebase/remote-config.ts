@@ -19,7 +19,7 @@ export async function prepareRemoteConfig() {
     const now=Date.now();
     if(pending||signal.aborted||registry.signal.aborted||now<lastAttempt||
      (lastAttempt!==0&&now-lastAttempt<CONFIG_FETCH_INTERVAL)) return Promise.resolve(null);
-    pending=true;lastAttempt=now;
+    pending=true;
     const previous=rc.fetchTimeMillis;
     // Start SDK request synchronously in Group 03 broker's begin callback.
     return sdk.fetchConfig(rc).then(async()=>{
@@ -29,7 +29,9 @@ export async function prepareRemoteConfig() {
      if(signal.aborted||registry.signal.aborted) return null;
      const value=sdk.getValue(rc,'vaultlens_config');
      if(value.getSource()!=='remote') return null;
-     return parseConfig(JSON.parse(value.asString()),project,rc.fetchTimeMillis,Date.now());
+     const snapshot=parseConfig(JSON.parse(value.asString()),project,rc.fetchTimeMillis,Date.now());
+     if(snapshot) lastAttempt=Date.now();
+     return snapshot;
     }).catch(()=>null).finally(()=>{pending=false;});
    },
   };

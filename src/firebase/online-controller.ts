@@ -36,7 +36,7 @@ type Prepared=Readonly<{
 export class FirebaseOnlineController{
  #lifetime:AbortController|undefined;
  #ready=false;
- #handles:{app:FirebaseApp;check:AppCheck;registry:ServiceRegistry}|undefined;
+ #handles:{app:FirebaseApp;check:AppCheck|null;registry:ServiceRegistry}|undefined;
  #remote:ReturnType<Prepared['remote']>|undefined;
  constructor(private readonly db:KnowledgeDb,private readonly runtime:PrivacyRuntime,
   private readonly session:OnlineSession,private readonly adapters:Map<string,TransportAdapter>,
@@ -76,8 +76,12 @@ export class FirebaseOnlineController{
     });
     const handles=this.#handles;
     if(!handles||ticket.aborted)throw new Error('CANCELLED');
-    const result=await this.prepared.token(handles.check,false);
-    if(!result.token||ticket.aborted||handles.registry.signal.aborted||!this.target.current())throw new Error('ATTESTATION_DENIED');
+    if(handles.check!==null){
+     const result=await this.prepared.token(handles.check,false);
+     if(!result.token||ticket.aborted||handles.registry.signal.aborted||!this.target.current())throw new Error('ATTESTATION_DENIED');
+    }else if(ticket.aborted||handles.registry.signal.aborted||!this.target.current()){
+     throw new Error('CANCELLED');
+    }
     return true;
    });
    if(combined.aborted||this.#lifetime!==lifetime||!this.#handles||this.#handles.registry.signal.aborted||
