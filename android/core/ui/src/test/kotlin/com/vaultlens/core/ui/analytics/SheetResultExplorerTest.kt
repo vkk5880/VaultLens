@@ -232,6 +232,7 @@ class SheetResultExplorerTest {
         assertEquals("USD", stats.unitOrCurrency)
         // Crucial: NULL is ignored (not coerced to 0), while 0.00 is preserved as Min!
         assertEquals(BigDecimal("200.25"), stats.sum)
+        assertEquals(BigDecimal("66.75"), stats.avg)
         assertEquals(BigDecimal("0.00"), stats.min)
         assertEquals(BigDecimal("145.25"), stats.max)
 

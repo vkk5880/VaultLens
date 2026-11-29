@@ -375,7 +375,7 @@ fun RichArtifactBlockUi.ChartBlockUi.toDeterministicChartUiState(): Deterministi
         )
     }
 
-    val primaryBars = mappedGroups.firstOrNull()?.points ?: emptyList()
+    val primaryBars = mappedGroups.firstOrNull { it.points.isNotEmpty() }?.points ?: emptyList()
     val chartKind = when (geometry) {
         ChartGeometryKind.HORIZONTAL_BAR -> DeterministicChartKind.HORIZONTAL_BAR
         ChartGeometryKind.VERTICAL_BAR -> DeterministicChartKind.VERTICAL_BAR
@@ -385,19 +385,25 @@ fun RichArtifactBlockUi.ChartBlockUi.toDeterministicChartUiState(): Deterministi
         ChartGeometryKind.SCATTER -> DeterministicChartKind.SCATTER
         ChartGeometryKind.VALIDATED_DONUT -> DeterministicChartKind.VALIDATED_DONUT
     }
+    val effectiveUnit = unitOrCurrency ?: series.firstOrNull()?.unitOrCurrency ?: ""
     val summary = buildString {
         append("Rows: $rowCount")
         formattedTotal?.takeIf { it.isNotBlank() }?.let { total ->
-            append(" · Total: $total")
+            val withUnit = if (effectiveUnit.isNotBlank() && !total.contains(effectiveUnit, ignoreCase = true)) {
+                "$total $effectiveUnit"
+            } else {
+                total
+            }
+            append(" · Total: $withUnit")
         }
     }
     return DeterministicChartUiState(
         chartId = blockId,
         title = title,
         summaryStatement = summary,
-        metricLabel = unitOrCurrency ?: series.firstOrNull()?.unitOrCurrency ?: "",
+        metricLabel = effectiveUnit,
         bars = primaryBars,
-        isZeroVarianceOrEmpty = primaryBars.isEmpty(),
+        isZeroVarianceOrEmpty = allPoints.isEmpty(),
         chartKind = chartKind,
         seriesGroups = if (mappedGroups.size >= 2) mappedGroups else emptyList(),
         nullCount = nullCount,

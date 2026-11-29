@@ -4,10 +4,12 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -47,6 +49,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -126,7 +129,7 @@ fun ResponseDiagramCard(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ArtifactBadgePill(
-                text = block.diagramKind.name,
+                text = formatDiagramKindLabel(block.diagramKind),
                 fg = trust.primaryInk,
                 bg = trust.surfaceContainer,
                 border = trust.outlineSubtle,
@@ -216,11 +219,11 @@ fun ResponseDiagramCard(
                 plan = layoutPlan,
                 zoomScale = zoomScale,
                 panOffset = panOffset,
-                onTransform = { zoomChange, panChange ->
+                onTransform = { zoomChange, panChange, maxPanX, maxPanY ->
                     zoomScale = (zoomScale * zoomChange).coerceIn(MIN_DIAGRAM_ZOOM, MAX_DIAGRAM_ZOOM)
                     panOffset = Offset(
-                        x = (panOffset.x + panChange.x).coerceIn(-600f, 600f),
-                        y = (panOffset.y + panChange.y).coerceIn(-600f, 600f),
+                        x = (panOffset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                        y = (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY),
                     )
                 },
                 viewportHeight = if (isCompactPreview) 220.dp else 360.dp,
@@ -305,35 +308,61 @@ private fun DiagramInteractiveViewport(
     plan: DiagramLayoutPlan,
     zoomScale: Float,
     panOffset: Offset,
-    onTransform: (zoomChange: Float, panChange: Offset) -> Unit,
+    onTransform: (zoomChange: Float, panChange: Offset, maxPanX: Float, maxPanY: Float) -> Unit,
     viewportHeight: Dp,
     trust: TrustColors,
 ) {
     val density = LocalDensity.current
-    val transformState = rememberTransformableState { _, zoomChange, panChange, _ ->
-        onTransform(zoomChange, panChange)
-    }
     val accessibilitySummary = remember(block, plan) {
         buildDiagramAccessibilitySummary(block.title, block.diagramKind, plan)
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .height(viewportHeight)
             .clip(MaterialTheme.shapes.small)
             .clipToBounds()
             .background(trust.surfaceContainer)
-            .border(1.dp, trust.outlineSubtle, MaterialTheme.shapes.small)
-            .transformable(state = transformState),
+            .border(1.dp, trust.outlineSubtle, MaterialTheme.shapes.small),
     ) {
+        val viewportWidthPx = with(density) { maxWidth.toPx() }
+        val viewportHeightPx = with(density) { viewportHeight.toPx() }
+        val canvasWidthPx = with(density) { plan.canvasWidth.toPx() }
+        val canvasHeightPx = with(density) { plan.canvasHeight.toPx() }
+        val baseMarginPx = with(density) { 120.dp.toPx() }
+        val maxPanX = maxOf(
+            baseMarginPx,
+            (canvasWidthPx * zoomScale - viewportWidthPx).coerceAtLeast(0f) + baseMarginPx,
+        )
+        val maxPanY = maxOf(
+            baseMarginPx,
+            (canvasHeightPx * zoomScale - viewportHeightPx).coerceAtLeast(0f) + baseMarginPx,
+        )
+        val centeredOffsetX = ((viewportWidthPx - canvasWidthPx * zoomScale) / 2f).coerceAtLeast(0f)
+
+        val transformState = rememberTransformableState { _, zoomChange, panChange, _ ->
+            onTransform(zoomChange, panChange, maxPanX, maxPanY)
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .transformable(state = transformState)
+                .pointerInput(maxPanX, maxPanY) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        onTransform(1f, dragAmount, maxPanX, maxPanY)
+                    }
+                },
+        ) {
         Box(
             modifier = Modifier
                 .size(width = plan.canvasWidth, height = plan.canvasHeight)
                 .graphicsLayer {
                     scaleX = zoomScale
                     scaleY = zoomScale
-                    translationX = panOffset.x
+                    translationX = centeredOffsetX + panOffset.x
                     translationY = panOffset.y
                     transformOrigin = TransformOrigin(0f, 0f)
                 },
@@ -473,7 +502,53 @@ private fun DiagramInteractiveViewport(
                         )
                     }
                 }
+            } else {
+                plan.edges.forEachIndexed { idx, edge ->
+                    val label = edge.label?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+                    val fromNode = plan.nodeById[edge.fromNodeId] ?: return@forEachIndexed
+                    val toNode = plan.nodeById[edge.toNodeId] ?: return@forEachIndexed
+                    val midX = if (fromNode.y == toNode.y) {
+                        val goRight = toNode.x >= fromNode.x
+                        val sx = fromNode.x + if (goRight) NODE_CARD_WIDTH else 0.dp
+                        val ex = toNode.x + if (goRight) 0.dp else NODE_CARD_WIDTH
+                        (sx + ex) / 2f - 44.dp
+                    } else {
+                        (fromNode.x + toNode.x) / 2f + NODE_CARD_WIDTH / 2f - 44.dp
+                    }
+                    val midY = if (fromNode.y == toNode.y) {
+                        fromNode.y + NODE_CARD_HEIGHT / 2f - 10.dp
+                    } else if (toNode.y > fromNode.y) {
+                        (fromNode.y + NODE_CARD_HEIGHT + toNode.y) / 2f - 10.dp
+                    } else {
+                        (fromNode.y + toNode.y + NODE_CARD_HEIGHT) / 2f - 10.dp
+                    }
+                    Surface(
+                        shape = MaterialTheme.shapes.extraSmall,
+                        color = trust.surfaceContainerHighest,
+                        border = BorderStroke(1.dp, trust.outlineSubtle),
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    x = with(density) { midX.coerceAtLeast(4.dp).roundToPx() },
+                                    y = with(density) { midY.coerceAtLeast(4.dp).roundToPx() },
+                                )
+                            }
+                            .width(88.dp)
+                            .testTag("diagram_edge_label_${block.blockId}_$idx"),
+                    ) {
+                        Text(
+                            text = sanitizeDiagramText(label),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = trust.primaryInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
+                }
             }
+        }
         }
     }
 }
@@ -601,10 +676,12 @@ private fun buildDiagramLayoutPlan(block: RichArtifactBlockUi.DiagramBlockUi): D
     }
     val canRenderDiagram = fallbackReason == null
 
+    val hasEdgeLabels = boundedEdges.any { !it.label.isNullOrBlank() }
+    val effectiveVGap = if (hasEdgeLabels && block.diagramKind != DiagramKind.SEQUENCE) 34.dp else DIAGRAM_V_GAP
     val rankedNodes = resolveDeterministicRanksAndLanes(block.diagramKind, boundedNodes, boundedEdges)
     val positioned = rankedNodes.map { (node, rank, lane) ->
         val x = DIAGRAM_PADDING + (NODE_CARD_WIDTH + DIAGRAM_H_GAP) * lane
-        val y = DIAGRAM_PADDING + (NODE_CARD_HEIGHT + DIAGRAM_V_GAP) * rank
+        val y = DIAGRAM_PADDING + (NODE_CARD_HEIGHT + effectiveVGap) * rank
         PositionedDiagramNode(
             node = node,
             sanitizedLabel = sanitizeDiagramText(node.label),
@@ -619,7 +696,7 @@ private fun buildDiagramLayoutPlan(block: RichArtifactBlockUi.DiagramBlockUi): D
     val height = if (block.diagramKind == DiagramKind.SEQUENCE) {
         DIAGRAM_PADDING * 2 + NODE_CARD_HEIGHT + 32.dp + SEQUENCE_MSG_STEP * boundedEdges.size.coerceAtLeast(1)
     } else {
-        DIAGRAM_PADDING * 2 + NODE_CARD_HEIGHT * maxRank + DIAGRAM_V_GAP * (maxRank - 1).coerceAtLeast(0)
+        DIAGRAM_PADDING * 2 + NODE_CARD_HEIGHT * maxRank + effectiveVGap * (maxRank - 1).coerceAtLeast(0)
     }
 
     return DiagramLayoutPlan(
@@ -752,6 +829,13 @@ private fun resolveNodeBorderColor(statusTag: String?, trust: TrustColors): Colo
         tag in setOf("cloud", "in_cloud") -> trust.approvedCloudBorder
         else -> trust.outlineStrong
     }
+}
+
+private fun formatDiagramKindLabel(kind: DiagramKind): String = when (kind) {
+    DiagramKind.FLOWCHART -> "Flowchart"
+    DiagramKind.SEQUENCE -> "Sequence"
+    DiagramKind.HIERARCHY -> "Hierarchy"
+    DiagramKind.COMPARISON -> "Comparison"
 }
 
 private fun sanitizeDiagramText(raw: String): String = raw

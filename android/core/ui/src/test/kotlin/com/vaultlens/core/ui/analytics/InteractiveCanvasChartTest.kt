@@ -1,5 +1,6 @@
 package com.vaultlens.core.ui.analytics
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -160,10 +161,27 @@ class InteractiveCanvasChartTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("87.50 USD", substring = true).assertIsDisplayed()
 
+        composeRule.onNodeWithTag("chart_clear_point_scrub_1").performClick()
+        composeRule.waitForIdle()
+
         composeRule.onNodeWithTag("table_view_tab_scrub_1").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("chart_table_view_scrub_1").assertIsDisplayed()
         composeRule.onNodeWithText("Travel").assertIsDisplayed()
         composeRule.onNodeWithText("55.00 USD", substring = true).assertIsDisplayed()
+
+        // Verify polar slice hit-testing on VALIDATED_DONUT (2 equal slices: right half = index 0, left half = index 1)
+        val donutSlices = listOf(
+            ChartSeriesBarUi("East", "50.00", 0.5f, signedRatio = 0.5f),
+            ChartSeriesBarUi("West", "50.00", 0.5f, signedRatio = 0.5f),
+        )
+        assertEquals(
+            0,
+            resolvePointIndexFromOffset(Offset(180f, 100f), 200f, 200f, donutSlices, DeterministicChartKind.VALIDATED_DONUT),
+        )
+        assertEquals(
+            1,
+            resolvePointIndexFromOffset(Offset(20f, 100f), 200f, 200f, donutSlices, DeterministicChartKind.VALIDATED_DONUT),
+        )
     }
 }

@@ -146,7 +146,9 @@ fun ArtifactWorkspaceAdaptiveLayout(
     val hingeDp = if (posture.hasVerticalHinge) posture.hingeGutterDp.value.toInt() else 0
     val sidePaneWidthDp = when {
         posture.widthDp >= 840 -> 440
-        posture.widthDp >= 600 && (posture.widthDp - 360 - hingeDp) >= 360 -> 360
+        posture.widthDp >= 600 && (posture.widthDp - 360 - hingeDp) >= 320 -> {
+            (posture.widthDp - 360 - hingeDp).coerceIn(320, 360)
+        }
         else -> 0
     }
     val canDockSidePane = sidePaneWidthDp > 0
@@ -483,6 +485,8 @@ fun ArtifactWorkspace(
                             text = tab.displayLabel,
                             style = MaterialTheme.typography.labelLarge,
                             color = if (isSelected) trust.onDeviceTeal else trust.mutedMetadata,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     },
                     modifier = Modifier
@@ -687,7 +691,7 @@ private fun WorkspaceTabBody(
         }
         tab == ArtifactWorkspaceTabKind.TABLE -> {
             ResponseDataTable(
-                block = block.toTableBlockForWorkspace(),
+                block = block.toTableBlockForWorkspace(sheetPages),
                 mode = DataTablePresentationMode.WORKSPACE_FULL,
                 showHeader = false,
                 showProvenanceFooter = false,
@@ -818,25 +822,39 @@ private fun WorkspaceBadgePill(
     }
 }
 
-private fun RichArtifactBlockUi.toTableBlockForWorkspace(): RichArtifactBlockUi.DataTableBlockUi =
+private fun RichArtifactBlockUi.toTableBlockForWorkspace(
+    sheetPages: Map<String, SheetPageDataUi> = emptyMap(),
+): RichArtifactBlockUi.DataTableBlockUi =
     when (this) {
         is RichArtifactBlockUi.DataTableBlockUi -> this
-        is RichArtifactBlockUi.SheetViewBlockUi -> RichArtifactBlockUi.DataTableBlockUi(
-            blockId = "${blockId}_table",
-            title = title,
-            caption = caption,
-            columns = columns,
-            rows = rows,
-            totalRowCount = totalRowCount,
-            provenance = provenance,
-            availableTabs = availableTabs,
-        )
+        is RichArtifactBlockUi.SheetViewBlockUi -> {
+            val activeSheetId = workbookSheets.firstOrNull { it.sheetName == activeSheetName }?.sheetId
+                ?: workbookSheets.firstOrNull()?.sheetId
+                ?: activeSheetName
+            val pageOverride = sheetPages[activeSheetId]
+            RichArtifactBlockUi.DataTableBlockUi(
+                blockId = "${blockId}_table",
+                title = title,
+                caption = caption,
+                columns = pageOverride?.columns ?: columns,
+                rows = pageOverride?.rows ?: rows,
+                totalRowCount = pageOverride?.totalRowCount ?: totalRowCount,
+                provenance = provenance,
+                availableTabs = availableTabs,
+            )
+        }
         is RichArtifactBlockUi.ChartBlockUi -> {
             val firstSeries = series.firstOrNull()
             val cols = buildList {
                 add(DataTableColumnUi(xAxisLabel ?: "Category", TableColumnTypeHint.TEXT))
                 series.forEach { s ->
-                    add(DataTableColumnUi(s.seriesName, TableColumnTypeHint.MONEY, unitOrCurrency = s.unitOrCurrency))
+                    val effectiveUnit = s.unitOrCurrency ?: unitOrCurrency
+                    val hint = if (!effectiveUnit.isNullOrBlank() && effectiveUnit != "%") {
+                        TableColumnTypeHint.MONEY
+                    } else {
+                        TableColumnTypeHint.DECIMAL
+                    }
+                    add(DataTableColumnUi(s.seriesName, hint, unitOrCurrency = effectiveUnit))
                 }
             }
             val rowCount = firstSeries?.points?.size ?: 0
@@ -945,6 +963,25 @@ private tailrec fun Context.findOnBackPressedDispatcherOwner(): OnBackPressedDis
         else -> null
     }
 
+private val DERIVED_CURRENCY_CLEAN_REGEX = Regex("""^(?:[A-Za-z]{3}\s+|[\$€£¥₹]\s*)""")
+
+private fun parseDerivedNumericCell(raw: String?): BigDecimal? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val (parenNeg, unwrapped) = if (trimmed.length >= 3 && trimmed.startsWith("(") && trimmed.endsWith(")")) {
+        true to trimmed.substring(1, trimmed.length - 1).trim()
+    } else {
+        false to trimmed
+    }
+    val leadingNeg = unwrapped.startsWith("-")
+    val unsigned = unwrapped.removePrefix("-").removePrefix("+").trim()
+        .replace(DERIVED_CURRENCY_CLEAN_REGEX, "")
+        .replace(",", "")
+        .trim()
+    val parsed = runCatching { BigDecimal(unsigned) }.getOrNull() ?: return null
+    val isNeg = parenNeg xor (leadingNeg || parsed.signum() < 0)
+    return if (isNeg) parsed.abs().negate() else parsed.abs()
+}
+
 private fun RichArtifactBlockUi.DataTableBlockUi.toDerivedChartBlock(): RichArtifactBlockUi.ChartBlockUi {
     val labelColIdx = columns.indexOfFirst { it.typeHint == TableColumnTypeHint.TEXT || it.typeHint == TableColumnTypeHint.DATE_ONLY }
         .coerceAtLeast(0)
@@ -955,12 +992,16 @@ private fun RichArtifactBlockUi.DataTableBlockUi.toDerivedChartBlock(): RichArti
     val points = rows.mapNotNull { row ->
         val label = row.cells.getOrNull(labelColIdx)?.formattedText ?: "Row ${row.rowIndex + 1}"
         val cell = row.cells.getOrNull(valueColIdx)
-        val num = cell?.numericValue ?: cell?.rawText?.let { runCatching { BigDecimal(it) }.getOrNull() }
+        val num = if (cell != null && !cell.isNull) {
+            cell.numericValue ?: parseDerivedNumericCell(cell.rawText ?: cell.formattedText)
+        } else {
+            null
+        }
         num?.let {
             ChartPointUi(
                 label = label,
                 exactValue = it,
-                formattedValue = cell?.formattedText ?: it.toPlainString(),
+                formattedValue = cell?.formattedText?.takeIf { s -> s.isNotBlank() } ?: it.toPlainString(),
             )
         }
     }

@@ -101,6 +101,7 @@ fun KpiMetricStripCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun KpiTileSurface(
     tile: KpiTileUi,
@@ -110,7 +111,7 @@ private fun KpiTileSurface(
         shape = MaterialTheme.shapes.small,
         color = trust.surfaceContainer,
         border = BorderStroke(1.dp, trust.outlineSubtle),
-        modifier = Modifier.widthIn(min = 136.dp, max = 260.dp),
+        modifier = Modifier.widthIn(min = 136.dp, max = 320.dp),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -123,9 +124,9 @@ private fun KpiTileSurface(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Row(
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.Bottom,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
                     text = tile.formattedValue,
@@ -136,6 +137,8 @@ private fun KpiTileSurface(
                         fontFeatureSettings = "tnum",
                     ),
                     color = trust.primaryInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 val unit = tile.unitOrCurrency?.takeIf { it.isNotBlank() }
                 if (unit != null) {
@@ -143,7 +146,9 @@ private fun KpiTileSurface(
                         text = unit,
                         style = MaterialTheme.typography.labelMedium,
                         color = trust.mutedMetadata,
-                        modifier = Modifier.padding(bottom = 2.dp),
+                        modifier = Modifier
+                            .align(Alignment.Bottom)
+                            .padding(bottom = 2.dp),
                     )
                 }
             }

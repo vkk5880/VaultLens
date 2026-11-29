@@ -374,4 +374,115 @@ class BoundedAttachmentReaderTest {
         assertEquals(AttachmentIngressStage.READY, reader.ingressStatus.value.stage)
         assertFalse(reader.ingressStatus.value.message.contains("confidential_contract"))
     }
+
+    @Test
+    fun `infers accurate MIME from extension and magic bytes when ContentResolver returns generic octet-stream or text wildcard`() = runBlocking {
+        data class MimeCase(
+            val displayName: String?,
+            val uriString: String,
+            val rawMime: String?,
+            val bytes: ByteArray,
+            val expectedMime: String,
+            val expectedName: String,
+        )
+
+        val pngHeader = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        )
+        val jpegHeader = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10)
+        val pdfBytes = "%PDF-1.7\n1 0 obj\n<<>>\nendobj".toByteArray(Charsets.UTF_8)
+
+        val cases = listOf(
+            MimeCase(
+                displayName = "Q4_Ledger.csv",
+                uriString = "content://downloads/public_downloads/101",
+                rawMime = "application/octet-stream",
+                bytes = "Category,Amount\nTravel,120.50\n".toByteArray(Charsets.UTF_8),
+                expectedMime = "text/csv",
+                expectedName = "Q4_Ledger.csv",
+            ),
+            MimeCase(
+                displayName = "Export.tsv",
+                uriString = "content://downloads/public_downloads/102",
+                rawMime = "text/*",
+                bytes = "Category\tAmount\nMeals\t45.00\n".toByteArray(Charsets.UTF_8),
+                expectedMime = "text/csv",
+                expectedName = "Export.tsv",
+            ),
+            MimeCase(
+                displayName = "Field_Notes.md",
+                uriString = "content://downloads/public_downloads/103",
+                rawMime = "application/octet-stream",
+                bytes = "# Field Notes\nAll checks green.\n".toByteArray(Charsets.UTF_8),
+                expectedMime = "text/markdown",
+                expectedName = "Field_Notes.md",
+            ),
+            MimeCase(
+                displayName = "config.json",
+                uriString = "content://downloads/public_downloads/104",
+                rawMime = "text/plain; charset=utf-8",
+                bytes = "{\"schemaVersion\": 1, \"enabled\": true}".toByteArray(Charsets.UTF_8),
+                expectedMime = "application/json",
+                expectedName = "config.json",
+            ),
+            MimeCase(
+                displayName = "readme.txt",
+                uriString = "content://downloads/public_downloads/105",
+                rawMime = "application/octet-stream",
+                bytes = "Plain UTF-8 text note.".toByteArray(Charsets.UTF_8),
+                expectedMime = "text/plain",
+                expectedName = "readme.txt",
+            ),
+            MimeCase(
+                displayName = "scan_without_ext",
+                uriString = "content://downloads/public_downloads/106",
+                rawMime = "application/octet-stream",
+                bytes = pdfBytes,
+                expectedMime = "application/pdf",
+                expectedName = "scan_without_ext",
+            ),
+            MimeCase(
+                displayName = "photo_upload",
+                uriString = "content://downloads/public_downloads/107",
+                rawMime = "application/octet-stream",
+                bytes = jpegHeader,
+                expectedMime = "image/jpeg",
+                expectedName = "photo_upload",
+            ),
+            MimeCase(
+                displayName = "chart_snap",
+                uriString = "content://downloads/public_downloads/108",
+                rawMime = "application/octet-stream",
+                bytes = pngHeader,
+                expectedMime = "image/png",
+                expectedName = "chart_snap",
+            ),
+            MimeCase(
+                displayName = null,
+                uriString = "content://com.android.externalstorage.documents/document/primary%3ADownload%2Fbudget_2026.csv",
+                rawMime = "application/vnd.ms-excel",
+                bytes = "Month,Spend\nJan,99.00\n".toByteArray(Charsets.UTF_8),
+                expectedMime = "text/csv",
+                expectedName = "budget_2026.csv",
+            ),
+        )
+
+        for (tc in cases) {
+            val opener = object : AttachmentStreamOpener {
+                override fun queryMetadata(uri: Uri) = AttachmentMetadata(
+                    displayName = tc.displayName,
+                    declaredSizeBytes = tc.bytes.size.toLong(),
+                    mimeType = tc.rawMime,
+                )
+
+                override fun openInputStream(uri: Uri): InputStream = ByteArrayInputStream(tc.bytes)
+            }
+            val reader = BoundedAttachmentReader(opener, ioDispatcher = Dispatchers.IO)
+            val outcome = reader.read(Uri.parse(tc.uriString))
+            assertTrue("Expected Success for ${tc.uriString}, got $outcome", outcome is BoundedReadOutcome.Success)
+            val success = outcome as BoundedReadOutcome.Success
+            assertEquals("MIME mismatch for ${tc.expectedName}", tc.expectedMime, success.mimeType)
+            assertEquals("Name mismatch for ${tc.uriString}", tc.expectedName, success.displayName)
+        }
+    }
 }

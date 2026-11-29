@@ -24,6 +24,9 @@ import java.io.FileNotFoundException
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 
@@ -73,6 +76,9 @@ class ContentResolverAttachmentStreamOpener(
                     declaredSizeBytes = cursor.getLong(sizeIdx)
                 }
             }
+        }
+        if (displayName.isNullOrBlank()) {
+            displayName = BoundedAttachmentReader.extractFilenameFromUriIfPresent(uri)
         }
         return AttachmentMetadata(
             displayName = displayName,
@@ -321,8 +327,14 @@ class BoundedAttachmentReader(
                     null
                 }
 
-                val safeName = sanitizeDisplayName(metadata.displayName)
-                val safeMime = sanitizeMimeType(metadata.mimeType)
+                val rawName = metadata.displayName?.takeIf { it.isNotBlank() }
+                    ?: extractFilenameFromUriIfPresent(uri)
+                val safeName = sanitizeDisplayName(rawName)
+                val safeMime = resolveAccurateMimeType(
+                    rawMime = metadata.mimeType,
+                    safeFileName = safeName,
+                    bytes = bytes,
+                )
                 if (markIndexingOnSuccess) {
                     updateStatus(AttachmentIngressStage.INDEXING, null, "Indexing attachment...")
                 } else {
@@ -479,6 +491,217 @@ class BoundedAttachmentReader(
                 return FALLBACK_MIME
             }
             return trimmed.filterNot { it.isISOControl() }.ifEmpty { FALLBACK_MIME }
+        }
+
+        internal fun extractFilenameFromUriIfPresent(uri: Uri): String? {
+            val segment = runCatching { uri.lastPathSegment }.getOrNull()
+                ?.substringAfterLast('/')
+                ?.substringAfterLast(':')
+                ?.trim()
+                ?: return null
+            return segment.takeIf { it.isNotEmpty() && it.contains('.') }
+        }
+
+        /**
+         * Resolves an accurate canonical MIME type (`text/csv`, `text/markdown`, `application/json`,
+         * `application/pdf`, `text/plain`, `image/jpeg`, `image/png`) when Android's [ContentResolver]
+         * returns generic `application/octet-stream`, wildcard text MIME, vendor aliases, or `text/plain`
+         * for structured files picked from Downloads/Files.
+         */
+        fun resolveAccurateMimeType(
+            rawMime: String?,
+            safeFileName: String,
+            bytes: ByteArray,
+        ): String {
+            if (hasJpegMagic(bytes)) return "image/jpeg"
+            if (hasPngMagic(bytes)) return "image/png"
+            if (hasPdfMagic(bytes)) return "application/pdf"
+
+            val sanitizedRaw = sanitizeMimeType(rawMime)
+            val baseMime = sanitizedRaw.substringBefore(';').trim().lowercase(Locale.ROOT)
+            val ext = if (safeFileName != FALLBACK_FILENAME && safeFileName.contains('.')) {
+                safeFileName.substringAfterLast('.', "").trim().lowercase(Locale.ROOT)
+            } else {
+                ""
+            }
+
+            when (baseMime) {
+                "image/jpg", "image/pjpeg" -> return "image/jpeg"
+                "image/x-png" -> return "image/png"
+                "application/x-pdf" -> return "application/pdf"
+                "text/comma-separated-values",
+                "application/csv",
+                "application/x-csv",
+                "text/x-csv",
+                "text/tab-separated-values",
+                "application/tab-separated-values",
+                "text/tsv",
+                -> if (isPlausibleUtf8Text(bytes)) return "text/csv"
+                "text/markdown",
+                "text/x-markdown",
+                "application/markdown",
+                "application/x-markdown",
+                -> if (isPlausibleUtf8Text(bytes)) return "text/markdown"
+                "application/json",
+                "text/json",
+                "application/ld+json",
+                "application/x-ndjson",
+                "application/jsonl",
+                -> if (isPlausibleUtf8Text(bytes)) return "application/json"
+                "application/vnd.ms-excel" -> {
+                    if (ext in setOf("csv", "tsv") && isPlausibleUtf8Text(bytes)) {
+                        return "text/csv"
+                    }
+                }
+            }
+
+            val isGenericOrPlainText = baseMime in GENERIC_MIME_TYPES || baseMime == "text/plain"
+            if (isGenericOrPlainText && ext.isNotEmpty()) {
+                when (ext) {
+                    "csv", "tsv" -> if (isPlausibleUtf8Text(bytes)) return "text/csv"
+                    "md", "markdown", "mdown", "mkd" -> if (isPlausibleUtf8Text(bytes)) return "text/markdown"
+                    "json", "jsonl", "geojson" -> if (isPlausibleUtf8Text(bytes)) return "application/json"
+                    "txt", "text", "log", "yaml", "yml", "xml", "toml", "ini", "cfg", "conf" -> {
+                        if (isPlausibleUtf8Text(bytes)) return "text/plain"
+                    }
+                    "pdf" -> if (baseMime in GENERIC_MIME_TYPES) return "application/pdf"
+                    "jpg", "jpeg" -> if (baseMime in GENERIC_MIME_TYPES) return "image/jpeg"
+                    "png" -> if (baseMime in GENERIC_MIME_TYPES) return "image/png"
+                }
+            }
+
+            if (baseMime in GENERIC_MIME_TYPES && ext.isEmpty() && isPlausibleUtf8Text(bytes)) {
+                val sample = decodeUtf8PrefixSample(bytes)
+                val trimmed = sample.removePrefix("\uFEFF").trim()
+                if ((trimmed.startsWith("{") && (trimmed.contains("\":") || trimmed.endsWith("}"))) ||
+                    (trimmed.startsWith("[") && (trimmed.contains("{") || trimmed.endsWith("]")))
+                ) {
+                    return "application/json"
+                }
+                if (baseMime == "text/*") {
+                    return "text/plain"
+                }
+            }
+
+            if (baseMime == "text/*" && isPlausibleUtf8Text(bytes)) {
+                return "text/plain"
+            }
+
+            return baseMime.ifEmpty { FALLBACK_MIME }
+        }
+
+        private val GENERIC_MIME_TYPES = setOf(
+            "",
+            FALLBACK_MIME,
+            "binary/octet-stream",
+            "*/*",
+            "text/*",
+            "application/unknown",
+            "content/unknown",
+        )
+
+        private fun hasJpegMagic(bytes: ByteArray): Boolean =
+            bytes.size >= 3 &&
+                bytes[0] == 0xFF.toByte() &&
+                bytes[1] == 0xD8.toByte() &&
+                bytes[2] == 0xFF.toByte()
+
+        private fun hasPngMagic(bytes: ByteArray): Boolean =
+            bytes.size >= 8 &&
+                bytes[0] == 0x89.toByte() &&
+                bytes[1] == 0x50.toByte() &&
+                bytes[2] == 0x4E.toByte() &&
+                bytes[3] == 0x47.toByte() &&
+                bytes[4] == 0x0D.toByte() &&
+                bytes[5] == 0x0A.toByte() &&
+                bytes[6] == 0x1A.toByte() &&
+                bytes[7] == 0x0A.toByte()
+
+        private fun hasPdfMagic(bytes: ByteArray): Boolean =
+            bytes.size >= 5 &&
+                bytes[0] == '%'.code.toByte() &&
+                bytes[1] == 'P'.code.toByte() &&
+                bytes[2] == 'D'.code.toByte() &&
+                bytes[3] == 'F'.code.toByte() &&
+                bytes[4] == '-'.code.toByte()
+
+        private fun hasKnownBinaryArchiveMagic(bytes: ByteArray): Boolean {
+            if (bytes.size >= 4) {
+                // ZIP / XLSX / DOCX / APK (PK\x03\x04)
+                if (bytes[0] == 0x50.toByte() &&
+                    bytes[1] == 0x4B.toByte() &&
+                    bytes[2] == 0x03.toByte() &&
+                    bytes[3] == 0x04.toByte()
+                ) return true
+                // Legacy OLE2 XLS / DOC (D0 CF 11 E0)
+                if (bytes[0] == 0xD0.toByte() &&
+                    bytes[1] == 0xCF.toByte() &&
+                    bytes[2] == 0x11.toByte() &&
+                    bytes[3] == 0xE0.toByte()
+                ) return true
+                // ELF binary (7F 45 4C 46)
+                if (bytes[0] == 0x7F.toByte() &&
+                    bytes[1] == 0x45.toByte() &&
+                    bytes[2] == 0x4C.toByte() &&
+                    bytes[3] == 0x46.toByte()
+                ) return true
+            }
+            return false
+        }
+
+        private fun safeUtf8SampleLength(bytes: ByteArray, maxSampleBytes: Int = 8192): Int {
+            if (bytes.size <= maxSampleBytes) return bytes.size
+            var end = maxSampleBytes
+            // Walk back across any trailing UTF-8 continuation bytes (10xxxxxx) at the sample cut
+            var continuations = 0
+            while (end > 0 && continuations < 4 && (bytes[end - 1].toInt() and 0xC0) == 0x80) {
+                end--
+                continuations++
+            }
+            if (end > 0) {
+                val lead = bytes[end - 1].toInt() and 0xFF
+                val expectedLen = when {
+                    lead < 0x80 -> 1
+                    (lead and 0xE0) == 0xC0 -> 2
+                    (lead and 0xF0) == 0xE0 -> 3
+                    (lead and 0xF8) == 0xF0 -> 4
+                    else -> 1
+                }
+                if (1 + continuations < expectedLen) {
+                    end--
+                }
+            }
+            return end.coerceAtLeast(0)
+        }
+
+        private fun isPlausibleUtf8Text(bytes: ByteArray): Boolean {
+            if (bytes.isEmpty() || hasKnownBinaryArchiveMagic(bytes)) return false
+            val sampleLen = safeUtf8SampleLength(bytes)
+            for (i in 0 until sampleLen) {
+                if (bytes[i] == 0.toByte()) return false
+            }
+            val decoded = runCatching {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes, 0, sampleLen))
+                    .toString()
+            }.getOrNull() ?: return false
+
+            return decoded.none { ch ->
+                ch.code < 0x20 && ch != '\n' && ch != '\r' && ch != '\t' && ch != '\u000C'
+            }
+        }
+
+        private fun decodeUtf8PrefixSample(bytes: ByteArray): String {
+            val sampleLen = safeUtf8SampleLength(bytes, maxSampleBytes = 4096)
+            return runCatching {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes, 0, sampleLen))
+                    .toString()
+            }.getOrDefault("")
         }
     }
 }
