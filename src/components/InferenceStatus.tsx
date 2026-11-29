@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
-import { UiButton, UiIcon } from './UiButton';
-import { UiStatusPill } from './UiStatus';
+import { UiButton, UiIcon, type UiIconName } from './UiButton';
+import { UiStatusPill, type UiStatusTone } from './UiStatus';
 
 export interface VaultHudTarget {
   snapshot(): {
@@ -39,6 +39,26 @@ export function readInferenceSnapshot(
     online: workspace ? Boolean(workspace.cloudAIAvailable) : false,
     connected: typeof navigator !== 'undefined' && navigator.onLine,
   };
+}
+
+function deviceModelPillConfig(device: string): {
+  tone: UiStatusTone;
+  pending: boolean;
+  icon: UiIconName;
+} {
+  if (device === 'ready') {
+    return { tone: 'privacy', pending: false, icon: 'check' };
+  }
+  if (device === 'downloading') {
+    return { tone: 'warning', pending: true, icon: 'refresh' };
+  }
+  if (device === 'downloadable') {
+    return { tone: 'warning', pending: false, icon: 'info' };
+  }
+  if (device === 'error') {
+    return { tone: 'danger', pending: false, icon: 'warning' };
+  }
+  return { tone: 'neutral', pending: false, icon: 'info' };
 }
 
 export function InferenceStatus({
@@ -192,24 +212,80 @@ export function InferenceStatus({
     );
   }
 
+  const modelPill = deviceModelPillConfig(state.device);
   const cardClasses = ['vl-card', 'vl-section', className ?? ''].filter(Boolean).join(' ');
+
   return (
     <section aria-label="Inference availability" className={cardClasses}>
-      <p>
-        Privacy:{' '}
-        {state.strict === 'STRICT_READY'
-          ? 'Device Only active (verified by host)'
-          : state.strict === 'ONLINE_ALLOWED'
-            ? 'Online session permitted · Review required'
-            : 'Verifying privacy… (Device Only requested; cloud blocked)'}
-      </p>
-      <p>
-        Device model: {state.device}. Connectivity:{' '}
-        {state.connected ? 'browser reports connected' : 'offline (advisory only)'}. Cloud
-        capability:{' '}
-        {state.online ? 'verified release capability; review still required' : 'disabled'}. Web
-        grounding / Live / Sync: disabled (P0 scope).
-      </p>
+      <h3 className="vl-heading-card">Inference &amp; capability status</h3>
+      <dl className="vl-inspector-dl">
+        <div className="vl-inspector-row" data-capability-row="privacy">
+          <dt>Privacy</dt>
+          <dd>
+            {state.strict === 'STRICT_READY' ? (
+              <UiStatusPill
+                tone="privacy"
+                icon="shield"
+                label="Device Only active"
+              />
+            ) : state.strict === 'ONLINE_ALLOWED' ? (
+              <UiStatusPill
+                tone="cloud"
+                icon="eye"
+                label="Online session permitted · Review required"
+              />
+            ) : (
+              <UiStatusPill
+                tone="warning"
+                pending
+                label="Verifying privacy…"
+              />
+            )}
+          </dd>
+        </div>
+
+        <div className="vl-inspector-row" data-capability-row="model">
+          <dt>On-device model</dt>
+          <dd>
+            <UiStatusPill
+              label={state.device}
+              tone={modelPill.tone}
+              pending={modelPill.pending}
+              icon={modelPill.icon}
+            />
+          </dd>
+        </div>
+
+        <div className="vl-inspector-row" data-capability-row="connectivity">
+          <dt>Browser connectivity</dt>
+          <dd style={{ display: 'grid', gap: 'var(--space-1)', justifyItems: 'end' }}>
+            <UiStatusPill
+              label={state.connected ? 'Connected (advisory)' : 'Offline (advisory)'}
+              tone="neutral"
+              icon="info"
+            />
+            <span className="vl-text-meta">
+              Advisory browser state only — offline connectivity is not verified on-device model
+              readiness.
+            </span>
+          </dd>
+        </div>
+
+        <div className="vl-inspector-row" data-capability-row="cloud">
+          <dt>Cloud capability</dt>
+          <dd style={{ display: 'grid', gap: 'var(--space-1)', justifyItems: 'end' }}>
+            <UiStatusPill
+              label={state.online ? 'Eligible for review' : 'Disabled'}
+              tone={state.online ? 'cloud' : 'neutral'}
+              icon={state.online ? 'cloud' : 'lock'}
+            />
+            <span className="vl-text-meta">
+              Individual request payload review is always required; free provider quota is never
+              assumed.
+            </span>
+          </dd>
+        </div>
+      </dl>
     </section>
   );
 }
