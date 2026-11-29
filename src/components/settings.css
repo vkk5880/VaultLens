@@ -289,3 +289,48 @@
     min-height: var(--touch-target-min);
   }
 }
+
+/* Privacy Activity Table & Offline Update Notice (UI-13.08) */
+
+.vl-activity-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface);
+  min-width: 0;
+}
+
+.vl-activity-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-meta);
+  text-align: left;
+}
+
+.vl-activity-table th,
+.vl-activity-table td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: middle;
+}
+
+.vl-activity-table thead th {
+  background-color: var(--color-surface-muted);
+  color: var(--color-muted);
+  font-weight: var(--font-weight-nav);
+  white-space: nowrap;
+}
+
+.vl-activity-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.vl-activity-reason {
+  font-family: var(--font-mono);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-update-notice {
+  min-width: 0;
+}
