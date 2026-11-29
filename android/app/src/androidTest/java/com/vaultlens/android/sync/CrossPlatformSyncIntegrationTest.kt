@@ -4,6 +4,11 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.MemoryCacheSettings
+import com.vaultlens.android.VaultLensApplication
+import com.vaultlens.android.bootstrap.FirebaseBackendPort
+import com.vaultlens.android.bootstrap.FirebaseBootstrap
+import com.vaultlens.android.bootstrap.FirebasePairingConfig
+import com.vaultlens.android.runtime.VaultLensAppContainer
 import com.vaultlens.core.crypto.KeyEnvelope
 import com.vaultlens.core.crypto.KeyEnvelopeService
 import com.vaultlens.core.sync.FirestoreSyncStore
@@ -49,7 +54,25 @@ class CrossPlatformSyncIntegrationTest {
     @Test
     fun verifyLiveFirebaseSyncRequiresProvisionedAppAndSyncReleaseGate() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        assumeTrue("Live cross-device sync requires provisioned FirebaseApp", FirebaseApp.getApps(ctx).isNotEmpty())
-        assumeTrue("P1 sync gate remains disabled until rules emulator + two-device drill completes", false)
+        val appContainer = (ctx.applicationContext as? VaultLensApplication)?.container
+        val ownContainer = if (appContainer == null) {
+            VaultLensAppContainer(
+                ctx,
+                FirebaseBootstrap(object : FirebaseBackendPort {
+                    override fun initialize(context: android.content.Context, pairing: FirebasePairingConfig) = Unit
+                }),
+            )
+        } else {
+            null
+        }
+        try {
+            val container = appContainer ?: ownContainer!!
+            assertEquals(container.hasFirebaseConfig, container.syncEngine.syncReleaseEnabled)
+            assumeTrue("Live cross-device sync requires provisioned FirebaseApp", FirebaseApp.getApps(ctx).isNotEmpty())
+            assumeTrue("Cloud sync remains disabled until Firebase sync release gate is enabled", container.syncEngine.syncReleaseEnabled)
+            assertTrue(container.syncEngine.syncReleaseEnabled)
+        } finally {
+            ownContainer?.db?.close()
+        }
     }
 }

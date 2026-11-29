@@ -232,6 +232,13 @@ class RichResponseProposalTest {
         val sqlPayload = """{"schemaVersion":1,"blocks":[{"kind":"DATA_TABLE","blockId":"t1","title":"SELECT * FROM normal_records","groundingMode":"EXACT_BIG_DECIMAL","resultHandle":"res_1"}]}"""
         assertRejectedWith(sqlPayload, SafeErrorCode.INVALID_INPUT)
 
+        val sqlWherePayload = """{"schemaVersion":1,"blocks":[{"kind":"DATA_TABLE","blockId":"t1","title":"DELETE FROM normal_records WHERE 1=1","groundingMode":"EXACT_BIG_DECIMAL","resultHandle":"res_1"}]}"""
+        assertRejectedWith(sqlWherePayload, SafeErrorCode.INVALID_INPUT)
+
+        val naturalEnglish = """{"schemaVersion":1,"blocks":[{"kind":"SOURCE_PREVIEW","blockId":"s2","title":"Select items from Q3 report","caption":"Delete from archive after review","evidenceHandle":"ev_0_1"}]}"""
+        val naturalResult = RichResponseProposalValidator.parseAndValidate(naturalEnglish)
+        assertTrue("Expected natural English to pass, got $naturalResult", naturalResult is RichProposalValidationResult.Valid)
+
         val formulaPayload = """{"schemaVersion":1,"blocks":[{"kind":"KPI_METRICS","blockId":"k1","title":"=SUM(A1:A10)","groundingMode":"ILLUSTRATIVE","tiles":[{"label":"Metric","illustrativeValue":"10"}]}]}"""
         assertRejectedWith(formulaPayload, SafeErrorCode.INVALID_INPUT)
     }
@@ -270,6 +277,101 @@ class RichResponseProposalTest {
         assertTrue(fallback.contains("Seal Envelope -> Commit Outbox (writes)"))
         assertFalse(fallback.contains("<script>"))
         assertFalse(fallback.contains("https://"))
+    }
+
+    @Test
+    fun `allows natural English colon labels while rejecting dangerous URL schemes and mismatched sheet rows`() {
+        val safeLabelsEnvelope = RichResponseEnvelopeProposal(
+            schemaVersion = 1,
+            blocks = listOf(
+                RichResponseProposal.ComparisonCalloutProposal(
+                    blockId = "cmp_labels",
+                    title = "Data: Q3 Actuals",
+                    caption = "File: receipt_2026.pdf",
+                    leftHeader = "Content: Marketing",
+                    rightHeader = "Intent: Renewal",
+                    groundingMode = ProposalGroundingMode.ILLUSTRATIVE,
+                    rows = listOf(
+                        ComparisonRowProposal("Data: Q3 Actuals", "File: receipt_2026.pdf", "Content: Marketing"),
+                    ),
+                ),
+            ),
+        )
+        val validResult = RichResponseProposalValidator.validate(safeLabelsEnvelope)
+        assertTrue("Expected natural colon labels to pass, got $validResult", validResult is RichProposalValidationResult.Valid)
+
+        val fallback = safeLabelsEnvelope.toPlainMarkdownFallback()
+        assertTrue(fallback.contains("Data: Q3 Actuals"))
+        assertTrue(fallback.contains("File: receipt_2026.pdf"))
+        assertTrue(fallback.contains("Content: Marketing"))
+        assertTrue(fallback.contains("Intent: Renewal"))
+        assertFalse(fallback.contains("[redacted-link]"))
+
+        val dangerousPayloads = listOf(
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>",
+            "data:text/plain;base64,SGVsbG8=",
+            "data:,hello",
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+            "https://evil.example",
+            "http://evil.example",
+            "intent://scan",
+            "content://contacts",
+            "ws://evil.example",
+            "wss://evil.example",
+            "ftp://evil.example",
+            "https:foo",
+            "file:foo",
+            "intent:foo",
+            "content:foo",
+        )
+        for (payload in dangerousPayloads) {
+            val res = RichResponseProposalValidator.validate(
+                RichResponseEnvelopeProposal(
+                    schemaVersion = 1,
+                    blocks = listOf(
+                        RichResponseProposal.SourcePreviewProposal(
+                            blockId = "src_bad",
+                            title = payload,
+                            evidenceHandle = "ev_0_1",
+                        ),
+                    ),
+                ),
+            )
+            assertTrue("Expected $payload to be rejected, got $res", res is RichProposalValidationResult.Rejected)
+            assertEquals(SafeErrorCode.INVALID_INPUT, (res as RichProposalValidationResult.Rejected).errorCode)
+        }
+
+        val mismatchedSheet = RichResponseEnvelopeProposal(
+            schemaVersion = 1,
+            blocks = listOf(
+                RichResponseProposal.SheetViewProposal(
+                    blockId = "sheet_bad",
+                    title = "Ledger",
+                    groundingMode = ProposalGroundingMode.ILLUSTRATIVE,
+                    columns = listOf("Date", "Amount"),
+                    illustrativeRows = listOf(listOf("2026-10-01")),
+                ),
+            ),
+        )
+        val sheetRes = RichResponseProposalValidator.validate(mismatchedSheet)
+        assertTrue(sheetRes is RichProposalValidationResult.Rejected)
+        assertEquals(SafeErrorCode.INVALID_INPUT, (sheetRes as RichProposalValidationResult.Rejected).errorCode)
+    }
+
+    @Test
+    fun `appendChatPreview truncates cleanly at budget without splitting surrogate pairs`() {
+        val base = "a".repeat(ContractBudgets.CHAT_RESPONSE_BYTES - 5)
+        // Lock emoji U+1F512 = "\uD83D\uDD12" (2 UTF-16 chars, 4 UTF-8 bytes)
+        val truncated = appendChatPreview(base, "\uD83D\uDD12\uD83D\uDD12tail")
+        assertEquals(base + "\uD83D\uDD12", truncated)
+        assertTrue(truncated.encodeToByteArray().size <= ContractBudgets.CHAT_RESPONSE_BYTES)
+        // Trailing small chunk when only 1 byte remains must not splice in a 4-byte emoji, and stops cleanly once full
+        val filled = appendChatPreview(truncated, "XY")
+        assertEquals(base + "\uD83D\uDD12X", filled)
+        assertEquals(filled, appendChatPreview(filled, "Z"))
     }
 
     private fun assertRejectedWith(rawJson: String, expectedCode: SafeErrorCode) {

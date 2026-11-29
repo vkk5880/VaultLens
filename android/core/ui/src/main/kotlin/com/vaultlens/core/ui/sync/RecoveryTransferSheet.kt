@@ -26,6 +26,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -37,6 +38,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.ui.theme.LocalTrustColors
+import com.vaultlens.core.ui.theme.TrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
 
 @Immutable
@@ -87,6 +89,38 @@ fun RecoveryTransferSheet(
                 color = trust.deviceOnlyAmber,
             )
 
+            OutlinedTextField(
+                value = state.secretInput,
+                onValueChange = onSecretChange,
+                label = { Text("Recovery Passphrase / Secret") },
+                supportingText = {
+                    Text("Used to encrypt a generated recovery bundle or unlock an imported one")
+                },
+                singleLine = true,
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                ),
+                trailingIcon = {
+                    IconButton(
+                        onClick = { showSecret = !showSecret },
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("recovery_secret_visibility_toggle"),
+                    ) {
+                        Icon(
+                            imageVector = if (showSecret) VaultIcons.EyeOff else VaultIcons.Eye,
+                            contentDescription = if (showSecret) "Hide recovery secret" else "Show recovery secret",
+                            tint = trust.mutedMetadata,
+                        )
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("recovery_secret_input"),
+            )
+
             if (onGenerateRecoveryKey != null) {
                 OutlinedButton(
                     onClick = onGenerateRecoveryKey,
@@ -126,12 +160,14 @@ fun RecoveryTransferSheet(
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("recovery_copy_btn"),
                 ) { Text("Copy Recovery JSON") }
-                if (copiedLocalNotice && state.statusMessage == null) {
+                if (copiedLocalNotice) {
                     Text(
-                        text = "Copied recovery JSON to clipboard.",
+                        text = "Copied recovery JSON to clipboard. Warning: other apps or OS clipboard history may retain clipboard data — clear your clipboard after transferring.",
                         style = MaterialTheme.typography.labelMedium,
-                        color = trust.onDeviceTeal,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        color = trust.deviceOnlyAmber,
+                        modifier = Modifier
+                            .semantics { liveRegion = LiveRegionMode.Polite }
+                            .testTag("recovery_clipboard_warning"),
                     )
                 }
             }
@@ -145,40 +181,11 @@ fun RecoveryTransferSheet(
                     .testTag("recovery_envelope_input"),
             )
 
-            OutlinedTextField(
-                value = state.secretInput,
-                onValueChange = onSecretChange,
-                label = { Text("Recovery Passphrase / Secret") },
-                singleLine = true,
-                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Password,
-                    autoCorrectEnabled = false,
-                ),
-                trailingIcon = {
-                    IconButton(
-                        onClick = { showSecret = !showSecret },
-                        modifier = Modifier
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("recovery_secret_visibility_toggle"),
-                    ) {
-                        Icon(
-                            imageVector = if (showSecret) VaultIcons.EyeOff else VaultIcons.Eye,
-                            contentDescription = if (showSecret) "Hide recovery secret" else "Show recovery secret",
-                            tint = trust.mutedMetadata,
-                        )
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("recovery_secret_input"),
-            )
-
             state.statusMessage?.let {
                 Text(
                     text = it,
                     style = MaterialTheme.typography.labelMedium,
-                    color = trust.onDeviceTeal,
+                    color = resolveSyncStatusColor(it, trust),
                     modifier = Modifier
                         .semantics { liveRegion = LiveRegionMode.Polite }
                         .testTag("recovery_status_message"),
@@ -204,3 +211,32 @@ fun RecoveryTransferSheet(
         }
     }
 }
+
+internal fun resolveSyncStatusColor(message: String, trust: TrustColors): Color {
+    val lower = message.lowercase()
+    return when {
+        SYNC_ERROR_KEYWORDS.any { lower.contains(it) } -> trust.blockedCrimson
+        SYNC_WARNING_KEYWORDS.any { lower.contains(it) } -> trust.deviceOnlyAmber
+        else -> trust.onDeviceTeal
+    }
+}
+
+private val SYNC_ERROR_KEYWORDS = listOf(
+    "error",
+    "fail",
+    "invalid",
+    "denied",
+    "unable",
+    "blocked",
+    "mismatch",
+    "collision",
+)
+
+private val SYNC_WARNING_KEYWORDS = listOf(
+    "cancel",
+    "pause",
+    "enter",
+    "select",
+    "first",
+    "required",
+)

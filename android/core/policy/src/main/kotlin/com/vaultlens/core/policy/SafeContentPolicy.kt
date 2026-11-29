@@ -1,5 +1,6 @@
 package com.vaultlens.core.policy
 
+import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.RecordPolicy
 import com.vaultlens.core.contracts.StorageTier
 import java.net.URI
@@ -34,9 +35,10 @@ object SafeContentPolicy {
     private val ANY_HTML_TAG = Regex("""(?is)<[^>]+>""")
     private val EVENT_ATTR = Regex("""(?is)\bon[a-z]+\s*=""")
     private val MD_IMAGE = Regex("""!\[([^\]]*)\]\(([^)]+)\)""")
-    private val MD_LINK = Regex("""\[([^\]]+)\]\(([^)\s]+(?:\s+"[^"]*")?)\)""")
+    private val MD_LINK = Regex("""\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+(?:\s+"[^"]*")?)\)""")
     private val HEX_ENTITY = Regex("""&#x([0-9a-fA-F]+);?""")
     private val DEC_ENTITY = Regex("""&#([0-9]+);?""")
+    private val VAULTLENS_SOURCE_REGEX = Regex("^vaultlens-source:[A-Za-z0-9_.:#-]{1,128}$")
 
     fun evaluateUrl(
         rawUrl: String,
@@ -44,7 +46,8 @@ object SafeContentPolicy {
         hostConfirmed: Boolean,
         allowLoopbackHttpForTest: Boolean = false,
     ): SanitizedLink {
-        val normalized = normalizeUrlCandidate(rawUrl)
+        val rawTrimmed = rawUrl.trim()
+        val normalized = normalizeUrlCandidate(rawTrimmed)
         if (normalized.isEmpty()) {
             return SanitizedLink("", null, isInternalSource = false, isClickable = false, blockedReason = "EMPTY_URL")
         }
@@ -56,15 +59,24 @@ object SafeContentPolicy {
         val scheme = normalized.substring(0, schemeEnd).lowercase()
 
         if (scheme == "vaultlens-source") {
+            if (!VAULTLENS_SOURCE_REGEX.matches(rawTrimmed)) {
+                return SanitizedLink(
+                    displayText = rawUrl,
+                    resolvedHref = null,
+                    isInternalSource = false,
+                    isClickable = false,
+                    blockedReason = "INVALID_INTERNAL_SOURCE",
+                )
+            }
             return SanitizedLink(
                 displayText = rawUrl,
-                resolvedHref = normalized,
+                resolvedHref = rawTrimmed,
                 isInternalSource = true,
                 isClickable = true,
             )
         }
 
-        val isLoopbackHttp = scheme == "http" && allowLoopbackHttpForTest && isLoopbackUri(normalized)
+        val isLoopbackHttp = scheme == "http" && allowLoopbackHttpForTest && isLoopbackUri(rawTrimmed)
         if (scheme != "https" && !isLoopbackHttp) {
             return SanitizedLink(
                 displayText = rawUrl,
@@ -75,21 +87,23 @@ object SafeContentPolicy {
             )
         }
 
-        val parsedHost = runCatching { URI(normalized).host }.getOrNull()
-        if (parsedHost.isNullOrBlank()) {
+        val parsedUri = runCatching { URI(rawTrimmed) }.getOrNull()
+        val parsedHost = parsedUri?.host
+        val parsedScheme = parsedUri?.scheme?.lowercase()
+        if (parsedHost.isNullOrBlank() || parsedScheme != scheme || parsedUri.rawUserInfo != null) {
             return SanitizedLink(
                 displayText = rawUrl,
                 resolvedHref = null,
                 isInternalSource = false,
                 isClickable = false,
-                blockedReason = "INVALID_HOST",
+                blockedReason = if (parsedUri?.rawUserInfo != null) "DISALLOWED_USERINFO" else "INVALID_HOST",
             )
         }
 
         if (strictState != StrictState.ONLINE_ALLOWED) {
             return SanitizedLink(
                 displayText = rawUrl,
-                resolvedHref = normalized,
+                resolvedHref = rawTrimmed,
                 isInternalSource = false,
                 isClickable = false,
                 blockedReason = "DEVICE_ONLY_INERT",
@@ -98,7 +112,7 @@ object SafeContentPolicy {
 
         return SanitizedLink(
             displayText = rawUrl,
-            resolvedHref = normalized,
+            resolvedHref = rawTrimmed,
             isInternalSource = false,
             isClickable = hostConfirmed,
             blockedReason = if (hostConfirmed) null else "HOST_CONFIRMATION_REQUIRED",
@@ -161,6 +175,14 @@ object SafeContentPolicy {
         scope: PolicyScope,
         explicitSecretRevealConfirmed: Boolean,
     ): ClipboardTransferDecision {
+        if (policy.egress == EgressPolicy.NEVER) {
+            return ClipboardTransferDecision(
+                allowed = false,
+                osClipboardRetentionWarning = false,
+                deniedReason = "POLICY_DENIED",
+                userMessage = "This item's privacy policy does not allow copying to the clipboard.",
+            )
+        }
         if (isSecret || policy.storage == StorageTier.VAULT) {
             if (!explicitSecretRevealConfirmed || !scope.vaultUnlocked || !scope.humanConfirmed || scope.strict != StrictState.ONLINE_ALLOWED) {
                 val msg = when {
@@ -194,7 +216,7 @@ object SafeContentPolicy {
                 userMessage = "Copied to clipboard. Other apps may read clipboard contents until cleared.",
             )
         } else {
-            val msg = if (scope.strict != StrictState.ONLINE_ALLOWED) {
+            val msg = if (policy.egress == EgressPolicy.APPROVED_CLOUD && scope.strict != StrictState.ONLINE_ALLOWED) {
                 "Turn off Device Only Shield to allow copying to the system clipboard."
             } else {
                 "This item's privacy policy does not allow copying to the clipboard."
@@ -213,6 +235,8 @@ object SafeContentPolicy {
         reason == "EMPTY_URL" -> "Link destination is empty."
         reason == "MISSING_SCHEME" -> "Link is missing a valid https:// scheme."
         reason == "INVALID_HOST" -> "Link does not specify a valid web host."
+        reason == "DISALLOWED_USERINFO" -> "Links containing embedded credentials are blocked."
+        reason == "INVALID_INTERNAL_SOURCE" -> "Invalid internal source reference."
         reason == "DEVICE_ONLY_INERT" -> "External links are disabled while Device Only Shield is active."
         reason == "HOST_CONFIRMATION_REQUIRED" -> "Confirm opening this external site before navigating."
         reason.startsWith("DISALLOWED_SCHEME:") -> "Blocked unsafe link scheme (${reason.substringAfter(':')})."

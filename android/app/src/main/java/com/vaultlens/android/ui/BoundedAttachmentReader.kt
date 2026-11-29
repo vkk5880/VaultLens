@@ -59,23 +59,29 @@ class ContentResolverAttachmentStreamOpener(
         val mime = runCatching { resolver.getType(uri) }.getOrNull()
         var displayName: String? = null
         var declaredSizeBytes: Long? = null
-        resolver.query(
-            uri,
-            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-            null,
-            null,
-            null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                    displayName = cursor.getString(nameIdx)
-                }
-                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                    declaredSizeBytes = cursor.getLong(sizeIdx)
+        try {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx)
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        declaredSizeBytes = cursor.getLong(sizeIdx)
+                    }
                 }
             }
+        } catch (_: IllegalArgumentException) {
+            // Fall back to URI path segment when provider rejects projection or query URI
+        } catch (_: UnsupportedOperationException) {
+            // Fall back to URI path segment when provider does not support query()
         }
         if (displayName.isNullOrBlank()) {
             displayName = BoundedAttachmentReader.extractFilenameFromUriIfPresent(uri)
@@ -91,6 +97,8 @@ class ContentResolverAttachmentStreamOpener(
         val afd = try {
             resolver.openAssetFileDescriptor(uri, "r")
         } catch (_: FileNotFoundException) {
+            null
+        } catch (_: UnsupportedOperationException) {
             null
         }
         if (afd != null) {
@@ -373,6 +381,20 @@ class BoundedAttachmentReader(
                 errorCode = SafeErrorCode.POLICY_DENIED,
                 message = "Attachment rejected (${SafeErrorCode.POLICY_DENIED.name}).",
             )
+        } catch (_: IllegalArgumentException) {
+            updateStatus(
+                AttachmentIngressStage.FAILED,
+                SafeErrorCode.INVALID_INPUT,
+                "Attachment rejected: INVALID_INPUT",
+            )
+            BoundedReadOutcome.InvalidInput()
+        } catch (_: UnsupportedOperationException) {
+            updateStatus(
+                AttachmentIngressStage.FAILED,
+                SafeErrorCode.INVALID_INPUT,
+                "Attachment rejected: INVALID_INPUT",
+            )
+            BoundedReadOutcome.InvalidInput()
         } catch (_: IOException) {
             if (!coroutineContext.isActive) {
                 updateStatus(

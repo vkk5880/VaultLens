@@ -191,6 +191,24 @@ class GroundedAndLiveGateTest {
         broker.enterStrict(profileId)
         assertEquals(LiveSessionState.CLOSED, controller.state.value)
         assertEquals(1, closedCount.get())
+
+        // Deprecated Gemini 1.x / 2.x model IDs fail closed with INVALID_INPUT in startSession
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+        val deprecatedController = LiveVoiceSessionController(
+            broker = broker,
+            transport = transport,
+            liveGateEnabled = true,
+            modelId = "gemini-2.0-flash-live-001",
+        )
+        deprecatedController.requestConsent()
+        var deprecatedRejected = false
+        try {
+            deprecatedController.startSession(publicOnlyConsentConfirmed = true, vaultActive = false, grant = mintGrant())
+        } catch (e: PolicyDeniedException) {
+            deprecatedRejected = e.message == "INVALID_INPUT"
+        }
+        assertTrue(deprecatedRejected)
+        assertEquals(LiveSessionState.CONSENT, deprecatedController.state.value)
     }
 
     @Test

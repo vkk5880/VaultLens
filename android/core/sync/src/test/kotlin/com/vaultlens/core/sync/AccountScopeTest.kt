@@ -300,9 +300,10 @@ class AccountScopeTest {
     @Test
     fun `requestGoogleIdToken falls back to GetSignInWithGoogleOption on NoCredentialException`() = runTest {
         val observedOptions = mutableListOf<String>()
+        val expectedJwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl"
         val validCredentialBundle = GoogleIdTokenCredential.Builder()
             .setId("alice@vaultlens.dev")
-            .setIdToken("expected-google-id-token")
+            .setIdToken(expectedJwt)
             .build()
             .data
 
@@ -323,7 +324,7 @@ class AccountScopeTest {
             }
         }
 
-        assertEquals("expected-google-id-token", token)
+        assertEquals(expectedJwt, token)
         assertEquals(listOf("GetGoogleIdOption", "GetSignInWithGoogleOption"), observedOptions)
 
         // User cancellation on primary sheet must NOT trigger a second prompt
@@ -339,5 +340,94 @@ class AccountScopeTest {
         }
         assertTrue(cancelled)
         assertEquals(listOf("GetGoogleIdOption"), cancelCalls)
+    }
+
+    @Test
+    fun `restorePersistedSession signs out stale local identity on initialized null or mismatched UID and preserves resolved rows`() = runTest {
+        val ctx = RuntimeEnvironment.getApplication()
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+
+        var firebaseInitialized = true
+        var liveUser: AuthenticatedGoogleUser? = AuthenticatedGoogleUser(
+            uid = "uid-alice",
+            providerId = "google.com",
+            isAnonymous = false,
+            email = "alice@vaultlens.dev",
+            displayName = "Alice",
+        )
+        val port = object : CredentialAuthPort {
+            override suspend fun requestGoogleIdToken(activityContext: Context, serverClientId: String): String = "tok"
+            override suspend fun signInFirebaseWithGoogleToken(idToken: String): AuthenticatedGoogleUser = liveUser!!
+            override suspend fun clearCredentialAndSignOut(context: Context) { liveUser = null }
+            override fun currentFirebaseUser(): AuthenticatedGoogleUser? = liveUser
+            override fun isFirebaseInitialized(): Boolean = firebaseInitialized
+        }
+
+        val adapter = GoogleCredentialAuthAdapter(broker, accountScopeManager, port)
+        adapter.signIn(ctx, "web-client-id", mintAccountGrant("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"))
+        db.outboxDao().upsert(
+            OutboxEntity(profileId, "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "44444444-4444-4444-8444-444444444444", "NORMAL", "resolved", 0, null, "{}")
+        )
+        db.outboxDao().upsert(
+            OutboxEntity(profileId, "dddddddd-dddd-4ddd-8ddd-dddddddddddd", "44444444-4444-4444-8444-444444444444", "NORMAL", "pending", 0, null, "{}")
+        )
+
+        // Mismatched live Firebase UID reconciles cleanly by signing out stale local state
+        liveUser = AuthenticatedGoogleUser("uid-bob", "google.com", isAnonymous = false, "bob@vaultlens.dev", "Bob")
+        val afterMismatch = adapter.restorePersistedSession()
+        assertFalse(afterMismatch.isSignedIn)
+        assertNull(afterMismatch.uid)
+        val rows = db.outboxDao().listByProfile(profileId).associateBy { it.operationId }
+        assertEquals("resolved", rows["cccccccc-cccc-4ccc-8ccc-cccccccccccc"]?.state)
+        assertEquals("quarantined", rows["dddddddd-dddd-4ddd-8ddd-dddddddddddd"]?.state)
+
+        // Sign back in as Alice, then simulate FirebaseAuth initialized with null user -> signs out cleanly
+        liveUser = AuthenticatedGoogleUser("uid-alice", "google.com", isAnonymous = false, "alice@vaultlens.dev", "Alice")
+        adapter.signIn(ctx, "web-client-id", mintAccountGrant("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"))
+        liveUser = null
+        firebaseInitialized = true
+        val afterNullLive = adapter.restorePersistedSession()
+        assertFalse(afterNullLive.isSignedIn)
+        assertNull(afterNullLive.uid)
+    }
+
+    @Test
+    fun `signIn returns Denied cleanly when Firebase is uninitialized or Activity context is missing`() = runTest {
+        val ctx = RuntimeEnvironment.getApplication()
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+
+        var throwUninitialized = true
+        val port = object : CredentialAuthPort {
+            override suspend fun requestGoogleIdToken(activityContext: Context, serverClientId: String): String {
+                if (!throwUninitialized) {
+                    throw IllegalStateException("Activity context required for Credential Manager Sign-In")
+                }
+                return "id-token"
+            }
+
+            override suspend fun signInFirebaseWithGoogleToken(idToken: String): AuthenticatedGoogleUser {
+                throw IllegalStateException("FIREBASE_NOT_INITIALIZED")
+            }
+
+            override suspend fun clearCredentialAndSignOut(context: Context) {}
+        }
+        val adapter = GoogleCredentialAuthAdapter(broker, accountScopeManager, port)
+
+        val uninitializedOutcome = adapter.signIn(
+            ctx,
+            "web-client-id",
+            mintAccountGrant("ffffffff-ffff-4fff-8fff-ffffffffffff"),
+        )
+        assertEquals(GoogleSignInOutcome.Denied("FIREBASE_NOT_INITIALIZED"), uninitializedOutcome)
+        assertFalse(accountScopeManager.state.value.isSignedIn)
+
+        throwUninitialized = false
+        val missingActivityOutcome = adapter.signIn(
+            ctx,
+            "web-client-id",
+            mintAccountGrant("12121212-1212-4121-8121-121212121212"),
+        )
+        assertEquals(GoogleSignInOutcome.Denied("CREDENTIAL_FAILED"), missingActivityOutcome)
+        assertFalse(accountScopeManager.state.value.isSignedIn)
     }
 }

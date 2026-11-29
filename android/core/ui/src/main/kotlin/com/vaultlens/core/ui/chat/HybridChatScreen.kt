@@ -68,6 +68,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -221,6 +223,13 @@ fun HybridChatScreen(
             listOf(ThreePaneScaffoldDestinationItem(ListDetailPaneScaffoldRole.List))
         },
     )
+    var previousActiveChatId by remember { mutableStateOf(state.activeChatId) }
+    LaunchedEffect(state.activeChatId) {
+        if (state.activeChatId != previousActiveChatId && state.activeChatId.isNotBlank()) {
+            navigator.navigateTo(ListDetailPaneScaffoldRole.Detail, state.activeChatId)
+        }
+        previousActiveChatId = state.activeChatId
+    }
     val scope = rememberCoroutineScope()
     var showTrustSheet by remember { mutableStateOf(false) }
 
@@ -229,10 +238,27 @@ fun HybridChatScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("Privacy & Engine Trust Controls", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Privacy & Engine Trust Controls",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { showTrustSheet = false },
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("trust_sheet_close_btn"),
+                    ) { Text("Close") }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -249,7 +275,9 @@ fun HybridChatScreen(
                     Switch(
                         checked = state.isDeviceOnly,
                         onCheckedChange = { onToggleDeviceOnly(it) },
-                        modifier = Modifier.testTag("trust_sheet_device_only_switch"),
+                        modifier = Modifier
+                            .semantics { contentDescription = "Device Only Mode" }
+                            .testTag("trust_sheet_device_only_switch"),
                     )
                 }
                 Text("Security Policy v${state.policyEpoch}", style = MaterialTheme.typography.labelMedium)
@@ -296,7 +324,10 @@ fun HybridChatScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(explanation, color = trust.primaryInk, modifier = Modifier.weight(1f))
-                TextButton(onClick = onDismissModeExplanation) { Text("OK") }
+                TextButton(
+                    onClick = onDismissModeExplanation,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) { Text("OK") }
             }
         }
     }
@@ -316,11 +347,15 @@ fun HybridChatScreen(
                     }
                 }
                 val groupedThreads = remember(visibleThreads) {
-                    val bucketOrder = listOf("Today", "Previous 7 Days", "Older")
+                    val bucketOrder = listOf("Today", "Previous 7 Days", "Older", "Saved")
                     val grouped = visibleThreads.groupBy { resolveThreadDateBucket(it) }
-                    bucketOrder.mapNotNull { bucket ->
+                    val ordered = bucketOrder.mapNotNull { bucket ->
                         grouped[bucket]?.takeIf { it.isNotEmpty() }?.let { bucket to it }
                     }
+                    val extras = grouped.entries
+                        .filter { (bucket, items) -> bucket !in bucketOrder && items.isNotEmpty() }
+                        .map { it.key to it.value }
+                    ordered + extras
                 }
 
                 Column(
@@ -410,7 +445,7 @@ fun HybridChatScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .sizeIn(minHeight = 48.dp)
-                                            .clickable {
+                                            .clickable(role = Role.Button) {
                                                 onSelectThread(thread.chatId)
                                                 scope.launch {
                                                     navigator.navigateTo(
@@ -507,7 +542,7 @@ fun HybridChatScreen(
                                 if (state.isDeviceOnly) trust.deviceOnlyContainer else trust.approvedCloudContainer,
                                 CircleShape,
                             )
-                            .clickable { showTrustSheet = true }
+                            .clickable(role = Role.Button) { showTrustSheet = true }
                             .sizeIn(minHeight = 48.dp)
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                             .testTag("trust_pill"),

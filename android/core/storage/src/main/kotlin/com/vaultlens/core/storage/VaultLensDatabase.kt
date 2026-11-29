@@ -64,6 +64,9 @@ interface LineageDao {
 
     @Query("SELECT * FROM lineage_edges WHERE profileId = :profileId AND targetId = :targetId")
     suspend fun getAncestors(profileId: String, targetId: String): List<LineageEntity>
+
+    @Query("DELETE FROM lineage_edges WHERE profileId = :profileId AND (targetId = :recordId OR sourceId = :recordId)")
+    suspend fun deleteForRecord(profileId: String, recordId: String): Int
 }
 
 @Dao
@@ -85,6 +88,9 @@ interface SettingDao {
 
     @Query("SELECT * FROM settings WHERE key = :key LIMIT 1")
     suspend fun get(key: String): SettingEntity?
+
+    @Query("DELETE FROM settings WHERE key = :key")
+    suspend fun deleteByKey(key: String): Int
 }
 
 @Dao
@@ -110,6 +116,9 @@ interface BlobManifestDao {
     @Query("SELECT * FROM blob_manifests WHERE profileId = :profileId AND recordId = :recordId")
     suspend fun listForRecord(profileId: String, recordId: String): List<BlobManifestEntity>
 
+    @Query("SELECT COUNT(*) FROM blob_manifests WHERE checksum = :checksum")
+    suspend fun countByChecksum(checksum: String): Int
+
     @Query("DELETE FROM blob_manifests WHERE profileId = :profileId AND recordId = :recordId")
     suspend fun deleteForRecord(profileId: String, recordId: String): Int
 
@@ -128,6 +137,12 @@ interface VaultEnvelopeDao {
     @Query("SELECT * FROM vault_envelopes WHERE profileId = :profileId")
     suspend fun listByProfile(profileId: String): List<VaultEnvelopeEntity>
 
+    @Query("SELECT COALESCE(SUM(LENGTH(ciphertext)), 0) FROM vault_envelopes WHERE profileId = :profileId")
+    suspend fun sumCipherBytesByProfile(profileId: String): Long
+
+    @Query("SELECT COALESCE(SUM(LENGTH(ciphertext)), 0) FROM vault_envelopes WHERE profileId = :profileId AND id != :excludeId")
+    suspend fun sumCipherBytesByProfileExcluding(profileId: String, excludeId: String): Long
+
     @Query("DELETE FROM vault_envelopes WHERE profileId = :profileId AND id = :id")
     suspend fun deleteById(profileId: String, id: String): Int
 }
@@ -136,6 +151,9 @@ interface VaultEnvelopeDao {
 interface DraftDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: DraftEntity)
+
+    @Query("DELETE FROM drafts WHERE profileId = :profileId AND recordId = :recordId")
+    suspend fun deleteByRecord(profileId: String, recordId: String): Int
 
     @Query("DELETE FROM drafts WHERE profileId = :profileId")
     suspend fun clearProfile(profileId: String): Int
@@ -192,7 +210,13 @@ interface ChatDao {
     suspend fun listThreadsByProfile(profileId: String): List<ChatThreadEntity>
 
     @Query("DELETE FROM chat_threads WHERE profileId = :profileId AND chatId = :chatId")
-    suspend fun deleteThread(profileId: String, chatId: String): Int
+    suspend fun deleteThreadRow(profileId: String, chatId: String): Int
+
+    @Transaction
+    suspend fun deleteThread(profileId: String, chatId: String): Int {
+        deleteTurnsForChat(profileId, chatId)
+        return deleteThreadRow(profileId, chatId)
+    }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertTurn(entity: ChatTurnEntity)
@@ -218,7 +242,7 @@ interface ChatDao {
     @Transaction
     suspend fun deleteThreadWithTurns(profileId: String, chatId: String) {
         deleteTurnsForChat(profileId, chatId)
-        deleteThread(profileId, chatId)
+        deleteThreadRow(profileId, chatId)
     }
 
     @Transaction
@@ -326,6 +350,7 @@ abstract class VaultLensDatabase : RoomDatabase() {
                 databaseName,
             )
                 .addMigrations(MIGRATION_1_2)
+                .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                 .build()
     }
 }

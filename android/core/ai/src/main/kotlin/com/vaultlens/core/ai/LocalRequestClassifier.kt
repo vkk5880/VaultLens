@@ -25,7 +25,16 @@ data class LocalClassification(
 
 object LocalRequestClassifier {
     private val URL_REGEX = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
-    private val CURRENT_INFO_HINTS = listOf("today", "latest", "current", "news", "2026", "weather", "price")
+    private val CURRENT_INFO_HINTS = listOf("today", "latest", "current", "news", "weather", "forecast", "live", "right now", "currently")
+    private val CONTEXTUAL_CURRENT_HINTS = setOf("2026", "price", "prices")
+    private val LIVE_WEB_CUES = listOf(
+        "today", "latest", "news", "weather", "forecast", "live", "right now", "currently",
+        "stock", "stocks", "crypto", "bitcoin", "exchange rate", "headline", "headlines",
+    )
+    private val PERSONAL_CORPUS_CUES = setOf(
+        "my", "note", "notes", "receipt", "receipts", "dataset", "csv", "tsv", "pdf",
+        "summarize", "summary", "vault", "attached", "file", "files", "document", "documents", "record", "records",
+    )
     private val ANALYTICS_HINTS = listOf("csv", "sum", "total", "average", "avg", "chart", "dataset", "rows")
     private val RETRIEVAL_HINTS = listOf("note", "notes", "document", "documents", "receipt", "receipts", "record", "records", "file", "files", "summarize", "summary")
     private val SECRET_HINTS = listOf("password", "secret", "api key", "private key", "token")
@@ -49,7 +58,13 @@ object LocalRequestClassifier {
     ): LocalClassification {
         val lower = prompt.lowercase()
         val hasUrl = URL_REGEX.containsMatchIn(prompt)
-        val needsCurrent = CURRENT_INFO_HINTS.any { lower.contains(it) }
+        val tokens = TOKEN_REGEX.findAll(lower).map { it.value }.toList()
+        val tokenSet = tokens.toSet()
+        val hasPersonalOrCorpusCue = inVaultView || hasCsvAttachment || tokenSet.any { it in PERSONAL_CORPUS_CUES }
+        val hasStrongCurrent = CURRENT_INFO_HINTS.any { containsPhraseWordBoundary(lower, it) }
+        val hasLiveWebCue = LIVE_WEB_CUES.any { containsPhraseWordBoundary(lower, it) }
+        val hasContextualCurrent = tokenSet.any { it in CONTEXTUAL_CURRENT_HINTS } && hasLiveWebCue
+        val needsCurrent = !hasPersonalOrCorpusCue && (hasStrongCurrent || hasContextualCurrent)
         val needsAnalytics = hasCsvAttachment || ANALYTICS_HINTS.any { lower.contains(it) }
         val needsRetrieval = needsAnalytics || inVaultView || RETRIEVAL_HINTS.any { lower.contains(it) }
 
@@ -68,11 +83,9 @@ object LocalRequestClassifier {
             else -> SensitivityLevel.PUBLIC
         }
 
-        val candidateTokens = TOKEN_REGEX.findAll(lower)
-            .map { it.value }
+        val candidateTokens = tokens
             .filter { it.length >= 3 || (it.length == 2 && HAS_DIGIT_REGEX.containsMatchIn(it)) }
             .distinct()
-            .toList()
 
         val filteredTerms = candidateTokens
             .filterNot { it in CONVERSATIONAL_STOP_WORDS }
@@ -92,4 +105,7 @@ object LocalRequestClassifier {
             searchTerms = terms,
         )
     }
+
+    private fun containsPhraseWordBoundary(lowerText: String, phrase: String): Boolean =
+        Regex("""(?<![\p{L}\p{N}_])${Regex.escape(phrase)}(?![\p{L}\p{N}_])""").containsMatchIn(lowerText)
 }

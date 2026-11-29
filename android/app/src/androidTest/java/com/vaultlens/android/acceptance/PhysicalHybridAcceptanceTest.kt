@@ -4,6 +4,7 @@ package com.vaultlens.android.acceptance
 
 import android.app.Activity
 import android.view.WindowManager
+import com.vaultlens.android.MainActivity
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -70,7 +71,7 @@ class PhysicalHybridAcceptanceTest {
 
     @Test
     fun verifySecureWindowFlagBehaviorOnVaultStateChange() {
-        val scenario = ActivityScenario.launch(android.app.Activity::class.java)
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
         scenario.onActivity { activity: Activity ->
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
             assertEqualsFlagSecure(activity, expected = false)

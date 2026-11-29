@@ -33,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -205,7 +206,9 @@ fun SyncHubScreen(
                         checked = state.isSyncEnabled,
                         enabled = state.syncGateReady && state.signedInAccountEmail != null && !state.isDeviceOnly,
                         onCheckedChange = onToggleSync,
-                        modifier = Modifier.testTag("sync_hub_enable_switch"),
+                        modifier = Modifier
+                            .semantics { contentDescription = "Enable Ciphertext Sync" }
+                            .testTag("sync_hub_enable_switch"),
                     )
                 }
             }
@@ -224,7 +227,7 @@ fun SyncHubScreen(
         ) {
             Button(
                 onClick = onReconcilePending,
-                enabled = state.syncGateReady && !state.isDeviceOnly,
+                enabled = state.syncGateReady && state.signedInAccountEmail != null && !state.isDeviceOnly,
                 modifier = Modifier
                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                     .testTag("sync_reconcile_btn"),
@@ -249,7 +252,7 @@ fun SyncHubScreen(
             Text(
                 text = it,
                 style = MaterialTheme.typography.labelMedium,
-                color = trust.onDeviceTeal,
+                color = resolveSyncStatusColor(it, trust),
                 modifier = Modifier
                     .semantics { liveRegion = LiveRegionMode.Polite }
                     .testTag("sync_status_message"),

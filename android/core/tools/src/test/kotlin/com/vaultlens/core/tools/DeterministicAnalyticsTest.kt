@@ -110,7 +110,7 @@ class DeterministicAnalyticsTest {
 
     @Test
     fun `supports EUR, GBP, INR lakh grouping, and TSV tab-delimited exports`() {
-        val eurTable = CsvDatasetParser.parse("Vendor,Cost\nCloud,€1,200.50\nRefund,(€200.50)\n".toByteArray(Charsets.UTF_8))
+        val eurTable = CsvDatasetParser.parse("Vendor,Cost\nCloud,\"€1,200.50\"\nRefund,(€200.50)\n".toByteArray(Charsets.UTF_8))
         val eurSum = DeterministicAnalyticsEngine.evaluate(eurTable, AnalyticsQueryPlan(1L, "Cost", AggregateOp.SUM))
         assertEquals("EUR", eurSum.currency)
         assertEquals(0, BigDecimal("1000.00").compareTo(eurSum.totalValue!!))

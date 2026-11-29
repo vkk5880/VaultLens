@@ -124,6 +124,9 @@ object StructuredOutputValidator {
                 }
                 val answer = (obj["answer"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                     ?: return StructuredValidationResult.Rejected("INVALID_INPUT")
+                if ("citations" in obj && obj["citations"] !is JsonArray) {
+                    return StructuredValidationResult.Rejected("INVALID_INPUT")
+                }
                 val citationsArr = obj["citations"] as? JsonArray ?: JsonArray(emptyList())
                 val handles = citationsArr.map { el ->
                     (el as? JsonPrimitive)?.takeIf { it.isString }?.content

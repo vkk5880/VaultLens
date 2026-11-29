@@ -2,10 +2,11 @@ package com.vaultlens.core.crypto
 
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyInfo
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import com.vaultlens.core.contracts.requireUuid
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -22,6 +23,7 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 
 enum class LockReason {
@@ -82,8 +84,8 @@ class VaultSession {
     private val mutex = Mutex()
     private val generationCounter = AtomicLong(0L)
 
+    @Volatile
     private var activeScope: VaultAccessScope? = null
-    private var coroutineScope: CoroutineScope? = null
     private var consecutiveFailures = 0
     private var lockoutUntilMs = 0L
 
@@ -106,45 +108,65 @@ class VaultSession {
         policyEpoch: Long,
         nowMs: Long = System.currentTimeMillis(),
         readOnly: Boolean = false,
-    ): VaultAccessScope = mutex.withLock {
-        if (nowMs < lockoutUntilMs) {
-            throw CryptoPolicyException("POLICY_DENIED")
+    ): VaultAccessScope {
+        mutex.withLock {
+            if (nowMs < lockoutUntilMs) {
+                throw CryptoPolicyException("POLICY_DENIED")
+            }
         }
 
-        val dek = try {
+        // Run expensive PBKDF2 derivation outside mutex so lock()/ON_STOP are never blocked.
+        val derived = runCatching {
             if (readOnly) {
                 KeyEnvelopeService.unlockReadOnlyKey(password, envelope, envelope.namespace, envelope.keyId)
             } else {
                 KeyEnvelopeService.unlockKeyEnvelope(password, envelope, envelope.namespace, envelope.keyId)
             }
-        } catch (_: Exception) {
-            consecutiveFailures += 1
-            val backoffMs = minOf(MAX_BACKOFF_MS, BASE_BACKOFF_MS shl minOf(consecutiveFailures - 1, 7))
-            lockoutUntilMs = nowMs + backoffMs
-            throw CryptoPolicyException("POLICY_DENIED")
         }
+        derived.exceptionOrNull()?.let { ex ->
+            if (ex is CancellationException) throw ex
+        }
+        val dek = derived.getOrNull()
+        var installed = false
+        return try {
+            mutex.withLock {
+                if (dek == null) {
+                    consecutiveFailures += 1
+                    val backoffMs = minOf(MAX_BACKOFF_MS, BASE_BACKOFF_MS shl minOf(consecutiveFailures - 1, 7))
+                    lockoutUntilMs = nowMs + backoffMs
+                    throw CryptoPolicyException("POLICY_DENIED")
+                }
+                if (nowMs < lockoutUntilMs) {
+                    throw CryptoPolicyException("POLICY_DENIED")
+                }
 
-        // Clear any prior active scope cleanly before installing the new one
-        clearActiveScopeLocked()
+                // Clear any prior active scope cleanly before installing the new one
+                clearActiveScopeLocked()
 
-        consecutiveFailures = 0
-        lockoutUntilMs = 0L
-        val generation = generationCounter.incrementAndGet()
-        val job = SupervisorJob()
-        coroutineScope = CoroutineScope(job)
-        val access = VaultAccessScope(
-            profileId = profileId,
-            namespace = envelope.namespace,
-            keyId = envelope.keyId,
-            unlockGeneration = generation,
-            policyEpoch = policyEpoch,
-            dek = dek,
-            job = job,
-        )
-        activeScope = access
-        _isUnlocked.value = true
-        _events.tryEmit(VaultSessionEvent.Unlocked(profileId, generation))
-        access
+                consecutiveFailures = 0
+                lockoutUntilMs = 0L
+                val generation = generationCounter.incrementAndGet()
+                val job = SupervisorJob()
+                val access = VaultAccessScope(
+                    profileId = profileId,
+                    namespace = envelope.namespace,
+                    keyId = envelope.keyId,
+                    unlockGeneration = generation,
+                    policyEpoch = policyEpoch,
+                    dek = dek,
+                    job = job,
+                )
+                activeScope = access
+                _isUnlocked.value = true
+                _events.tryEmit(VaultSessionEvent.Unlocked(profileId, generation))
+                installed = true
+                access
+            }
+        } finally {
+            if (!installed && dek != null) {
+                runCatching { dek.key.destroy() }
+            }
+        }
     }
 
     /**
@@ -214,7 +236,6 @@ class VaultSession {
         lockoutUntilMs = 0L
         val generation = generationCounter.incrementAndGet()
         val job = SupervisorJob()
-        coroutineScope = CoroutineScope(job)
         val access = VaultAccessScope(
             profileId = profileId,
             namespace = envelope.namespace,
@@ -257,7 +278,6 @@ class VaultSession {
             runCatching { old.dek.key.destroy() }
         }
         activeScope = null
-        coroutineScope = null
     }
 
     companion object {
@@ -275,11 +295,15 @@ data class BiometricSealedEnvelope(
     val ciphertext: String,
 ) {
     init {
-        require(alias.isNotBlank() && alias.length <= 128) { "INVALID_INPUT" }
+        require(SAFE_ALIAS_REGEX.matches(alias)) { "INVALID_INPUT" }
         requireUuid(namespace, "namespace")
         requireUuid(keyId, "keyId")
         require(iv.length == 16) { "INVALID_INPUT" }
         require(ciphertext.length in 22..2048) { "INVALID_INPUT" }
+    }
+
+    companion object {
+        private val SAFE_ALIAS_REGEX = Regex("^[A-Za-z0-9_.:-]{1,128}$")
     }
 }
 
@@ -330,9 +354,14 @@ object VaultBiometricKeyStore {
         if (!isSupported()) return null
         return runCatching {
             val key = getOrCreateKey(alias, requireUserAuth)
-            Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
-                init(Cipher.ENCRYPT_MODE, key)
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            try {
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                val recreated = getOrCreateKey(alias, requireUserAuth, forceRecreate = true)
+                cipher.init(Cipher.ENCRYPT_MODE, recreated)
             }
+            cipher
         }.getOrNull()
     }
 
@@ -482,9 +511,28 @@ object VaultBiometricKeyStore {
         }
     }
 
-    private fun getOrCreateKey(alias: String, requireUserAuth: Boolean): SecretKey {
+    private fun getOrCreateKey(
+        alias: String,
+        requireUserAuth: Boolean,
+        forceRecreate: Boolean = false,
+    ): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
+        if (!forceRecreate) {
+            val existing = ks.getKey(alias, null) as? SecretKey
+            if (existing != null) {
+                val authMatches = runCatching {
+                    val factory = SecretKeyFactory.getInstance(existing.algorithm, ANDROID_KEYSTORE)
+                    val info = factory.getKeySpec(existing, KeyInfo::class.java) as KeyInfo
+                    info.isUserAuthenticationRequired == requireUserAuth
+                }.getOrDefault(false)
+                if (authMatches) {
+                    return existing
+                }
+            }
+        }
+        if (ks.containsAlias(alias)) {
+            ks.deleteEntry(alias)
+        }
 
         val builder = KeyGenParameterSpec.Builder(
             alias,
@@ -494,10 +542,10 @@ object VaultBiometricKeyStore {
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
             .setRandomizedEncryptionRequired(true)
-            .setInvalidatedByBiometricEnrollment(true)
 
         if (requireUserAuth) {
             builder.setUserAuthenticationRequired(true)
+            builder.setInvalidatedByBiometricEnrollment(true)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
             } else {

@@ -4,6 +4,8 @@ import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.Utf16Offsets
 import com.vaultlens.core.crypto.VaultAccessScope
 import com.vaultlens.core.crypto.VaultSession
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 enum class RetrievalScope {
     LOCAL_READ,
@@ -40,8 +42,8 @@ class ScopedRetrieval(
         policyEpoch: Long,
         vaultAccess: VaultAccessScope? = null,
         limit: Int = 20,
-    ): List<RetrievedEvidence> {
-        if (NormalFtsIndex.isHostileFtsSyntax(query)) return emptyList()
+    ): List<RetrievedEvidence> = withContext(Dispatchers.IO) {
+        if (NormalFtsIndex.isHostileFtsSyntax(query)) return@withContext emptyList()
         val boundedLimit = limit.coerceAtLeast(1)
         val cloudOnly = scope == RetrievalScope.CLOUD_ELIGIBLE
         val ftsHits = normalFtsIndex.search(
@@ -74,6 +76,7 @@ class ScopedRetrieval(
 
         if (scope == RetrievalScope.LOCAL_READ &&
             vaultAccess != null &&
+            vaultAccess.profileId == profileId &&
             vaultSession.isCurrent(vaultAccess, policyEpoch)
         ) {
             val vaultMatches = searchVaultWithNaturalLanguageFallback(
@@ -95,7 +98,7 @@ class ScopedRetrieval(
             }
         }
 
-        return resultsByRecordId.values
+        resultsByRecordId.values
             .sortedByDescending { it.score }
             .take(boundedLimit)
     }
@@ -123,11 +126,12 @@ class ScopedRetrieval(
 
         if (keywords.size < 2) return emptyList()
 
+        val perKeywordLimit = maxOf(limit * 4, 32)
         val entryById = LinkedHashMap<String, VaultRamEntry>()
         val matchCountById = LinkedHashMap<String, Int>()
         for (kw in keywords) {
-            if (kw.length < 2) continue
-            for (hit in vaultRamIndex.search(access, policyEpoch, kw, limit)) {
+            if (!NormalFtsIndex.isIndexableKeyword(kw)) continue
+            for (hit in vaultRamIndex.search(access, policyEpoch, kw, perKeywordLimit)) {
                 entryById.putIfAbsent(hit.recordId, hit)
                 matchCountById[hit.recordId] = (matchCountById[hit.recordId] ?: 0) + 1
             }

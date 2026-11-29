@@ -24,6 +24,7 @@ import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.ScopedEffect
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -31,6 +32,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 
 data class HybridInferenceRequest(
     val context: OperationContext,
@@ -103,8 +106,18 @@ object FirebaseHybridTransportPort : HybridTransportPort {
         if (!imageInput.validateBounds()) {
             throw IllegalArgumentException("INVALID_INPUT")
         }
-        val decoded = BitmapFactory.decodeByteArray(imageInput.bytes, 0, imageInput.bytes.size)
-            ?: throw IllegalArgumentException("INVALID_IMAGE_DECODE")
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching {
+            BitmapFactory.decodeByteArray(imageInput.bytes, 0, imageInput.bytes.size, opts)
+        }.onFailure {
+            throw IllegalArgumentException("INVALID_IMAGE_DECODE", it)
+        }
+        if (opts.outWidth !in 1..4096 || opts.outHeight !in 1..4096) {
+            throw IllegalArgumentException("INVALID_IMAGE_DECODE")
+        }
+        val decoded = runCatching {
+            BitmapFactory.decodeByteArray(imageInput.bytes, 0, imageInput.bytes.size)
+        }.getOrNull() ?: throw IllegalArgumentException("INVALID_IMAGE_DECODE")
         if (decoded.width !in 1..4096 || decoded.height !in 1..4096) {
             decoded.recycle()
             throw IllegalArgumentException("INVALID_IMAGE_DECODE")
@@ -128,7 +141,7 @@ object FirebaseHybridTransportPort : HybridTransportPort {
         prompt: String,
         imageInput: LocalImageInput,
     ): Pair<String, ObservedInferenceSource> {
-        val bitmap = decodeValidatedBitmap(imageInput)
+        val bitmap = withContext(Dispatchers.Default) { decodeValidatedBitmap(imageInput) }
         try {
             val model = buildModel(mode, modelId)
             val multimodalContent = content {
@@ -165,7 +178,7 @@ object FirebaseHybridTransportPort : HybridTransportPort {
         prompt: String,
         imageInput: LocalImageInput,
     ): Flow<HybridStreamChunk> = flow {
-        val bitmap = decodeValidatedBitmap(imageInput)
+        val bitmap = withContext(Dispatchers.Default) { decodeValidatedBitmap(imageInput) }
         try {
             val model = buildModel(mode, modelId)
             val multimodalContent = content {
@@ -243,17 +256,24 @@ class HybridInferenceAdapter(
             validateRequest(request)
             val activeGrant = grant ?: throw PolicyDeniedException("POLICY_DENIED")
             val effect = buildCloudEffect(request)
-            var activeBrokerJob: Job? = null
+            val holder = object {
+                @Volatile
+                var activeBrokerJob: Job? = null
+            }
+            val cancellationCause = AtomicReference<CancellationException?>(null)
             val completionHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
                 if (cause != null) {
-                    activeBrokerJob?.cancel(
-                        cause as? CancellationException ?: CancellationException("Stream collector cancelled", cause)
-                    )
+                    val ce = cause as? CancellationException
+                        ?: CancellationException("Stream collector cancelled", cause)
+                    cancellationCause.set(ce)
+                    holder.activeBrokerJob?.cancel(ce)
                 }
             }
             try {
                 broker.executeEffect(activeGrant, effect) {
-                    activeBrokerJob = currentCoroutineContext()[Job]
+                    val brokerJob = currentCoroutineContext()[Job]
+                    holder.activeBrokerJob = brokerJob
+                    cancellationCause.get()?.let { brokerJob?.cancel(it) }
                     val upstream = request.imageInput?.let { img ->
                         transport.streamWithImage(request.requestedMode, request.modelId, request.prompt, img)
                     } ?: transport.stream(request.requestedMode, request.modelId, request.prompt)
@@ -263,6 +283,9 @@ class HybridInferenceAdapter(
                         send(chunk)
                     }
                 }
+            } catch (ce: CancellationException) {
+                holder.activeBrokerJob?.cancel(ce)
+                throw ce
             } finally {
                 completionHandle?.dispose()
             }
@@ -282,8 +305,31 @@ class HybridInferenceAdapter(
         } else {
             val activeGrant = grant ?: throw PolicyDeniedException("POLICY_DENIED")
             val effect = buildCloudEffect(request)
-            broker.executeEffect(activeGrant, effect) {
-                block()
+            val holder = object {
+                @Volatile
+                var activeBrokerJob: Job? = null
+            }
+            val cancellationCause = AtomicReference<CancellationException?>(null)
+            val completionHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    val ce = cause as? CancellationException
+                        ?: CancellationException("Inference caller cancelled", cause)
+                    cancellationCause.set(ce)
+                    holder.activeBrokerJob?.cancel(ce)
+                }
+            }
+            try {
+                broker.executeEffect(activeGrant, effect) {
+                    val brokerJob = currentCoroutineContext()[Job]
+                    holder.activeBrokerJob = brokerJob
+                    cancellationCause.get()?.let { brokerJob?.cancel(it) }
+                    block()
+                }
+            } catch (ce: CancellationException) {
+                holder.activeBrokerJob?.cancel(ce)
+                throw ce
+            } finally {
+                completionHandle?.dispose()
             }
         }
     }

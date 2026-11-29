@@ -212,11 +212,7 @@ fun VaultLensAdaptiveShell(
                         }
                         Icon(
                             imageVector = iconVector,
-                            contentDescription = if (showUnlockedBadge) {
-                                "${dest.label} destination (Vault unlocked)"
-                            } else {
-                                "${dest.label} destination"
-                            },
+                            contentDescription = null,
                             tint = iconTint,
                             modifier = Modifier.size(24.dp),
                         )

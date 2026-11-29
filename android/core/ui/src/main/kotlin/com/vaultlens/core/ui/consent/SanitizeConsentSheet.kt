@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -340,7 +341,9 @@ private fun LocalContextDiffPanel(
                 Switch(
                     checked = showOriginal,
                     onCheckedChange = onToggleOriginal,
-                    modifier = Modifier.testTag("sanitize_compare_toggle"),
+                    modifier = Modifier
+                        .semantics { contentDescription = "Reveal local original" }
+                        .testTag("sanitize_compare_toggle"),
                 )
             }
 

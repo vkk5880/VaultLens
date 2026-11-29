@@ -37,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -86,6 +87,7 @@ fun SettingsScreen(
     onToggleReducedMotion: (Boolean) -> Unit = {},
     onOpenSyncHub: (() -> Unit)? = null,
     onToggleBiometric: ((Boolean) -> Unit)? = null,
+    onImportBackup: (() -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -160,7 +162,9 @@ fun SettingsScreen(
                     checked = state.isDeviceOnly,
                     enabled = !state.isStrictPending && !state.isBusy,
                     onCheckedChange = onToggleDeviceOnly,
-                    modifier = Modifier.testTag("settings_device_only_switch"),
+                    modifier = Modifier
+                        .semantics { contentDescription = "Device Only Shield" }
+                        .testTag("settings_device_only_switch"),
                 )
             }
             if (state.isStrictPending) {
@@ -196,6 +200,16 @@ fun SettingsScreen(
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("settings_export_backup_btn"),
                 ) { Text("Export Package") }
+
+                if (onImportBackup != null) {
+                    OutlinedButton(
+                        onClick = onImportBackup,
+                        enabled = !state.isBusy,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("settings_import_backup_btn"),
+                    ) { Text("Import Package") }
+                }
 
                 Button(
                     onClick = { showDeleteConfirm = true },
@@ -245,7 +259,9 @@ fun SettingsScreen(
                     checked = state.isSyncEnabled,
                     enabled = state.isSyncAvailable && !state.isDeviceOnly && !state.isStrictPending && !state.isBusy,
                     onCheckedChange = onToggleSync,
-                    modifier = Modifier.testTag("settings_sync_switch"),
+                    modifier = Modifier
+                        .semantics { contentDescription = "Enable Ciphertext Sync" }
+                        .testTag("settings_sync_switch"),
                 )
             }
             if (onOpenSyncHub != null) {
@@ -299,7 +315,9 @@ fun SettingsScreen(
                 Switch(
                     checked = state.reducedMotion,
                     onCheckedChange = onToggleReducedMotion,
-                    modifier = Modifier.testTag("settings_reduced_motion_switch"),
+                    modifier = Modifier
+                        .semantics { contentDescription = "Reduced Motion" }
+                        .testTag("settings_reduced_motion_switch"),
                 )
             }
         }
@@ -408,7 +426,9 @@ private fun GatedCapabilityRow(
             checked = checked,
             enabled = enabled,
             onCheckedChange = onCheckedChange,
-            modifier = Modifier.testTag(testTag),
+            modifier = Modifier
+                .semantics { contentDescription = title }
+                .testTag(testTag),
         )
     }
 }

@@ -89,12 +89,23 @@ sealed class ScopedEffect {
         val payloadBytes: Int,
         override val maxBytes: Int = EffectKind.USER_TRANSFER.defaultMaxBytes,
     ) : ScopedEffect() {
+        init {
+            require(payloadBytes >= 0) { "INVALID_INPUT" }
+        }
+
         override val kind: EffectKind get() = EffectKind.USER_TRANSFER
     }
 
     fun canonicalJson(): String = canonicalCodec.encodeToString(this)
 
-    fun encodedBytesSize(): Int = canonicalJson().toByteArray(Charsets.UTF_8).size
+    fun encodedBytesSize(): Int {
+        val canonicalJsonBytes = canonicalJson().toByteArray(Charsets.UTF_8).size
+        return if (this is UserTransfer) {
+            maxOf(canonicalJsonBytes, payloadBytes)
+        } else {
+            canonicalJsonBytes
+        }
+    }
 
     companion object {
         private val canonicalCodec = Json { encodeDefaults = true }

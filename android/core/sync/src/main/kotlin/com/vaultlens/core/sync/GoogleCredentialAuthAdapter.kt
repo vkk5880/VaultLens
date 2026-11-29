@@ -1,6 +1,8 @@
 package com.vaultlens.core.sync
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.os.Bundle
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
@@ -32,7 +34,10 @@ sealed class GoogleSignInOutcome {
     data object Cancelled : GoogleSignInOutcome()
     data object NoCredentials : GoogleSignInOutcome()
     data object CollisionPreservedLocal : GoogleSignInOutcome()
-    data class Denied(val reasonCode: String) : GoogleSignInOutcome()
+    data class Denied(
+        val reasonCode: String,
+        val detailMessage: String? = null,
+    ) : GoogleSignInOutcome()
 }
 
 data class AuthenticatedGoogleUser(
@@ -48,6 +53,7 @@ interface CredentialAuthPort {
     suspend fun signInFirebaseWithGoogleToken(idToken: String): AuthenticatedGoogleUser
     suspend fun clearCredentialAndSignOut(context: Context)
     fun currentFirebaseUser(): AuthenticatedGoogleUser? = null
+    fun isFirebaseInitialized(): Boolean = false
 }
 
 object AndroidCredentialAuthPort : CredentialAuthPort {
@@ -87,21 +93,36 @@ object AndroidCredentialAuthPort : CredentialAuthPort {
         }
     }
 
+    internal tailrec fun findActivity(context: Context): Activity? = when (context) {
+        is Activity -> context
+        is ContextWrapper -> {
+            val base = context.baseContext
+            if (base == null || base === context) null else findActivity(base)
+        }
+        else -> null
+    }
+
     override suspend fun requestGoogleIdToken(
         activityContext: Context,
         serverClientId: String,
     ): String {
-        val manager = CredentialManager.create(activityContext)
+        val activity = findActivity(activityContext)
+            ?: throw IllegalStateException("Activity context required for Credential Manager Sign-In")
+        val manager = CredentialManager.create(activity)
         return requestGoogleIdTokenWithExecutor(serverClientId) { request ->
-            manager.getCredential(activityContext, request).credential.data
+            manager.getCredential(activity, request).credential.data
         }
     }
 
     override suspend fun signInFirebaseWithGoogleToken(idToken: String): AuthenticatedGoogleUser {
+        // Inert bootstrap invariant: never touch Firebase.auth when FirebaseApp is uninitialized
+        runCatching { FirebaseApp.getInstance() }.getOrNull()
+            ?: throw IllegalStateException("FIREBASE_NOT_INITIALIZED")
         val credential = GoogleAuthProvider.getCredential(idToken, null)
         return suspendCancellableCoroutine { cont ->
             Firebase.auth.signInWithCredential(credential)
                 .addOnSuccessListener { result ->
+                    if (!cont.isActive) return@addOnSuccessListener
                     val user = result.user
                     if (user == null) {
                         cont.resumeWithException(SecurityException("POLICY_DENIED"))
@@ -110,10 +131,18 @@ object AndroidCredentialAuthPort : CredentialAuthPort {
                     }
                 }
                 .addOnFailureListener { exc ->
-                    cont.resumeWithException(exc)
+                    if (cont.isActive) {
+                        cont.resumeWithException(exc)
+                    }
+                }
+                .addOnCanceledListener {
+                    cont.cancel()
                 }
         }
     }
+
+    override fun isFirebaseInitialized(): Boolean =
+        runCatching { FirebaseApp.getInstance() }.isSuccess
 
     override fun currentFirebaseUser(): AuthenticatedGoogleUser? {
         // Inert bootstrap invariant: never initialize FirebaseApp if not already initialized
@@ -195,34 +224,72 @@ class GoogleCredentialAuthAdapter(
                 GoogleSignInOutcome.CollisionPreservedLocal
             } catch (_: SecurityException) {
                 GoogleSignInOutcome.Denied("POLICY_DENIED")
-            } catch (_: GetCredentialException) {
-                GoogleSignInOutcome.Denied("CREDENTIAL_UNAVAILABLE")
-            } catch (_: FirebaseException) {
-                GoogleSignInOutcome.Denied("AUTH_FAILED")
+            } catch (e: IllegalStateException) {
+                GoogleSignInOutcome.Denied(
+                    if (e.message == "FIREBASE_NOT_INITIALIZED") {
+                        "FIREBASE_NOT_INITIALIZED"
+                    } else {
+                        "CREDENTIAL_FAILED"
+                    }
+                )
+            } catch (e: GetCredentialException) {
+                GoogleSignInOutcome.Denied(
+                    reasonCode = "CREDENTIAL_UNAVAILABLE",
+                    detailMessage = cleanFailureDetail(
+                        e.errorMessage?.toString() ?: e.message,
+                        fallback = "Google Sign-In credential service is unavailable on this device.",
+                    ),
+                )
+            } catch (e: FirebaseException) {
+                GoogleSignInOutcome.Denied(
+                    reasonCode = "AUTH_FAILED",
+                    detailMessage = cleanFailureDetail(
+                        e.message,
+                        fallback = "Firebase authentication failed while verifying Google Sign-In.",
+                    ),
+                )
             }
         }
     }
 
+    private fun cleanFailureDetail(raw: String?, fallback: String): String {
+        val cleaned = raw
+            ?.lineSequence()
+            ?.firstOrNull { it.isNotBlank() }
+            ?.trim()
+            ?.take(200)
+        return if (cleaned.isNullOrEmpty()) fallback else cleaned
+    }
+
     /**
-     * Restores persisted account state from Room on cold startup, and opportunistically
-     * refreshes `email` / `displayName` if Firebase Auth is already initialized for the same UID.
+     * Restores persisted account state from Room on cold startup, refreshes `email` / `displayName`
+     * if Firebase Auth is active for the same UID, and reconciles/signs out stale local identity
+     * when Firebase Auth is initialized with a null user or mismatched UID.
      */
     suspend fun restorePersistedSession(): AccountScopeState {
         val persisted = accountScopeManager.loadPersistedAccountState()
         if (!persisted.isSignedIn) {
             return persisted
         }
-        val liveUser = authPort.currentFirebaseUser() ?: return persisted
-        if (!liveUser.isAnonymous &&
+        val liveUser = authPort.currentFirebaseUser()
+        if (liveUser == null) {
+            return if (authPort.isFirebaseInitialized()) {
+                accountScopeManager.signOutOrSwitchAccount()
+            } else {
+                persisted
+            }
+        }
+        return if (!liveUser.isAnonymous &&
             liveUser.providerId == AccountScopeState.GOOGLE_PROVIDER_ID &&
             liveUser.uid == persisted.uid
         ) {
-            return accountScopeManager.refreshIdentityMetadata(
+            accountScopeManager.refreshIdentityMetadata(
                 email = liveUser.email,
                 displayName = liveUser.displayName,
             )
+        } else {
+            accountScopeManager.signOutOrSwitchAccount()
         }
-        return persisted
     }
 
     suspend fun signOut(context: Context): AccountScopeState {

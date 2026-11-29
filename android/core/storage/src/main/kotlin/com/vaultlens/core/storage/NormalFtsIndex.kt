@@ -1,6 +1,9 @@
 package com.vaultlens.core.storage
 
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.text.Normalizer
 import kotlin.math.max
 
 data class FtsSearchHit(
@@ -59,22 +62,24 @@ class NormalFtsIndex(
         storageTier: String,
         egressPolicy: String,
         kind: String = "note",
-    ) {
+    ) = withContext(Dispatchers.IO) {
         val sqlite = db.openHelper.writableDatabase
-        synchronized(this) {
+        synchronized(this@NormalFtsIndex) {
             ensureTablesInitializedLocked(sqlite)
             sqlite.beginTransaction()
             try {
                 deleteRecordLocked(sqlite, profileId, recordId)
                 if (storageTier == "NORMAL" && !kind.equals("secret", ignoreCase = true)) {
+                    val normTitle = Normalizer.normalize(title, Normalizer.Form.NFC)
+                    val normBody = Normalizer.normalize(body, Normalizer.Form.NFC)
                     sqlite.execSQL(
                         "INSERT INTO $TABLE_LOCAL(profileId, recordId, title, body) VALUES (?, ?, ?, ?)",
-                        arrayOf(profileId, recordId, title, body),
+                        arrayOf(profileId, recordId, normTitle, normBody),
                     )
                     if (egressPolicy == "APPROVED_CLOUD") {
                         sqlite.execSQL(
                             "INSERT INTO $TABLE_CLOUD(profileId, recordId, title, body) VALUES (?, ?, ?, ?)",
-                            arrayOf(profileId, recordId, title, body),
+                            arrayOf(profileId, recordId, normTitle, normBody),
                         )
                     }
                 }
@@ -136,13 +141,17 @@ class NormalFtsIndex(
         limit: Int = 20,
     ): List<FtsSearchHit> {
         if (isHostileFtsSyntax(rawQuery)) return emptyList()
-        val allTerms = parseQueryTerms(rawQuery)
+        val nfcQuery = Normalizer.normalize(rawQuery, Normalizer.Form.NFC)
+        val allTerms = parseQueryTerms(nfcQuery)
         if (allTerms.isEmpty()) return emptyList()
 
+        if (!ftsInitialized) {
+            ensureTablesInitializedOnly(db.openHelper.writableDatabase)
+        }
         val sqlite = db.openHelper.readableDatabase
-        ensureTablesInitializedOnly(sqlite)
         val table = if (cloudEligibleOnly) TABLE_CLOUD else TABLE_LOCAL
         val boundedLimit = max(1, limit)
+        val hasCjk = containsCjk(nfcQuery)
 
         // Pass 1: Strict high-precision match requiring all query terms (preserving explicit trailing '*')
         val strictMatch = buildMatchExpression(
@@ -170,10 +179,16 @@ class NormalFtsIndex(
             }
         }
 
-        if (allTerms.size < 2) return emptyList()
-
         // Strip conversational English stop-words for natural-language prompts
         val meaningfulTerms = allTerms.filterNot { isStopWord(it.text) }
+
+        if (allTerms.size < 2) {
+            return if (hasCjk) {
+                executeCjkLikeFallback(sqlite, table, allTerms, meaningfulTerms, profileId, boundedLimit)
+            } else {
+                emptyList()
+            }
+        }
 
         // Pass 2: All meaningful non-stopword keywords required (e.g., "What's my Q3 revenue (USD)?" -> "Q3" "revenue"* "USD"*)
         if (meaningfulTerms.isNotEmpty() && meaningfulTerms.size < allTerms.size) {
@@ -191,27 +206,36 @@ class NormalFtsIndex(
 
         // Pass 3: Meaningful keywords joined with OR so natural questions like
         // "Summarize my quarterly sales report" match a note titled "Quarterly Sales"
-        val orCandidates = meaningfulTerms.ifEmpty { allTerms.filter { it.text.length >= 2 } }
-        if (orCandidates.isEmpty()) return emptyList()
-        val orMatch = buildMatchExpression(
-            terms = orCandidates,
-            joinWithOr = true,
-            autoPrefixLongTerms = supportsFts5,
-            supportsFts5 = supportsFts5,
-        ) ?: return emptyList()
-
-        val rawOrHits = executeMatchQuery(sqlite, table, orMatch, profileId, max(boundedLimit * 2, 20))
-        if (rawOrHits.isEmpty()) return emptyList()
-
-        val lowerKeywords = orCandidates.map { it.text.lowercase() }
-        return rawOrHits
-            .sortedWith(
-                compareByDescending<FtsSearchHit> { hit ->
-                    val haystack = "${hit.title} ${hit.snippet}".lowercase()
-                    lowerKeywords.count { kw -> haystack.contains(kw) }
-                }.thenByDescending { it.score }
+        val orCandidates = meaningfulTerms.ifEmpty { allTerms.filter { isIndexableKeyword(it.text) } }
+        if (orCandidates.isNotEmpty()) {
+            val orMatch = buildMatchExpression(
+                terms = orCandidates,
+                joinWithOr = true,
+                autoPrefixLongTerms = supportsFts5,
+                supportsFts5 = supportsFts5,
             )
-            .take(boundedLimit)
+            if (orMatch != null) {
+                val rawOrHits = executeMatchQueryWithBody(sqlite, table, orMatch, profileId, max(boundedLimit * 2, 20))
+                if (rawOrHits.isNotEmpty()) {
+                    val lowerKeywords = orCandidates.map { it.text.lowercase() }
+                    return rawOrHits
+                        .sortedWith(
+                            compareByDescending<Pair<FtsSearchHit, String>> { (hit, fullBody) ->
+                                val haystack = "${hit.title} $fullBody".lowercase()
+                                lowerKeywords.count { kw -> haystack.contains(kw) }
+                            }.thenByDescending { it.first.score }
+                        )
+                        .map { it.first }
+                        .take(boundedLimit)
+                }
+            }
+        }
+
+        return if (hasCjk) {
+            executeCjkLikeFallback(sqlite, table, allTerms, meaningfulTerms, profileId, boundedLimit)
+        } else {
+            emptyList()
+        }
     }
 
     private fun ensureTablesInitializedOnly(sqlite: SupportSQLiteDatabase) {
@@ -308,14 +332,23 @@ class NormalFtsIndex(
         matchExpr: String,
         profileId: String,
         limit: Int,
-    ): List<FtsSearchHit> = runCatching {
+    ): List<FtsSearchHit> = executeMatchQueryWithBody(sqlite, table, matchExpr, profileId, limit)
+        .map { it.first }
+
+    private fun executeMatchQueryWithBody(
+        sqlite: SupportSQLiteDatabase,
+        table: String,
+        matchExpr: String,
+        profileId: String,
+        limit: Int,
+    ): List<Pair<FtsSearchHit, String>> = runCatching {
         val orderClause = if (supportsFts5) "bm25($table) ASC" else "rowid ASC"
         val sql = if (supportsFts5) {
             "SELECT profileId, recordId, title, body, -bm25($table) AS score FROM $table WHERE $table MATCH ? AND profileId = ? ORDER BY $orderClause LIMIT ?"
         } else {
             "SELECT profileId, recordId, title, body, 1.0 AS score FROM $table WHERE $table MATCH ? AND profileId = ? LIMIT ?"
         }
-        val hitsByRecordId = LinkedHashMap<String, FtsSearchHit>()
+        val hitsByRecordId = LinkedHashMap<String, Pair<FtsSearchHit, String>>()
         sqlite.query(sql, arrayOf<Any>(matchExpr, profileId, max(1, limit))).use { cursor ->
             while (cursor.moveToNext()) {
                 val pId = cursor.getString(0)
@@ -331,12 +364,84 @@ class NormalFtsIndex(
                     score = score,
                 )
                 val prev = hitsByRecordId[rId]
-                if (prev == null || candidate.score > prev.score) {
-                    hitsByRecordId[rId] = candidate
+                if (prev == null || candidate.score > prev.first.score) {
+                    hitsByRecordId[rId] = candidate to body
                 }
             }
         }
         hitsByRecordId.values.toList()
+    }.getOrDefault(emptyList())
+
+    private fun executeCjkLikeFallback(
+        sqlite: SupportSQLiteDatabase,
+        table: String,
+        allTerms: List<QueryTerm>,
+        meaningfulTerms: List<QueryTerm>,
+        profileId: String,
+        limit: Int,
+    ): List<FtsSearchHit> = runCatching {
+        val candidates = meaningfulTerms
+            .ifEmpty { allTerms }
+            .map { it.text }
+            .filter { isIndexableKeyword(it) }
+            .distinct()
+            .take(8)
+        if (candidates.isEmpty()) return emptyList()
+
+        val clauses = candidates.joinToString(" OR ") {
+            "(title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
+        }
+        val fetchLimit = max(limit * 2, 50)
+        val args = ArrayList<Any>(2 + candidates.size * 2)
+        args += profileId
+        for (term in candidates) {
+            val pattern = "%${escapeLikeLiteral(term)}%"
+            args += pattern
+            args += pattern
+        }
+        args += fetchLimit
+
+        val sql = "SELECT profileId, recordId, title, body FROM $table WHERE profileId = ? AND ($clauses) LIMIT ?"
+        data class RankedLikeHit(
+            val hit: FtsSearchHit,
+            val matchedTerms: Int,
+            val titleMatches: Int,
+        )
+        val byRecordId = LinkedHashMap<String, RankedLikeHit>()
+        val lowerCandidates = candidates.map { it.lowercase() }
+        sqlite.query(sql, args.toTypedArray()).use { cursor ->
+            while (cursor.moveToNext()) {
+                val pId = cursor.getString(0)
+                val rId = cursor.getString(1)
+                val title = cursor.getString(2)
+                val body = cursor.getString(3)
+                val normTitleLower = Normalizer.normalize(title, Normalizer.Form.NFC).lowercase()
+                val normHaystackLower = Normalizer.normalize("$title\n$body", Normalizer.Form.NFC).lowercase()
+                val matchedCount = lowerCandidates.count { normHaystackLower.contains(it) }
+                if (matchedCount == 0) continue
+                val titleCount = lowerCandidates.count { normTitleLower.contains(it) }
+                val score = (matchedCount.toDouble() / lowerCandidates.size.toDouble()) + (titleCount * 0.05)
+                val hit = FtsSearchHit(
+                    profileId = pId,
+                    recordId = rId,
+                    title = title,
+                    snippet = body.take(240),
+                    score = score,
+                )
+                val prev = byRecordId[rId]
+                if (prev == null || score > prev.hit.score) {
+                    byRecordId[rId] = RankedLikeHit(hit, matchedCount, titleCount)
+                }
+            }
+        }
+        byRecordId.values
+            .sortedWith(
+                compareByDescending<RankedLikeHit> { it.matchedTerms }
+                    .thenByDescending { it.titleMatches }
+                    .thenByDescending { it.hit.score }
+            )
+            .map { it.hit }
+            .take(limit)
     }.getOrDefault(emptyList())
 
     internal data class QueryTerm(
@@ -350,38 +455,88 @@ class NormalFtsIndex(
         private const val MAX_QUERY_TOKENS = 16
 
         private val CLITIC_SUFFIX_REGEX = Regex("""['’‘](?:s|re|ve|ll|d|m|t)\b""", RegexOption.IGNORE_CASE)
-        private val TOKEN_WITH_PREFIX_REGEX = Regex("""([\p{L}\p{N}]+)(\*)?""")
+        private val TOKEN_WITH_PREFIX_REGEX = Regex("""([\p{L}\p{N}\p{M}]+)(\*)?""")
         private val HOSTILE_FTS_SYNTAX_REGEX = Regex(
-            """\bNEAR\s*\(|\b(?:AND|OR|NOT)\s+\*""",
-            RegexOption.IGNORE_CASE,
+            """\bNEAR\s*\(|\b(?:AND|OR|NOT)\s+\*(?=$|[\s)"])"""
         )
         private val FTS_RESERVED = setOf("AND", "OR", "NOT", "NEAR")
 
         private val ENGLISH_STOP_WORDS = setOf(
             "a", "about", "above", "after", "all", "also", "am", "an", "analyse", "analyze",
-            "and", "any", "are", "as", "at", "be", "because", "been", "before", "being",
-            "between", "both", "but", "by", "can", "check", "compare", "could", "describe",
-            "did", "do", "does", "doing", "down", "during", "each", "explain", "find", "for",
-            "from", "get", "give", "had", "has", "have", "having", "he", "her", "here", "hers",
-            "him", "his", "how", "i", "if", "in", "into", "is", "it", "its", "just", "list",
-            "look", "me", "more", "most", "much", "many", "my", "no", "nor", "not", "now", "of",
-            "off", "on", "once", "only", "or", "other", "our", "ours", "out", "over", "own",
-            "please", "review", "same", "she", "should", "show", "so", "some", "such",
-            "summarise", "summarize", "tell", "than", "that", "the", "their", "theirs", "them",
-            "then", "there", "these", "they", "this", "those", "through", "to", "too", "under",
-            "until", "up", "us", "very", "was", "we", "were", "what", "whats", "when", "where",
-            "which", "while", "who", "whom", "why", "will", "with", "would", "you", "your", "yours",
+            "and", "any", "are", "aren", "as", "at", "be", "because", "been", "before", "being",
+            "between", "both", "but", "by", "can", "check", "compare", "could", "couldn", "describe",
+            "did", "didn", "do", "does", "doesn", "doing", "don", "down", "during", "each", "explain",
+            "find", "for", "from", "get", "give", "had", "hadn", "has", "hasn", "have", "haven",
+            "having", "he", "her", "here", "hers", "him", "his", "how", "i", "if", "in", "into",
+            "is", "isn", "it", "its", "just", "lets", "list", "look", "me", "more", "most", "much",
+            "many", "mustn", "my", "no", "nor", "not", "now", "of", "off", "on", "once", "only",
+            "or", "other", "our", "ours", "out", "over", "own", "please", "review", "same", "she",
+            "should", "shouldn", "show", "so", "some", "such", "summarise", "summarize", "tell",
+            "than", "that", "the", "their", "theirs", "them", "then", "there", "these", "they",
+            "this", "those", "through", "to", "too", "under", "until", "up", "us", "very", "was",
+            "wasn", "we", "were", "weren", "what", "whats", "when", "where", "which", "while",
+            "who", "whom", "why", "will", "with", "won", "would", "wouldn", "you", "your", "yours",
         )
 
         fun isHostileFtsSyntax(raw: String): Boolean =
             HOSTILE_FTS_SYNTAX_REGEX.containsMatchIn(raw)
 
         fun isStopWord(token: String): Boolean =
-            token.lowercase() in ENGLISH_STOP_WORDS
+            Normalizer.normalize(token, Normalizer.Form.NFC).lowercase() in ENGLISH_STOP_WORDS
+
+        internal fun isCjkCodePoint(cp: Int): Boolean =
+            when (Character.UnicodeScript.of(cp)) {
+                Character.UnicodeScript.HAN,
+                Character.UnicodeScript.HIRAGANA,
+                Character.UnicodeScript.KATAKANA,
+                Character.UnicodeScript.HANGUL -> true
+                else -> false
+            }
+
+        internal fun containsCjk(text: String): Boolean {
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                if (isCjkCodePoint(cp)) return true
+                i += Character.charCount(cp)
+            }
+            return false
+        }
+
+        internal fun isWordCodePoint(cp: Int): Boolean {
+            if (Character.isLetterOrDigit(cp)) return true
+            return when (Character.getType(cp).toByte()) {
+                Character.NON_SPACING_MARK,
+                Character.COMBINING_SPACING_MARK,
+                Character.ENCLOSING_MARK -> true
+                else -> false
+            }
+        }
+
+        internal fun isIndexableKeyword(token: String): Boolean =
+            token.length >= 2 || (token.isNotEmpty() && token.all { it.isDigit() }) || containsCjk(token)
+
+        private fun sanitizeTokenText(raw: String): String = buildString(raw.length) {
+            var i = 0
+            while (i < raw.length) {
+                val cp = raw.codePointAt(i)
+                if (isWordCodePoint(cp)) {
+                    appendCodePoint(cp)
+                }
+                i += Character.charCount(cp)
+            }
+        }
+
+        private fun escapeLikeLiteral(term: String): String = buildString(term.length + 4) {
+            for (ch in term) {
+                if (ch == '\\' || ch == '%' || ch == '_') append('\\')
+                append(ch)
+            }
+        }
 
         internal fun parseQueryTerms(raw: String): List<QueryTerm> {
             if (raw.isBlank() || isHostileFtsSyntax(raw)) return emptyList()
-            val normalized = raw.replace(CLITIC_SUFFIX_REGEX, "")
+            val normalized = Normalizer.normalize(raw, Normalizer.Form.NFC).replace(CLITIC_SUFFIX_REGEX, "")
             val seen = LinkedHashMap<String, QueryTerm>()
             for (match in TOKEN_WITH_PREFIX_REGEX.findAll(normalized)) {
                 val word = match.groupValues[1]
@@ -403,7 +558,7 @@ class NormalFtsIndex(
             val terms = parseQueryTerms(raw)
             if (terms.isEmpty()) return emptyList()
             val filtered = terms.map { it.text }.filterNot { isStopWord(it) }
-            return filtered.ifEmpty { terms.map { it.text }.filter { it.length >= 2 } }
+            return filtered.ifEmpty { terms.map { it.text }.filter { isIndexableKeyword(it) } }
         }
 
         internal fun buildMatchExpression(
@@ -414,7 +569,7 @@ class NormalFtsIndex(
         ): String? {
             if (terms.isEmpty()) return null
             val formatted = terms.mapNotNull { term ->
-                val clean = term.text.filter { it.isLetterOrDigit() }
+                val clean = sanitizeTokenText(term.text)
                 if (clean.isEmpty() || clean.uppercase() in FTS_RESERVED) return@mapNotNull null
                 val usePrefix = term.explicitPrefix || (autoPrefixLongTerms && clean.length >= 3)
                 if (supportsFts5) {

@@ -183,4 +183,38 @@ class NetworkAdmissionBrokerTest {
         }
         assertTrue(staleThrown)
     }
+
+    @Test
+    fun `cancelling caller of executeEffect cancels in-flight child job`() = runTest {
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+        val started = CompletableDeferred<Unit>()
+        val childCancelled = CompletableDeferred<Boolean>()
+        val grant = EffectRequest.mint(
+            operationId = "66666666-6666-4666-8666-666666666666",
+            profileId = profileId,
+            policyEpoch = epochStore.epoch.value,
+            accountGeneration = 1L,
+            unlockGeneration = 1L,
+            effectKind = EffectKind.CLOUD_AI,
+            humanConfirmed = true,
+        )
+
+        val job = async {
+            broker.executeEffect(grant, ScopedEffect.CloudAi("gemini-3-flash-preview", """{"p":"hi"}""")) {
+                try {
+                    started.complete(Unit)
+                    delay(10_000L)
+                    "done"
+                } catch (ce: CancellationException) {
+                    childCancelled.complete(true)
+                    throw ce
+                }
+            }
+        }
+        started.await()
+        assertEquals(1, broker.activeChildCount())
+        job.cancel()
+        assertTrue(childCancelled.await())
+        assertEquals(0, broker.activeChildCount())
+    }
 }

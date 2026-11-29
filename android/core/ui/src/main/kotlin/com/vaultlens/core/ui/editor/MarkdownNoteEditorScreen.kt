@@ -38,7 +38,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.ui.chat.SafeMarkdownBlock
 import com.vaultlens.core.ui.theme.LocalTrustColors
@@ -78,8 +83,13 @@ fun MarkdownNoteEditorScreen(
     modifier: Modifier = Modifier,
     onToggleAllowCloudAi: (Boolean) -> Unit = {},
     onToggleAllowEncryptedSync: (Boolean) -> Unit = {},
+    onInternalCitationClick: (String) -> Unit = {},
+    onExternalLinkConfirmed: ((String) -> Unit)? = null,
+    onCopyCodeBlock: ((String) -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
+    val clipboardManager = LocalClipboardManager.current
+    val uriHandler = LocalUriHandler.current
     var showDiscardDialog by remember(state.noteId) { mutableStateOf(false) }
     val isLocalOnlyNormal = !state.isVaultTier && !state.allowCloudAi && !state.allowEncryptedSync
 
@@ -116,10 +126,10 @@ fun MarkdownNoteEditorScreen(
             .testTag("markdown_note_editor"),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             TextButton(
                 onClick = {
@@ -145,7 +155,9 @@ fun MarkdownNoteEditorScreen(
                 shape = MaterialTheme.shapes.extraSmall,
                 color = badgeBg,
                 border = BorderStroke(1.dp, badgeBorder),
-                modifier = Modifier.testTag("editor_posture_badge"),
+                modifier = Modifier
+                    .align(Alignment.CenterVertically)
+                    .testTag("editor_posture_badge"),
             ) {
                 Text(
                     text = badgeLabel,
@@ -253,13 +265,12 @@ fun MarkdownNoteEditorScreen(
                     modifier = Modifier.padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Row(
-                            modifier = Modifier.weight(1f),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -324,7 +335,9 @@ fun MarkdownNoteEditorScreen(
                         Switch(
                             checked = state.allowCloudAi,
                             onCheckedChange = onToggleAllowCloudAi,
-                            modifier = Modifier.testTag("editor_allow_cloud_ai_switch"),
+                            modifier = Modifier
+                                .semantics { contentDescription = "Allow Gemini Cloud AI" }
+                                .testTag("editor_allow_cloud_ai_switch"),
                         )
                     }
 
@@ -348,17 +361,19 @@ fun MarkdownNoteEditorScreen(
                         Switch(
                             checked = state.allowEncryptedSync,
                             onCheckedChange = onToggleAllowEncryptedSync,
-                            modifier = Modifier.testTag("editor_allow_encrypted_sync_switch"),
+                            modifier = Modifier
+                                .semantics { contentDescription = "Encrypted Cloud Sync" }
+                                .testTag("editor_allow_encrypted_sync_switch"),
                         )
                     }
                 }
             }
         }
 
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             SingleChoiceSegmentedButtonRow {
                 SegmentedButton(
@@ -386,6 +401,7 @@ fun MarkdownNoteEditorScreen(
                 text = "${state.wordCount} words",
                 style = MaterialTheme.typography.labelMedium,
                 color = trust.mutedMetadata,
+                modifier = Modifier.align(Alignment.CenterVertically),
             )
         }
 
@@ -432,9 +448,21 @@ fun MarkdownNoteEditorScreen(
                 SafeMarkdownBlock(
                     markdown = state.bodyMarkdown,
                     isDeviceOnly = state.isVaultTier || !state.allowCloudAi,
-                    onInternalCitationClick = {},
-                    onExternalLinkConfirmed = {},
-                    onCopyCodeBlock = {},
+                    onInternalCitationClick = onInternalCitationClick,
+                    onExternalLinkConfirmed = { url ->
+                        if (onExternalLinkConfirmed != null) {
+                            onExternalLinkConfirmed(url)
+                        } else {
+                            runCatching { uriHandler.openUri(url) }
+                        }
+                    },
+                    onCopyCodeBlock = { code ->
+                        if (onCopyCodeBlock != null) {
+                            onCopyCodeBlock(code)
+                        } else {
+                            clipboardManager.setText(AnnotatedString(code))
+                        }
+                    },
                 )
             }
         }

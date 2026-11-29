@@ -3,6 +3,7 @@ package com.vaultlens.core.ui.chat
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -52,6 +55,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -383,43 +387,56 @@ fun ChatComposerCard(
                         )
                     }
 
-                    IconButton(
-                        onClick = {
-                            if (speechGateEnabled) {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                if (isDictating) onStopDictation() else onStartDictation()
-                            } else {
+                    Box(
+                        modifier = if (!speechGateEnabled) {
+                            Modifier.clickable(
+                                role = Role.Button,
+                                onClickLabel = "Show voice dictation availability reason",
+                            ) {
                                 showSpeechNotice = !showSpeechNotice
                             }
+                        } else {
+                            Modifier
                         },
-                        enabled = speechGateEnabled,
-                        modifier = Modifier
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .then(
-                                if (micActive) {
-                                    Modifier.background(trust.onDeviceContainer, CircleShape)
-                                } else {
-                                    Modifier
-                                }
-                            )
-                            .semantics {
-                                contentDescription = when {
-                                    micActive -> "Stop voice dictation"
-                                    speechGateEnabled -> "Start voice dictation"
-                                    else -> "Voice dictation unavailable: $speechDisabledReason"
-                                }
-                            }
-                            .testTag("composer_mic_btn"),
                     ) {
-                        Icon(
-                            imageVector = ComposerIcons.Mic,
-                            contentDescription = null,
-                            tint = when {
-                                micActive -> trust.onDeviceTeal
-                                speechGateEnabled -> trust.primaryInk
-                                else -> trust.mutedMetadata.copy(alpha = 0.5f)
+                        IconButton(
+                            onClick = {
+                                if (speechGateEnabled) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (isDictating) onStopDictation() else onStartDictation()
+                                } else {
+                                    showSpeechNotice = !showSpeechNotice
+                                }
                             },
-                        )
+                            enabled = speechGateEnabled,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .then(
+                                    if (micActive) {
+                                        Modifier.background(trust.onDeviceContainer, CircleShape)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .semantics {
+                                    contentDescription = when {
+                                        micActive -> "Stop voice dictation"
+                                        speechGateEnabled -> "Start voice dictation"
+                                        else -> "Voice dictation unavailable: $speechDisabledReason"
+                                    }
+                                }
+                                .testTag("composer_mic_btn"),
+                        ) {
+                            Icon(
+                                imageVector = ComposerIcons.Mic,
+                                contentDescription = null,
+                                tint = when {
+                                    micActive -> trust.onDeviceTeal
+                                    speechGateEnabled -> trust.primaryInk
+                                    else -> trust.mutedMetadata.copy(alpha = 0.5f)
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -499,6 +516,7 @@ private fun RouteModeBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
+                .selectableGroup()
                 .padding(horizontal = 20.dp, vertical = 12.dp)
                 .testTag("route_mode_sheet"),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -518,13 +536,17 @@ private fun RouteModeBottomSheet(
             resolvedModes.forEach { mode ->
                 val isSelected = mode.id == selectedModeId
                 Surface(
-                    onClick = { onSelectMode(mode.id) },
                     shape = MaterialTheme.shapes.small,
                     color = if (isSelected) trust.onDeviceContainer else trust.surfaceContainer,
                     border = BorderStroke(1.dp, if (isSelected) trust.onDeviceBorder else trust.outlineSubtle),
                     modifier = Modifier
                         .fillMaxWidth()
                         .sizeIn(minHeight = 56.dp)
+                        .selectable(
+                            selected = isSelected,
+                            onClick = { onSelectMode(mode.id) },
+                            role = Role.RadioButton,
+                        )
                         .testTag("mode_sheet_option_${mode.id}"),
                 ) {
                     Row(

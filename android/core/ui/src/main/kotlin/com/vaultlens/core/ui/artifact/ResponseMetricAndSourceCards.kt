@@ -37,6 +37,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -128,6 +129,7 @@ private fun KpiTileSurface(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                val isLargeFontScale = LocalDensity.current.fontScale >= 1.5f
                 Text(
                     text = tile.formattedValue,
                     style = MaterialTheme.typography.titleLarge.copy(
@@ -137,7 +139,7 @@ private fun KpiTileSurface(
                         fontFeatureSettings = "tnum",
                     ),
                     color = trust.primaryInk,
-                    maxLines = 1,
+                    maxLines = if (isLargeFontScale) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 val unit = tile.unitOrCurrency?.takeIf { it.isNotBlank() }
@@ -238,32 +240,40 @@ fun ComparisonCalloutCard(
                                     )
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
                                             text = block.leftHeader,
                                             style = MaterialTheme.typography.labelMedium,
                                             color = trust.mutedMetadata,
+                                            modifier = Modifier.weight(1f),
                                         )
                                         Text(
                                             text = row.leftValue,
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = trust.primaryInk,
+                                            textAlign = TextAlign.End,
+                                            modifier = Modifier.weight(1f),
                                         )
                                     }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
                                             text = block.rightHeader,
                                             style = MaterialTheme.typography.labelMedium,
                                             color = trust.mutedMetadata,
+                                            modifier = Modifier.weight(1f),
                                         )
                                         Text(
                                             text = row.rightValue,
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = trust.onDeviceTeal,
+                                            textAlign = TextAlign.End,
+                                            modifier = Modifier.weight(1f),
                                         )
                                     }
                                 }

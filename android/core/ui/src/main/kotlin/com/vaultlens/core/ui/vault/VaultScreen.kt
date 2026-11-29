@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -50,6 +51,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
 
@@ -167,7 +169,10 @@ fun VaultScreen(
             shape = MaterialTheme.shapes.large,
             title = { Text("Add Protected Secret") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Text(
                         text = "Stored inside your AES-GCM Sealed Vault with timed reveal.",
                         style = MaterialTheme.typography.bodyMedium,
@@ -242,7 +247,11 @@ fun VaultScreen(
                     modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                 ) { Text("Cancel") }
             },
-            modifier = Modifier.testTag("vault_create_secret_dialog"),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .padding(horizontal = 24.dp)
+                .widthIn(min = 280.dp, max = 560.dp)
+                .testTag("vault_create_secret_dialog"),
         )
     }
 
@@ -271,7 +280,11 @@ fun VaultScreen(
                         modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                     ) { Text("Cancel") }
                 },
-                modifier = Modifier.testTag("vault_delete_confirm_dialog"),
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+                modifier = Modifier
+                    .padding(horizontal = 24.dp)
+                    .widthIn(min = 280.dp, max = 560.dp)
+                    .testTag("vault_delete_confirm_dialog"),
             )
         }
     }
@@ -486,6 +499,14 @@ fun VaultScreen(
                                         .testTag("vault_biometric_btn"),
                                 ) { Text("Biometric") }
                             }
+
+                            OutlinedButton(
+                                onClick = onImportPackage,
+                                enabled = !state.isBusy,
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("vault_import_btn"),
+                            ) { Text("Import Package") }
                         }
 
                         if (state.isVaultInitialized && !state.biometricAvailable) {
@@ -523,7 +544,7 @@ fun VaultScreen(
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
-                            text = "FLAG_SECURE Active · ${state.timeoutLabel}",
+                            text = "Screen Capture Blocked · ${state.timeoutLabel}",
                             style = MaterialTheme.typography.labelMedium,
                             color = trust.onDeviceTeal,
                         )
@@ -541,69 +562,72 @@ fun VaultScreen(
                 ) { Text("Lock Now") }
             }
 
-            if (state.activeTransitionStep != null || state.migrationProgressLabel != null) {
-                VaultTransitionStepperCard(
-                    activeStep = state.activeTransitionStep,
-                    fallbackLabel = state.migrationProgressLabel,
-                )
-            }
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (onCreateSecret != null) {
-                    Button(
-                        onClick = { showCreateSecretDialog = true },
-                        modifier = Modifier
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("vault_add_secret_btn"),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Icon(imageVector = VaultIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Text("Add Secret")
-                        }
-                    }
-                }
-                if (onCreateVaultNote != null) {
-                    OutlinedButton(
-                        onClick = onCreateVaultNote,
-                        modifier = Modifier
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("vault_new_note_btn"),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Icon(imageVector = VaultIcons.Note, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Text("New Vault Note")
-                        }
-                    }
-                }
-                OutlinedButton(
-                    onClick = onExportPackage,
-                    modifier = Modifier
-                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .testTag("vault_export_btn"),
-                ) { Text("Export Package") }
-                OutlinedButton(
-                    onClick = onImportPackage,
-                    modifier = Modifier
-                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .testTag("vault_import_btn"),
-                ) { Text("Import Package") }
-            }
-
             LazyColumn(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false),
+                    .weight(1f, fill = false)
+                    .fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (state.activeTransitionStep != null || state.migrationProgressLabel != null) {
+                    item(key = "vault_transition_stepper") {
+                        VaultTransitionStepperCard(
+                            activeStep = state.activeTransitionStep,
+                            fallbackLabel = state.migrationProgressLabel,
+                        )
+                    }
+                }
+
+                item(key = "vault_unlocked_actions") {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (onCreateSecret != null) {
+                            Button(
+                                onClick = { showCreateSecretDialog = true },
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("vault_add_secret_btn"),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(imageVector = VaultIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Text("Add Secret")
+                                }
+                            }
+                        }
+                        if (onCreateVaultNote != null) {
+                            OutlinedButton(
+                                onClick = onCreateVaultNote,
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("vault_new_note_btn"),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(imageVector = VaultIcons.Note, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Text("New Vault Note")
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onExportPackage,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("vault_export_btn"),
+                        ) { Text("Export Package") }
+                        OutlinedButton(
+                            onClick = onImportPackage,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("vault_import_btn"),
+                        ) { Text("Import Package") }
+                    }
+                }
                 if (state.secrets.isEmpty() && state.packages.isEmpty()) {
                     item(key = "vault_empty") {
                         Card(
@@ -813,7 +837,7 @@ private fun VaultTransitionStepperCard(
                         )
                     }
                     Text(
-                        text = "${step.stageIndex}. ${step.label}",
+                        text = step.label,
                         style = MaterialTheme.typography.bodyMedium,
                         color = ink,
                     )

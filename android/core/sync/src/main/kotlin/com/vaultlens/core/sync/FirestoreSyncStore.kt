@@ -63,8 +63,15 @@ class FirestoreSyncStore(
             .collection("operations").document(operationId)
         val snap = suspendCancellableCoroutine { cont ->
             docRef.get(Source.SERVER)
-                .addOnSuccessListener { cont.resume(it) }
-                .addOnFailureListener { cont.resumeWithException(it) }
+                .addOnSuccessListener {
+                    if (cont.isActive) cont.resume(it)
+                }
+                .addOnFailureListener {
+                    if (cont.isActive) cont.resumeWithException(it)
+                }
+                .addOnCanceledListener {
+                    cont.cancel()
+                }
         }
         if (!snap.exists()) return null
         val digest = snap.getString("digest") ?: return null
@@ -86,8 +93,15 @@ class FirestoreSyncStore(
             }
             val snap = suspendCancellableCoroutine { cont ->
                 query.get(Source.SERVER)
-                    .addOnSuccessListener { cont.resume(it) }
-                    .addOnFailureListener { cont.resumeWithException(it) }
+                    .addOnSuccessListener {
+                        if (cont.isActive) cont.resume(it)
+                    }
+                    .addOnFailureListener {
+                        if (cont.isActive) cont.resumeWithException(it)
+                    }
+                    .addOnCanceledListener {
+                        cont.cancel()
+                    }
             }
             val docs = snap.documents
             for (doc in docs) {
@@ -127,9 +141,10 @@ class FirestoreSyncStore(
                 }
 
                 if (existingOp.exists()) {
-                    val remoteDigest = existingOp.getString("digest")
-                    val remoteResult = existingOp.getString("result") ?: existingOp.getString("status") ?: "applied"
-                    return@runTransaction if (remoteDigest == digestHex) {
+                    val remoteResult = (existingOp.get("result") as? String)
+                        ?: (existingOp.get("status") as? String)
+                        ?: "applied"
+                    return@runTransaction if (matchesExistingReceipt(existingOp, op, digestHex)) {
                         if (remoteResult == "conflict") {
                             SyncDispatchOutcome.ConflictDetected(remoteRev ?: "", remoteTombstone)
                         } else {
@@ -158,8 +173,15 @@ class FirestoreSyncStore(
                 tx.set(opDoc, receiptDocumentMap(op, digestHex, "applied"))
                 SyncDispatchOutcome.Applied
             }
-                .addOnSuccessListener { cont.resume(it) }
-                .addOnFailureListener { cont.resumeWithException(it) }
+                .addOnSuccessListener {
+                    if (cont.isActive) cont.resume(it)
+                }
+                .addOnFailureListener {
+                    if (cont.isActive) cont.resumeWithException(it)
+                }
+                .addOnCanceledListener {
+                    cont.cancel()
+                }
         }
     }
 
@@ -180,8 +202,15 @@ class FirestoreSyncStore(
                 }
                 null
             }
-                .addOnSuccessListener { cont.resume(Unit) }
-                .addOnFailureListener { cont.resumeWithException(it) }
+                .addOnSuccessListener {
+                    if (cont.isActive) cont.resume(Unit)
+                }
+                .addOnFailureListener {
+                    if (cont.isActive) cont.resumeWithException(it)
+                }
+                .addOnCanceledListener {
+                    cont.cancel()
+                }
         }
     }
 
@@ -294,9 +323,88 @@ class FirestoreSyncStore(
         "result" to result,
     )
 
+    private fun matchesExistingReceipt(
+        existingOp: DocumentSnapshot,
+        op: SyncOperation,
+        digestHex: String,
+    ): Boolean {
+        val rawDigest = existingOp.get("digest") as? String ?: return false
+        val rawRecordId = existingOp.get("recordId")
+        if (rawRecordId != null && rawRecordId !is String) return false
+        val rawTargetRevision = existingOp.get("targetRevision")
+        if (rawTargetRevision != null && rawTargetRevision !is String) return false
+        val rawGeneration = existingOp.get("generation")
+        if (rawGeneration != null && rawGeneration !is Number) return false
+        val rawDeviceId = existingOp.get("deviceId")
+        if (rawDeviceId != null && rawDeviceId !is String) return false
+        val rawNamespace = existingOp.get("namespace")
+        if (rawNamespace != null && rawNamespace !is String) return false
+        val rawTier = existingOp.get("tier")
+        if (rawTier != null && rawTier !is String) return false
+        return receiptMatchesOperation(
+            op = op,
+            digestHex = digestHex,
+            remoteDigest = rawDigest,
+            remoteRecordId = rawRecordId as? String,
+            remoteTargetRevision = rawTargetRevision as? String,
+            remoteGeneration = (rawGeneration as? Number)?.toLong(),
+            remoteDeviceId = rawDeviceId as? String,
+            remoteNamespace = rawNamespace as? String,
+            remoteTier = rawTier as? String,
+        )
+    }
+
     companion object {
         private const val REMOTE_FETCH_PAGE_SIZE = 100L
         private val configuredInstances = ConcurrentHashMap<String, Boolean>()
+
+        internal fun receiptMatchesOperation(
+            op: SyncOperation,
+            digestHex: String,
+            remoteDigest: String?,
+            remoteRecordId: String? = null,
+            remoteTargetRevision: String? = null,
+            remoteGeneration: Long? = null,
+            remoteDeviceId: String? = null,
+            remoteNamespace: String? = null,
+            remoteTier: String? = null,
+        ): Boolean {
+            if (remoteDigest != digestHex) return false
+            if (remoteRecordId != null && remoteRecordId != op.recordId) return false
+            if (remoteTargetRevision != null && remoteTargetRevision != op.targetRevision) return false
+            if (remoteGeneration != null && remoteGeneration != op.generation) return false
+            if (remoteDeviceId != null && remoteDeviceId != op.deviceId) return false
+            if (remoteNamespace != null && remoteNamespace != op.namespace) return false
+            if (remoteTier != null && remoteTier != op.tier.name) return false
+            return true
+        }
+
+        internal fun configureInstanceSettings(
+            instanceKey: String,
+            readSettings: () -> FirebaseFirestoreSettings,
+            writeSettings: (FirebaseFirestoreSettings) -> Unit,
+        ) {
+            if (configuredInstances[instanceKey] == true) {
+                return
+            }
+            synchronized(configuredInstances) {
+                if (configuredInstances[instanceKey] != true) {
+                    try {
+                        if (readSettings().cacheSettings !is MemoryCacheSettings) {
+                            writeSettings(buildNonPersistentSettings())
+                        }
+                    } catch (e: IllegalStateException) {
+                        if (readSettings().cacheSettings !is MemoryCacheSettings) {
+                            throw SecurityException("POLICY_DENIED", e)
+                        }
+                    }
+                    if (readSettings().cacheSettings !is MemoryCacheSettings) {
+                        throw SecurityException("POLICY_DENIED")
+                    }
+                    configuredInstances[instanceKey] = true
+                }
+            }
+        }
 
         /**
          * Returns the FirebaseFirestore instance for [app] configured ONCE with
@@ -305,13 +413,11 @@ class FirestoreSyncStore(
         fun defaultConfiguredFirestore(app: FirebaseApp): FirebaseFirestore {
             val db = FirebaseFirestore.getInstance(app)
             val instanceKey = "${app.name}:${System.identityHashCode(db)}"
-            if (configuredInstances.putIfAbsent(instanceKey, true) == null) {
-                runCatching {
-                    if (db.firestoreSettings.cacheSettings !is MemoryCacheSettings) {
-                        db.firestoreSettings = buildNonPersistentSettings()
-                    }
-                }
-            }
+            configureInstanceSettings(
+                instanceKey = instanceKey,
+                readSettings = { db.firestoreSettings },
+                writeSettings = { db.firestoreSettings = it },
+            )
             return db
         }
 

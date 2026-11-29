@@ -7,7 +7,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -354,6 +356,73 @@ class ArtifactWorkspaceTest {
         assertEquals(0, composeRule.onAllNodesWithTag("artifact_workspace_panel").fetchSemanticsNodes().size)
         composeRule.onNodeWithTag("execution_inspector_sheet").assertIsDisplayed()
         composeRule.onNodeWithText("Execution Inspector").assertIsDisplayed()
+    }
+
+    @Test
+    fun `opening and dismissing ExecutionInspectorSheet preserves unhoisted chatContent state`() {
+        var showInspector by mutableStateOf(false)
+
+        composeRule.setContent {
+            VaultLensTheme {
+                CompositionLocalProvider(
+                    LocalAdaptiveShellPosture provides AdaptiveShellPosture(
+                        widthDp = 1000,
+                        suiteType = NavigationSuiteType.NavigationDrawer,
+                    )
+                ) {
+                    ArtifactWorkspaceAdaptiveLayout(
+                        workspaceState = ArtifactWorkspaceUiState(),
+                        showInspector = showInspector,
+                        isVaultUnlocked = false,
+                        onSelectArtifact = {},
+                        onSelectTab = {},
+                        onToggleFullscreen = {},
+                        onCloseWorkspace = {},
+                        inspectorContent = {
+                            ExecutionInspectorSheet(
+                                traces = emptyList(),
+                                onDismiss = { showInspector = false },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        },
+                        chatContent = {
+                            var localFilterCount by remember { mutableIntStateOf(0) }
+                            androidx.compose.foundation.layout.Column {
+                                androidx.compose.material3.Button(
+                                    onClick = { localFilterCount += 1 },
+                                    modifier = Modifier.testTag("increment_unhoisted_state_btn"),
+                                ) {
+                                    androidx.compose.material3.Text("Count: $localFilterCount")
+                                }
+                                androidx.compose.material3.Button(
+                                    onClick = { showInspector = true },
+                                    modifier = Modifier.testTag("open_inspector_btn"),
+                                ) {
+                                    androidx.compose.material3.Text("Inspect")
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("increment_unhoisted_state_btn").performClick()
+        composeRule.onNodeWithTag("increment_unhoisted_state_btn").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Count: 2").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("open_inspector_btn").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("execution_inspector_sheet").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("increment_unhoisted_state_btn").fetchSemanticsNodes().size)
+
+        composeRule.onNodeWithTag("execution_inspector_close_btn").performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, composeRule.onAllNodesWithTag("execution_inspector_sheet").fetchSemanticsNodes().size)
+        composeRule.onNodeWithText("Count: 2").assertIsDisplayed()
     }
 
     @Test

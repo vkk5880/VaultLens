@@ -8,8 +8,8 @@ import com.vaultlens.core.crypto.VaultSessionEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.min
 
 data class VaultRamEntry(
     val recordId: String,
@@ -55,9 +55,9 @@ class VaultRamSearchIndex(
         body: String,
     ) {
         if (kind == RecordKind.SECRET) return
-        if (!vaultSession.isCurrent(access, policyEpoch)) return
 
         synchronized(lock) {
+            if (!vaultSession.isCurrent(access, policyEpoch)) return
             if (boundGeneration != access.unlockGeneration) {
                 clearLocked()
                 boundGeneration = access.unlockGeneration
@@ -89,8 +89,9 @@ class VaultRamSearchIndex(
             clear()
             return emptyList()
         }
-        val queryTokens = tokenize(rawQuery)
-        if (queryTokens.isEmpty()) return emptyList()
+        val queryTerms = parseQueryTerms(rawQuery)
+        if (queryTerms.isEmpty()) return emptyList()
+        val boundedLimit = limit.coerceIn(1, 50)
 
         synchronized(lock) {
             if (boundGeneration != access.unlockGeneration) {
@@ -99,13 +100,32 @@ class VaultRamSearchIndex(
             }
             val matchedIds = entries.keys.filter { id ->
                 val entry = entries[id] ?: return@filter false
-                queryTokens.all { it in entry.tokens }
+                val haystack by lazy(LazyThreadSafetyMode.NONE) {
+                    Normalizer.normalize("${entry.title}\n${entry.body}", Normalizer.Form.NFC).lowercase()
+                }
+                queryTerms.all { term ->
+                    when {
+                        NormalFtsIndex.containsCjk(term.text) ->
+                            term.text in entry.tokens || haystack.contains(term.text)
+                        term.isPrefix ->
+                            entry.tokens.any { it.startsWith(term.text) }
+                        else ->
+                            term.text in entry.tokens
+                    }
+                }
             }
             return matchedIds.mapNotNull { entries[it] }
                 .sortedByDescending { entry ->
-                    queryTokens.count { token -> entry.title.lowercase().contains(token) }
+                    val normTitle = Normalizer.normalize(entry.title, Normalizer.Form.NFC).lowercase()
+                    queryTerms.count { term -> normTitle.contains(term.text) }
                 }
-                .take(min(limit, 50))
+                .take(boundedLimit)
+        }
+    }
+
+    fun removeRecord(recordId: String) {
+        synchronized(lock) {
+            removeLocked(recordId)
         }
     }
 
@@ -120,7 +140,11 @@ class VaultRamSearchIndex(
     private fun removeLocked(recordId: String) {
         val old = entries.remove(recordId) ?: return
         for (token in old.tokens) {
-            inverted[token]?.remove(recordId)
+            val postings = inverted[token] ?: continue
+            postings.remove(recordId)
+            if (postings.isEmpty()) {
+                inverted.remove(token)
+            }
         }
     }
 
@@ -130,13 +154,100 @@ class VaultRamSearchIndex(
         boundGeneration = -1L
     }
 
-    private fun tokenize(text: String): Set<String> =
-        TOKEN_REGEX.findAll(text.lowercase())
-            .map { it.value }
-            .filter { it.length >= 2 }
-            .toSet()
+    private fun tokenize(text: String): Set<String> {
+        val normalized = Normalizer.normalize(text, Normalizer.Form.NFC).lowercase()
+        val out = LinkedHashSet<String>()
+        for (match in TOKEN_REGEX.findAll(normalized)) {
+            val word = match.value
+            if (NormalFtsIndex.isIndexableKeyword(word)) {
+                out += word
+            }
+            if (NormalFtsIndex.containsCjk(word)) {
+                addCjkAndSubTokens(word, out)
+            }
+        }
+        return out
+    }
+
+    private fun addCjkAndSubTokens(word: String, out: MutableSet<String>) {
+        val cjkRun = ArrayList<String>()
+        val nonCjkBuf = StringBuilder()
+
+        fun flushCjk() {
+            for (idx in cjkRun.indices) {
+                out += cjkRun[idx]
+                if (idx + 1 < cjkRun.size) {
+                    out += cjkRun[idx] + cjkRun[idx + 1]
+                }
+            }
+            cjkRun.clear()
+        }
+
+        fun flushNonCjk() {
+            if (nonCjkBuf.isNotEmpty()) {
+                val sub = nonCjkBuf.toString()
+                if (NormalFtsIndex.isIndexableKeyword(sub)) {
+                    out += sub
+                }
+                nonCjkBuf.setLength(0)
+            }
+        }
+
+        var i = 0
+        while (i < word.length) {
+            val cp = word.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            if (NormalFtsIndex.isCjkCodePoint(cp)) {
+                flushNonCjk()
+                // Attach any trailing combining marks to this CJK base character
+                var end = i + charCount
+                while (end < word.length) {
+                    val nextCp = word.codePointAt(end)
+                    val type = Character.getType(nextCp).toByte()
+                    if (type == Character.NON_SPACING_MARK ||
+                        type == Character.COMBINING_SPACING_MARK ||
+                        type == Character.ENCLOSING_MARK
+                    ) {
+                        end += Character.charCount(nextCp)
+                    } else {
+                        break
+                    }
+                }
+                cjkRun += word.substring(i, end)
+                i = end
+            } else {
+                flushCjk()
+                nonCjkBuf.appendCodePoint(cp)
+                i += charCount
+            }
+        }
+        flushCjk()
+        flushNonCjk()
+    }
+
+    private data class RamQueryTerm(
+        val text: String,
+        val isPrefix: Boolean,
+    )
+
+    private fun parseQueryTerms(raw: String): List<RamQueryTerm> {
+        val normalized = Normalizer.normalize(raw, Normalizer.Form.NFC)
+            .replace(CLITIC_SUFFIX_REGEX, "")
+            .lowercase()
+        val out = ArrayList<RamQueryTerm>()
+        for (match in QUERY_TOKEN_REGEX.findAll(normalized)) {
+            val word = match.groupValues[1]
+            val isPrefix = match.groupValues[2] == "*"
+            if (NormalFtsIndex.isIndexableKeyword(word) || (isPrefix && word.isNotEmpty())) {
+                out += RamQueryTerm(word, isPrefix)
+            }
+        }
+        return out
+    }
 
     companion object {
-        private val TOKEN_REGEX = Regex("""[\p{L}\p{N}_-]+""")
+        private val CLITIC_SUFFIX_REGEX = Regex("""['’‘](?:s|re|ve|ll|d|m|t)\b""", RegexOption.IGNORE_CASE)
+        private val TOKEN_REGEX = Regex("""[\p{L}\p{N}\p{M}]+""")
+        private val QUERY_TOKEN_REGEX = Regex("""([\p{L}\p{N}\p{M}]+)(\*)?""")
     }
 }

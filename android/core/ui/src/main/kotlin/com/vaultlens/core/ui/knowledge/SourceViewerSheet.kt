@@ -32,7 +32,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -59,8 +62,13 @@ fun SourceViewerSheet(
     showCloseAction: Boolean = true,
     onEditNote: ((String) -> Unit)? = null,
     onAskAboutSource: ((KnowledgeSourceUi) -> Unit)? = null,
+    onInternalCitationClick: (String) -> Unit = {},
+    onExternalLinkConfirmed: ((String) -> Unit)? = null,
+    onCopyCodeBlock: ((String) -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
+    val clipboardManager = LocalClipboardManager.current
+    val uriHandler = LocalUriHandler.current
     val isSealed = source.isVault && !isVaultUnlocked
 
     val policyFg = when {
@@ -103,13 +111,12 @@ fun SourceViewerSheet(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Column(
-                    modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
@@ -227,17 +234,18 @@ fun SourceViewerSheet(
                         .fillMaxWidth()
                         .testTag("source_viewer_page_indicator"),
                 ) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
                             text = "Page $activePage of ${source.totalPages}",
                             style = MaterialTheme.typography.labelMedium,
                             color = trust.primaryInk,
+                            modifier = Modifier.align(Alignment.CenterVertically),
                         )
                         if (onPageChange != null && source.totalPages > 1) {
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -308,9 +316,10 @@ fun SourceViewerSheet(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         source.metadataRows.forEach { (key, value) ->
-                            Row(
+                            FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(key, style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
                                 Text(value, style = MaterialTheme.typography.labelMedium, color = trust.primaryInk)
@@ -392,9 +401,21 @@ fun SourceViewerSheet(
                 SafeMarkdownBlock(
                     markdown = source.rawContentPreview,
                     isDeviceOnly = source.isVault || source.sensitivity == "NEVER",
-                    onInternalCitationClick = {},
-                    onExternalLinkConfirmed = {},
-                    onCopyCodeBlock = {},
+                    onInternalCitationClick = onInternalCitationClick,
+                    onExternalLinkConfirmed = { url ->
+                        if (onExternalLinkConfirmed != null) {
+                            onExternalLinkConfirmed(url)
+                        } else {
+                            runCatching { uriHandler.openUri(url) }
+                        }
+                    },
+                    onCopyCodeBlock = { code ->
+                        if (onCopyCodeBlock != null) {
+                            onCopyCodeBlock(code)
+                        } else {
+                            clipboardManager.setText(AnnotatedString(code))
+                        }
+                    },
                 )
             }
 

@@ -1,5 +1,6 @@
 package com.vaultlens.core.sync
 
+import com.vaultlens.core.crypto.CryptoPolicyException
 import com.vaultlens.core.crypto.VaultDek
 import com.vaultlens.core.policy.EffectRequest
 import com.vaultlens.core.policy.NetworkAdmissionBroker
@@ -15,6 +16,31 @@ data class SyncBatchSummary(
     val failedCount: Int,
     val outcomes: List<Pair<String, SyncDispatchOutcome>> = emptyList(),
 )
+
+enum class RemotePullSkipReason {
+    MISSING_WIRE,
+    MALFORMED_WIRE,
+    NAMESPACE_MISMATCH,
+    KEY_ID_MISMATCH,
+}
+
+data class RemotePullMismatch(
+    val recordId: String,
+    val reason: RemotePullSkipReason,
+    val actualNamespace: String? = null,
+    val actualKeyId: String? = null,
+)
+
+data class RemotePullReport(
+    val records: List<UnsealedSyncRecord>,
+    val mismatches: List<RemotePullMismatch> = emptyList(),
+) {
+    val hasKeyOrNamespaceMismatch: Boolean
+        get() = mismatches.any {
+            it.reason == RemotePullSkipReason.NAMESPACE_MISMATCH ||
+                it.reason == RemotePullSkipReason.KEY_ID_MISMATCH
+        }
+}
 
 /**
  * Coordinates fail-closed online sync push & pull exclusively through NetworkAdmissionBroker.
@@ -48,6 +74,10 @@ class SyncEngine(
         }
         if (row.state != DurableSyncOutbox.STATE_PENDING) {
             return SyncDispatchOutcome.Rejected("POLICY_DENIED")
+        }
+        if (row.attempts >= DurableSyncOutbox.MAX_FOREGROUND_ATTEMPTS) {
+            outbox.transitionState(profileId, operationId, DurableSyncOutbox.STATE_QUARANTINED)
+            return SyncDispatchOutcome.Rejected("MAX_ATTEMPTS_EXCEEDED")
         }
 
         // Persist `uncertain` BEFORE network dispatch
@@ -183,23 +213,90 @@ class SyncEngine(
         expectedNamespace: String,
         expectedKeyId: String,
         isCancelled: () -> Boolean = { false },
+        onMismatch: ((RemotePullMismatch) -> Unit)? = null,
     ): List<UnsealedSyncRecord> {
-        val snapshots = pullRemoteRecords(uid, grant)
-        return snapshots.mapNotNull { snap ->
-            val wire = snap.wire ?: return@mapNotNull null
-            val parsed = runCatching { SyncWireCodec.parseOperation(wire) }.getOrNull() ?: return@mapNotNull null
-            if (parsed.sealed.identity.keyId != expectedKeyId || parsed.namespace != expectedNamespace) {
-                return@mapNotNull null
-            }
-            SyncCrypto.unsealRemoteRecord(
-                dek = dek,
-                snapshot = snap,
-                expectedUid = uid,
-                expectedNamespace = expectedNamespace,
-                expectedKeyId = expectedKeyId,
-                isCancelled = isCancelled,
-            )
+        val report = pullAndUnsealRemoteRecordsWithReport(
+            uid = uid,
+            grant = grant,
+            dek = dek,
+            expectedNamespace = expectedNamespace,
+            expectedKeyId = expectedKeyId,
+            isCancelled = isCancelled,
+        )
+        if (onMismatch != null) {
+            report.mismatches.forEach(onMismatch)
         }
+        return report.records
+    }
+
+    suspend fun pullAndUnsealRemoteRecordsWithReport(
+        uid: String,
+        grant: EffectRequest,
+        dek: VaultDek,
+        expectedNamespace: String,
+        expectedKeyId: String,
+        isCancelled: () -> Boolean = { false },
+    ): RemotePullReport {
+        val snapshots = pullRemoteRecords(uid, grant)
+        val records = mutableListOf<UnsealedSyncRecord>()
+        val mismatches = mutableListOf<RemotePullMismatch>()
+        for (snap in snapshots) {
+            val wire = snap.wire
+            if (wire == null) {
+                mismatches += RemotePullMismatch(
+                    recordId = snap.recordId,
+                    reason = RemotePullSkipReason.MISSING_WIRE,
+                )
+                continue
+            }
+            val parsed = runCatching { SyncWireCodec.parseOperation(wire) }.getOrNull()
+            if (parsed == null) {
+                mismatches += RemotePullMismatch(
+                    recordId = snap.recordId,
+                    reason = RemotePullSkipReason.MALFORMED_WIRE,
+                )
+                continue
+            }
+            if (parsed.namespace != expectedNamespace) {
+                mismatches += RemotePullMismatch(
+                    recordId = snap.recordId,
+                    reason = RemotePullSkipReason.NAMESPACE_MISMATCH,
+                    actualNamespace = parsed.namespace,
+                    actualKeyId = parsed.sealed.identity.keyId,
+                )
+                continue
+            }
+            if (parsed.sealed.identity.keyId != expectedKeyId) {
+                mismatches += RemotePullMismatch(
+                    recordId = snap.recordId,
+                    reason = RemotePullSkipReason.KEY_ID_MISMATCH,
+                    actualNamespace = parsed.namespace,
+                    actualKeyId = parsed.sealed.identity.keyId,
+                )
+                continue
+            }
+            val unsealed = try {
+                SyncCrypto.unsealRemoteRecord(
+                    dek = dek,
+                    snapshot = snap,
+                    expectedUid = uid,
+                    expectedNamespace = expectedNamespace,
+                    expectedKeyId = expectedKeyId,
+                    isCancelled = isCancelled,
+                )
+            } catch (e: CryptoPolicyException) {
+                if (e.message == "STALE_OPERATION" || isCancelled()) {
+                    throw e
+                }
+                mismatches += RemotePullMismatch(
+                    recordId = snap.recordId,
+                    reason = RemotePullSkipReason.MALFORMED_WIRE,
+                )
+                continue
+            }
+            records += unsealed
+        }
+        return RemotePullReport(records = records, mismatches = mismatches)
     }
 
     suspend fun reconcileUncertain(

@@ -18,11 +18,13 @@ import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.OnlineAdapterHandle
 import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.ScopedEffect
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -51,7 +53,7 @@ interface LiveTransportHandle {
  * and limited-use App Check tokens.
  */
 class FirebaseLiveTransportHandle(
-    private val modelId: String = DEFAULT_LIVE_MODEL_ID,
+    internal val modelId: String = DEFAULT_LIVE_MODEL_ID,
 ) : LiveTransportHandle {
     private val mutex = Mutex()
     private var activeSession: LiveSession? = null
@@ -128,6 +130,8 @@ class LiveVoiceSessionController(
     private val transport: LiveTransportHandle = FirebaseLiveTransportHandle(),
     val liveGateEnabled: Boolean = false,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val modelId: String = (transport as? FirebaseLiveTransportHandle)?.modelId
+        ?: FirebaseLiveTransportHandle.DEFAULT_LIVE_MODEL_ID,
 ) : OnlineAdapterHandle {
 
     private val _state = MutableStateFlow(LiveSessionState.IDLE)
@@ -159,6 +163,9 @@ class LiveVoiceSessionController(
         grant: EffectRequest,
     ) {
         if (!liveGateEnabled) throw PolicyDeniedException("CAPABILITY_UNAVAILABLE")
+        if (modelId !in HybridInferenceAdapter.ALLOWED_CLOUD_MODELS) {
+            throw PolicyDeniedException("INVALID_INPUT")
+        }
         if (!publicOnlyConsentConfirmed || vaultActive || _state.value != LiveSessionState.CONSENT) {
             throw PolicyDeniedException("POLICY_DENIED")
         }
@@ -170,12 +177,11 @@ class LiveVoiceSessionController(
             sessionGeneration.incrementAndGet()
         }
         try {
-            broker.executeEffect(grant, ScopedEffect.CloudAi("gemini-live", "live-voice-session")) {
+            broker.executeEffect(grant, ScopedEffect.CloudAi(modelId, "live-voice-session")) {
                 transport.connect(publicOnlyDisclosureAccepted = true)
             }
             lifecycleMutex.withLock {
                 if (_state.value != LiveSessionState.CONNECTING || sessionGeneration.get() != gen) {
-                    runCatching { transport.closeMicAndSocket() }
                     throw PolicyDeniedException("STALE_OPERATION")
                 }
                 sessionStartMs = nowMs()
@@ -184,9 +190,18 @@ class LiveVoiceSessionController(
                 _state.value = LiveSessionState.ACTIVE
             }
         } catch (t: Throwable) {
-            runCatching { transport.closeMicAndSocket() }
-            if (_state.value == LiveSessionState.CONNECTING && sessionGeneration.get() == gen) {
-                _state.value = LiveSessionState.CLOSED
+            withContext(NonCancellable) {
+                runCatching { transport.closeMicAndSocket() }
+                lifecycleMutex.withLock {
+                    val abortedWhileConnecting =
+                        _state.value != LiveSessionState.CONNECTING || sessionGeneration.get() != gen
+                    if (_state.value == LiveSessionState.CONNECTING || _state.value == LiveSessionState.STOPPING) {
+                        _state.value = LiveSessionState.CLOSED
+                    }
+                    if (abortedWhileConnecting) {
+                        throw PolicyDeniedException("STALE_OPERATION")
+                    }
+                }
             }
             throw t
         }

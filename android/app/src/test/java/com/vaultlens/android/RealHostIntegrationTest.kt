@@ -8,12 +8,20 @@ import com.vaultlens.android.bootstrap.FirebaseBootstrap
 import com.vaultlens.android.bootstrap.FirebasePairingConfig
 import com.vaultlens.android.runtime.VaultLensAppContainer
 import com.vaultlens.android.ui.VaultLensWorkspaceViewModel
+import com.vaultlens.core.ai.ChatRunEvent
+import com.vaultlens.core.ai.ChatRunKey
+import com.vaultlens.core.ai.ComposerMode
+import com.vaultlens.core.ai.ExecutionTrace
+import com.vaultlens.core.ai.TraceStatus
 import com.vaultlens.core.contracts.EgressPolicy
+import com.vaultlens.core.contracts.ObservedInferenceSource
+import com.vaultlens.core.contracts.RequestedSdkMode
 import com.vaultlens.core.contracts.SyncPolicy
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -170,19 +178,73 @@ class RealHostIntegrationTest {
         val exportedJson = vm.exportVaultBackupJson()
         assertNotNull(exportedJson)
 
-        // Delete vault items then re-import backup archive
-        val itemIds = vm.state.value.vault.packages.map { it.packageId }
-        assertTrue(itemIds.size >= 2)
+        // Secrets remain strictly in Protected Secrets (never duplicated in Vault Notes & Packages)
+        assertEquals(1, vm.state.value.vault.secrets.size)
+        assertEquals(1, vm.state.value.vault.packages.size)
+        assertFalse(vm.state.value.vault.packages.any { it.label == "Router Key" })
+
+        // Delete vault items then re-import backup archive while locked (simulating ON_STOP during SAF picker)
+        val itemIds = vm.state.value.vault.packages.map { it.packageId } +
+            vm.state.value.vault.secrets.map { it.secretId }
+        assertEquals(2, itemIds.size)
         itemIds.forEach { id ->
             vm.onDeleteVaultItem(id)
         }
-        waitUntil { vm.state.value.vault.packages.isEmpty() }
+        waitUntil { vm.state.value.vault.packages.isEmpty() && vm.state.value.vault.secrets.isEmpty() }
 
-        vm.onImportVaultBackupArchive(exportedJson!!.toByteArray(Charsets.UTF_8), pass)
-        waitUntil {
-            vm.state.value.vault.secrets.any { it.label == "Router Key" } &&
+        vm.onLockVaultNow()
+        waitUntil { !vm.state.value.vault.isUnlocked }
+
+        // Wrong passphrase must fail closed and trigger 500ms exponential backoff
+        val wrongOk = vm.importVaultBackupArchive(exportedJson!!.toByteArray(Charsets.UTF_8), "wrong-pass")
+        assertFalse(wrongOk)
+        assertFalse(vm.state.value.vault.isUnlocked)
+
+        // Wait past the 500ms lockout window, then verify correct passphrase unlocks and restores
+        Thread.sleep(600)
+        val importDone = vm.importVaultBackupArchive(exportedJson.toByteArray(Charsets.UTF_8), pass)
+        assertTrue(
+            "importVaultBackupArchive failed: error=${vm.state.value.vault.errorMessage}, isUnlocked=${vm.state.value.vault.isUnlocked}",
+            importDone,
+        )
+        waitUntil(10_000L) {
+            vm.state.value.vault.isUnlocked &&
+                vm.state.value.vault.secrets.any { it.label == "Router Key" } &&
                 vm.state.value.vault.packages.any { it.label == "Private Door Code" }
         }
+    }
+
+    @Test
+    fun `normal chats persist while Vault is unlocked and regenerate plus edit-resend work cleanly`() = runBlocking {
+        vm.onUnlockVaultWithPassphrase("chat-persist-pass-123")
+        waitUntil { vm.state.value.vault.isUnlocked }
+
+        vm.onChatDraftChanged("Check normal field log status")
+        vm.onSendChat()
+        waitUntil {
+            !vm.state.value.chat.isGenerating &&
+                vm.state.value.chat.turns.count { !it.isUser } >= 1
+        }
+
+        val activeId = vm.state.value.chat.activeChatId
+        waitUntil {
+            runBlocking {
+                container.db.chatDao().listTurnsForChat(container.profileId, activeId).size >= 2
+            }
+        }
+        val threadSummary = vm.state.value.chat.threads.first { it.chatId == activeId }
+        assertEquals("Today", threadSummary.dateBucket)
+        assertFalse(threadSummary.isVault)
+
+        // Edit & Resend on assistant turn populates the preceding user prompt
+        val assistantTurn = vm.state.value.chat.turns.last { !it.isUser }
+        vm.onEditAndResendTurn(assistantTurn.turnId)
+        assertEquals("Check normal field log status", vm.state.value.chat.draftText)
+
+        // Regenerate completes via local FTS fallback without hanging
+        vm.onRegenerateTurn()
+        waitUntil { !vm.state.value.chat.isGenerating }
+        assertEquals(1, vm.state.value.chat.turns.count { !it.isUser })
     }
 
     @Test
@@ -214,5 +276,177 @@ class RealHostIntegrationTest {
         assertTrue(consent.redactions.isNotEmpty())
         vm.onCancelSanitizeConsent()
         drainMainAndIo()
+    }
+
+    @Test
+    fun `awaiting approval and sanitize cancel clear active run key so grounded completion is not dropped`() = runBlocking {
+        vm.onToggleDeviceOnly(false)
+        waitUntil { !vm.state.value.chat.isDeviceOnly }
+        vm.onSelectComposerMode("SANITIZE_CLOUD")
+        vm.onChatDraftChanged("Explain solar inverter efficiency")
+        vm.onSendChat()
+        waitUntil { vm.state.value.pendingConsent.isOpen }
+
+        val chatId = vm.state.value.chat.activeChatId
+        val epoch = container.epochStore.epoch.value
+
+        // Cancel consent first and verify Planning -> Cancel also leaves activeChatRunKey clear
+        vm.onCancelSanitizeConsent()
+        assertFalse(vm.state.value.pendingConsent.isOpen)
+        assertFalse(vm.state.value.chat.isGenerating)
+
+        val cancelledThenGroundedKey = ChatRunKey(
+            profileId = container.profileId,
+            chatId = chatId,
+            turnId = "grounded-after-cancel-turn",
+            attemptId = "grounded-after-cancel-attempt",
+            policyEpoch = epoch,
+        )
+        vm.processChatEvent(
+            ChatRunEvent.Planning(
+                key = ChatRunKey(
+                    profileId = container.profileId,
+                    chatId = chatId,
+                    turnId = "stale-planning-turn",
+                    attemptId = "stale-planning-attempt",
+                    policyEpoch = epoch,
+                )
+            )
+        )
+        vm.onCancelSanitizeConsent()
+        vm.processChatEvent(
+            ChatRunEvent.Completed(
+                key = cancelledThenGroundedKey,
+                finalText = "Grounded answer after cancel",
+                citations = emptyList(),
+                trace = ExecutionTrace(
+                    traceId = "trace-after-cancel",
+                    attemptId = cancelledThenGroundedKey.attemptId,
+                    policyEpoch = epoch,
+                    requestedComposerMode = ComposerMode.CLOUD_ONLY,
+                    effectiveSdkMode = RequestedSdkMode.ONLY_IN_CLOUD,
+                    observedSource = ObservedInferenceSource.IN_CLOUD,
+                    routeReason = "grounded-cloud-search",
+                    redactionApplied = false,
+                    toolCallCount = 1,
+                    firstTokenDurationMs = 10L,
+                    totalDurationMs = 15L,
+                    status = TraceStatus.COMPLETED,
+                ),
+            )
+        )
+        waitUntil {
+            vm.state.value.chat.turns.any { !it.isUser && it.markdownBody.contains("Grounded answer after cancel") }
+        }
+
+        // Now trigger AwaitingApproval and immediately deliver a new-turn grounded completion
+        vm.onChatDraftChanged("Explain battery charge controller sizing")
+        vm.onSendChat()
+        waitUntil { vm.state.value.pendingConsent.isOpen }
+
+        val groundedAfterApprovalKey = ChatRunKey(
+            profileId = container.profileId,
+            chatId = chatId,
+            turnId = "grounded-after-approval-turn",
+            attemptId = "grounded-after-approval-attempt",
+            policyEpoch = epoch,
+        )
+        vm.processChatEvent(
+            ChatRunEvent.Completed(
+                key = groundedAfterApprovalKey,
+                finalText = "Grounded answer after approval",
+                citations = emptyList(),
+                trace = ExecutionTrace(
+                    traceId = "trace-after-approval",
+                    attemptId = groundedAfterApprovalKey.attemptId,
+                    policyEpoch = epoch,
+                    requestedComposerMode = ComposerMode.CLOUD_ONLY,
+                    effectiveSdkMode = RequestedSdkMode.ONLY_IN_CLOUD,
+                    observedSource = ObservedInferenceSource.IN_CLOUD,
+                    routeReason = "grounded-cloud-search",
+                    redactionApplied = false,
+                    toolCallCount = 1,
+                    firstTokenDurationMs = 12L,
+                    totalDurationMs = 18L,
+                    status = TraceStatus.COMPLETED,
+                ),
+            )
+        )
+        waitUntil {
+            vm.state.value.chat.turns.any { !it.isUser && it.markdownBody.contains("Grounded answer after approval") }
+        }
+    }
+
+    @Test
+    fun `attaching normal photo while Device Only is ON preserves cloud attachment eligibility once turned OFF`() {
+        assertTrue(vm.state.value.chat.isDeviceOnly)
+        assertFalse(vm.state.value.vault.isUnlocked)
+
+        val minimalJpeg = byteArrayOf(
+            0xFF.toByte(),
+            0xD8.toByte(),
+            0xFF.toByte(),
+            0xE0.toByte(),
+        )
+        vm.onAttachImage(
+            filename = "meter.jpg",
+            mime = "image/jpeg",
+            bytes = minimalJpeg,
+            width = 640,
+            height = 480,
+        )
+        assertEquals("meter.jpg", vm.state.value.pendingImageName)
+        assertEquals("NORMAL", vm.state.value.chat.pendingAttachments.single().tierLabel)
+
+        vm.onToggleDeviceOnly(false)
+        waitUntil { !vm.state.value.chat.isDeviceOnly }
+
+        vm.onSelectComposerMode("SANITIZE_CLOUD")
+        vm.onChatDraftChanged("Check this meter reading")
+        vm.onSendChat()
+        waitUntil { vm.state.value.pendingConsent.isOpen }
+
+        assertEquals(1, vm.state.value.pendingConsent.attachmentCount)
+        vm.onCancelSanitizeConsent()
+        drainMainAndIo()
+    }
+
+    @Test
+    fun `onRegenerateTurn mints fresh cloud grant or clears consumed grant without STALE_OPERATION`() {
+        vm.onToggleDeviceOnly(false)
+        waitUntil { !vm.state.value.chat.isDeviceOnly }
+        vm.onSelectComposerMode("SANITIZE_CLOUD")
+        vm.onChatDraftChanged("Explain standard torque spec conversion")
+        vm.onSendChat()
+        waitUntil { vm.state.value.pendingConsent.isOpen }
+
+        val tracesBeforeApprove = vm.state.value.traces.size
+        vm.onApproveAndSendCloud()
+        waitUntil {
+            !vm.state.value.chat.isGenerating &&
+                vm.state.value.traces.size > tracesBeforeApprove
+        }
+
+        // Regenerate while still online: must mint a fresh grant rather than replaying consumed grant
+        val tracesBeforeRegen = vm.state.value.traces.size
+        vm.onRegenerateTurn()
+        waitUntil {
+            !vm.state.value.chat.isGenerating &&
+                vm.state.value.traces.size > tracesBeforeRegen
+        }
+        assertFalse(vm.state.value.chat.statusAnnouncement.contains("STALE_OPERATION"))
+        assertNotEquals("policy-denied", vm.state.value.traces.first().routeReason)
+
+        // Toggle Device Only back ON and regenerate: must clear grant/approval and evaluate live strict state
+        vm.onToggleDeviceOnly(true)
+        waitUntil { vm.state.value.chat.isDeviceOnly }
+        val tracesBeforeStrictRegen = vm.state.value.traces.size
+        vm.onRegenerateTurn()
+        waitUntil {
+            !vm.state.value.chat.isGenerating &&
+                vm.state.value.traces.size > tracesBeforeStrictRegen
+        }
+        assertFalse(vm.state.value.chat.statusAnnouncement.contains("STALE_OPERATION"))
+        assertNotEquals("policy-denied", vm.state.value.traces.first().routeReason)
     }
 }

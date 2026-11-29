@@ -154,6 +154,7 @@ object CsvDatasetParser {
         var inQuotes = false
         var sawTab = false
         var sawComma = false
+        var sawSemicolon = false
         var i = 0
         while (i < text.length) {
             val ch = text[i]
@@ -167,12 +168,18 @@ object CsvDatasetParser {
                 when (ch) {
                     ',' -> sawComma = true
                     '\t' -> sawTab = true
-                    '\r', '\n' -> if (sawComma || sawTab) break
+                    ';' -> sawSemicolon = true
+                    '\r', '\n' -> if (sawComma || sawTab || sawSemicolon) break
                 }
             }
             i++
         }
-        return if (sawTab && !sawComma) '\t' else ','
+        return when {
+            sawTab && !sawComma -> '\t'
+            sawComma -> ','
+            sawSemicolon -> ';'
+            else -> ','
+        }
     }
 
     private fun inferColumn(name: String, values: List<String?>, defaultZone: String): CsvColumnSchema {
@@ -191,10 +198,13 @@ object CsvDatasetParser {
         }
 
         val moneyMatches = nonNull.map { parseMoneyCell(it) }
-        if (moneyMatches.all { it != null }) {
-            val currencies = moneyMatches.map { it!!.second }.distinct()
-            zeroCount = moneyMatches.count { it!!.first.compareTo(BigDecimal.ZERO) == 0 }
-            val singleCurrency = if (currencies.size == 1) currencies.single() else "MIXED"
+        val parsedMoneyCurrencies = moneyMatches.mapNotNull { it?.second }.distinct()
+        if (parsedMoneyCurrencies.isNotEmpty() &&
+            nonNull.indices.all { idx -> moneyMatches[idx] != null || isBareZeroCell(nonNull[idx]) }
+        ) {
+            val bareZeroCount = nonNull.indices.count { idx -> moneyMatches[idx] == null && isBareZeroCell(nonNull[idx]) }
+            zeroCount = moneyMatches.count { it != null && it.first.compareTo(BigDecimal.ZERO) == 0 } + bareZeroCount
+            val singleCurrency = if (parsedMoneyCurrencies.size == 1) parsedMoneyCurrencies.single() else "MIXED"
             return CsvColumnSchema(
                 name = name,
                 type = CsvColumnType.MONEY,
@@ -362,6 +372,11 @@ object CsvDatasetParser {
         } else {
             unsigned
         }
+    }
+
+    internal fun isBareZeroCell(cell: String): Boolean {
+        val parsed = parsePlainNumericCell(cell) ?: return false
+        return parsed.first.compareTo(BigDecimal.ZERO) == 0
     }
 
     /**

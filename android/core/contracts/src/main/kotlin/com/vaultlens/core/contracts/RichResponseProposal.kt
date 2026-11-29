@@ -373,11 +373,11 @@ object RichResponseProposalValidator {
     private val HTML_TAG_REGEX = Regex("""<\s*/?\s*[A-Za-z!][^>]*>""")
     private val EVENT_ATTR_REGEX = Regex("""\bon(?:load|error|click|mouseover|focus|submit)\s*=""", RegexOption.IGNORE_CASE)
     private val FORBIDDEN_SCHEME_REGEX = Regex(
-        """\b(?:javascript|data|vbscript|file|intent|content|https?|ws|wss|ftp)\s*:""",
+        """\b(?:javascript|vbscript)\s*:|\bdata:\S|\bdata\s*:\s*(?:[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+[^,\s]*,|[^,\s]*;base64\s*,|,)|\b(?:file|intent|content|https?|wss?|ftp)(?::\S|\s*:\s*//)|\bfile\s*:\s*/""",
         RegexOption.IGNORE_CASE,
     )
     private val RAW_SQL_REGEX = Regex(
-        """\b(?:SELECT\s+[\w*,\s.]+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE|CREATE\s+TABLE|UNION\s+(?:ALL\s+)?SELECT|PRAGMA\s+\w+|EXEC(?:UTE)?\s+\w+)""",
+        """\b(?:SELECT\s+\*\s+FROM\s+[\w.`"]+|SELECT\s+(?:DISTINCT\s+)?[\w*().`"]+(?:\s+AS\s+\w+)?(?:\s*,\s*[\w*().`"]+(?:\s+AS\s+\w+)?)*\s+FROM\s+[\w.`"]+\s*(?:;|(?:WHERE|JOIN|INNER\s+JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|CROSS\s+JOIN|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|UNION)\b)|INSERT\s+INTO\s+[\w.`"]+\s*(?:\([^)]*\)\s*)?(?:VALUES\b|SELECT\b|DEFAULT\s+VALUES\b|;)|UPDATE\s+[\w.`"]+\s+SET\s+[\w.`"]+\s*=|DELETE\s+FROM\s+[\w.`"]+\s*(?:;|(?:WHERE|USING|RETURNING)\b)|DROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX|VIEW)\b|ALTER\s+TABLE\s+[\w.`"]+\s*(?:;|(?:ADD|DROP|ALTER|RENAME|MODIFY|COLUMN)\b)|CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\w.`"]+\s*\(|UNION\s+(?:ALL\s+)?SELECT\b|PRAGMA\s+\w+\s*(?:=|\(|;)|EXEC(?:UTE)?\s+(?:IMMEDIATE\b|\w+\s*(?:\(|;)))""",
         RegexOption.IGNORE_CASE,
     )
     private val FORMULA_EXEC_REGEX = Regex("""^(?:\s*=|\s*@[A-Za-z_]+|\s*[+\-]\s*[A-Za-z_]+\s*[(!|])""")
@@ -647,6 +647,9 @@ object RichResponseProposalValidator {
         for (row in block.illustrativeRows) {
             if (row.size > RichProposalCaps.MAX_TABLE_COLUMNS) {
                 return RichProposalValidationResult.Rejected(SafeErrorCode.QUOTA, "Sheet row width exceeds ${RichProposalCaps.MAX_TABLE_COLUMNS}")
+            }
+            if (block.columns.isNotEmpty() && row.size != block.columns.size) {
+                return RichProposalValidationResult.Rejected(SafeErrorCode.INVALID_INPUT, "Sheet row cell count must match columns")
             }
             for (cell in row) {
                 if (cell != null) {
@@ -970,7 +973,7 @@ object RichResponseProposalValidator {
 private val STRIP_HTML_BLOCK_REGEX = Regex("""<\s*(script|style)\b[^>]*>[\s\S]*?<\s*/\s*\1\s*>""", RegexOption.IGNORE_CASE)
 private val STRIP_HTML_TAG_REGEX = Regex("""<\s*/?\s*[A-Za-z!][^>]*>""")
 private val STRIP_SCHEME_URL_REGEX = Regex(
-    """\b(?:javascript|data|vbscript|file|intent|content|https?|ws|wss|ftp)\s*:\S*""",
+    """\b(?:javascript|vbscript)\s*:\s*\S*|\bdata:\S+|\bdata\s*:\s*(?:[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+[^,\s]*,\S*|[^,\s]*;base64\s*,\S*|,\S*)|\b(?:file|intent|content|https?|wss?|ftp)(?::\S+|\s*:\s*//\S*)|\bfile\s*:\s*/\S*""",
     RegexOption.IGNORE_CASE,
 )
 

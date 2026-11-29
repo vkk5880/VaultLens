@@ -10,6 +10,8 @@ import com.vaultlens.core.crypto.VaultAccessScope
 import com.vaultlens.core.crypto.VaultCipher
 import com.vaultlens.core.storage.AttachmentBlobStore
 import com.vaultlens.core.storage.StoredBlobResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -74,7 +76,7 @@ class DocumentIngestor(
         revision: Long,
         vaultAccess: VaultAccessScope? = null,
         vaultCipher: VaultCipher? = null,
-    ): IngestedDocument {
+    ): IngestedDocument = withContext(Dispatchers.IO) {
         if (bytes.isEmpty() || bytes.size > AttachmentBlobStore.MAX_IMPORT_BYTES) {
             throw IngestionRejectedException("QUOTA")
         }
@@ -83,13 +85,12 @@ class DocumentIngestor(
             throw IngestionRejectedException("INVALID_INPUT")
         }
         val detectedMime = detectMagicMime(bytes, safeName, claimedMime)
-        val decodedText = when (detectedMime) {
-            "image/jpeg", "image/png" -> {
-                validateImageBounds(bytes)
-                null
-            }
-            "application/pdf" -> null
-            in SUPPORTED_TEXT_MIMES -> decodeStrictUtf8(bytes)
+        var decodedText: String? = null
+        var extractedPdf: ExtractedPdfContent? = null
+        when (detectedMime) {
+            "image/jpeg", "image/png" -> validateImageBounds(bytes)
+            "application/pdf" -> extractedPdf = extractPdfContent(bytes)
+            in SUPPORTED_TEXT_MIMES -> decodedText = decodeStrictUtf8(bytes)
             else -> throw IngestionRejectedException("INVALID_INPUT")
         }
 
@@ -102,8 +103,20 @@ class DocumentIngestor(
             }
         }
 
-        return when (detectedMime) {
-            "application/pdf" -> extractPdf(safeName, detectedMime, blob, bytes)
+        when (detectedMime) {
+            "application/pdf" -> {
+                val pdf = extractedPdf!!
+                IngestedDocument(
+                    sanitizedFilename = safeName,
+                    detectedMime = detectedMime,
+                    blob = blob,
+                    normalizedText = pdf.normalizedText,
+                    pageLocators = pdf.pageLocators,
+                    originalPdfPages = pdf.originalPdfPages,
+                    partial = pdf.partial,
+                    chunks = pdf.chunks,
+                )
+            }
             "image/jpeg", "image/png" -> IngestedDocument(
                 sanitizedFilename = safeName,
                 detectedMime = detectedMime,
@@ -117,13 +130,15 @@ class DocumentIngestor(
                 val normalized = Normalizer.normalize(rawText, Normalizer.Form.NFC)
                     .replace("\r\n", "\n")
                     .replace('\r', '\n')
+                val (chunks, chunkPartial) = chunkTextWithTruncation(normalized)
                 IngestedDocument(
                     sanitizedFilename = safeName,
                     detectedMime = detectedMime,
                     blob = blob,
                     normalizedText = normalized,
                     pageLocators = emptyList(),
-                    chunks = chunkText(normalized),
+                    partial = chunkPartial,
+                    chunks = chunks,
                 )
             }
         }
@@ -257,7 +272,10 @@ class DocumentIngestor(
     }
 
     private fun checkDimensions(w: Int, h: Int) {
-        if (w <= 0 || h <= 0 || w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION) {
+        if (w <= 0 || h <= 0) {
+            throw IngestionRejectedException("INVALID_INPUT")
+        }
+        if (w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION) {
             throw IngestionRejectedException("QUOTA")
         }
         val decodedArgbBytes = w.toLong() * h.toLong() * 4L
@@ -282,12 +300,15 @@ class DocumentIngestor(
         }
     }
 
-    private fun extractPdf(
-        safeName: String,
-        detectedMime: String,
-        blob: StoredBlobResult,
-        bytes: ByteArray,
-    ): IngestedDocument {
+    private data class ExtractedPdfContent(
+        val normalizedText: String,
+        val pageLocators: List<PageLocator>,
+        val originalPdfPages: Int,
+        val partial: Boolean,
+        val chunks: List<TextChunk>,
+    )
+
+    private fun extractPdfContent(bytes: ByteArray): ExtractedPdfContent {
         ensurePdfBoxInitialized(appContext)
         val doc = try {
             PDDocument.load(ByteArrayInputStream(bytes))
@@ -298,7 +319,7 @@ class DocumentIngestor(
             val totalPages = pdf.numberOfPages
             if (totalPages <= 0) throw IngestionRejectedException("INVALID_INPUT")
             val cappedPages = minOf(totalPages, MAX_PDF_PAGES)
-            val partial = totalPages > MAX_PDF_PAGES
+            var partial = totalPages > MAX_PDF_PAGES
             val stripper = PDFTextStripper().apply {
                 sortByPosition = true
             }
@@ -326,7 +347,11 @@ class DocumentIngestor(
                 locators.add(PageLocator(page = pageNum, start = pageStart, end = pageEnd))
 
                 var pageOffset = 0
-                while (pageOffset < normPage.length && chunks.size < MAX_CHUNKS) {
+                while (pageOffset < normPage.length) {
+                    if (chunks.size >= MAX_CHUNKS) {
+                        partial = true
+                        break
+                    }
                     val sliceEnd = minOf(normPage.length, pageOffset + CHUNK_CHAR_SIZE)
                     val sliceText = normPage.substring(pageOffset, sliceEnd)
                     if (sliceText.isNotEmpty()) {
@@ -344,10 +369,7 @@ class DocumentIngestor(
                 }
             }
 
-            IngestedDocument(
-                sanitizedFilename = safeName,
-                detectedMime = detectedMime,
-                blob = blob,
+            ExtractedPdfContent(
                 normalizedText = sb.toString(),
                 pageLocators = locators,
                 originalPdfPages = totalPages,
@@ -357,8 +379,8 @@ class DocumentIngestor(
         }
     }
 
-    private fun chunkText(normalized: String): List<TextChunk> {
-        if (normalized.isEmpty()) return emptyList()
+    private fun chunkTextWithTruncation(normalized: String): Pair<List<TextChunk>, Boolean> {
+        if (normalized.isEmpty()) return emptyList<TextChunk>() to false
         val chunks = mutableListOf<TextChunk>()
         var offset = 0
         while (offset < normalized.length && chunks.size < MAX_CHUNKS) {
@@ -374,7 +396,8 @@ class DocumentIngestor(
             )
             offset = end
         }
-        return chunks
+        val hitLimit = offset < normalized.length
+        return chunks to hitLimit
     }
 
     companion object {

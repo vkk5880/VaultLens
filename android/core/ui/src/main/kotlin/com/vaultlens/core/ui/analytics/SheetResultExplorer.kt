@@ -13,9 +13,12 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -609,6 +612,7 @@ fun SheetResultExplorer(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .height(IntrinsicSize.Min)
                                     .heightIn(min = 48.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -616,6 +620,7 @@ fun SheetResultExplorer(
                                 Box(
                                     modifier = Modifier
                                         .width(48.dp)
+                                        .fillMaxHeight()
                                         .heightIn(min = 48.dp)
                                         .background(trust.surfaceContainerLow)
                                         .border(width = 0.5.dp, color = trust.outlineSubtle)
@@ -643,6 +648,7 @@ fun SheetResultExplorer(
                                 Row(
                                     modifier = Modifier
                                         .weight(1f)
+                                        .fillMaxHeight()
                                         .clipToBounds()
                                         .horizontalScroll(horizontalScrollState),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -673,6 +679,7 @@ fun SheetResultExplorer(
                                         Box(
                                             modifier = Modifier
                                                 .width(effectiveColumnWidth)
+                                                .fillMaxHeight()
                                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                                 .background(cellBg)
                                                 .border(width = borderWidth, color = borderColor)

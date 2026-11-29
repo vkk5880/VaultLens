@@ -8,10 +8,16 @@ import com.vaultlens.core.crypto.EnvelopeIdentity
 import com.vaultlens.core.crypto.EnvelopePurpose
 import com.vaultlens.core.crypto.VaultAccessScope
 import com.vaultlens.core.crypto.VaultCipher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.RandomAccessFile
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -61,7 +67,7 @@ class AttachmentBlobStore(
     private fun chunkFilename(recordId: String, revision: Long, index: Int): String =
         "chunk_${vaultRecordTagPrefix(recordId)}_${vaultScopePrefix(recordId, revision)}_$index.json"
 
-    suspend fun storeNormalBlob(bytes: ByteArray): StoredBlobResult {
+    suspend fun storeNormalBlob(bytes: ByteArray): StoredBlobResult = withContext(Dispatchers.IO) {
         require(bytes.size <= MAX_IMPORT_BYTES) { "QUOTA" }
         val checksum = sha256Hex(bytes)
         synchronized(fileLock) {
@@ -76,7 +82,7 @@ class AttachmentBlobStore(
                 writeAtomically(file, bytes)
             }
         }
-        return StoredBlobResult(
+        StoredBlobResult(
             blobId = UUID.nameUUIDFromBytes(checksum.toByteArray()).toString(),
             checksumSha256 = checksum,
             bytes = bytes.size.toLong(),
@@ -120,7 +126,7 @@ class AttachmentBlobStore(
             val file = File(root, checksumSha256)
             require(file.canonicalPath.startsWith(root.canonicalPath)) { "POLICY_DENIED" }
             if (!file.exists()) return false
-            return file.delete()
+            return scrubAndDeleteFile(file)
         }
     }
 
@@ -130,7 +136,7 @@ class AttachmentBlobStore(
         revision: Long,
         access: VaultAccessScope,
         cipher: VaultCipher,
-    ): StoredBlobResult {
+    ): StoredBlobResult = withContext(Dispatchers.IO) {
         if (access.job.isCancelled) throw CryptoPolicyException("STALE_OPERATION")
         if (bytes.size > MAX_IMPORT_BYTES) throw CryptoPolicyException("QUOTA")
         val checksum = sha256Hex(bytes)
@@ -186,7 +192,7 @@ class AttachmentBlobStore(
             }
         }
 
-        return StoredBlobResult(
+        StoredBlobResult(
             blobId = manifestId,
             checksumSha256 = checksum,
             bytes = bytes.size.toLong(),
@@ -341,12 +347,19 @@ class AttachmentBlobStore(
         val temp = File(stagingDir(), "tmp_${UUID.randomUUID()}")
         try {
             temp.writeBytes(bytes)
-            if (target.exists()) {
-                target.delete()
-            }
-            if (!temp.renameTo(target)) {
-                target.writeBytes(bytes)
-                temp.delete()
+            try {
+                Files.move(
+                    temp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    temp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
             }
         } finally {
             if (temp.exists()) {
@@ -358,9 +371,19 @@ class AttachmentBlobStore(
     private fun scrubAndDeleteFile(file: File): Boolean {
         if (!file.exists()) return false
         runCatching {
-            val len = file.length().coerceIn(0L, CHUNK_BYTES.toLong() * 2L).toInt()
-            if (len > 0) {
-                file.writeBytes(ByteArray(len))
+            val targetBytes = minOf(file.length(), MAX_IMPORT_BYTES.toLong())
+            if (targetBytes > 0L) {
+                RandomAccessFile(file, "rw").use { raf ->
+                    raf.seek(0L)
+                    val zeroBuf = ByteArray(8 * 1024)
+                    var remaining = targetBytes
+                    while (remaining > 0L) {
+                        val step = minOf(remaining, zeroBuf.size.toLong()).toInt()
+                        raf.write(zeroBuf, 0, step)
+                        remaining -= step.toLong()
+                    }
+                    raf.fd.sync()
+                }
             }
         }
         return file.delete()

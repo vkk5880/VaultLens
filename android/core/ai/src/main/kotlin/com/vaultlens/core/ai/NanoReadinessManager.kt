@@ -12,11 +12,15 @@ import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.ScopedEffect
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 sealed class NanoReadinessState {
     data object Unsupported : NanoReadinessState()
@@ -74,6 +78,7 @@ class NanoReadinessManager(
 ) {
     private val _state = MutableStateFlow<NanoReadinessState>(NanoReadinessState.Unsupported)
     val state: StateFlow<NanoReadinessState> = _state.asStateFlow()
+    private val downloadMutex = Mutex()
 
     suspend fun refreshStatus(): NanoReadinessState {
         val previous = _state.value
@@ -101,9 +106,9 @@ class NanoReadinessManager(
      * Explicit user-triggered AICore model download gated strictly by NetworkAdmissionBroker.
      * DeviceOnly must be OFF (`ONLINE_ALLOWED`); once Ready, inference runs offline without broker permits.
      */
-    suspend fun prepareOnDeviceModel(grant: EffectRequest): NanoReadinessState {
+    suspend fun prepareOnDeviceModel(grant: EffectRequest): NanoReadinessState = downloadMutex.withLock {
         val effect = ScopedEffect.UserTransfer(channel = "aicore-model-download", payloadBytes = 0)
-        return broker.executeEffect(grant, effect) {
+        broker.executeEffect(grant, effect) {
             var totalBytes: Long? = null
             try {
                 statusPort.downloadModel().collect { event ->
@@ -124,6 +129,16 @@ class NanoReadinessManager(
                     }
                 }
             } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    if (_state.value is NanoReadinessState.Downloading) {
+                        val availability = runCatching { statusPort.checkAvailability() }.getOrNull()
+                        _state.value = when (availability) {
+                            RawOnDeviceAvailability.AVAILABLE -> NanoReadinessState.Ready
+                            RawOnDeviceAvailability.UNAVAILABLE -> NanoReadinessState.Unsupported
+                            else -> NanoReadinessState.Downloadable
+                        }
+                    }
+                }
                 throw ce
             } catch (pde: PolicyDeniedException) {
                 throw PolicyDeniedException(pde.message ?: "POLICY_DENIED")

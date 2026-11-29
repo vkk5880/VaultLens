@@ -55,8 +55,9 @@ object KeyEnvelopeService {
         val kdf = KeyDerivation.freshKdf()
         val rawDek = ByteArray(DEK_BYTES)
         random.nextBytes(rawDek)
+        var kek: SecretKey? = null
         return try {
-            val kek = KeyDerivation.deriveKek(password, kdf)
+            kek = KeyDerivation.deriveKek(password, kdf)
             val dek = SecretKeySpec(rawDek, "AES")
             val wrapped = sealBox(kek, rawDek, wrapAad(1, namespace, keyId, kdf))
             val canary = sealBox(dek, CANARY_BYTES, canaryAad(1, namespace, keyId))
@@ -70,6 +71,7 @@ object KeyEnvelopeService {
             )
         } finally {
             rawDek.fill(0)
+            kek?.let { runCatching { it.destroy() } }
         }
     }
 
@@ -213,6 +215,8 @@ object KeyEnvelopeService {
             )
         } catch (_: Exception) {
             throw CryptoPolicyException("POLICY_DENIED")
+        } finally {
+            runCatching { kek.destroy() }
         }
 
         return try {

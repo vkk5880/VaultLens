@@ -8,7 +8,10 @@ import com.vaultlens.core.contracts.RecordState
 import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.parseUtcInstant
 import com.vaultlens.core.contracts.requireUuid
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.time.Instant
@@ -168,10 +171,16 @@ object VaultPackageCodec {
         if (sealedBytes.size > maxJsonLen) {
             throw CryptoPolicyException("INVALID_INPUT")
         }
-        val envelope = json.decodeFromString(
-            CiphertextEnvelope.serializer(),
-            sealedBytes.toString(Charsets.UTF_8),
-        )
+        val envelope = try {
+            json.decodeFromString(
+                CiphertextEnvelope.serializer(),
+                sealedBytes.toString(Charsets.UTF_8),
+            )
+        } catch (_: SerializationException) {
+            throw CryptoPolicyException("INVALID_INPUT")
+        } catch (_: IllegalArgumentException) {
+            throw CryptoPolicyException("INVALID_INPUT")
+        }
         val plain = VaultCipher.openEnvelope(
             dek = access.dek,
             expected = recordPointer(access, id, revision),
@@ -179,7 +188,13 @@ object VaultPackageCodec {
             isCancelled = { access.job.isCancelled },
         )
         return try {
-            val pkg = json.decodeFromString(VaultPackage.serializer(), plain.toString(Charsets.UTF_8))
+            val pkg = try {
+                json.decodeFromString(VaultPackage.serializer(), plain.toString(Charsets.UTF_8))
+            } catch (_: SerializationException) {
+                throw CryptoPolicyException("INVALID_INPUT")
+            } catch (_: IllegalArgumentException) {
+                throw CryptoPolicyException("INVALID_INPUT")
+            }
             val m = pkg.value.metadata
             if (m.profileId != access.profileId || m.id != id || m.revision != revision) {
                 throw CryptoPolicyException("POLICY_DENIED")
@@ -315,14 +330,18 @@ object VaultBackupArchiveCodec {
         } catch (_: Exception) {
             throw CryptoPolicyException("INVALID_INPUT")
         }
-        if (jsonString.isBlank() || jsonString.length > MAX_ARCHIVE_JSON_CHARS) {
+        if (jsonString.length > MAX_ARCHIVE_JSON_CHARS + 16) {
+            throw CryptoPolicyException("INVALID_INPUT")
+        }
+        val cleaned = jsonString.removePrefix("\uFEFF").trim()
+        if (cleaned.isEmpty() || cleaned.length > MAX_ARCHIVE_JSON_CHARS) {
             throw CryptoPolicyException("INVALID_INPUT")
         }
         if (passphrase.isEmpty()) {
             throw CryptoPolicyException("POLICY_DENIED")
         }
         val archive = try {
-            json.decodeFromString(EncryptedVaultBackupArchive.serializer(), jsonString)
+            json.decodeFromString(EncryptedVaultBackupArchive.serializer(), cleaned)
         } catch (_: Exception) {
             throw CryptoPolicyException("INVALID_INPUT")
         }
@@ -391,13 +410,13 @@ object VaultBackupArchiveCodec {
         access: VaultAccessScope,
         jsonString: String,
         passphrase: String,
-    ): List<Pair<VaultPackage, ByteArray>> {
+    ): List<Pair<VaultPackage, ByteArray>> = withContext(Dispatchers.Default) {
         val packages = decodeAndVerifyPackages(
             jsonString = jsonString,
             passphrase = passphrase,
             profileId = access.profileId,
         )
-        return packages.map { pkg ->
+        packages.map { pkg ->
             val sealedBytes = VaultPackageCodec.sealPackage(cipher, access, pkg)
             pkg to sealedBytes
         }

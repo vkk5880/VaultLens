@@ -102,10 +102,16 @@ object DeterministicAnalyticsEngine {
             throw AnalyticsException("INVALID_INPUT")
         }
 
-        val series = grouped.entries.map { (key, values) ->
-            val agg = aggregateValues(plan.operation, values)
-            ChartSeriesPoint(label = key, value = agg, count = values.size)
-        }
+        val series = grouped.entries
+            .filter { (_, values) ->
+                values.isNotEmpty() ||
+                    plan.operation == AggregateOp.SUM ||
+                    plan.operation == AggregateOp.COUNT
+            }
+            .map { (key, values) ->
+                val agg = aggregateValues(plan.operation, values)
+                ChartSeriesPoint(label = key, value = agg, count = values.size)
+            }
 
         val allValues = grouped.values.flatten()
         val overallTotal = if (allValues.isEmpty()) null else aggregateValues(plan.operation, allValues)
@@ -164,6 +170,17 @@ object DeterministicAnalyticsEngine {
             CsvDatasetParser.parsePercentageCell(raw)?.let { return it }
         }
         return when (column.type) {
+            CsvColumnType.MONEY -> {
+                if (CsvDatasetParser.isBareZeroCell(raw)) {
+                    val colCurrency = column.currency
+                    if (!colCurrency.isNullOrBlank() && colCurrency != "MIXED") {
+                        currenciesSeen.add(colCurrency)
+                    }
+                    BigDecimal.ZERO
+                } else {
+                    throw AnalyticsException("INVALID_INPUT")
+                }
+            }
             CsvColumnType.INTEGER, CsvColumnType.DECIMAL -> {
                 CsvDatasetParser.parsePlainNumericCell(raw)?.first
                     ?: CsvDatasetParser.parsePercentageCell(raw)

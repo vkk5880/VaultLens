@@ -125,8 +125,15 @@ class VaultLensAppContainer(
 
     val vaultCipher = VaultCipher(keyUsageBudget)
 
-    val tierTransitionEngine = TierTransitionEngine(db, writerLock, ftsIndex, vaultRamIndex, vaultSession)
     val blobStore = AttachmentBlobStore(appContext)
+    val tierTransitionEngine = TierTransitionEngine(
+        db = db,
+        writerLock = writerLock,
+        ftsIndex = ftsIndex,
+        vaultRamIndex = vaultRamIndex,
+        vaultSession = vaultSession,
+        blobStore = blobStore,
+    )
     val documentIngestor = DocumentIngestor(appContext, blobStore)
 
     val nanoReadinessManager = NanoReadinessManager(broker)

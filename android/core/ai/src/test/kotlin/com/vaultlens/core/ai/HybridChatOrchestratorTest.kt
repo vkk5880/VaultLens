@@ -2,10 +2,25 @@ package com.vaultlens.core.ai
 
 import android.graphics.Bitmap
 import androidx.room.Room
+import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.ObservedInferenceSource
+import com.vaultlens.core.contracts.RecordKind
+import com.vaultlens.core.contracts.RecordMetadata
+import com.vaultlens.core.contracts.RecordOrigin
+import com.vaultlens.core.contracts.RecordPolicy
+import com.vaultlens.core.contracts.RecordState
 import com.vaultlens.core.contracts.RequestedSdkMode
 import com.vaultlens.core.contracts.RichProposalValidationResult
 import com.vaultlens.core.contracts.RichResponseProposalValidator
+import com.vaultlens.core.contracts.StorageTier
+import com.vaultlens.core.contracts.SyncPolicy
+import com.vaultlens.core.crypto.KeyEnvelopeService
+import com.vaultlens.core.crypto.KeyUsageBudget
+import com.vaultlens.core.crypto.VaultCipher
+import com.vaultlens.core.crypto.VaultPackage
+import com.vaultlens.core.crypto.VaultPackageCodec
+import com.vaultlens.core.crypto.VaultPackageEntry
+import com.vaultlens.core.crypto.VaultSession
 import com.vaultlens.core.policy.DeviceOnlyStore
 import com.vaultlens.core.policy.EffectKind
 import com.vaultlens.core.policy.EffectRequest
@@ -15,11 +30,15 @@ import com.vaultlens.core.storage.NormalFtsIndex
 import com.vaultlens.core.storage.NormalRecordEntity
 import com.vaultlens.core.storage.ProfileWriterLock
 import com.vaultlens.core.storage.ScopedRetrieval
+import com.vaultlens.core.storage.VaultEnvelopeEntity
 import com.vaultlens.core.storage.VaultLensDatabase
 import com.vaultlens.core.storage.VaultRamSearchIndex
 import com.vaultlens.core.tools.BoundedToolRegistry
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -476,5 +495,176 @@ class HybridChatOrchestratorTest {
 
         assertTrue(HybridChatOrchestrator.describeUserFacingError("APP_CHECK_REJECTED").contains("App Check"))
         assertTrue(HybridChatOrchestrator.describeUserFacingError("FIREBASE_AI_UNPROVISIONED").contains("init ailogic"))
+    }
+
+    @Test
+    fun `verifyCitations drops VAULT citations when vaultAccess job is cancelled`() = runTest {
+        val namespace = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        val vaultRecordId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        val keyEnv = KeyEnvelopeService.createKeyEnvelope("vault-pass", namespace)
+        val vaultSession = VaultSession()
+        val access = vaultSession.unlock(profileId, "vault-pass", keyEnv, epochStore.epoch.value, nowMs = 1_000L)
+        val usageCounter = AtomicLong(0L)
+        val cipher = VaultCipher(object : KeyUsageBudget {
+            override suspend fun reserve(profileId: String, namespace: String, keyId: String, policyEpoch: Long, isCancelled: () -> Boolean) =
+                usageCounter.incrementAndGet()
+        })
+
+        val pkg = VaultPackage(
+            value = VaultPackageEntry(
+                metadata = RecordMetadata(
+                    id = vaultRecordId,
+                    profileId = profileId,
+                    revision = 1L,
+                    kind = RecordKind.NOTE,
+                    policy = RecordPolicy(StorageTier.VAULT, EgressPolicy.NEVER, SyncPolicy.NEVER, 1L),
+                    createdAt = "2026-11-29T10:00:00Z",
+                    updatedAt = "2026-11-29T10:00:00Z",
+                    state = RecordState.ACTIVE,
+                    origin = RecordOrigin.CAPTURED,
+                ),
+                title = "Vault Tax Ledger",
+                capturedAt = "2026-11-29T10:00:00Z",
+                text = "Vault ledger entry 2026",
+            )
+        )
+        db.vaultEnvelopeDao().upsert(
+            VaultEnvelopeEntity(
+                profileId = profileId,
+                id = vaultRecordId,
+                revision = 1L,
+                envelopeVersion = 1,
+                ciphertext = VaultPackageCodec.sealPackage(cipher, access, pkg),
+            )
+        )
+
+        val capturedPrompt = AtomicReference("")
+        val transport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.ON_DEVICE
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                capturedPrompt.set(prompt)
+                emit(HybridStreamChunk("Vault ", ObservedInferenceSource.ON_DEVICE, false))
+                // Simulate Vault lock cancelling vaultAccess mid-stream before final verifyCitations
+                access.job.cancel()
+                emit(HybridStreamChunk("summary.", ObservedInferenceSource.ON_DEVICE, true))
+            }
+        }
+        val adapter = HybridInferenceAdapter(broker, nanoMgr, transport, { epochStore.epoch.value })
+        val ramIndex = VaultRamSearchIndex(vaultSession, backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, vaultSession)
+        val registry = BoundedToolRegistry(db, writerLock, retrieval, { epochStore.epoch.value })
+        val orchestrator = HybridChatOrchestrator(db, writerLock, adapter, nanoMgr, registry, { epochStore.epoch.value })
+
+        val event = orchestrator.runTurn(
+            ChatTurnRequest(
+                profileId = profileId,
+                chatId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                prompt = "Summarize my vault ledger",
+                mode = ComposerMode.PREFER_DEVICE,
+                strictDeviceOnly = true,
+                chatLocalOnly = true,
+                vaultActive = true,
+                publicEligible = false,
+                exactApproval = false,
+                fallbackVerified = false,
+                cloudReady = false,
+                vaultAccess = access,
+                richResponsesEnabled = false,
+                scopedRecordId = vaultRecordId,
+            )
+        )
+
+        assertTrue(event is ChatRunEvent.Completed)
+        val completed = event as ChatRunEvent.Completed
+        assertTrue(capturedPrompt.get().contains("Vault Tax Ledger"))
+        assertTrue("Cancelled vaultAccess must drop VAULT citations", completed.citations.isEmpty())
+    }
+
+    @Test
+    fun `stop cancels active run cleanly and external caller cancellation clears activeRun`() = runTest {
+        val streamStarted = CompletableDeferred<Unit>()
+        val holdStream = CompletableDeferred<Unit>()
+        val transport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.ON_DEVICE
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                emit(HybridStreamChunk("Partial ", ObservedInferenceSource.ON_DEVICE, false))
+                streamStarted.complete(Unit)
+                holdStream.await()
+                emit(HybridStreamChunk("end", ObservedInferenceSource.ON_DEVICE, true))
+            }
+        }
+        val adapter = HybridInferenceAdapter(broker, nanoMgr, transport, { epochStore.epoch.value })
+        val ramIndex = VaultRamSearchIndex(VaultSession(), backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, VaultSession())
+        val registry = BoundedToolRegistry(db, writerLock, retrieval, { epochStore.epoch.value })
+        val orchestrator = HybridChatOrchestrator(db, writerLock, adapter, nanoMgr, registry, { epochStore.epoch.value })
+
+        val turnDeferred = async {
+            orchestrator.runTurn(
+                ChatTurnRequest(
+                    profileId = profileId,
+                    chatId = "ffffffff-ffff-4fff-8fff-ffffffffffff",
+                    prompt = "Stream something",
+                    mode = ComposerMode.PREFER_DEVICE,
+                    strictDeviceOnly = true,
+                    chatLocalOnly = true,
+                    vaultActive = false,
+                    publicEligible = false,
+                    exactApproval = false,
+                    fallbackVerified = false,
+                    cloudReady = false,
+                    richResponsesEnabled = false,
+                )
+            )
+        }
+        streamStarted.await()
+        orchestrator.stop()
+        val result = turnDeferred.await()
+        assertTrue(result is ChatRunEvent.Cancelled)
+        assertTrue(orchestrator.events.value is ChatRunEvent.Cancelled)
+
+        // External callerJob cancellation rethrows CancellationException AND clears activeRun
+        val streamStarted2 = CompletableDeferred<Unit>()
+        val holdStream2 = CompletableDeferred<Unit>()
+        val transport2 = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String) =
+                "ok" to ObservedInferenceSource.ON_DEVICE
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String) = flow {
+                emit(HybridStreamChunk("Start ", ObservedInferenceSource.ON_DEVICE, false))
+                streamStarted2.complete(Unit)
+                holdStream2.await()
+            }
+        }
+        val adapter2 = HybridInferenceAdapter(broker, nanoMgr, transport2, { epochStore.epoch.value })
+        val orchestrator2 = HybridChatOrchestrator(db, writerLock, adapter2, nanoMgr, registry, { epochStore.epoch.value })
+
+        val externalJob = launch {
+            orchestrator2.runTurn(
+                ChatTurnRequest(
+                    profileId = profileId,
+                    chatId = "ffffffff-ffff-4fff-8fff-fffffffffff2",
+                    prompt = "Stream external cancel",
+                    mode = ComposerMode.PREFER_DEVICE,
+                    strictDeviceOnly = true,
+                    chatLocalOnly = true,
+                    vaultActive = false,
+                    publicEligible = false,
+                    exactApproval = false,
+                    fallbackVerified = false,
+                    cloudReady = false,
+                    richResponsesEnabled = false,
+                )
+            )
+        }
+        streamStarted2.await()
+        externalJob.cancel()
+        externalJob.join()
+        assertTrue(externalJob.isCancelled)
+        assertTrue(orchestrator2.events.value is ChatRunEvent.Cancelled)
     }
 }

@@ -15,10 +15,12 @@ import com.vaultlens.core.ui.chat.ChatTurnUi
 import com.vaultlens.core.ui.chat.ChatUiState
 import com.vaultlens.core.ui.chat.CitationChipUi
 import com.vaultlens.core.ui.chat.ComposerModeOptionUi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 class ChatViewModel(
@@ -70,7 +72,9 @@ class ChatViewModel(
 
     fun onToggleDeviceOnly(enabled: Boolean) {
         viewModelScope.launch {
-            deviceOnlyStore.setDeviceOnlyEnabled(enabled, epochStore, profileId)
+            withContext(Dispatchers.IO) {
+                deviceOnlyStore.setDeviceOnlyEnabled(enabled, epochStore, profileId)
+            }
             val strict = deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED
             _uiState.value = _uiState.value.copy(
                 isDeviceOnly = strict,
@@ -117,7 +121,9 @@ class ChatViewModel(
             statusAnnouncement = "Generating response",
         )
         viewModelScope.launch {
-            orchestrator.runTurn(req)
+            withContext(Dispatchers.IO) {
+                orchestrator.runTurn(req)
+            }
         }
     }
 
@@ -131,7 +137,9 @@ class ChatViewModel(
         val prev = lastTurnRequest ?: return
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isGenerating = true, statusAnnouncement = "Regenerating response")
-            orchestrator.regenerate(prev)
+            withContext(Dispatchers.IO) {
+                orchestrator.regenerate(prev)
+            }
         }
     }
 

@@ -56,7 +56,7 @@ import kotlin.math.abs
 
 /**
  * Bounded inline rich artifact card rendered strictly on completed assistant turns below
- * `SafeMarkdownBlock` prose (`A10.12`).
+ * `SafeMarkdownBlock` prose.
  *
  * Dispatches all 7 allowlisted `:core:ui` rich renderers inside a single `VaultShapes.medium`
  * (`18.dp`) hairline container with a mandatory provenance footer and explicit `Open Workspace` CTA.
@@ -340,10 +340,9 @@ fun RichArtifactBlockUi.ChartBlockUi.toDeterministicChartUiState(): Deterministi
     val maxAbs = allPoints.maxOfOrNull { it.exactValue.abs() }
         ?.takeIf { it > BigDecimal.ZERO }
         ?: BigDecimal.ONE
-    val maxXAbs = allPoints.mapNotNull { it.secondaryExactValue?.abs() }
-        .maxOrNull()
-        ?.takeIf { it > BigDecimal.ZERO }
-        ?: BigDecimal.ONE
+    val secondaryValues = allPoints.mapNotNull { it.secondaryExactValue }
+    val minX = secondaryValues.minOrNull()
+    val maxX = secondaryValues.maxOrNull()
 
     val mappedGroups = series.take(RichProposalCaps.MAX_CHART_SERIES).map { s ->
         val pts = s.points.take(RichProposalCaps.MAX_CHART_POINTS).map { pt ->
@@ -354,8 +353,14 @@ fun RichArtifactBlockUi.ChartBlockUi.toDeterministicChartUiState(): Deterministi
                 pt.exactValue.divide(maxAbs, 6, RoundingMode.HALF_EVEN).toFloat().coerceIn(-1f, 1f)
             }
             val xRatio = pt.secondaryExactValue?.let { sx ->
-                if (sx.compareTo(BigDecimal.ZERO) == 0) 0f
-                else sx.divide(maxXAbs, 6, RoundingMode.HALF_EVEN).toFloat().coerceIn(-1f, 1f)
+                if (minX == null || maxX == null || maxX <= minX) {
+                    0.5f
+                } else {
+                    sx.subtract(minX)
+                        .divide(maxX.subtract(minX), 6, RoundingMode.HALF_EVEN)
+                        .toFloat()
+                        .coerceIn(0f, 1f)
+                }
             }
             ChartSeriesBarUi(
                 label = pt.label,

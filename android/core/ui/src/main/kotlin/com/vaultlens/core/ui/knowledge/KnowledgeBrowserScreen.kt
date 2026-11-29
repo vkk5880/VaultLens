@@ -488,7 +488,7 @@ fun KnowledgeBrowserScreen(
                                                     .testTag("inspect_source_${source.sourceId}"),
                                             ) { Text("Inspect") }
 
-                                            if (source.canMoveToVault) {
+                                            if (source.canMoveToVault && !isSealedSource) {
                                                 TextButton(
                                                     onClick = { onMoveToVault(source.sourceId) },
                                                     modifier = Modifier
@@ -497,7 +497,7 @@ fun KnowledgeBrowserScreen(
                                                 ) { Text("Move to Vault") }
                                             }
 
-                                            if (source.canDelete) {
+                                            if (source.canDelete && !isSealedSource) {
                                                 TextButton(
                                                     onClick = { pendingDeleteSource = source },
                                                     colors = ButtonDefaults.textButtonColors(

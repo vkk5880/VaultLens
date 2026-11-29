@@ -136,13 +136,41 @@ sealed class ExecutionOutcome {
 }
 
 fun appendChatPreview(previous: String, chunk: String): String {
-    val next = previous + chunk
-    val utf8Bytes = next.encodeToByteArray().size
-    return if (next.length <= ContractBudgets.CHAT_RESPONSE_BYTES &&
-        utf8Bytes <= ContractBudgets.CHAT_RESPONSE_BYTES
-    ) {
-        next
-    } else {
-        previous
+    if (chunk.isEmpty()) return previous
+    val remainingChars = ContractBudgets.CHAT_RESPONSE_BYTES - previous.length
+    if (remainingChars <= 0) return previous
+    val remainingBytes = ContractBudgets.CHAT_RESPONSE_BYTES - previous.encodeToByteArray().size
+    if (remainingBytes <= 0) return previous
+
+    if (chunk.length <= remainingChars && chunk.encodeToByteArray().size <= remainingBytes) {
+        return previous + chunk
     }
+
+    var usedBytes = 0
+    var endIndex = 0
+    while (endIndex < chunk.length && endIndex < remainingChars) {
+        val ch = chunk[endIndex]
+        val codePointCharCount: Int
+        val codePointUtf8Bytes: Int
+        if (ch.isHighSurrogate() && endIndex + 1 < chunk.length && chunk[endIndex + 1].isLowSurrogate()) {
+            if (endIndex + 2 > remainingChars) break
+            codePointCharCount = 2
+            codePointUtf8Bytes = 4
+        } else if (ch.isSurrogate()) {
+            codePointCharCount = 1
+            codePointUtf8Bytes = 3
+        } else {
+            codePointCharCount = 1
+            codePointUtf8Bytes = when {
+                ch.code <= 0x7F -> 1
+                ch.code <= 0x7FF -> 2
+                else -> 3
+            }
+        }
+        if (usedBytes + codePointUtf8Bytes > remainingBytes) break
+        usedBytes += codePointUtf8Bytes
+        endIndex += codePointCharCount
+    }
+
+    return if (endIndex == 0) previous else previous + chunk.substring(0, endIndex)
 }

@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -27,7 +28,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,6 +61,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -68,6 +73,7 @@ import com.vaultlens.android.ui.BoundedReadOutcome
 import com.vaultlens.android.ui.ContentResolverAttachmentStreamOpener
 import com.vaultlens.android.ui.VaultLensWorkspaceViewModel
 import com.vaultlens.android.ui.WorkspaceUiState
+import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.ui.artifact.ArtifactWorkspaceTabKind
 import com.vaultlens.core.ui.chat.HybridChatScreen
 import com.vaultlens.core.ui.consent.NanoSetupCard
@@ -84,6 +90,7 @@ import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
 import com.vaultlens.core.ui.theme.VaultLensTheme
 import com.vaultlens.core.ui.vault.VaultScreen
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -111,7 +118,7 @@ class MainActivity : FragmentActivity() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                    lifecycleScope.launch {
+                    lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
                         app.container.vaultLockCoordinator.onScreenOff()
                     }
                 }
@@ -156,6 +163,7 @@ private fun VaultLensRootContent(
     val ingressStatus by attachmentReader.ingressStatus.collectAsStateWithLifecycle()
     var activeImportJob by remember { mutableStateOf<Job?>(null) }
     var pendingCsvExportPayload by remember { mutableStateOf<String?>(null) }
+    var pendingCsvRequiresUnlockedVault by remember { mutableStateOf(false) }
     var pendingVaultBackupPayload by remember { mutableStateOf<String?>(null) }
     var pendingVaultArchiveBytes by remember { mutableStateOf<ByteArray?>(null) }
     var archivePassphraseInput by remember { mutableStateOf("") }
@@ -176,12 +184,9 @@ private fun VaultLensRootContent(
     }
 
     LaunchedEffect(state.vault.isUnlocked, state.chat.isDeviceOnly) {
-        if (!state.vault.isUnlocked) {
+        if (!state.vault.isUnlocked && pendingCsvRequiresUnlockedVault) {
             pendingCsvExportPayload = null
-            pendingVaultBackupPayload = null
-            pendingVaultArchiveBytes = null
-            archivePassphraseInput = ""
-            showArchivePassphrase = false
+            pendingCsvRequiresUnlockedVault = false
         }
     }
 
@@ -189,9 +194,11 @@ private fun VaultLensRootContent(
         onDispose {
             activeImportJob?.cancel()
             pendingCsvExportPayload = null
+            pendingCsvRequiresUnlockedVault = false
             pendingVaultBackupPayload = null
             pendingVaultArchiveBytes = null
             archivePassphraseInput = ""
+            showArchivePassphrase = false
         }
     }
 
@@ -200,14 +207,18 @@ private fun VaultLensRootContent(
     ) { uri ->
         val payload = pendingCsvExportPayload
         pendingCsvExportPayload = null
+        pendingCsvRequiresUnlockedVault = false
         if (uri != null && payload != null) {
             coroutineScope.launch(Dispatchers.IO) {
-                runCatching {
+                val ok = runCatching {
                     context.contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(payload.toByteArray(Charsets.UTF_8))
-                    }
-                }
+                    } != null
+                }.getOrDefault(false)
+                viewModel.onCsvExportSaved(saved = ok, writeFailed = !ok)
             }
+        } else {
+            viewModel.onCsvExportSaved(saved = false, writeFailed = false)
         }
     }
 
@@ -268,8 +279,14 @@ private fun VaultLensRootContent(
                             mime = outcome.mimeType,
                             bytes = outcome.bytes,
                             attachToChatScope = true,
+                            onComplete = { ok ->
+                                if (ok) {
+                                    attachmentReader.markReady()
+                                } else {
+                                    attachmentReader.clearStatus()
+                                }
+                            },
                         )
-                        attachmentReader.markReady()
                     }
                     is BoundedReadOutcome.QuotaExceeded,
                     is BoundedReadOutcome.InvalidInput,
@@ -293,8 +310,14 @@ private fun VaultLensRootContent(
                             mime = outcome.mimeType,
                             bytes = outcome.bytes,
                             attachToChatScope = false,
+                            onComplete = { ok ->
+                                if (ok) {
+                                    attachmentReader.markReady()
+                                } else {
+                                    attachmentReader.clearStatus()
+                                }
+                            },
                         )
-                        attachmentReader.markReady()
                     }
                     is BoundedReadOutcome.QuotaExceeded,
                     is BoundedReadOutcome.InvalidInput,
@@ -383,10 +406,17 @@ private fun VaultLensRootContent(
                 archivePassphraseInput = ""
                 showArchivePassphrase = false
             },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .padding(horizontal = 24.dp)
+                .widthIn(min = 280.dp, max = 560.dp),
             shape = MaterialTheme.shapes.large,
             title = { Text("Import Encrypted Vault Archive") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Text(
                         text = "Enter the passphrase that originally sealed this .vaultlens.json backup archive.",
                         style = MaterialTheme.typography.bodyMedium,
@@ -470,6 +500,7 @@ private fun VaultLensRootContent(
                 }
                 when {
                     state.pendingConsent.isOpen -> {
+                        BackHandler { viewModel.onCancelSanitizeConsent() }
                         SanitizeConsentSheet(
                             state = state.pendingConsent,
                             onPublicQuestionChange = viewModel::onUpdateSanitizeDraft,
@@ -479,6 +510,7 @@ private fun VaultLensRootContent(
                         )
                     }
                     state.showInspector -> {
+                        BackHandler { viewModel.onToggleShowInspector(false) }
                         ExecutionInspectorSheet(
                             traces = state.traces,
                             onDismiss = { viewModel.onToggleShowInspector(false) },
@@ -486,6 +518,13 @@ private fun VaultLensRootContent(
                         )
                     }
                     state.showSyncHub -> {
+                        BackHandler {
+                            if (state.syncHub.recoverySheet?.isOpen == true) {
+                                viewModel.onDismissRecoverySheet()
+                            } else {
+                                viewModel.onToggleShowSyncHub(false)
+                            }
+                        }
                         SyncHubScreen(
                             state = state.syncHub,
                             onSignInGoogle = { viewModel.onSyncSignInGoogle(context) },
@@ -513,6 +552,7 @@ private fun VaultLensRootContent(
                         !(state.currentDestination == TopLevelDestination.CHATS &&
                             state.artifactWorkspace.isOpen &&
                             state.artifactWorkspace.activeTab == ArtifactWorkspaceTabKind.NOTE) -> {
+                        BackHandler { viewModel.onCloseNoteEditor() }
                         MarkdownNoteEditorScreen(
                             state = state.noteEditor,
                             onTitleChange = viewModel::onEditorTitleChange,
@@ -548,6 +588,8 @@ private fun VaultLensRootContent(
                                 onNoteInsertSnippet = viewModel::onEditorInsertSnippet,
                                 onNoteSave = viewModel::onSaveNoteFromEditor,
                                 onNoteBack = viewModel::onCloseNoteEditor,
+                                onNoteToggleAllowCloudAi = viewModel::onEditorToggleAllowCloudAi,
+                                onNoteToggleAllowEncryptedSync = viewModel::onEditorToggleAllowEncryptedSync,
                                 onInspectSource = viewModel::onCitationClick,
                                 onOpenNote = viewModel::onOpenNoteInEditor,
                                 onMoveSourceToVault = viewModel::onMoveToVault,
@@ -569,6 +611,8 @@ private fun VaultLensRootContent(
                                 onExportCsv = { block ->
                                     viewModel.onExportArtifactCsv(block) { outcome ->
                                         if (outcome.allowed && outcome.payload != null) {
+                                            pendingCsvRequiresUnlockedVault = block.requiresSecureWindow ||
+                                                block.provenance.storageTier == StorageTier.VAULT
                                             pendingCsvExportPayload = outcome.payload
                                             val safeName = block.title
                                                 .replace(Regex("[^A-Za-z0-9._-]+"), "_")
@@ -577,6 +621,7 @@ private fun VaultLensRootContent(
                                                 .ifBlank { "vaultlens_export" }
                                             createCsvLauncher.launch("${safeName}.csv")
                                         } else {
+                                            pendingCsvRequiresUnlockedVault = false
                                             pendingCsvExportPayload = null
                                         }
                                     }
@@ -617,7 +662,16 @@ private fun VaultLensRootContent(
                                             },
                                             onPickDocument = {
                                                 pickChatDocumentLauncher.launch(
-                                                    arrayOf("application/pdf", "text/plain", "text/markdown", "text/csv", "text/tab-separated-values", "application/json")
+                                                    arrayOf(
+                                                        "application/pdf",
+                                                        "text/plain",
+                                                        "text/markdown",
+                                                        "text/x-markdown",
+                                                        "application/markdown",
+                                                        "text/csv",
+                                                        "text/tab-separated-values",
+                                                        "application/json",
+                                                    )
                                                 )
                                             },
                                             onDismissModeExplanation = viewModel::dismissModeExplanation,
@@ -682,7 +736,14 @@ private fun VaultLensRootContent(
                                 onFilterChange = viewModel::onKnowledgeFilterChange,
                                 onImportFile = {
                                     pickKnowledgeDocumentLauncher.launch(
-                                        arrayOf("application/pdf", "text/plain", "text/markdown", "application/json")
+                                        arrayOf(
+                                            "application/pdf",
+                                            "text/plain",
+                                            "text/markdown",
+                                            "text/x-markdown",
+                                            "application/markdown",
+                                            "application/json",
+                                        )
                                     )
                                 },
                                 onImportCsv = {
@@ -692,6 +753,7 @@ private fun VaultLensRootContent(
                                 onDismissViewer = viewModel::onDismissSourceViewer,
                                 onMoveToVault = viewModel::onMoveToVault,
                                 onDeleteSource = viewModel::onDeleteNormalSource,
+                                onPageChange = viewModel::onKnowledgePageChange,
                                 onNewNote = viewModel::onOpenNewNoteEditor,
                                 onEditNote = { noteId ->
                                     viewModel.onDismissSourceViewer()
@@ -729,7 +791,9 @@ private fun VaultLensRootContent(
                                     }
                                 },
                                 onImportPackage = {
-                                    pickVaultArchiveLauncher.launch(arrayOf("application/json", "application/octet-stream"))
+                                    pickVaultArchiveLauncher.launch(
+                                        arrayOf("application/json", "application/octet-stream", "text/plain"),
+                                    )
                                 },
                                 modifier = Modifier.fillMaxSize(),
                                 onRevealSecret = viewModel::onRevealVaultSecret,
@@ -753,6 +817,11 @@ private fun VaultLensRootContent(
                                         createVaultBackupLauncher.launch("vaultlens_backup.vaultlens.json")
                                     }
                                 },
+                                onImportBackup = {
+                                    pickVaultArchiveLauncher.launch(
+                                        arrayOf("application/json", "application/octet-stream", "text/plain"),
+                                    )
+                                },
                                 onConfirmDeleteAll = viewModel::onDeleteAllLocalData,
                                 modifier = Modifier.fillMaxSize(),
                                 onSelectAppearanceMode = viewModel::onSelectAppearanceMode,
@@ -773,7 +842,7 @@ private fun VaultLensRootContent(
                                                     onFallbackError = { viewModel.onToggleVaultBiometric(false) },
                                                 )
                                             } else {
-                                                viewModel.onToggleVaultBiometric(true)
+                                                viewModel.onBiometricEnrollmentUnavailable()
                                             }
                                         }
                                     }

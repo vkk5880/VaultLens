@@ -94,7 +94,7 @@ data class ArtifactActionOutcome(
 )
 
 /**
- * Host-side gate and authorization binder for completed AI turns (`A10.11`).
+ * Host-side gate and authorization binder for completed AI turns.
  *
  * Enforces:
  * - Feature-flag gate (`richResponsesEnabled == false` emits zero blocks)
@@ -1647,6 +1647,10 @@ class RichResponseBinder(
             """```[ \t]*(?:v(?:a(?:u(?:l(?:t(?:l(?:e(?:n(?:s[-_a-z0-9]*)?)?)?)?)?)?)?)?|j(?:s(?:o(?:n(?:c)?)?)?)?)?[ \t]*$""",
             RegexOption.IGNORE_CASE,
         )
+        private val FENCE_MARKER_LINE_REGEX = Regex(
+            """^[ \t]*```""",
+            RegexOption.MULTILINE,
+        )
         private val HAS_SCHEMA_VERSION_REGEX = Regex(""""schemaVersion"\s*:""")
         private val HAS_BLOCKS_ARRAY_REGEX = Regex(""""blocks"\s*:\s*\[""")
         private val HAS_RICH_BLOCK_KIND_REGEX = Regex(
@@ -1697,7 +1701,14 @@ class RichResponseBinder(
             if (jsonMatch != null && isStreamingRichJsonBody(jsonMatch.groupValues[1])) {
                 working = working.removeRange(jsonMatch.range)
             }
-            working = working.replace(TRAILING_PARTIAL_FENCE_TAG_REGEX, "")
+            val trailingMatch = TRAILING_PARTIAL_FENCE_TAG_REGEX.find(working)
+            if (trailingMatch != null) {
+                val prefix = working.substring(0, trailingMatch.range.first)
+                val openFenceCountBeforeTrailing = FENCE_MARKER_LINE_REGEX.findAll(prefix).count()
+                if (openFenceCountBeforeTrailing % 2 == 0) {
+                    working = working.removeRange(trailingMatch.range)
+                }
+            }
             return working
         }
 

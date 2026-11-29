@@ -92,16 +92,16 @@ object FirebaseGroundedSearchPort : GroundedSearchPort {
         val webQueries = webSearchQueries
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-        val defaultQuery = webQueries.firstOrNull().orEmpty()
+        val combinedQuery = webQueries.joinToString(", ").ifBlank { null }
         val seenUrls = LinkedHashSet<String>()
         val suggestions = buildList {
-            chunks.forEachIndexed { index, web ->
-                val safeUri = sanitizeHttpUrl(web.uri?.trim().orEmpty()) ?: return@forEachIndexed
-                if (!seenUrls.add(safeUri)) return@forEachIndexed
+            for (web in chunks) {
+                val safeUri = sanitizeHttpUrl(web.uri?.trim().orEmpty()) ?: continue
+                if (!seenUrls.add(safeUri)) continue
                 val title = web.title?.trim().orEmpty()
                 val domain = web.domain?.trim().orEmpty()
-                val queryLabel = webQueries.getOrNull(index)
-                    ?: title.ifEmpty { domain.ifEmpty { defaultQuery.ifEmpty { "Web source" } } }
+                val queryLabel = combinedQuery
+                    ?: title.ifEmpty { domain.ifEmpty { "Web source" } }
                 add(
                     GroundedSuggestion(
                         queryText = queryLabel,

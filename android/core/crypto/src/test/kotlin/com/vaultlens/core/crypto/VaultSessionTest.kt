@@ -11,9 +11,13 @@ import com.vaultlens.core.contracts.RecordPolicy
 import com.vaultlens.core.contracts.RecordState
 import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.SyncPolicy
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -93,12 +97,17 @@ class VaultSessionTest {
         val session = VaultSession()
         val clock = AtomicLong(1_000L)
         val epochBumps = AtomicLong(0L)
+        val bumpObserved = CompletableDeferred<Long>()
         val coordinator = VaultLockCoordinator(
             vaultSession = session,
             scope = backgroundScope,
             idleTimeoutMs = 5_000L,
             nowElapsedMs = { clock.get() },
-            onEpochBump = { epochBumps.incrementAndGet() },
+            onEpochBump = {
+                val next = epochBumps.incrementAndGet()
+                if (next == 2L) bumpObserved.complete(next)
+                next
+            },
         )
 
         assertFalse(coordinator.requireSecureWindow.value)
@@ -126,9 +135,18 @@ class VaultSessionTest {
             override val lifecycle: Lifecycle get() = reg
         }
         coordinator.onStateChanged(owner, Lifecycle.Event.ON_STOP)
-        advanceUntilIdle()
         assertFalse(session.isUnlocked.value)
         assertFalse(coordinator.requireSecureWindow.value)
+        advanceUntilIdle()
+        withContext(Dispatchers.Default) {
+            withTimeout(5_000L) { bumpObserved.await() }
+        }
+        assertEquals(2L, epochBumps.get())
+
+        // Backgrounding or screen-off while already locked & unrevealed must NOT bump epoch
+        coordinator.onStateChanged(owner, Lifecycle.Event.ON_STOP)
+        coordinator.onScreenOff()
+        advanceUntilIdle()
         assertEquals(2L, epochBumps.get())
     }
 
@@ -259,7 +277,7 @@ class VaultSessionTest {
         val restored = VaultBackupArchiveCodec.restoreArchiveIntoSession(
             cipher = cipher,
             access = destAccess,
-            jsonString = archiveJson,
+            jsonString = "\uFEFF$archiveJson\n",
             passphrase = "archive-pass-123",
         )
         assertEquals(2, restored.size)
@@ -337,5 +355,58 @@ class VaultSessionTest {
         }
         assertTrue(canaryFailed)
         assertEquals(500L, session.remainingLockoutMs(nowMs = 3_000L))
+    }
+
+    @Test
+    fun `direct vaultSession lock clears secretRevealed and openPackage normalizes malformed input`() = runTest {
+        val envelope = makeEnvelope()
+        val session = VaultSession()
+        var elapsedMs = 1_000L
+        val coordinator = VaultLockCoordinator(
+            vaultSession = session,
+            scope = backgroundScope,
+            idleTimeoutMs = 5_000L,
+            nowElapsedMs = { elapsedMs },
+        )
+        val profileId = "22222222-2222-4222-8222-222222222222"
+        val access = session.unlock(profileId, "correct-horse-battery", envelope, 1L, nowMs = 1_000L)
+        coordinator.setSecretRevealed(true)
+        assertTrue(coordinator.requireSecureWindow.value)
+
+        session.lock(LockReason.MANUAL)
+        assertFalse(coordinator.requireSecureWindow.value)
+        assertFalse(coordinator.checkIdleTimeout())
+
+        val badErr = assertThrows(CryptoPolicyException::class.java) {
+            VaultPackageCodec.openPackage(
+                access = access,
+                id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                revision = 1L,
+                sealedBytes = "not-valid-json".toByteArray(),
+            )
+        }
+        assertEquals("INVALID_INPUT", badErr.message)
+
+        // Default nowElapsedMs works safely on plain JVM without Android SystemClock
+        val defaultClockCoordinator = VaultLockCoordinator(vaultSession = session, scope = backgroundScope)
+        defaultClockCoordinator.onUserActivity()
+
+        // KeyDerivation zeroes caller byte array even when early validation rejects oversized input
+        val oversizedPass = ByteArray(KdfSpec.MAX_PASSWORD_UTF8_BYTES + 8) { 0x41 }
+        assertThrows(IllegalArgumentException::class.java) {
+            KeyDerivation.deriveKekFromBytes(oversizedPass, envelope.kdf)
+        }
+        assertTrue(oversizedPass.all { it == 0.toByte() })
+
+        // BiometricSealedEnvelope rejects unsafe alias characters
+        assertThrows(IllegalArgumentException::class.java) {
+            BiometricSealedEnvelope(
+                alias = "../unsafe/alias",
+                namespace = envelope.namespace,
+                keyId = envelope.keyId,
+                iv = "AAAAAAAAAAAAAAAA",
+                ciphertext = "AAAAAAAAAAAAAAAAAAAAAA",
+            )
+        }
     }
 }

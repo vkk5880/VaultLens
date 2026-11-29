@@ -5,6 +5,7 @@ import com.vaultlens.core.storage.ProfileWriterLock
 import com.vaultlens.core.storage.SettingEntity
 import com.vaultlens.core.storage.VaultLensDatabase
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
@@ -51,10 +52,14 @@ class AccountScopeManager(
     private val writerLock: ProfileWriterLock,
     private val epochStore: PolicyEpochStore,
     private val onClearSyncKeys: suspend () -> Unit = {},
+    private val onSyncScopeError: (Throwable) -> Unit = {},
 ) {
     private val mutex = Mutex()
+    private val syncExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        onSyncScopeError(throwable)
+    }
     private val syncSupervisor = SupervisorJob()
-    val syncScope: CoroutineScope = CoroutineScope(syncSupervisor)
+    val syncScope: CoroutineScope = CoroutineScope(syncSupervisor + syncExceptionHandler)
 
     private val _state = MutableStateFlow(AccountScopeState(profileId = initialProfileId))
     val state: StateFlow<AccountScopeState> = _state.asStateFlow()
@@ -284,8 +289,11 @@ class AccountScopeManager(
             writerLock.withProfileTransaction(db, profileId) {
                 val rows = db.outboxDao().listByProfile(profileId)
                 for (row in rows) {
-                    if (row.state != "confirmed" && row.state != "quarantined") {
-                        db.outboxDao().upsert(row.copy(state = "quarantined"))
+                    if (row.state != DurableSyncOutbox.STATE_CONFIRMED &&
+                        row.state != DurableSyncOutbox.STATE_QUARANTINED &&
+                        row.state != DurableSyncOutbox.STATE_RESOLVED
+                    ) {
+                        db.outboxDao().upsert(row.copy(state = DurableSyncOutbox.STATE_QUARANTINED))
                     }
                 }
             }

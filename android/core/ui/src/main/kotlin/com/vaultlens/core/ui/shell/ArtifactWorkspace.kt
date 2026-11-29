@@ -26,14 +26,17 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SecondaryTabRow
+import androidx.compose.material3.SecondaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRowDefaults
@@ -44,7 +47,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -52,6 +58,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -130,19 +137,14 @@ fun ArtifactWorkspaceAdaptiveLayout(
     onSaveAsNote: ((RichArtifactBlockUi) -> Unit)? = null,
     onCopyArtifact: ((RichArtifactBlockUi) -> Unit)? = null,
     onExportCsv: ((RichArtifactBlockUi) -> Unit)? = null,
+    onNoteToggleAllowCloudAi: (Boolean) -> Unit = {},
+    onNoteToggleAllowEncryptedSync: (Boolean) -> Unit = {},
 ) {
     val posture = LocalAdaptiveShellPosture.current
     val trust = LocalTrustColors.current
     val motion = LocalVaultMotion.current
 
-    if (showInspector) {
-        Box(modifier = modifier.fillMaxSize()) {
-            inspectorContent()
-        }
-        return
-    }
-
-    val isWorkspaceOpen = workspaceState.isOpen && workspaceState.activeBlock != null
+    val isWorkspaceOpen = !showInspector && workspaceState.isOpen && workspaceState.activeBlock != null
     val hingeDp = if (posture.hasVerticalHinge) posture.hingeGutterDp.value.toInt() else 0
     val sidePaneWidthDp = when {
         posture.widthDp >= 840 -> 440
@@ -152,8 +154,8 @@ fun ArtifactWorkspaceAdaptiveLayout(
         else -> 0
     }
     val canDockSidePane = sidePaneWidthDp > 0
-    val showSidePane = isWorkspaceOpen && canDockSidePane && !workspaceState.isFullscreenOverride
-    val showFullscreenModal = isWorkspaceOpen && !showSidePane
+    val showSidePane = !showInspector && isWorkspaceOpen && canDockSidePane && !workspaceState.isFullscreenOverride
+    val showFullscreenModal = !showInspector && isWorkspaceOpen && !showSidePane
 
     val backOwner = LocalContext.current.findOnBackPressedDispatcherOwner()
     val currentOnClose by rememberUpdatedState(onCloseWorkspace)
@@ -199,6 +201,8 @@ fun ArtifactWorkspaceAdaptiveLayout(
             onSaveAsNote = onSaveAsNote,
             onCopyArtifact = onCopyArtifact,
             onExportCsv = onExportCsv,
+            onNoteToggleAllowCloudAi = onNoteToggleAllowCloudAi,
+            onNoteToggleAllowEncryptedSync = onNoteToggleAllowEncryptedSync,
         )
     }
 
@@ -209,7 +213,11 @@ fun ArtifactWorkspaceAdaptiveLayout(
         )
     ) {
         Box(modifier = modifier.fillMaxSize()) {
-            Row(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (showInspector) Modifier.clearAndSetSemantics {} else Modifier),
+            ) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -257,12 +265,21 @@ fun ArtifactWorkspaceAdaptiveLayout(
                     workspacePanel(Modifier.fillMaxSize())
                 }
             }
+
+            if (showInspector) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    inspectorContent()
+                }
+            }
         }
     }
 }
 
 /**
- * Custom-tabbed studio workspace inspecting a completed turn's rich artifacts (`A10.16`).
+ * Custom-tabbed studio workspace inspecting a completed turn's rich artifacts.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -293,11 +310,68 @@ fun ArtifactWorkspace(
     onSaveAsNote: ((RichArtifactBlockUi) -> Unit)? = null,
     onCopyArtifact: ((RichArtifactBlockUi) -> Unit)? = null,
     onExportCsv: ((RichArtifactBlockUi) -> Unit)? = null,
+    onNoteToggleAllowCloudAi: (Boolean) -> Unit = {},
+    onNoteToggleAllowEncryptedSync: (Boolean) -> Unit = {},
 ) {
     val activeBlock = state.activeBlock ?: return
     val trust = LocalTrustColors.current
     val haptics = LocalHapticFeedback.current
     val reducedMotion = LocalReducedMotion.current
+    var selectedSheetId by remember(activeBlock.blockId, activeBlock.provenance.policyEpoch) {
+        mutableStateOf<String?>(null)
+    }
+    var pendingDeleteSource by remember(activeBlock.blockId, activeBlock.provenance.policyEpoch) {
+        mutableStateOf<KnowledgeSourceUi?>(null)
+    }
+
+    pendingDeleteSource?.let { toDelete ->
+        val displayTitle = if (toDelete.isVault && !isVaultUnlocked) {
+            "Sealed Vault Source"
+        } else {
+            toDelete.title
+        }
+        AlertDialog(
+            onDismissRequest = { pendingDeleteSource = null },
+            shape = MaterialTheme.shapes.large,
+            containerColor = trust.surfaceContainerHigh,
+            title = {
+                Text(
+                    text = "Delete local source?",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = trust.primaryInk,
+                )
+            },
+            text = {
+                Text(
+                    text = "This removes \"$displayTitle\" from your local knowledge index and storage.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = trust.mutedMetadata,
+                )
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { pendingDeleteSource = null },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeleteSource = null
+                        onDeleteSource?.invoke(toDelete.sourceId)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = trust.blockedCrimson,
+                        contentColor = trust.canvasBackground,
+                    ),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("delete_source_confirm_btn"),
+                ) { Text("Delete") }
+            },
+            modifier = Modifier.testTag("delete_source_confirm_dialog"),
+        )
+    }
 
     val availableTabs = activeBlock.availableTabs.ifEmpty {
         listOf(ArtifactWorkspaceTabKind.SOURCE)
@@ -327,7 +401,7 @@ fun ArtifactWorkspace(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (!canToggleFullscreen || state.isFullscreenOverride) {
+                    if (!canToggleFullscreen) {
                         IconButton(
                             onClick = onClose,
                             modifier = Modifier
@@ -457,9 +531,10 @@ fun ArtifactWorkspace(
             }
         }
 
-        // 3. Contextual Custom View Tabs (SecondaryTabRow)
-        SecondaryTabRow(
+        // 3. Contextual Custom View Tabs (SecondaryScrollableTabRow avoids squeezing at 2.0x fontScale)
+        SecondaryScrollableTabRow(
             selectedTabIndex = selectedTabIndex,
+            edgePadding = 8.dp,
             containerColor = trust.surfaceContainer,
             contentColor = trust.onDeviceTeal,
             indicator = {
@@ -511,7 +586,11 @@ fun ArtifactWorkspace(
                     tab = activeTab,
                     isVaultUnlocked = isVaultUnlocked,
                     sheetPages = sheetPages,
-                    onSelectSheet = onSelectSheet,
+                    selectedSheetId = selectedSheetId,
+                    onSelectSheet = { sheetId ->
+                        selectedSheetId = sheetId
+                        onSelectSheet?.invoke(sheetId)
+                    },
                     associatedSource = associatedSource,
                     noteEditorState = noteEditorState,
                     onNoteTitleChange = onNoteTitleChange,
@@ -523,8 +602,14 @@ fun ArtifactWorkspace(
                     onInspectSource = onInspectSource,
                     onOpenNote = onOpenNote,
                     onMoveSourceToVault = onMoveSourceToVault,
-                    onDeleteSource = onDeleteSource,
+                    onRequestDeleteSource = { source ->
+                        if (onDeleteSource != null) {
+                            pendingDeleteSource = source
+                        }
+                    },
                     onClose = onClose,
+                    onNoteToggleAllowCloudAi = onNoteToggleAllowCloudAi,
+                    onNoteToggleAllowEncryptedSync = onNoteToggleAllowEncryptedSync,
                 )
             }
         }
@@ -602,6 +687,7 @@ private fun WorkspaceTabBody(
     tab: ArtifactWorkspaceTabKind,
     isVaultUnlocked: Boolean,
     sheetPages: Map<String, SheetPageDataUi>,
+    selectedSheetId: String?,
     onSelectSheet: ((String) -> Unit)?,
     associatedSource: KnowledgeSourceUi?,
     noteEditorState: NoteEditorUiState?,
@@ -614,8 +700,10 @@ private fun WorkspaceTabBody(
     onInspectSource: ((String) -> Unit)?,
     onOpenNote: ((String) -> Unit)?,
     onMoveSourceToVault: ((String) -> Unit)?,
-    onDeleteSource: ((String) -> Unit)?,
+    onRequestDeleteSource: (KnowledgeSourceUi) -> Unit,
     onClose: () -> Unit,
+    onNoteToggleAllowCloudAi: (Boolean) -> Unit = {},
+    onNoteToggleAllowEncryptedSync: (Boolean) -> Unit = {},
 ) {
     when {
         block is RichArtifactBlockUi.KpiMetricsBlockUi && tab == ArtifactWorkspaceTabKind.METRICS -> {
@@ -656,8 +744,17 @@ private fun WorkspaceTabBody(
             }
         }
         block is RichArtifactBlockUi.SheetViewBlockUi && tab == ArtifactWorkspaceTabKind.SHEET -> {
+            val effectiveSheetBlock = selectedSheetId?.let { sid ->
+                val targetName = sheetPages[sid]?.sheetName
+                    ?: block.workbookSheets.firstOrNull { it.sheetId == sid }?.sheetName
+                if (targetName != null && targetName != block.activeSheetName) {
+                    block.copy(activeSheetName = targetName)
+                } else {
+                    block
+                }
+            } ?: block
             SheetResultExplorer(
-                block = block,
+                block = effectiveSheetBlock,
                 mode = SheetPresentationMode.WORKSPACE_FULL,
                 sheetPages = sheetPages,
                 onSelectSheet = onSelectSheet,
@@ -691,7 +788,7 @@ private fun WorkspaceTabBody(
         }
         tab == ArtifactWorkspaceTabKind.TABLE -> {
             ResponseDataTable(
-                block = block.toTableBlockForWorkspace(sheetPages),
+                block = block.toTableBlockForWorkspace(sheetPages, selectedSheetId),
                 mode = DataTablePresentationMode.WORKSPACE_FULL,
                 showHeader = false,
                 showProvenanceFooter = false,
@@ -708,6 +805,8 @@ private fun WorkspaceTabBody(
                     onInsertSnippet = onNoteInsertSnippet,
                     onSave = onNoteSave,
                     onBack = onNoteBack,
+                    onToggleAllowCloudAi = onNoteToggleAllowCloudAi,
+                    onToggleAllowEncryptedSync = onNoteToggleAllowEncryptedSync,
                     modifier = Modifier.fillMaxSize(),
                 )
             } else if (block is RichArtifactBlockUi.SourcePreviewBlockUi) {
@@ -731,7 +830,7 @@ private fun WorkspaceTabBody(
                         isVaultUnlocked = isVaultUnlocked,
                         onDismiss = onClose,
                         onMoveToVault = { onMoveSourceToVault?.invoke(associatedSource.sourceId) },
-                        onDelete = { onDeleteSource?.invoke(associatedSource.sourceId) },
+                        onDelete = { onRequestDeleteSource(associatedSource) },
                         showCloseAction = false,
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -824,11 +923,13 @@ private fun WorkspaceBadgePill(
 
 private fun RichArtifactBlockUi.toTableBlockForWorkspace(
     sheetPages: Map<String, SheetPageDataUi> = emptyMap(),
+    selectedSheetId: String? = null,
 ): RichArtifactBlockUi.DataTableBlockUi =
     when (this) {
         is RichArtifactBlockUi.DataTableBlockUi -> this
         is RichArtifactBlockUi.SheetViewBlockUi -> {
-            val activeSheetId = workbookSheets.firstOrNull { it.sheetName == activeSheetName }?.sheetId
+            val activeSheetId = selectedSheetId
+                ?: workbookSheets.firstOrNull { it.sheetName == activeSheetName }?.sheetId
                 ?: workbookSheets.firstOrNull()?.sheetId
                 ?: activeSheetName
             val pageOverride = sheetPages[activeSheetId]

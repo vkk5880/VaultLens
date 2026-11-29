@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Card
@@ -50,8 +51,11 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.ui.theme.LocalReducedMotion
@@ -316,6 +320,11 @@ fun DeterministicChartCard(
                 } else {
                     val accessibilitySummary = buildString {
                         append(state.title)
+                        if (state.summaryStatement.isNotBlank()) {
+                            append(" (")
+                            append(state.summaryStatement)
+                            append(")")
+                        }
                         append(": ")
                         allActiveScalePoints.forEach { bar ->
                             append("${bar.label} = ${bar.formattedValue} ${state.metricLabel}; ")
@@ -393,6 +402,7 @@ fun DeterministicChartCard(
                                 border = BorderStroke(1.dp, trust.outlineStrong),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .semantics { liveRegion = LiveRegionMode.Polite }
                                     .testTag("chart_scrub_callout_${state.chartId}"),
                             ) {
                                 Row(
@@ -584,27 +594,53 @@ private fun ChartTableFallbackView(
             .testTag("chart_table_view_$chartId"),
     ) {
         Column(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            val categoryColWidth = 140.dp
+            val valueColWidth = 112.dp
             Row(
                 modifier = Modifier
                     .background(trust.surfaceContainerHighest)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Category", style = MaterialTheme.typography.labelLarge, color = trust.primaryInk)
+                Text(
+                    text = "Category",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = trust.primaryInk,
+                    modifier = Modifier.width(categoryColWidth),
+                )
                 if (groups.size >= 2) {
                     groups.forEach { grp ->
-                        Text(grp.seriesLabel, style = MaterialTheme.typography.labelLarge, color = trust.primaryInk)
+                        Text(
+                            text = grp.seriesLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = trust.primaryInk,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.width(valueColWidth),
+                        )
                     }
                 } else {
-                    Text("Exact Value", style = MaterialTheme.typography.labelLarge, color = trust.primaryInk)
+                    Text(
+                        text = "Exact Value",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = trust.primaryInk,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.width(valueColWidth),
+                    )
                 }
             }
             points.forEachIndexed { idx, point ->
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(point.label, style = MaterialTheme.typography.bodyMedium, color = trust.primaryInk)
+                    Text(
+                        text = point.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = trust.primaryInk,
+                        modifier = Modifier.width(categoryColWidth),
+                    )
                     if (groups.size >= 2) {
                         groups.forEach { grp ->
                             val gp = grp.points.getOrNull(idx)
@@ -612,6 +648,8 @@ private fun ChartTableFallbackView(
                                 text = gp?.let { "${it.formattedValue} $metricLabel".trim() } ?: "NULL",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if ((gp?.signedRatio ?: 0f) < 0f) trust.blockedCrimson else trust.onDeviceTeal,
+                                textAlign = TextAlign.End,
+                                modifier = Modifier.width(valueColWidth),
                             )
                         }
                     } else {
@@ -619,6 +657,8 @@ private fun ChartTableFallbackView(
                             text = "${point.formattedValue} $metricLabel".trim(),
                             style = MaterialTheme.typography.labelMedium,
                             color = if (point.signedRatio < 0f) trust.blockedCrimson else trust.onDeviceTeal,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.width(valueColWidth),
                         )
                     }
                 }
@@ -659,6 +699,13 @@ internal fun resolvePointIndexFromOffset(
                 }
             }
             0
+        }
+        DeterministicChartKind.SCATTER -> {
+            val fraction = (offset.x / width.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            points.indices.minByOrNull { idx ->
+                val xFrac = (points[idx].xProportion ?: (idx.toFloat() / (count - 1))).coerceIn(0f, 1f)
+                abs(xFrac - fraction)
+            } ?: 0
         }
         else -> {
             val fraction = (offset.x / width.coerceAtLeast(1f)).coerceIn(0f, 1f)

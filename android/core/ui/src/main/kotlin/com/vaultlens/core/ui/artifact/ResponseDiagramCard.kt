@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,7 +50,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -74,7 +74,7 @@ private const val MAX_DIAGRAM_ZOOM = 2.5f
 private const val ZOOM_STEP = 0.25f
 
 private val NODE_CARD_WIDTH = 132.dp
-private val NODE_CARD_HEIGHT = 44.dp
+private val NODE_CARD_HEIGHT = 56.dp
 private val DIAGRAM_H_GAP = 28.dp
 private val DIAGRAM_V_GAP = 24.dp
 private val DIAGRAM_PADDING = 12.dp
@@ -98,7 +98,8 @@ fun ResponseDiagramCard(
     embedded: Boolean = false,
 ) {
     val trust = LocalTrustColors.current
-    val layoutPlan = remember(block) { buildDiagramLayoutPlan(block) }
+    val fontScale = LocalDensity.current.fontScale
+    val layoutPlan = remember(block, fontScale) { buildDiagramLayoutPlan(block, fontScale) }
     var showOutline by remember(block.blockId, block.provenance.policyEpoch) {
         mutableStateOf(
             if (!layoutPlan.canRenderDiagram) {
@@ -262,6 +263,7 @@ private fun DiagramZoomToolbar(
             enabled = zoomScale > MIN_DIAGRAM_ZOOM + 0.01f,
             modifier = Modifier
                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                .semantics { contentDescription = "Zoom out" }
                 .testTag("diagram_zoom_out_$blockId"),
         ) {
             Text("-", style = MaterialTheme.typography.labelLarge)
@@ -287,6 +289,7 @@ private fun DiagramZoomToolbar(
             enabled = zoomScale < MAX_DIAGRAM_ZOOM - 0.01f,
             modifier = Modifier
                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                .semantics { contentDescription = "Zoom in" }
                 .testTag("diagram_zoom_in_$blockId"),
         ) {
             Text("+", style = MaterialTheme.typography.labelLarge)
@@ -341,20 +344,17 @@ private fun DiagramInteractiveViewport(
         )
         val centeredOffsetX = ((viewportWidthPx - canvasWidthPx * zoomScale) / 2f).coerceAtLeast(0f)
 
+        val currentMaxPanX by rememberUpdatedState(maxPanX)
+        val currentMaxPanY by rememberUpdatedState(maxPanY)
+        val currentOnTransform by rememberUpdatedState(onTransform)
         val transformState = rememberTransformableState { _, zoomChange, panChange, _ ->
-            onTransform(zoomChange, panChange, maxPanX, maxPanY)
+            currentOnTransform(zoomChange, panChange, currentMaxPanX, currentMaxPanY)
         }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .transformable(state = transformState)
-                .pointerInput(maxPanX, maxPanY) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        onTransform(1f, dragAmount, maxPanX, maxPanY)
-                    }
-                },
+                .transformable(state = transformState),
         ) {
         Box(
             modifier = Modifier
@@ -373,9 +373,9 @@ private fun DiagramInteractiveViewport(
                     .testTag("diagram_canvas_${block.blockId}")
                     .semantics { contentDescription = accessibilitySummary },
             ) {
-                val nodeW = with(density) { NODE_CARD_WIDTH.toPx() }
-                val nodeH = with(density) { NODE_CARD_HEIGHT.toPx() }
-                val msgStepPx = with(density) { SEQUENCE_MSG_STEP.toPx() }
+                val nodeW = with(density) { plan.nodeCardWidth.toPx() }
+                val nodeH = with(density) { plan.nodeCardHeight.toPx() }
+                val msgStepPx = with(density) { plan.sequenceMsgStep.toPx() }
                 val padPx = with(density) { DIAGRAM_PADDING.toPx() }
 
                 if (block.diagramKind == DiagramKind.SEQUENCE) {
@@ -449,12 +449,14 @@ private fun DiagramInteractiveViewport(
                                 y = with(density) { pNode.y.roundToPx() },
                             )
                         }
-                        .size(width = NODE_CARD_WIDTH, height = NODE_CARD_HEIGHT)
+                        .width(plan.nodeCardWidth)
+                        .heightIn(min = plan.nodeCardHeight)
                         .testTag("diagram_node_${block.blockId}_${pNode.node.nodeId}"),
                 ) {
                     Column(
                         modifier = Modifier
-                            .fillMaxSize()
+                            .fillMaxWidth()
+                            .heightIn(min = plan.nodeCardHeight)
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.Center,
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -476,8 +478,8 @@ private fun DiagramInteractiveViewport(
                     val label = edge.label?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
                     val fromNode = plan.nodeById[edge.fromNodeId] ?: return@forEachIndexed
                     val toNode = plan.nodeById[edge.toNodeId] ?: return@forEachIndexed
-                    val midX = (fromNode.x + toNode.x) / 2f + NODE_CARD_WIDTH / 2f - 48.dp
-                    val y = fromNode.y + NODE_CARD_HEIGHT + 4.dp + SEQUENCE_MSG_STEP * idx
+                    val midX = (fromNode.x + toNode.x) / 2f + plan.nodeCardWidth / 2f - 48.dp
+                    val y = fromNode.y + plan.nodeCardHeight + 4.dp + plan.sequenceMsgStep * idx
                     Surface(
                         shape = MaterialTheme.shapes.extraSmall,
                         color = trust.surfaceContainerHighest,
@@ -509,18 +511,18 @@ private fun DiagramInteractiveViewport(
                     val toNode = plan.nodeById[edge.toNodeId] ?: return@forEachIndexed
                     val midX = if (fromNode.y == toNode.y) {
                         val goRight = toNode.x >= fromNode.x
-                        val sx = fromNode.x + if (goRight) NODE_CARD_WIDTH else 0.dp
-                        val ex = toNode.x + if (goRight) 0.dp else NODE_CARD_WIDTH
+                        val sx = fromNode.x + if (goRight) plan.nodeCardWidth else 0.dp
+                        val ex = toNode.x + if (goRight) 0.dp else plan.nodeCardWidth
                         (sx + ex) / 2f - 44.dp
                     } else {
-                        (fromNode.x + toNode.x) / 2f + NODE_CARD_WIDTH / 2f - 44.dp
+                        (fromNode.x + toNode.x) / 2f + plan.nodeCardWidth / 2f - 44.dp
                     }
                     val midY = if (fromNode.y == toNode.y) {
-                        fromNode.y + NODE_CARD_HEIGHT / 2f - 10.dp
+                        fromNode.y + plan.nodeCardHeight / 2f - 10.dp
                     } else if (toNode.y > fromNode.y) {
-                        (fromNode.y + NODE_CARD_HEIGHT + toNode.y) / 2f - 10.dp
+                        (fromNode.y + plan.nodeCardHeight + toNode.y) / 2f - 10.dp
                     } else {
-                        (fromNode.y + toNode.y + NODE_CARD_HEIGHT) / 2f - 10.dp
+                        (fromNode.y + toNode.y + plan.nodeCardHeight) / 2f - 10.dp
                     }
                     Surface(
                         shape = MaterialTheme.shapes.extraSmall,
@@ -649,9 +651,15 @@ private data class DiagramLayoutPlan(
     val canvasHeight: Dp,
     val canRenderDiagram: Boolean,
     val fallbackReason: String?,
+    val nodeCardWidth: Dp = NODE_CARD_WIDTH,
+    val nodeCardHeight: Dp = NODE_CARD_HEIGHT,
+    val sequenceMsgStep: Dp = SEQUENCE_MSG_STEP,
 )
 
-private fun buildDiagramLayoutPlan(block: RichArtifactBlockUi.DiagramBlockUi): DiagramLayoutPlan {
+private fun buildDiagramLayoutPlan(
+    block: RichArtifactBlockUi.DiagramBlockUi,
+    fontScale: Float = 1f,
+): DiagramLayoutPlan {
     val boundedNodes = block.nodes.take(RichProposalCaps.MAX_DIAGRAM_NODES)
     val boundedEdges = block.edges.take(RichProposalCaps.MAX_DIAGRAM_EDGES)
     val labelById = boundedNodes.associate { it.nodeId to sanitizeDiagramText(it.label) }
@@ -676,12 +684,21 @@ private fun buildDiagramLayoutPlan(block: RichArtifactBlockUi.DiagramBlockUi): D
     }
     val canRenderDiagram = fallbackReason == null
 
+    val layoutScale = if (fontScale > 1.15f) fontScale.coerceAtMost(2.5f) else 1f
+    val nodeCardWidth = NODE_CARD_WIDTH * layoutScale
+    val nodeCardHeight = NODE_CARD_HEIGHT * layoutScale
+    val baseVGap = DIAGRAM_V_GAP * layoutScale
+    val sequenceMsgStep = SEQUENCE_MSG_STEP * layoutScale
     val hasEdgeLabels = boundedEdges.any { !it.label.isNullOrBlank() }
-    val effectiveVGap = if (hasEdgeLabels && block.diagramKind != DiagramKind.SEQUENCE) 34.dp else DIAGRAM_V_GAP
+    val effectiveVGap = if (hasEdgeLabels && block.diagramKind != DiagramKind.SEQUENCE) {
+        34.dp * layoutScale
+    } else {
+        baseVGap
+    }
     val rankedNodes = resolveDeterministicRanksAndLanes(block.diagramKind, boundedNodes, boundedEdges)
     val positioned = rankedNodes.map { (node, rank, lane) ->
-        val x = DIAGRAM_PADDING + (NODE_CARD_WIDTH + DIAGRAM_H_GAP) * lane
-        val y = DIAGRAM_PADDING + (NODE_CARD_HEIGHT + effectiveVGap) * rank
+        val x = DIAGRAM_PADDING + (nodeCardWidth + DIAGRAM_H_GAP) * lane
+        val y = DIAGRAM_PADDING + (nodeCardHeight + effectiveVGap) * rank
         PositionedDiagramNode(
             node = node,
             sanitizedLabel = sanitizeDiagramText(node.label),
@@ -692,11 +709,11 @@ private fun buildDiagramLayoutPlan(block: RichArtifactBlockUi.DiagramBlockUi): D
 
     val maxLane = (rankedNodes.maxOfOrNull { it.third } ?: 0) + 1
     val maxRank = (rankedNodes.maxOfOrNull { it.second } ?: 0) + 1
-    val width = DIAGRAM_PADDING * 2 + NODE_CARD_WIDTH * maxLane + DIAGRAM_H_GAP * (maxLane - 1).coerceAtLeast(0)
+    val width = DIAGRAM_PADDING * 2 + nodeCardWidth * maxLane + DIAGRAM_H_GAP * (maxLane - 1).coerceAtLeast(0)
     val height = if (block.diagramKind == DiagramKind.SEQUENCE) {
-        DIAGRAM_PADDING * 2 + NODE_CARD_HEIGHT + 32.dp + SEQUENCE_MSG_STEP * boundedEdges.size.coerceAtLeast(1)
+        DIAGRAM_PADDING * 2 + nodeCardHeight + 32.dp + sequenceMsgStep * boundedEdges.size.coerceAtLeast(1)
     } else {
-        DIAGRAM_PADDING * 2 + NODE_CARD_HEIGHT * maxRank + effectiveVGap * (maxRank - 1).coerceAtLeast(0)
+        DIAGRAM_PADDING * 2 + nodeCardHeight * maxRank + effectiveVGap * (maxRank - 1).coerceAtLeast(0)
     }
 
     return DiagramLayoutPlan(
@@ -709,6 +726,9 @@ private fun buildDiagramLayoutPlan(block: RichArtifactBlockUi.DiagramBlockUi): D
         canvasHeight = height.coerceAtLeast(180.dp),
         canRenderDiagram = canRenderDiagram,
         fallbackReason = fallbackReason,
+        nodeCardWidth = nodeCardWidth,
+        nodeCardHeight = nodeCardHeight,
+        sequenceMsgStep = sequenceMsgStep,
     )
 }
 
@@ -849,7 +869,7 @@ private fun buildDiagramAccessibilitySummary(
     kind: DiagramKind,
     plan: DiagramLayoutPlan,
 ): String = buildString {
-    append("$title (${kind.name} diagram, ${plan.nodes.size} nodes, ${plan.edges.size} transitions). ")
+    append("$title (${formatDiagramKindLabel(kind)} diagram, ${plan.nodes.size} nodes, ${plan.edges.size} transitions). ")
     plan.edges.take(8).forEach { edge ->
         val from = plan.labelById[edge.fromNodeId] ?: edge.fromNodeId
         val to = plan.labelById[edge.toNodeId] ?: edge.toNodeId

@@ -75,6 +75,7 @@ class NetworkAdmissionBroker(
         val result = try {
             childDeferred.await()
         } catch (ce: CancellationException) {
+            childDeferred.cancel(ce)
             throw ce
         }
 
@@ -100,11 +101,19 @@ class NetworkAdmissionBroker(
      * adapters (bounded timeout) -> persists DeviceOnly=true & bumps PolicyEpoch -> STRICT_READY.
      */
     suspend fun enterStrict(profileId: String, drainTimeoutMs: Long = 2_000L): StrictState {
-        deviceOnlyStore.markStrictPending()
-        activeSupervisor.cancelChildren(CancellationException("Entered strict DeviceOnly"))
+        admissionMutex.withLock {
+            deviceOnlyStore.markStrictPending()
+            activeSupervisor.cancelChildren(CancellationException("Entered strict DeviceOnly"))
+        }
         withTimeoutOrNull(drainTimeoutMs) {
             for (adapter in adapters) {
-                runCatching { adapter.closeAndDrain() }
+                try {
+                    adapter.closeAndDrain()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Best-effort adapter drain; continue closing remaining adapters
+                }
             }
         }
         return deviceOnlyStore.setDeviceOnlyEnabled(true, epochStore, profileId)

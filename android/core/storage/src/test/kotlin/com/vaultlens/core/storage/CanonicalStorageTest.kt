@@ -302,8 +302,20 @@ class CanonicalStorageTest {
         assertTrue(chatDao.listTurnsForChat(profileA, chatNewer).isEmpty())
         assertNotNull(chatDao.getThread(profileA, chatNewer))
 
+        chatDao.upsertTurn(
+            ChatTurnEntity(
+                profileId = profileA,
+                turnId = "turn-older-0",
+                chatId = chatOlder,
+                sequenceIndex = 0,
+                isUser = true,
+                markdownBody = "Older chat turn",
+                createdAt = "2026-11-28T09:01:00Z",
+            )
+        )
         chatDao.deleteThread(profileA, chatOlder)
         assertNull(chatDao.getThread(profileA, chatOlder))
+        assertTrue(chatDao.listTurnsForChat(profileA, chatOlder).isEmpty())
 
         chatDao.clearProfileChats(profileA)
         assertTrue(chatDao.listThreadsByProfile(profileA).isEmpty())

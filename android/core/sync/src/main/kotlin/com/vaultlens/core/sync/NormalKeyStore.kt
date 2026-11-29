@@ -14,8 +14,10 @@ import com.vaultlens.core.storage.ProfileWriterLock
 import com.vaultlens.core.storage.SettingEntity
 import com.vaultlens.core.storage.VaultLensDatabase
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -97,9 +99,9 @@ class DefaultLocalDeviceKeyWrapper(
         aad: ByteArray,
         profileId: String,
         uid: String,
-    ): SealedDeviceSecret {
-        sealWithAndroidKeystoreOrNull(secretBytes, aad)?.let { return it }
-        return sealWithRoomFallback(secretBytes, aad, profileId, uid)
+    ): SealedDeviceSecret = withContext(Dispatchers.IO) {
+        sealWithAndroidKeystoreOrNull(secretBytes, aad)
+            ?: sealWithRoomFallback(secretBytes, aad, profileId, uid)
     }
 
     override suspend fun openSecret(
@@ -107,10 +109,12 @@ class DefaultLocalDeviceKeyWrapper(
         aad: ByteArray,
         profileId: String,
         uid: String,
-    ): ByteArray = when (sealed.backend) {
-        BACKEND_ANDROID_KEYSTORE -> openWithAndroidKeystore(sealed, aad)
-        BACKEND_ROOM_FALLBACK -> openWithRoomFallback(sealed, aad, profileId, uid)
-        else -> throw CryptoPolicyException("POLICY_DENIED")
+    ): ByteArray = withContext(Dispatchers.IO) {
+        when (sealed.backend) {
+            BACKEND_ANDROID_KEYSTORE -> openWithAndroidKeystore(sealed, aad)
+            BACKEND_ROOM_FALLBACK -> openWithRoomFallback(sealed, aad, profileId, uid)
+            else -> throw CryptoPolicyException("POLICY_DENIED")
+        }
     }
 
     private fun sealWithAndroidKeystoreOrNull(
@@ -317,8 +321,10 @@ class NormalKeyStore(
         profileId: String,
         uid: String,
         namespace: String,
-    ): GeneratedNormalKeyBundle = storeMutex.withLock {
-        createAndStoreLocalNormalKeyLocked(profileId = profileId, uid = uid, namespace = namespace)
+    ): GeneratedNormalKeyBundle = withContext(Dispatchers.IO) {
+        storeMutex.withLock {
+            createAndStoreLocalNormalKeyLocked(profileId = profileId, uid = uid, namespace = namespace)
+        }
     }
 
     /**
@@ -329,48 +335,53 @@ class NormalKeyStore(
         uid: String,
         profileId: String = defaultProfileId,
         namespace: String = defaultNamespace,
-    ): UnlockedNormalKey = storeMutex.withLock {
-        val cleanUid = normalizeUid(uid)
-        loadUnlockedNormalKeyLocked(cleanUid, profileId)?.let { return@withLock it }
+    ): UnlockedNormalKey = withContext(Dispatchers.IO) {
+        storeMutex.withLock {
+            val cleanUid = normalizeUid(uid)
+            loadUnlockedNormalKeyLocked(cleanUid, profileId)?.let { return@withLock it }
 
-        val persistedNs = db.settingDao().get(namespaceStorageKey(profileId, cleanUid))
-            ?.stringValue
-            ?.takeIf { it.isNotBlank() }
-            ?: namespace
-        val generated = createAndStoreLocalNormalKeyLocked(
-            profileId = profileId,
-            uid = cleanUid,
-            namespace = persistedNs,
-        )
-        cachedKeys[cacheKey(profileId, cleanUid)]
-            ?: UnlockedNormalKey(
+            val persistedNs = db.settingDao().get(namespaceStorageKey(profileId, cleanUid))
+                ?.stringValue
+                ?.takeIf { it.isNotBlank() }
+                ?: namespace
+            val generated = createAndStoreLocalNormalKeyLocked(
                 profileId = profileId,
                 uid = cleanUid,
-                namespace = generated.envelope.namespace,
-                keyId = generated.envelope.keyId,
-                envelope = generated.envelope,
-                dek = generated.writableDek,
-                backend = DefaultLocalDeviceKeyWrapper.BACKEND_ROOM_FALLBACK,
+                namespace = persistedNs,
             )
+            cachedKeys[cacheKey(profileId, cleanUid)]
+                ?: UnlockedNormalKey(
+                    profileId = profileId,
+                    uid = cleanUid,
+                    namespace = generated.envelope.namespace,
+                    keyId = generated.envelope.keyId,
+                    envelope = generated.envelope,
+                    dek = generated.writableDek,
+                    backend = DefaultLocalDeviceKeyWrapper.BACKEND_ROOM_FALLBACK,
+                )
+        }
     }
 
     suspend fun loadUnlockedNormalKey(
         uid: String,
         profileId: String = defaultProfileId,
-    ): UnlockedNormalKey? = storeMutex.withLock {
-        val cleanUid = uid.trim()
-        if (cleanUid.isEmpty()) return@withLock null
-        loadUnlockedNormalKeyLocked(cleanUid, profileId)
+    ): UnlockedNormalKey? = withContext(Dispatchers.IO) {
+        storeMutex.withLock {
+            val cleanUid = uid.trim()
+            if (cleanUid.isEmpty()) return@withLock null
+            loadUnlockedNormalKeyLocked(cleanUid, profileId)
+        }
     }
 
-    suspend fun loadLocalEnvelope(profileId: String, uid: String): KeyEnvelope? {
-        val cleanUid = uid.trim()
-        if (cleanUid.isEmpty()) return null
-        val raw = db.settingDao().get(envelopeStorageKey(profileId, cleanUid))?.stringValue
-            ?.takeIf { it.isNotBlank() }
-            ?: return null
-        return runCatching { json.decodeFromString(KeyEnvelope.serializer(), raw) }.getOrNull()
-    }
+    suspend fun loadLocalEnvelope(profileId: String, uid: String): KeyEnvelope? =
+        withContext(Dispatchers.IO) {
+            val cleanUid = uid.trim()
+            if (cleanUid.isEmpty()) return@withContext null
+            val raw = db.settingDao().get(envelopeStorageKey(profileId, cleanUid))?.stringValue
+                ?.takeIf { it.isNotBlank() }
+                ?: return@withContext null
+            runCatching { json.decodeFromString(KeyEnvelope.serializer(), raw) }.getOrNull()
+        }
 
     /**
      * Exports an authenticated Cross-Platform Recovery Transfer JSON bundle for [uid] wrapped
@@ -384,35 +395,37 @@ class NormalKeyStore(
         profileId: String = defaultProfileId,
         namespace: String = defaultNamespace,
         deviceLabel: String = "Android",
-    ): String = storeMutex.withLock {
-        val cleanUid = normalizeUid(uid)
-        val passphraseUtf8Len = recoveryPassphrase.toByteArray(Charsets.UTF_8).size
-        if (passphraseUtf8Len !in 1..KdfSpec.MAX_PASSWORD_UTF8_BYTES) {
-            throw CryptoPolicyException("INVALID_INPUT")
-        }
+    ): String = withContext(Dispatchers.IO) {
+        storeMutex.withLock {
+            val cleanUid = normalizeUid(uid)
+            val passphraseUtf8Len = recoveryPassphrase.toByteArray(Charsets.UTF_8).size
+            if (passphraseUtf8Len !in 1..KdfSpec.MAX_PASSWORD_UTF8_BYTES) {
+                throw CryptoPolicyException("INVALID_INPUT")
+            }
 
-        val unwrapped = unwrapLocalMaterialLocked(cleanUid, profileId) ?: run {
-            val persistedNs = db.settingDao().get(namespaceStorageKey(profileId, cleanUid))
-                ?.stringValue
-                ?.takeIf { it.isNotBlank() }
-                ?: namespace
-            val created = createAndStoreLocalNormalKeyLocked(profileId, cleanUid, persistedNs)
-            UnwrappedLocalMaterial(
-                envelope = created.envelope,
-                localSecret = created.recoverySecret,
-                canEncrypt = true,
-                backend = cachedKeys[cacheKey(profileId, cleanUid)]?.backend
-                    ?: DefaultLocalDeviceKeyWrapper.BACKEND_ROOM_FALLBACK,
+            val unwrapped = unwrapLocalMaterialLocked(cleanUid, profileId) ?: run {
+                val persistedNs = db.settingDao().get(namespaceStorageKey(profileId, cleanUid))
+                    ?.stringValue
+                    ?.takeIf { it.isNotBlank() }
+                    ?: namespace
+                val created = createAndStoreLocalNormalKeyLocked(profileId, cleanUid, persistedNs)
+                UnwrappedLocalMaterial(
+                    envelope = created.envelope,
+                    localSecret = created.recoverySecret,
+                    canEncrypt = true,
+                    backend = cachedKeys[cacheKey(profileId, cleanUid)]?.backend
+                        ?: DefaultLocalDeviceKeyWrapper.BACKEND_ROOM_FALLBACK,
+                )
+            }
+
+            RecoveryTransferCodec.exportWithPassphrase(
+                tier = StorageTier.NORMAL,
+                sourceEnvelope = unwrapped.envelope,
+                sourcePasswordOrSecret = unwrapped.localSecret,
+                recoveryPassphrase = recoveryPassphrase,
+                deviceLabel = deviceLabel,
             )
         }
-
-        RecoveryTransferCodec.exportWithPassphrase(
-            tier = StorageTier.NORMAL,
-            sourceEnvelope = unwrapped.envelope,
-            sourcePasswordOrSecret = unwrapped.localSecret,
-            recoveryPassphrase = recoveryPassphrase,
-            deviceLabel = deviceLabel,
-        )
     }
 
     /**
@@ -431,106 +444,111 @@ class NormalKeyStore(
         profileId: String = defaultProfileId,
         expectedNamespace: String? = null,
         expectedKeyId: String? = null,
-    ): Boolean = storeMutex.withLock {
-        val cleanUid = uid.trim()
-        if (cleanUid.isEmpty() || envelopeJson.isBlank()) {
-            return@withLock false
-        }
-        val passphraseUtf8Len = recoveryPassphrase.toByteArray(Charsets.UTF_8).size
-        if (passphraseUtf8Len !in 1..KdfSpec.MAX_PASSWORD_UTF8_BYTES) {
-            return@withLock false
-        }
-
-        try {
-            val payload = RecoveryTransferCodec.parseTransferOrRawEnvelope(
-                rawInput = envelopeJson,
-                defaultTier = StorageTier.NORMAL,
-            )
-            if (payload.tier != StorageTier.NORMAL) {
+    ): Boolean = withContext(Dispatchers.IO) {
+        storeMutex.withLock {
+            val cleanUid = uid.trim()
+            if (cleanUid.isEmpty() || envelopeJson.isBlank()) {
                 return@withLock false
             }
-            val targetNs = expectedNamespace?.trim()?.takeIf { it.isNotEmpty() } ?: payload.envelope.namespace
-            val targetKeyId = expectedKeyId?.trim()?.takeIf { it.isNotEmpty() } ?: payload.envelope.keyId
-            if (!KeyProvisioning.verifyRecoveryIdentity(payload.envelope, targetNs, targetKeyId)) {
+            val passphraseUtf8Len = recoveryPassphrase.toByteArray(Charsets.UTF_8).size
+            if (passphraseUtf8Len !in 1..KdfSpec.MAX_PASSWORD_UTF8_BYTES) {
                 return@withLock false
             }
 
-            // Preserve writable capability only if this device already owns the exact same key as writable
-            val existingUnlocked = loadUnlockedNormalKeyLocked(cleanUid, profileId)
-            val canEncrypt = existingUnlocked != null &&
-                existingUnlocked.namespace == payload.envelope.namespace &&
-                existingUnlocked.keyId == payload.envelope.keyId &&
-                existingUnlocked.canEncrypt
+            try {
+                val payload = RecoveryTransferCodec.parseTransferOrRawEnvelope(
+                    rawInput = envelopeJson,
+                    defaultTier = StorageTier.NORMAL,
+                )
+                if (payload.tier != StorageTier.NORMAL) {
+                    return@withLock false
+                }
+                val targetNs = expectedNamespace?.trim()?.takeIf { it.isNotEmpty() } ?: payload.envelope.namespace
+                val targetKeyId = expectedKeyId?.trim()?.takeIf { it.isNotEmpty() } ?: payload.envelope.keyId
+                if (!KeyProvisioning.verifyRecoveryIdentity(payload.envelope, targetNs, targetKeyId)) {
+                    return@withLock false
+                }
 
-            val localSecretBytes = ByteArray(32)
-            random.nextBytes(localSecretBytes)
-            val localDeviceSecret = Base64UrlCodec.encode(localSecretBytes)
-            localSecretBytes.fill(0)
+                // Preserve writable capability only if this device already owns the exact same key as writable
+                val existingUnlocked = loadUnlockedNormalKeyLocked(cleanUid, profileId)
+                val canEncrypt = existingUnlocked != null &&
+                    existingUnlocked.namespace == payload.envelope.namespace &&
+                    existingUnlocked.keyId == payload.envelope.keyId &&
+                    existingUnlocked.canEncrypt
 
-            val localRewrappedEnvelope = KeyEnvelopeService.rewrapKeyEnvelope(
-                oldPassword = recoveryPassphrase,
-                newPassword = localDeviceSecret,
-                envelope = payload.envelope,
-            )
-            val dek = if (canEncrypt) {
-                KeyEnvelopeService.unlockKeyEnvelope(
-                    password = localDeviceSecret,
-                    envelope = localRewrappedEnvelope,
+                val localSecretBytes = ByteArray(32)
+                random.nextBytes(localSecretBytes)
+                val localDeviceSecret = Base64UrlCodec.encode(localSecretBytes)
+                localSecretBytes.fill(0)
+
+                val localRewrappedEnvelope = KeyEnvelopeService.rewrapKeyEnvelope(
+                    oldPassword = recoveryPassphrase,
+                    newPassword = localDeviceSecret,
+                    envelope = payload.envelope,
+                )
+                val dek = if (canEncrypt) {
+                    KeyEnvelopeService.unlockKeyEnvelope(
+                        password = localDeviceSecret,
+                        envelope = localRewrappedEnvelope,
+                        namespace = localRewrappedEnvelope.namespace,
+                        keyId = localRewrappedEnvelope.keyId,
+                    )
+                } else {
+                    KeyEnvelopeService.unlockReadOnlyKey(
+                        password = localDeviceSecret,
+                        envelope = localRewrappedEnvelope,
+                        namespace = localRewrappedEnvelope.namespace,
+                        keyId = localRewrappedEnvelope.keyId,
+                    )
+                }
+
+                val secretUtf8 = localDeviceSecret.toByteArray(Charsets.UTF_8)
+                val sealed = try {
+                    deviceKeyWrapper.sealSecret(
+                        secretBytes = secretUtf8,
+                        aad = deviceWrapAad(
+                            profileId = profileId,
+                            uid = cleanUid,
+                            namespace = localRewrappedEnvelope.namespace,
+                            keyId = localRewrappedEnvelope.keyId,
+                            canEncrypt = canEncrypt,
+                        ),
+                        profileId = profileId,
+                        uid = cleanUid,
+                    )
+                } finally {
+                    secretUtf8.fill(0)
+                }
+
+                val wrappedRecord = DeviceWrappedNormalKeyRecord(
+                    version = 1,
+                    backend = sealed.backend,
                     namespace = localRewrappedEnvelope.namespace,
                     keyId = localRewrappedEnvelope.keyId,
+                    canEncrypt = canEncrypt,
+                    iv = sealed.iv,
+                    ciphertext = sealed.ciphertext,
                 )
-            } else {
-                KeyEnvelopeService.unlockReadOnlyKey(
-                    password = localDeviceSecret,
-                    envelope = localRewrappedEnvelope,
-                    namespace = localRewrappedEnvelope.namespace,
-                    keyId = localRewrappedEnvelope.keyId,
-                )
-            }
+                persistKeyArtifactsSequential(profileId, cleanUid, localRewrappedEnvelope, wrappedRecord)
 
-            val secretUtf8 = localDeviceSecret.toByteArray(Charsets.UTF_8)
-            val sealed = try {
-                deviceKeyWrapper.sealSecret(
-                    secretBytes = secretUtf8,
-                    aad = deviceWrapAad(
+                putCachedKeyLocked(
+                    cacheKey(profileId, cleanUid),
+                    UnlockedNormalKey(
                         profileId = profileId,
                         uid = cleanUid,
                         namespace = localRewrappedEnvelope.namespace,
                         keyId = localRewrappedEnvelope.keyId,
-                        canEncrypt = canEncrypt,
+                        envelope = localRewrappedEnvelope,
+                        dek = dek,
+                        backend = sealed.backend,
                     ),
-                    profileId = profileId,
-                    uid = cleanUid,
                 )
-            } finally {
-                secretUtf8.fill(0)
+                true
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                false
             }
-
-            val wrappedRecord = DeviceWrappedNormalKeyRecord(
-                version = 1,
-                backend = sealed.backend,
-                namespace = localRewrappedEnvelope.namespace,
-                keyId = localRewrappedEnvelope.keyId,
-                canEncrypt = canEncrypt,
-                iv = sealed.iv,
-                ciphertext = sealed.ciphertext,
-            )
-            persistKeyArtifactsSequential(profileId, cleanUid, localRewrappedEnvelope, wrappedRecord)
-
-            cachedKeys[cacheKey(profileId, cleanUid)] = UnlockedNormalKey(
-                profileId = profileId,
-                uid = cleanUid,
-                namespace = localRewrappedEnvelope.namespace,
-                keyId = localRewrappedEnvelope.keyId,
-                envelope = localRewrappedEnvelope,
-                dek = dek,
-                backend = sealed.backend,
-            )
-            true
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Exception) {
-            false
         }
     }
 
@@ -541,81 +559,87 @@ class NormalKeyStore(
     suspend fun promoteImportedKeyToWritable(
         uid: String,
         profileId: String = defaultProfileId,
-    ): UnlockedNormalKey? = storeMutex.withLock {
-        val cleanUid = uid.trim()
-        if (cleanUid.isEmpty()) return@withLock null
-        val unwrapped = unwrapLocalMaterialLocked(cleanUid, profileId) ?: return@withLock null
-        val writableDek = KeyEnvelopeService.unlockKeyEnvelope(
-            password = unwrapped.localSecret,
-            envelope = unwrapped.envelope,
-            namespace = unwrapped.envelope.namespace,
-            keyId = unwrapped.envelope.keyId,
-        )
-        val secretUtf8 = unwrapped.localSecret.toByteArray(Charsets.UTF_8)
-        val sealed = try {
-            deviceKeyWrapper.sealSecret(
-                secretBytes = secretUtf8,
-                aad = deviceWrapAad(
+    ): UnlockedNormalKey? = withContext(Dispatchers.IO) {
+        storeMutex.withLock {
+            val cleanUid = uid.trim()
+            if (cleanUid.isEmpty()) return@withLock null
+            val unwrapped = unwrapLocalMaterialLocked(cleanUid, profileId) ?: return@withLock null
+            val writableDek = KeyEnvelopeService.unlockKeyEnvelope(
+                password = unwrapped.localSecret,
+                envelope = unwrapped.envelope,
+                namespace = unwrapped.envelope.namespace,
+                keyId = unwrapped.envelope.keyId,
+            )
+            val secretUtf8 = unwrapped.localSecret.toByteArray(Charsets.UTF_8)
+            val sealed = try {
+                deviceKeyWrapper.sealSecret(
+                    secretBytes = secretUtf8,
+                    aad = deviceWrapAad(
+                        profileId = profileId,
+                        uid = cleanUid,
+                        namespace = unwrapped.envelope.namespace,
+                        keyId = unwrapped.envelope.keyId,
+                        canEncrypt = true,
+                    ),
                     profileId = profileId,
                     uid = cleanUid,
-                    namespace = unwrapped.envelope.namespace,
-                    keyId = unwrapped.envelope.keyId,
-                    canEncrypt = true,
-                ),
+                )
+            } finally {
+                secretUtf8.fill(0)
+            }
+            val wrappedRecord = DeviceWrappedNormalKeyRecord(
+                version = 1,
+                backend = sealed.backend,
+                namespace = unwrapped.envelope.namespace,
+                keyId = unwrapped.envelope.keyId,
+                canEncrypt = true,
+                iv = sealed.iv,
+                ciphertext = sealed.ciphertext,
+            )
+            persistKeyArtifactsSequential(profileId, cleanUid, unwrapped.envelope, wrappedRecord)
+            val promoted = UnlockedNormalKey(
                 profileId = profileId,
                 uid = cleanUid,
+                namespace = unwrapped.envelope.namespace,
+                keyId = unwrapped.envelope.keyId,
+                envelope = unwrapped.envelope,
+                dek = writableDek,
+                backend = sealed.backend,
             )
-        } finally {
-            secretUtf8.fill(0)
+            putCachedKeyLocked(cacheKey(profileId, cleanUid), promoted)
+            promoted
         }
-        val wrappedRecord = DeviceWrappedNormalKeyRecord(
-            version = 1,
-            backend = sealed.backend,
-            namespace = unwrapped.envelope.namespace,
-            keyId = unwrapped.envelope.keyId,
-            canEncrypt = true,
-            iv = sealed.iv,
-            ciphertext = sealed.ciphertext,
-        )
-        persistKeyArtifactsSequential(profileId, cleanUid, unwrapped.envelope, wrappedRecord)
-        val promoted = UnlockedNormalKey(
-            profileId = profileId,
-            uid = cleanUid,
-            namespace = unwrapped.envelope.namespace,
-            keyId = unwrapped.envelope.keyId,
-            envelope = unwrapped.envelope,
-            dek = writableDek,
-            backend = sealed.backend,
-        )
-        cachedKeys[cacheKey(profileId, cleanUid)] = promoted
-        promoted
     }
 
     /**
      * Clears in-memory unlocked sync keys (invoked on sign-out or account switch) while keeping
      * per-UID wrapped envelopes intact in Room for future sessions of that UID.
      */
-    suspend fun clearCachedKeys() = storeMutex.withLock {
-        cachedKeys.values.forEach { unlocked ->
-            runCatching { unlocked.dek.key.destroy() }
+    suspend fun clearCachedKeys() = withContext(Dispatchers.IO) {
+        storeMutex.withLock {
+            cachedKeys.values.forEach { unlocked ->
+                runCatching { unlocked.dek.key.destroy() }
+            }
+            cachedKeys.clear()
         }
-        cachedKeys.clear()
     }
 
     suspend fun purgePersistedKey(
         uid: String,
         profileId: String = defaultProfileId,
-    ) = storeMutex.withLock {
-        val cleanUid = uid.trim()
-        if (cleanUid.isEmpty()) return@withLock
-        cachedKeys.remove(cacheKey(profileId, cleanUid))?.let {
-            runCatching { it.dek.key.destroy() }
-        }
-        writerLock.withProfileTransaction(db, profileId) {
-            val dao = db.settingDao()
-            dao.upsert(SettingEntity(key = envelopeStorageKey(profileId, cleanUid), valueType = "string", stringValue = null))
-            dao.upsert(SettingEntity(key = deviceWrappedStorageKey(profileId, cleanUid), valueType = "string", stringValue = null))
-            dao.upsert(SettingEntity(key = namespaceStorageKey(profileId, cleanUid), valueType = "string", stringValue = null))
+    ) = withContext(Dispatchers.IO) {
+        storeMutex.withLock {
+            val cleanUid = uid.trim()
+            if (cleanUid.isEmpty()) return@withLock
+            cachedKeys.remove(cacheKey(profileId, cleanUid))?.let {
+                runCatching { it.dek.key.destroy() }
+            }
+            writerLock.withProfileTransaction(db, profileId) {
+                val dao = db.settingDao()
+                dao.upsert(SettingEntity(key = envelopeStorageKey(profileId, cleanUid), valueType = "string", stringValue = null))
+                dao.upsert(SettingEntity(key = deviceWrappedStorageKey(profileId, cleanUid), valueType = "string", stringValue = null))
+                dao.upsert(SettingEntity(key = namespaceStorageKey(profileId, cleanUid), valueType = "string", stringValue = null))
+            }
         }
     }
 
@@ -665,14 +689,17 @@ class NormalKeyStore(
         )
         persistKeyArtifactsSequential(profileId, cleanUid, envelope, wrappedRecord)
 
-        cachedKeys[cacheKey(profileId, cleanUid)] = UnlockedNormalKey(
-            profileId = profileId,
-            uid = cleanUid,
-            namespace = envelope.namespace,
-            keyId = envelope.keyId,
-            envelope = envelope,
-            dek = dek,
-            backend = sealed.backend,
+        putCachedKeyLocked(
+            cacheKey(profileId, cleanUid),
+            UnlockedNormalKey(
+                profileId = profileId,
+                uid = cleanUid,
+                namespace = envelope.namespace,
+                keyId = envelope.keyId,
+                envelope = envelope,
+                dek = dek,
+                backend = sealed.backend,
+            ),
         )
         return GeneratedNormalKeyBundle(
             envelope = envelope,
@@ -717,8 +744,15 @@ class NormalKeyStore(
             dek = dek,
             backend = unwrapped.backend,
         )
-        cachedKeys[cacheKey(profileId, cleanUid)] = unlocked
+        putCachedKeyLocked(cacheKey(profileId, cleanUid), unlocked)
         return unlocked
+    }
+
+    private fun putCachedKeyLocked(key: String, next: UnlockedNormalKey) {
+        val old = cachedKeys.put(key, next)
+        if (old != null && old.dek !== next.dek && old.dek.key !== next.dek.key) {
+            runCatching { old.dek.key.destroy() }
+        }
     }
 
     private data class UnwrappedLocalMaterial(

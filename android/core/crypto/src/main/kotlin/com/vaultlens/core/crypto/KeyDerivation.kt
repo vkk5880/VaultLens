@@ -73,30 +73,33 @@ object KeyDerivation {
     }
 
     fun deriveKekFromBytes(passwordUtf8Bytes: ByteArray, params: KdfParams): SecretKey {
-        require(passwordUtf8Bytes.isNotEmpty() && passwordUtf8Bytes.size <= KdfSpec.MAX_PASSWORD_UTF8_BYTES) {
-            "INVALID_INPUT"
-        }
-        val salt = Base64UrlCodec.decode(params.salt, KdfSpec.MIN_SALT_BYTES, KdfSpec.MAX_SALT_BYTES)
-        // PBEKeySpec accepts CharArray; encode each raw UTF-8 byte directly? NO: WebCrypto PBKDF2
-        // hashes raw UTF-8 bytes directly! Java's PBKDF2WithHmacSHA256 converts CharArray to UTF-8
-        // internally, so decoding UTF-8 bytes back to exact String chars preserves raw UTF-8 bytes
-        // for valid UTF-8, and for arbitrary byte arrays we convert via String(UTF_8) only when valid.
-        // Wait: to match WebCrypto byte-for-byte for ALL valid UTF-8 passwords (including emojis/surrogates
-        // without trimming or Unicode normalization), String(passwordUtf8Bytes, UTF_8).toCharArray()
-        // encodes back to identical UTF-8 bytes inside SunJCE/Android OpenSSL PBKDF2WithHmacSHA256!
-        val chars = String(passwordUtf8Bytes, Charsets.UTF_8).toCharArray()
-        val spec = PBEKeySpec(chars, salt, params.iterations, KdfSpec.KEY_BITS)
         try {
-            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-            val derived = factory.generateSecret(spec).encoded
-            return try {
-                SecretKeySpec(derived, "AES")
+            require(passwordUtf8Bytes.isNotEmpty() && passwordUtf8Bytes.size <= KdfSpec.MAX_PASSWORD_UTF8_BYTES) {
+                "INVALID_INPUT"
+            }
+            val salt = Base64UrlCodec.decode(params.salt, KdfSpec.MIN_SALT_BYTES, KdfSpec.MAX_SALT_BYTES)
+            // PBEKeySpec accepts CharArray; encode each raw UTF-8 byte directly? NO: WebCrypto PBKDF2
+            // hashes raw UTF-8 bytes directly! Java's PBKDF2WithHmacSHA256 converts CharArray to UTF-8
+            // internally, so decoding UTF-8 bytes back to exact String chars preserves raw UTF-8 bytes
+            // for valid UTF-8, and for arbitrary byte arrays we convert via String(UTF_8) only when valid.
+            // Wait: to match WebCrypto byte-for-byte for ALL valid UTF-8 passwords (including emojis/surrogates
+            // without trimming or Unicode normalization), String(passwordUtf8Bytes, UTF_8).toCharArray()
+            // encodes back to identical UTF-8 bytes inside SunJCE/Android OpenSSL PBKDF2WithHmacSHA256!
+            val chars = String(passwordUtf8Bytes, Charsets.UTF_8).toCharArray()
+            val spec = PBEKeySpec(chars, salt, params.iterations, KdfSpec.KEY_BITS)
+            try {
+                val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                val derived = factory.generateSecret(spec).encoded
+                return try {
+                    SecretKeySpec(derived, "AES")
+                } finally {
+                    derived.fill(0)
+                }
             } finally {
-                derived.fill(0)
+                spec.clearPassword()
+                chars.fill('\u0000')
             }
         } finally {
-            spec.clearPassword()
-            chars.fill('\u0000')
             passwordUtf8Bytes.fill(0)
         }
     }

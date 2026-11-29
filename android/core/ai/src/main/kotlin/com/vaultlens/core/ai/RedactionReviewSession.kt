@@ -10,6 +10,7 @@ import com.vaultlens.core.contracts.SyncPolicy
 import com.vaultlens.core.policy.EffectRequest
 import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.PublicQuestionGuard
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -138,6 +139,9 @@ class RedactionReviewSession(
         }
 
         rewritten.exceptionOrNull()?.let { err ->
+            if (err is CancellationException) {
+                throw err
+            }
             if (err is PolicyDeniedException && err.message == "STALE_OPERATION") {
                 throw err
             }
@@ -341,6 +345,9 @@ class RedactionReviewSession(
         private val PHONE_INTL_REGEX = Regex(
             """(?<!\w)\+\d{1,3}(?:[ .()-]{1,2}\d+){2,4}(?!\w)"""
         )
+        private val PHONE_7DIGIT_REGEX = Regex(
+            """(?<!\w)\d{3}[ .-]\d{4}(?!\w)"""
+        )
         private val LABELED_ACCOUNT_REGEX = Regex(
             """\b(?:acct|account|iban|routing|ein)\s*(?:id|no|number|#|:|=|-)?\s*#?\s*(?=[A-Z0-9-]*\d)[A-Z0-9-]{4,}\b""",
             setOf(RegexOption.IGNORE_CASE),
@@ -351,15 +358,16 @@ class RedactionReviewSession(
 
         private val RULES = listOf(
             PatternRule(PEM_KEY_REGEX, "Secret", "SECRET"),
-            PatternRule(SECRET_ASSIGNMENT_REGEX, "Secret", "SECRET", trimTrailingPunctuation = true),
-            PatternRule(API_TOKEN_REGEX, "Secret", "SECRET"),
             PatternRule(URL_REGEX, "URL", "URL", trimTrailingPunctuation = true),
             PatternRule(EMAIL_REGEX, "Email", "EMAIL"),
+            PatternRule(SECRET_ASSIGNMENT_REGEX, "Secret", "SECRET", trimTrailingPunctuation = true),
+            PatternRule(API_TOKEN_REGEX, "Secret", "SECRET"),
             PatternRule(CARD_REGEX, "Card", "CARD"),
             PatternRule(SSN_REGEX, "SSN", "SSN"),
             PatternRule(CURRENCY_REGEX, "Currency", "AMOUNT"),
             PatternRule(PHONE_FORMATTED_REGEX, "Phone", "PHONE"),
             PatternRule(PHONE_INTL_REGEX, "Phone", "PHONE"),
+            PatternRule(PHONE_7DIGIT_REGEX, "Phone", "PHONE"),
             PatternRule(LABELED_ACCOUNT_REGEX, "Account ID", "ACCOUNT"),
             PatternRule(GENERIC_LONG_NUMBER_REGEX, "Account ID", "ACCOUNT"),
         )

@@ -122,7 +122,7 @@ class ChartAndSettingsUiTest {
                     offlineSupported = true,
                     isListening = false,
                     partialTranscript = "",
-                    disabledReason = "Requires A08.01 device verification",
+                    disabledReason = "Offline voice dictation unavailable on this device",
                     onStartDictation = {},
                     onStopDictation = {},
                 )

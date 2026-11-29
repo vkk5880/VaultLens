@@ -257,4 +257,189 @@ class ScopedRetrievalTest {
         ftsIndex.ensureTables()
         assertFalse(ftsIndex.search(profileId, "omega", cloudEligibleOnly = false).isNotEmpty())
     }
+
+    @Test
+    fun `natural near-or-asterisk queries, deep-body Pass 3 scoring, and VaultRam hyphen-prefix-removeRecord work`() = runTest {
+        val profileId = "11111111-1111-4111-8111-111111111111"
+        val ramIndex = VaultRamSearchIndex(vaultSession, backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, vaultSession)
+
+        assertFalse(NormalFtsIndex.isHostileFtsSyntax("notes near (station)"))
+        assertFalse(NormalFtsIndex.isHostileFtsSyntax("compare A and *B*"))
+        assertTrue(NormalFtsIndex.isHostileFtsSyntax("\"budget\" OR * NEAR(x, 1)"))
+
+        val padding = "filler ".repeat(60) // > 400 chars so target keyword is past 240-char snippet
+        insertNormal(profileId, "00000000-0000-4000-8000-000000000081", "Station Guide", "Train notes near station timetable", "NEVER")
+        insertNormal(profileId, "00000000-0000-4000-8000-000000000082", "Long Ledger", "${padding}quarterly reconciliation", "NEVER")
+        insertNormal(profileId, "00000000-0000-4000-8000-000000000083", "Short Note", "quarterly memo", "NEVER")
+
+        val nearNatural = retrieval.search(profileId, "notes near (station)", RetrievalScope.LOCAL_READ, 1L)
+        assertTrue(nearNatural.any { it.title == "Station Guide" })
+
+        val deepPass3 = retrieval.search(profileId, "quarterly reconciliation missingword", RetrievalScope.LOCAL_READ, 1L)
+        assertEquals("Long Ledger", deepPass3.firstOrNull()?.title)
+
+        val env = KeyEnvelopeService.createKeyEnvelope("pw", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        val access = vaultSession.unlock(profileId, "pw", env, 1L, nowMs = 1_000L)
+        ramIndex.indexRecord(access, 1L, "40000000-0000-4000-8000-000000000001", 1L, 1L, RecordKind.NOTE, "Config", "foo-bar api_v2 token")
+        ramIndex.indexRecord(access, 1L, "40000000-0000-4000-8000-000000000002", 1L, 1L, RecordKind.NOTE, "Other", "unrelated note")
+
+        assertEquals(1, ramIndex.search(access, 1L, "foo").size)
+        assertEquals(1, ramIndex.search(access, 1L, "api").size)
+        assertEquals(1, ramIndex.search(access, 1L, "tok*").size)
+        ramIndex.removeRecord("40000000-0000-4000-8000-000000000001")
+        assertEquals(1, ramIndex.size())
+        assertTrue(ramIndex.search(access, 1L, "foo").isEmpty())
+    }
+
+    @Test
+    fun `supports CJK substring search, English contractions, 1-char digits, and NFC combining marks across Normal and Vault`() = runTest {
+        val profileId = "11111111-1111-4111-8111-111111111111"
+        val ramIndex = VaultRamSearchIndex(vaultSession, backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, vaultSession)
+
+        insertNormal(
+            profileId = profileId,
+            id = "00000000-0000-4000-8000-000000000091",
+            title = "2026年第三季度财务报告",
+            body = "本季度营收与净利润均实现稳健增长。",
+            egressPolicy = "APPROVED_CLOUD",
+        )
+        insertNormal(
+            profileId = profileId,
+            id = "00000000-0000-4000-8000-000000000092",
+            title = "Quarterly Sales",
+            body = "Enterprise renewals closed on schedule.",
+            egressPolicy = "NEVER",
+        )
+        insertNormal(
+            profileId = profileId,
+            id = "00000000-0000-4000-8000-000000000093",
+            title = "Cafe\u0301 नमस्ते Guide",
+            body = "Decomposed accent and Devanagari combining marks.",
+            egressPolicy = "NEVER",
+        )
+
+        // CJK substring query matches inside longer unsegmented Han title/body
+        val cjkLocal = retrieval.search(profileId, "财务报告", RetrievalScope.LOCAL_READ, 1L)
+        assertEquals("2026年第三季度财务报告", cjkLocal.firstOrNull()?.title)
+        val cjkCloud = retrieval.search(profileId, "财务报告", RetrievalScope.CLOUD_ELIGIBLE, 1L)
+        assertEquals("2026年第三季度财务报告", cjkCloud.firstOrNull()?.title)
+
+        // English contractions ("didn't", "don't", "wouldn't") do not poison stop-word stripping
+        val contractionHits = retrieval.search(
+            profileId = profileId,
+            query = "Why didn't Quarterly Sales close?",
+            scope = RetrievalScope.LOCAL_READ,
+            policyEpoch = 1L,
+        )
+        assertEquals("Quarterly Sales", contractionHits.firstOrNull()?.title)
+
+        // NFC normalization & Unicode combining marks (\p{M})
+        val nfcHits = retrieval.search(profileId, "café", RetrievalScope.LOCAL_READ, 1L)
+        assertEquals(1, nfcHits.size)
+        val devanagariHits = retrieval.search(profileId, "नमस्ते", RetrievalScope.LOCAL_READ, 1L)
+        assertEquals(1, devanagariHits.size)
+
+        // Vault RAM search: CJK substring, "Room 7" 1-char digit, contraction fallback, and limit clamping
+        val env = KeyEnvelopeService.createKeyEnvelope("pw", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        val access = vaultSession.unlock(profileId, "pw", env, 1L, nowMs = 1_000L)
+        ramIndex.indexRecord(
+            access = access,
+            policyEpoch = 1L,
+            recordId = "50000000-0000-4000-8000-000000000001",
+            revision = 1L,
+            policyVersion = 1L,
+            kind = RecordKind.NOTE,
+            title = "2026年第三季度财务报告（机密）",
+            body = "董事会内部审计摘要",
+        )
+        ramIndex.indexRecord(
+            access = access,
+            policyEpoch = 1L,
+            recordId = "50000000-0000-4000-8000-000000000002",
+            revision = 1L,
+            policyVersion = 1L,
+            kind = RecordKind.NOTE,
+            title = "Room 7",
+            body = "Safe deposit locker combination memo",
+        )
+        ramIndex.indexRecord(
+            access = access,
+            policyEpoch = 1L,
+            recordId = "50000000-0000-4000-8000-000000000003",
+            revision = 1L,
+            policyVersion = 1L,
+            kind = RecordKind.NOTE,
+            title = "Room 8",
+            body = "Empty conference room",
+        )
+
+        assertEquals(1, ramIndex.search(access, 1L, "财务报告", limit = 0).size)
+        val room7Direct = ramIndex.search(access, 1L, "Room 7")
+        assertEquals(1, room7Direct.size)
+        assertEquals("Room 7", room7Direct.single().title)
+
+        val room7Fallback = retrieval.search(
+            profileId = profileId,
+            query = "Didn't someone check Room 7 keycard?",
+            scope = RetrievalScope.LOCAL_READ,
+            policyEpoch = 1L,
+            vaultAccess = access,
+        )
+        assertEquals("Room 7", room7Fallback.firstOrNull()?.title)
+    }
+
+    @Test
+    fun `rejects cross-profile VaultAccessScope so Vault RAM entries never leak across profiles`() = runTest {
+        val profileA = "11111111-1111-4111-8111-111111111111"
+        val profileB = "22222222-2222-4222-8222-222222222222"
+        val ramIndex = VaultRamSearchIndex(vaultSession, backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, vaultSession)
+
+        insertNormal(
+            profileId = profileB,
+            id = "00000000-0000-4000-8000-000000000101",
+            title = "Profile B Normal",
+            body = "sharedproject baseline note",
+            egressPolicy = "NEVER",
+        )
+
+        val envA = KeyEnvelopeService.createKeyEnvelope("pw-a", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        val accessA = vaultSession.unlock(profileA, "pw-a", envA, 1L, nowMs = 1_000L)
+        ramIndex.indexRecord(
+            access = accessA,
+            policyEpoch = 1L,
+            recordId = "60000000-0000-4000-8000-000000000001",
+            revision = 1L,
+            policyVersion = 1L,
+            kind = RecordKind.NOTE,
+            title = "Profile A Vault Secret",
+            body = "sharedproject confidential vault memo",
+        )
+
+        // Passing profileA's unlocked VaultAccessScope when searching profileB must NEVER return profileA's Vault entry
+        val profileBHits = retrieval.search(
+            profileId = profileB,
+            query = "sharedproject",
+            scope = RetrievalScope.LOCAL_READ,
+            policyEpoch = 1L,
+            vaultAccess = accessA,
+        )
+        assertEquals(1, profileBHits.size)
+        assertEquals("Profile B Normal", profileBHits.single().title)
+        assertTrue(profileBHits.none { it.storageTier == StorageTier.VAULT })
+
+        // Searching profileA with its own VaultAccessScope still returns its Vault entry
+        val profileAHits = retrieval.search(
+            profileId = profileA,
+            query = "sharedproject",
+            scope = RetrievalScope.LOCAL_READ,
+            policyEpoch = 1L,
+            vaultAccess = accessA,
+        )
+        assertEquals(1, profileAHits.size)
+        assertEquals("Profile A Vault Secret", profileAHits.single().title)
+        assertEquals(StorageTier.VAULT, profileAHits.single().storageTier)
+    }
 }

@@ -24,22 +24,23 @@ object PublicQuestionGuard {
         RegexOption.IGNORE_CASE,
     )
     private val PHONE_OR_ACCOUNT_REGEX = Regex(
-        """(?:\+\d{1,3}[ .-]?)?(?:\(\d{2,4}\)[ .-]?|\b\d{2,4}[ .-])\d{2,4}[ .-]?\d{3,4}(?!\.\d)\b|\b\d{8,}\b"""
+        """(?<!\w)\+\d{1,3}(?:[ .-]?\(\d{1,4}\)|[ .-]\d{2,4}){2,4}\b|\(\d{2,4}\)[ .-]?\d{2,4}[ .-]?\d{3,4}(?!\.\d)\b|\b\d{3,4}-\d{2,4}-\d{3,4}(?:-\d{4})?\b|\b\d{3}[ .]\d{3}[ .]\d{4}(?!\.\d)\b|\b\d{8,}\b"""
     )
     private val SECRET_ASSIGNMENT_REGEX = Regex(
-        """(?:bearer\s+|(?:api[_ -]?key|password|token|secret)\s*[:=]\s*)(?!(?:""|''|<[^>]+>|\[[^\]]+\]|\{[^}]+\}|YOUR_[A-Z0-9_]+|\*+)(?:\s|$))\S+""",
+        """(?:bearer\s+|(?:api[_ -]?key|password|token|secret)\s*[:=]\s*)(?!(?:""|''|<[^>]+>|\[[^\]]+\]|\{[^}]+\}|YOUR_[A-Z0-9_]+|\*+|null|undefined|none|false|true)(?=$|[\s`"',;.)\]]))\S+""",
         RegexOption.IGNORE_CASE,
     )
     private val RAW_SECRET_REGEX = Regex(
         """(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|(?<![A-Za-z0-9_-])(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})(?![A-Za-z0-9_-]))"""
     )
     private val URL_USERINFO_REGEX = Regex("""https?://[^\s/]+@""", RegexOption.IGNORE_CASE)
-    private val URL_QUERY_OR_FRAGMENT_REGEX = Regex("""https?://[^\s?#]+[?#]""", RegexOption.IGNORE_CASE)
+    private val URL_QUERY_OR_FRAGMENT_REGEX = Regex("""https?://[^\s?#]+[?#]\S""", RegexOption.IGNORE_CASE)
     private val PRIVATE_OR_CLEARTEXT_URL_REGEX = Regex(
-        """(?:http://[^\s/]+|https://(?:localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|\[::1\]|[^\s/:]+\.(?:local|internal|lan|home|corp|intranet))(?::\d+)?(?:/[^\s]*)?)""",
+        """(?:(?:http|ws|ftp)://[^\s/]+|(?:https|wss)://(?:localhost\.?|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|0\.0\.0\.0|\[::1\]|\[::ffff:[^\]]+\]|[^\s/:]+\.(?:local|internal|lan|home|corp|intranet))(?::\d+)?(?:/[^\s]*)?)""",
         RegexOption.IGNORE_CASE,
     )
     private val ANY_URL_REGEX = Regex("""https?://[^\s/]+""", RegexOption.IGNORE_CASE)
+    private val WHITESPACE_REGEX = Regex("""\s+""")
 
     fun isPublicQuestionValid(
         value: String,
@@ -100,11 +101,14 @@ object PublicQuestionGuard {
         if (omissions.size > MAX_OMISSIONS || omissions.any { it.length > MAX_OMISSION_CHARS }) {
             return "Too many private omission rules (max $MAX_OMISSIONS) or an omission item is too long."
         }
-        val lower = normalized.lowercase()
+        val collapsedLower = WHITESPACE_REGEX.replace(normalized, " ").lowercase()
         for (item in omissions) {
             if (item.isBlank()) continue
-            val normItem = Normalizer.normalize(item, Normalizer.Form.NFKC).lowercase()
-            if (normItem.isNotBlank() && lower.contains(normItem)) {
+            val normItem = WHITESPACE_REGEX.replace(
+                Normalizer.normalize(item, Normalizer.Form.NFKC),
+                " ",
+            ).trim().lowercase()
+            if (normItem.isNotBlank() && collapsedLower.contains(normItem)) {
                 return "Question still references a marked private item; rephrase before sending."
             }
         }

@@ -305,4 +305,51 @@ class DocumentIngestorTest {
         )
         assertArrayEquals(payload, decrypted)
     }
+
+    @Test
+    fun `corrupt PDF fails closed without leaving orphan blobs on disk and exact MAX_CHUNKS text is not partial`() = runTest {
+        val ctx = RuntimeEnvironment.getApplication()
+        val normalDir = File(ctx.filesDir, "vaultlens_blobs/normal")
+        assertFalse(normalDir.exists())
+
+        var corruptRejected = false
+        try {
+            ingestor.ingest(
+                rawFilename = "corrupt.pdf",
+                claimedMime = "application/pdf",
+                bytes = "%PDF-1.4\nthis-is-not-a-valid-pdf-xref".toByteArray(Charsets.US_ASCII),
+                tier = StorageTier.NORMAL,
+                recordId = "77777777-7777-4777-8777-777777777771",
+                revision = 1L,
+            )
+        } catch (_: IngestionRejectedException) {
+            corruptRejected = true
+        }
+        assertTrue(corruptRejected)
+        assertTrue("Corrupt PDF must not leave orphan normal blobs on disk", !normalDir.exists() || normalDir.listFiles().isNullOrEmpty())
+
+        val exactBoundaryText = "a".repeat(DocumentIngestor.MAX_CHUNKS * DocumentIngestor.CHUNK_CHAR_SIZE)
+        val exactDoc = ingestor.ingest(
+            rawFilename = "exact.txt",
+            claimedMime = "text/plain",
+            bytes = exactBoundaryText.toByteArray(Charsets.UTF_8),
+            tier = StorageTier.NORMAL,
+            recordId = "77777777-7777-4777-8777-777777777772",
+            revision = 1L,
+        )
+        assertEquals(DocumentIngestor.MAX_CHUNKS, exactDoc.chunks.size)
+        assertFalse("Exact MAX_CHUNKS boundary without dropped text must not set partial=true", exactDoc.partial)
+
+        val overBoundaryText = exactBoundaryText + "b"
+        val overDoc = ingestor.ingest(
+            rawFilename = "over.txt",
+            claimedMime = "text/plain",
+            bytes = overBoundaryText.toByteArray(Charsets.UTF_8),
+            tier = StorageTier.NORMAL,
+            recordId = "77777777-7777-4777-8777-777777777773",
+            revision = 1L,
+        )
+        assertEquals(DocumentIngestor.MAX_CHUNKS, overDoc.chunks.size)
+        assertTrue("Text exceeding MAX_CHUNKS must set partial=true", overDoc.partial)
+    }
 }

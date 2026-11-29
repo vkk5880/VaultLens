@@ -259,4 +259,84 @@ class BoundedToolRegistryTest {
         )
         assertTrue(calcMismatch is ToolExecutionResult.DeniedOrInvalid)
     }
+
+    @Test
+    fun `blocks uppercase and mixed-case SECRET records across all record tools`() = runTest {
+        val ramIndex = VaultRamSearchIndex(vaultSession, backgroundScope)
+        val retrieval = ScopedRetrieval(db, ftsIndex, ramIndex, vaultSession)
+        val registry = BoundedToolRegistry(db, writerLock, retrieval, { epoch.get() })
+
+        val upperSecretId = "66666666-6666-4666-8666-666666666661"
+        val mixedSecretId = "66666666-6666-4666-8666-666666666662"
+        db.normalRecordDao().upsert(
+            NormalRecordEntity(
+                profileId = profileId,
+                id = upperSecretId,
+                revision = 1L,
+                kind = "SECRET",
+                title = "Master Token",
+                storageTier = "NORMAL",
+                egressPolicy = "NEVER",
+                syncPolicy = "NEVER",
+                policyVersion = 1L,
+                policyEpoch = 1L,
+                recordJson = "Amount\n100\n",
+                payloadBytes = 11L,
+                updatedAt = "2026-11-29T12:00:00.000Z",
+            )
+        )
+        db.normalRecordDao().upsert(
+            NormalRecordEntity(
+                profileId = profileId,
+                id = mixedSecretId,
+                revision = 1L,
+                kind = "Secret",
+                title = "Secondary Token",
+                storageTier = "NORMAL",
+                egressPolicy = "NEVER",
+                syncPolicy = "NEVER",
+                policyVersion = 1L,
+                policyEpoch = 1L,
+                recordJson = "secret-value",
+                payloadBytes = 12L,
+                updatedAt = "2026-11-29T12:00:00.000Z",
+            )
+        )
+
+        val ctx = OperationContext("77777777-7777-4777-8777-777777777777", profileId, 1L, 1L, 1L, OperationPurpose.INFER)
+        val table = EvidenceTable(profileId, 1L)
+
+        val queryAll = registry.execute(ctx, "query_records", emptyMap(), RetrievalScope.LOCAL_READ, table)
+        assertEquals("0", (queryAll as ToolExecutionResult.Success).payload["count"])
+
+        val queryFiltered = registry.execute(
+            ctx,
+            "query_records",
+            mapOf("kind" to JsonPrimitive("SECRET")),
+            RetrievalScope.LOCAL_READ,
+            table,
+        )
+        assertEquals("0", (queryFiltered as ToolExecutionResult.Success).payload["count"])
+
+        val secretHandle = table.register(
+            RetrievedEvidence(upperSecretId, 1L, 1L, StorageTier.NORMAL, "Master Token", "Amount", 1.0)
+        )
+        assertTrue(
+            registry.execute(ctx, "get_record", mapOf("handle" to JsonPrimitive(secretHandle)), RetrievalScope.LOCAL_READ, table)
+                is ToolExecutionResult.DeniedOrInvalid
+        )
+        assertTrue(
+            registry.execute(ctx, "list_related", mapOf("handle" to JsonPrimitive(secretHandle)), RetrievalScope.LOCAL_READ, table)
+                is ToolExecutionResult.DeniedOrInvalid
+        )
+        assertTrue(
+            registry.execute(
+                ctx,
+                "aggregate_dataset",
+                mapOf("handle" to JsonPrimitive(secretHandle), "metricColumn" to JsonPrimitive("Amount")),
+                RetrievalScope.LOCAL_READ,
+                table,
+            ) is ToolExecutionResult.DeniedOrInvalid
+        )
+    }
 }

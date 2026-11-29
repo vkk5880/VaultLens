@@ -34,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -523,7 +524,7 @@ private fun RenderExtractedLinks(
                     }
                     .then(
                         if (link.isClickable) {
-                            Modifier.clickable {
+                            Modifier.clickable(role = Role.Button) {
                                 if (link.isInternalSource) {
                                     onInternalCitationClick(link.href)
                                 } else {

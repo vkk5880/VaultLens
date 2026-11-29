@@ -32,6 +32,7 @@ dependencies {
     api(project(":core:contracts"))
     implementation(project(":core:storage"))
     implementation(project(":core:crypto"))
+    implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.pdfbox.android)
     testImplementation(libs.junit)

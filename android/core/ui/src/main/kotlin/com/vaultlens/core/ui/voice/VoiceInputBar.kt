@@ -2,7 +2,8 @@ package com.vaultlens.core.ui.voice
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
@@ -20,6 +21,7 @@ import com.vaultlens.core.ui.theme.LocalTrustColors
 /**
  * Offline speech dictation bar; disabled until device speech verification enables `speechGateEnabled`.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VoiceInputBar(
     speechGateEnabled: Boolean,
@@ -41,10 +43,10 @@ fun VoiceInputBar(
             .testTag("voice_input_bar"),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Button(
                 onClick = if (isListening) onStopDictation else onStartDictation,
@@ -73,8 +75,7 @@ fun VoiceInputBar(
                     else -> trust.onDeviceTeal
                 },
                 modifier = Modifier
-                    .weight(1f)
-                    .padding(start = 10.dp)
+                    .align(Alignment.CenterVertically)
                     .testTag("voice_disabled_reason"),
             )
         }

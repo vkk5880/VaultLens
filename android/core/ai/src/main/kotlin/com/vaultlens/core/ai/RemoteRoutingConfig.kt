@@ -12,10 +12,14 @@ import com.vaultlens.core.policy.EffectRequest
 import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.OnlineAdapterHandle
 import com.vaultlens.core.policy.ScopedEffect
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -107,26 +111,26 @@ class FirebaseRemoteConfigPort(
     private val remoteConfigProvider: () -> FirebaseRemoteConfig = { Firebase.remoteConfig },
 ) : RemoteConfigPort {
 
-    private val defaultsApplied = AtomicBoolean(false)
+    private val defaultsMutex = Mutex()
+    @Volatile
+    private var defaultsApplied = false
 
     override suspend fun ensureDefaultsApplied() {
-        val rc = remoteConfigProvider()
-        if (defaultsApplied.compareAndSet(false, true)) {
-            try {
-                awaitVoidTask {
-                    rc.setConfigSettingsAsync(
-                        remoteConfigSettings {
-                            minimumFetchIntervalInSeconds = minimumFetchIntervalSeconds
-                        }
-                    )
-                }
-                awaitVoidTask {
-                    rc.setDefaultsAsync(RemoteRoutingConfig.defaultParameterMap())
-                }
-            } catch (t: Throwable) {
-                defaultsApplied.set(false)
-                throw t
+        if (defaultsApplied) return
+        defaultsMutex.withLock {
+            if (defaultsApplied) return
+            val rc = remoteConfigProvider()
+            awaitVoidTask {
+                rc.setConfigSettingsAsync(
+                    remoteConfigSettings {
+                        minimumFetchIntervalInSeconds = minimumFetchIntervalSeconds
+                    }
+                )
             }
+            awaitVoidTask {
+                rc.setDefaultsAsync(RemoteRoutingConfig.defaultParameterMap())
+            }
+            defaultsApplied = true
         }
     }
 
@@ -242,6 +246,7 @@ class RemoteRoutingConfigManager(
     private val _lastErrorCode = MutableStateFlow<String?>(null)
     val lastErrorCode: StateFlow<String?> = _lastErrorCode.asStateFlow()
 
+    private val realtimeLock = Any()
     private val realtimeActive = AtomicBoolean(false)
     private var unsubscribeRealtime: (() -> Unit)? = null
 
@@ -271,9 +276,14 @@ class RemoteRoutingConfigManager(
         )
         broker.executeEffect(grant, effect) {
             port.ensureDefaultsApplied()
-            stopRealtimeUpdates()
-            realtimeActive.set(true)
-            unsubscribeRealtime = port.startRealtimeUpdates(
+            val previousUnsubscribe = synchronized(realtimeLock) {
+                val old = unsubscribeRealtime
+                unsubscribeRealtime = null
+                realtimeActive.set(true)
+                old
+            }
+            runCatching { previousUnsubscribe?.invoke() }
+            val handle = port.startRealtimeUpdates(
                 onUpdate = { updated ->
                     if (realtimeActive.get()) {
                         _lastErrorCode.value = null
@@ -281,9 +291,23 @@ class RemoteRoutingConfigManager(
                     }
                 },
                 onError = {
-                    _lastErrorCode.value = "REMOTE_CONFIG_UPDATE_FAILED"
+                    if (realtimeActive.get()) {
+                        _lastErrorCode.value = "REMOTE_CONFIG_UPDATE_FAILED"
+                    }
                 },
             )
+            val stillActive = currentCoroutineContext().isActive
+            val stale = synchronized(realtimeLock) {
+                if (realtimeActive.get() && stillActive) {
+                    unsubscribeRealtime = handle
+                    false
+                } else {
+                    true
+                }
+            }
+            if (stale) {
+                runCatching { handle.invoke() }
+            }
         }
     }
 
@@ -296,9 +320,12 @@ class RemoteRoutingConfigManager(
     }
 
     fun stopRealtimeUpdates() {
-        realtimeActive.set(false)
-        val unsubscribe = unsubscribeRealtime
-        unsubscribeRealtime = null
+        val unsubscribe = synchronized(realtimeLock) {
+            realtimeActive.set(false)
+            val current = unsubscribeRealtime
+            unsubscribeRealtime = null
+            current
+        }
         runCatching { unsubscribe?.invoke() }
     }
 
