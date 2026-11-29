@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import type { WorkspaceRelease } from '../core/knowledge/local-workspace';
 import { LocalWorkspace } from '../core/knowledge/local-workspace';
-import { ChatPrivacyAction } from './ChatPrivacyAction';
+import { RecordActions } from './RecordActions';
 import { WorkspaceSync } from './WorkspaceSync';
 import { WorkspaceStorage } from './WorkspaceStorage';
 import { VaultPanel } from './VaultPanel';
@@ -305,53 +305,30 @@ export function LocalKnowledge({
   const renderSelectedDetails = (activeRecord: NormalRecord) => {
     if (!workspace) return null;
     return (
-      <div key={activeRecord.metadata.id + ':' + activeRecord.metadata.revision}>
-        <p>
-          Revision {activeRecord.metadata.revision} · {activeRecord.metadata.policy.egress} ·{' '}
-          {activeRecord.metadata.origin}
-        </p>
-        {activeRecord.metadata.kind === 'chat' ? (
-          <LocalChat
-            workspace={workspace}
-            record={activeRecord}
-            onChanged={refresh}
-            lockEpoch={vaultLockEpoch}
-          />
-        ) : (
-          <LocalRecordEditor
-            workspace={workspace}
-            record={activeRecord}
-            onChanged={refresh}
-            lockEpoch={vaultLockEpoch}
-          />
-        )}
-        {activeRecord.metadata.kind === 'document' && (
-          <AttachmentPanel workspace={workspace} record={activeRecord} onChanged={refresh} />
-        )}
-        {activeRecord.metadata.kind === 'chat' && (
-          <button
-            type="button"
-            disabled={moving}
-            onClick={() => {
-              const title = window.prompt('Rename chat', activeRecord.payload.title);
-              if (title?.trim()) {
-                void workspace
-                  .renameChat(activeRecord.metadata.id, activeRecord.metadata.revision, title)
-                  .then(() => refresh())
-                  .catch(() => setStatus('Unable to rename chat.'));
-              }
-            }}
-          >
-            Rename chat
-          </button>
-        )}
-        <LocalRecordPolicy workspace={workspace} record={activeRecord} onChanged={refresh} />
-        <ChatPrivacyAction
-          locked={selectedPrivacy?.locked ?? true}
-          enabled={workspace.vaultMovesEnabled && !!selectedPrivacy}
-          pending={moving || selectedPrivacy?.pending === true}
-          remoteCleanupPending={selectedPrivacy?.remoteCleanupPending === true}
-          onMove={async () => {
+      <div key={activeRecord.metadata.id + ':' + activeRecord.metadata.revision} className="vl-section">
+        <RecordActions
+          record={activeRecord}
+          selectedPrivacy={selectedPrivacy}
+          vaultMovesEnabled={workspace.vaultMovesEnabled}
+          moving={moving}
+          onRename={
+            activeRecord.metadata.kind === 'chat'
+              ? async title => {
+                  try {
+                    await workspace.renameChat(
+                      activeRecord.metadata.id,
+                      activeRecord.metadata.revision,
+                      title,
+                    );
+                    await refresh();
+                  } catch {
+                    setStatus('Unable to rename chat.');
+                    throw new Error('RENAME_FAILED');
+                  }
+                }
+              : undefined
+          }
+          onMoveToVault={async () => {
             if (moveLease.current || !selectedPrivacy || selectedPrivacy.locked || selectedPrivacy.pending) {
               return;
             }
@@ -378,34 +355,46 @@ export function LocalKnowledge({
               setMoving(false);
             }
           }}
-        />
-        {!selectedPrivacy && (
-          <p role="status">Privacy state unavailable or refreshing; move disabled.</p>
-        )}
-        <button
-          type="button"
-          disabled={moving}
-          onClick={() => {
-            if (moveLease.current || !window.confirm('Delete this revision? Cleanup may remain pending.')) {
-              return;
+          onDelete={async () => {
+            if (moveLease.current) return;
+            try {
+              const result = await workspace.delete(
+                activeRecord.metadata.id,
+                activeRecord.metadata.revision,
+              );
+              setRecords(old => old.filter(row => row.metadata.id !== activeRecord.metadata.id));
+              if (selectedRef.current === activeRecord.metadata.id) selectRecord(null);
+              await refresh();
+              setStatus(
+                result.cleanup === 'cleaned'
+                  ? 'Deleted locally.'
+                  : 'Record inaccessible. Cleanup pending.',
+              );
+            } catch {
+              setStatus('Delete failed or record changed.');
+              throw new Error('DELETE_FAILED');
             }
-            void workspace
-              .delete(activeRecord.metadata.id, activeRecord.metadata.revision)
-              .then(async result => {
-                setRecords(old => old.filter(row => row.metadata.id !== activeRecord.metadata.id));
-                if (selectedRef.current === activeRecord.metadata.id) selectRecord(null);
-                await refresh();
-                setStatus(
-                  result.cleanup === 'cleaned'
-                    ? 'Deleted locally.'
-                    : 'Record inaccessible. Cleanup pending.',
-                );
-              })
-              .catch(() => setStatus('Delete failed or record changed.'));
           }}
-        >
-          Delete selected record
-        </button>
+        />
+        {activeRecord.metadata.kind === 'chat' ? (
+          <LocalChat
+            workspace={workspace}
+            record={activeRecord}
+            onChanged={refresh}
+            lockEpoch={vaultLockEpoch}
+          />
+        ) : (
+          <LocalRecordEditor
+            workspace={workspace}
+            record={activeRecord}
+            onChanged={refresh}
+            lockEpoch={vaultLockEpoch}
+          />
+        )}
+        {activeRecord.metadata.kind === 'document' && (
+          <AttachmentPanel workspace={workspace} record={activeRecord} onChanged={refresh} />
+        )}
+        <LocalRecordPolicy workspace={workspace} record={activeRecord} onChanged={refresh} />
       </div>
     );
   };
