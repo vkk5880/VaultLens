@@ -20,6 +20,7 @@ import com.vaultlens.core.contracts.RichResponseProposalValidator
 import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.SyncPolicy
 import com.vaultlens.core.contracts.TableColumnTypeHint
+import com.vaultlens.core.contracts.Utf16Offsets
 import com.vaultlens.core.crypto.VaultAccessScope
 import com.vaultlens.core.crypto.VaultPackageCodec
 import com.vaultlens.core.crypto.VaultSession
@@ -875,11 +876,7 @@ class RichResponseBinder(
         ) ?: return null
 
         val safeOffsets = block.highlightOffsets?.takeIf { it.isValidFor(source.fullText) }
-        val excerpt = if (safeOffsets != null) {
-            source.fullText.substring(safeOffsets.start.toInt(), safeOffsets.end.toInt()).take(320)
-        } else {
-            source.fullText.take(320)
-        }
+        val (excerpt, rebasedOffsets) = extractExcerptWithRebasedHighlight(source.fullText, safeOffsets)
 
         val isEditableNote = source.kind.equals("note", ignoreCase = true) &&
             (source.storageTier == StorageTier.NORMAL ||
@@ -909,7 +906,7 @@ class RichResponseBinder(
             revision = source.revision,
             egressPolicyLabel = source.egressPolicyLabel,
             page = block.page,
-            highlightOffsets = safeOffsets,
+            highlightOffsets = rebasedOffsets,
             isEditableNote = isEditableNote,
             provenance = provenance,
             availableTabs = tabs,
@@ -1203,10 +1200,9 @@ class RichResponseBinder(
             return DataTableCellUi(rawText = null, formattedText = "NULL", numericValue = null, isNull = true)
         }
         val numeric = when (typeHint) {
-            TableColumnTypeHint.MONEY -> parseMoneyAmount(raw)
-                ?: runCatching { BigDecimal(raw) }.getOrNull()
+            TableColumnTypeHint.MONEY -> parseMoneyAmount(raw) ?: parseFlexibleBigDecimal(raw)
             TableColumnTypeHint.INTEGER,
-            TableColumnTypeHint.DECIMAL -> runCatching { BigDecimal(raw) }.getOrNull()
+            TableColumnTypeHint.DECIMAL -> parseFlexibleBigDecimal(raw)
             else -> null
         }
         return DataTableCellUi(
@@ -1217,14 +1213,76 @@ class RichResponseBinder(
         )
     }
 
+    private fun parseFlexibleBigDecimal(raw: String): BigDecimal? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val (negated, inner) = if (trimmed.length >= 3 && trimmed.startsWith("(") && trimmed.endsWith(")")) {
+            true to trimmed.substring(1, trimmed.length - 1).trim()
+        } else {
+            false to trimmed
+        }
+        val normalized = inner.replace(",", "").trim()
+        val parsed = runCatching { BigDecimal(normalized) }.getOrNull() ?: return null
+        return if (negated && parsed.signum() > 0) parsed.negate() else parsed
+    }
+
     private fun parseMoneyAmount(cell: String): BigDecimal? {
-        MONEY_CODE_REGEX.matchEntire(cell)?.let { m ->
-            return runCatching { BigDecimal(m.groupValues[2]) }.getOrNull()
+        val trimmed = cell.trim()
+        if (trimmed.isEmpty()) return null
+        val (parenNeg, unwrapped) = if (trimmed.length >= 3 && trimmed.startsWith("(") && trimmed.endsWith(")")) {
+            true to trimmed.substring(1, trimmed.length - 1).trim()
+        } else {
+            false to trimmed
         }
-        MONEY_SYMBOL_REGEX.matchEntire(cell)?.let { m ->
-            return runCatching { BigDecimal(m.groupValues[2]) }.getOrNull()
+        val leadingNeg = unwrapped.startsWith("-")
+        val unsigned = unwrapped.removePrefix("-").removePrefix("+").trim()
+
+        val numericPart = MONEY_CODE_REGEX.matchEntire(unsigned)?.groupValues?.get(2)
+            ?: MONEY_SYMBOL_REGEX.matchEntire(unsigned)?.groupValues?.get(2)
+            ?: return null
+
+        val parsed = runCatching { BigDecimal(numericPart.replace(",", "")) }.getOrNull() ?: return null
+        val isNegative = parenNeg xor (leadingNeg || parsed.signum() < 0)
+        return if (isNegative) parsed.abs().negate() else parsed.abs()
+    }
+
+    private fun extractExcerptWithRebasedHighlight(
+        fullText: String,
+        offsets: Utf16Offsets?,
+        maxLen: Int = 320,
+    ): Pair<String, Utf16Offsets?> {
+        if (fullText.isEmpty()) return "" to null
+        if (offsets == null) {
+            val end = snapUtf16End(fullText, minOf(fullText.length, maxLen))
+            return fullText.substring(0, end) to null
         }
-        return null
+        val origStart = offsets.start.toInt().coerceIn(0, fullText.length)
+        val origEnd = offsets.end.toInt().coerceIn(origStart, fullText.length)
+        if (origEnd <= maxLen) {
+            val windowEnd = snapUtf16End(fullText, minOf(fullText.length, maxLen))
+            val clampedEnd = origEnd.coerceAtMost(windowEnd)
+            val rebased = Utf16Offsets(start = origStart.toLong(), end = clampedEnd.toLong())
+            val slice = fullText.substring(0, windowEnd)
+            return slice to rebased.takeIf { it.isValidFor(slice) }
+        }
+        var windowStart = (origStart - 80).coerceAtLeast(0)
+        if (windowStart > 0 && fullText[windowStart].isLowSurrogate()) {
+            windowStart--
+        }
+        val windowEnd = snapUtf16End(fullText, (windowStart + maxLen).coerceAtMost(fullText.length))
+        val slice = fullText.substring(windowStart, windowEnd)
+        val rStart = (origStart - windowStart).coerceIn(0, slice.length)
+        val rEnd = (origEnd - windowStart).coerceIn(rStart, slice.length)
+        val rebased = Utf16Offsets(start = rStart.toLong(), end = rEnd.toLong())
+        return slice to rebased.takeIf { it.isValidFor(slice) }
+    }
+
+    private fun snapUtf16End(text: String, candidateEnd: Int): Int {
+        var end = candidateEnd.coerceIn(0, text.length)
+        if (end in 1 until text.length && text[end - 1].isHighSurrogate()) {
+            end--
+        }
+        return end
     }
 
     private fun CsvColumnSchema.toTypeHint(): TableColumnTypeHint = when (type) {
@@ -1569,28 +1627,151 @@ class RichResponseBinder(
     }
 
     companion object {
-        private val FENCE_REGEX = Regex("""```vaultlens-rich-v1[ \t]*\r?\n?([\s\S]*?)```""")
-        private val UNCLOSED_FENCE_REGEX = Regex("""```vaultlens-rich-v1(?:\s|$)[\s\S]*$""")
-        private val MONEY_CODE_REGEX = Regex("""^([A-Z]{3})\s+(-?\d+(?:\.\d+)?)$""")
-        private val MONEY_SYMBOL_REGEX = Regex("""^(\$)\s*(-?\d+(?:\.\d+)?)$""")
+        private val VAULTLENS_FENCE_REGEX = Regex(
+            """```[ \t]*vaultlens[-_]rich(?:[-_]v\d+)?[ \t]*\r?\n?([\s\S]*?)```""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val GENERIC_JSON_FENCE_REGEX = Regex(
+            """```[ \t]*(?:json|jsonc)?[ \t]*\r?\n([\s\S]*?)[ \t]*```""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val UNCLOSED_VAULTLENS_FENCE_REGEX = Regex(
+            """```[ \t]*vaultlens[-_a-z0-9]*[\s\S]*$""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val UNCLOSED_JSON_FENCE_REGEX = Regex(
+            """```[ \t]*(?:json|jsonc)?[ \t]*\r?\n([\s\S]*)$""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val TRAILING_PARTIAL_FENCE_TAG_REGEX = Regex(
+            """```[ \t]*(?:v(?:a(?:u(?:l(?:t(?:l(?:e(?:n(?:s[-_a-z0-9]*)?)?)?)?)?)?)?)?|j(?:s(?:o(?:n(?:c)?)?)?)?)?[ \t]*$""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val HAS_SCHEMA_VERSION_REGEX = Regex(""""schemaVersion"\s*:""")
+        private val HAS_BLOCKS_ARRAY_REGEX = Regex(""""blocks"\s*:\s*\[""")
+        private val HAS_RICH_BLOCK_KIND_REGEX = Regex(
+            """"kind"\s*:\s*"(?:KPI_METRICS|CHART|DATA_TABLE|SHEET_VIEW|DIAGRAM|COMPARISON_CALLOUT|SOURCE_PREVIEW)""""
+        )
+        private val SPECULATIVE_RICH_JSON_PREFIX_REGEX = Regex(
+            """^\{\s*(?:"(?:s(?:c(?:h(?:e(?:m(?:a(?:V(?:e(?:r(?:s(?:i(?:o(?:n(?:"\s*(?::\s*(?:\d+\s*(?:,\s*(?:"(?:b(?:l(?:o(?:c(?:k(?:s(?:"\s*:?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?|b(?:l(?:o(?:c(?:k(?:s(?:"\s*:?)?)?)?)?)?)?)?)?$"""
+        )
 
-        fun stripRichProposalFence(text: String): String =
-            text.replace(FENCE_REGEX, "")
-                .replace(UNCLOSED_FENCE_REGEX, "")
-                .trim()
+        private val MONEY_CODE_REGEX = Regex(
+            """^([A-Za-z]{3})\s*([+\-]?\d[\d,]*(?:\.\d+)?)$"""
+        )
+        private val MONEY_SYMBOL_REGEX = Regex(
+            """^([\$€£¥₹])\s*([+\-]?\d[\d,]*(?:\.\d+)?)$"""
+        )
 
-        internal fun extractFence(text: String): Pair<String, String?> {
-            val match = FENCE_REGEX.find(text)
-            if (match != null) {
-                val rawProposal = match.groupValues[1].trim()
-                val cleaned = text.removeRange(match.range)
-                    .replace(FENCE_REGEX, "")
-                    .replace(UNCLOSED_FENCE_REGEX, "")
-                    .trim()
-                return cleaned to rawProposal
+        private fun normalizeFenceBody(raw: String): String =
+            raw.replace("\r\n", "\n").replace('\r', '\n').trim()
+
+        private fun isRichProposalJsonBody(rawBody: String): Boolean {
+            val normalized = normalizeFenceBody(rawBody)
+            if (!normalized.startsWith("{") || !normalized.endsWith("}")) return false
+            if (!HAS_BLOCKS_ARRAY_REGEX.containsMatchIn(normalized)) return false
+            return HAS_SCHEMA_VERSION_REGEX.containsMatchIn(normalized) ||
+                HAS_RICH_BLOCK_KIND_REGEX.containsMatchIn(normalized)
+        }
+
+        private fun isStreamingRichJsonBody(partialBody: String): Boolean {
+            val normalized = normalizeFenceBody(partialBody)
+            if (normalized.isEmpty()) return true
+            if (!normalized.startsWith("{")) return false
+            if (HAS_SCHEMA_VERSION_REGEX.containsMatchIn(normalized) &&
+                (HAS_BLOCKS_ARRAY_REGEX.containsMatchIn(normalized) || normalized.length <= 160)
+            ) {
+                return true
             }
-            val cleanedUnclosed = text.replace(UNCLOSED_FENCE_REGEX, "").trim()
-            return cleanedUnclosed to null
+            if (HAS_BLOCKS_ARRAY_REGEX.containsMatchIn(normalized) &&
+                (HAS_RICH_BLOCK_KIND_REGEX.containsMatchIn(normalized) || normalized.length <= 160)
+            ) {
+                return true
+            }
+            return normalized.length <= 96 && SPECULATIVE_RICH_JSON_PREFIX_REGEX.matches(normalized)
+        }
+
+        private fun stripTrailingUnclosedRichFence(text: String): String {
+            var working = text.replace(UNCLOSED_VAULTLENS_FENCE_REGEX, "")
+            val jsonMatch = UNCLOSED_JSON_FENCE_REGEX.find(working)
+            if (jsonMatch != null && isStreamingRichJsonBody(jsonMatch.groupValues[1])) {
+                working = working.removeRange(jsonMatch.range)
+            }
+            working = working.replace(TRAILING_PARTIAL_FENCE_TAG_REGEX, "")
+            return working
+        }
+
+        fun stripRichProposalFence(text: String): String {
+            var working = text.replace(VAULTLENS_FENCE_REGEX, "")
+            working = GENERIC_JSON_FENCE_REGEX.replace(working) { match ->
+                if (isRichProposalJsonBody(match.groupValues[1])) "" else match.value
+            }
+            return stripTrailingUnclosedRichFence(working).trim()
+        }
+
+        fun extractFence(text: String): Pair<String, String?> {
+            data class MatchedRichFence(val range: IntRange, val rawJson: String)
+
+            val matchedFences = mutableListOf<MatchedRichFence>()
+            for (m in VAULTLENS_FENCE_REGEX.findAll(text)) {
+                matchedFences += MatchedRichFence(m.range, normalizeFenceBody(m.groupValues[1]))
+            }
+            for (m in GENERIC_JSON_FENCE_REGEX.findAll(text)) {
+                val overlapsExisting = matchedFences.any { existing ->
+                    m.range.first <= existing.range.last && existing.range.first <= m.range.last
+                }
+                if (!overlapsExisting && isRichProposalJsonBody(m.groupValues[1])) {
+                    matchedFences += MatchedRichFence(m.range, normalizeFenceBody(m.groupValues[1]))
+                }
+            }
+
+            if (matchedFences.isEmpty()) {
+                val cleanedUnclosed = stripTrailingUnclosedRichFence(text).trim()
+                return cleanedUnclosed to null
+            }
+
+            val sorted = matchedFences.sortedBy { it.range.first }
+            val sb = StringBuilder(text.length)
+            var cursor = 0
+            for (f in sorted) {
+                if (f.range.first > cursor) {
+                    sb.append(text, cursor, f.range.first)
+                }
+                cursor = f.range.last + 1
+            }
+            if (cursor < text.length) {
+                sb.append(text, cursor, text.length)
+            }
+            val cleanedProse = stripTrailingUnclosedRichFence(sb.toString()).trim()
+
+            if (sorted.size == 1) {
+                return cleanedProse to sorted.single().rawJson
+            }
+
+            val mergedBlocks = mutableListOf<RichResponseProposal>()
+            val seenIds = HashSet<String>()
+            for (f in sorted) {
+                val parsed = RichResponseProposalValidator.parseAndValidate(f.rawJson)
+                if (parsed is RichProposalValidationResult.Valid) {
+                    for (block in parsed.envelope.blocks) {
+                        if (mergedBlocks.size >= RichProposalCaps.MAX_BLOCKS_PER_TURN) break
+                        if (seenIds.add(block.blockId)) {
+                            mergedBlocks += block
+                        }
+                    }
+                }
+            }
+            val combinedRaw = if (mergedBlocks.isNotEmpty()) {
+                RichResponseProposalValidator.encodeCanonical(
+                    RichResponseEnvelopeProposal(
+                        schemaVersion = RichProposalCaps.SUPPORTED_SCHEMA_VERSION,
+                        blocks = mergedBlocks,
+                    )
+                )
+            } else {
+                sorted.first().rawJson
+            }
+            return cleanedProse to combinedRaw
         }
     }
 }

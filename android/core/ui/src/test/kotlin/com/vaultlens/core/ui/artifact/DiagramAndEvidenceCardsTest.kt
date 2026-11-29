@@ -83,10 +83,12 @@ class DiagramAndEvidenceCardsTest {
 
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Local Approval Flow").assertIsDisplayed()
+        composeRule.onNodeWithText("Flowchart").assertIsDisplayed()
         composeRule.onNodeWithTag("diagram_mode_diagram_diag-flow").assertIsSelected()
         composeRule.onNodeWithText("Ingest CSV").assertIsDisplayed()
         composeRule.onNodeWithText("Policy Check").assertIsDisplayed()
         composeRule.onNodeWithText("Render Chart").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagram_edge_label_diag-flow_0").assertIsDisplayed()
 
         // Zoom +, -, Fit controls update zoom readout within bounded [60%, 250%]
         composeRule.onNodeWithTag("diagram_zoom_label_diag-flow").assertIsDisplayed()

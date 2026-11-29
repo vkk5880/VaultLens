@@ -28,6 +28,9 @@ import com.vaultlens.core.contracts.RichResponseEnvelopeProposal
 import com.vaultlens.core.contracts.RichResponseProposal
 import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.SyncPolicy
+import com.vaultlens.core.contracts.TableColumnProposal
+import com.vaultlens.core.contracts.TableColumnTypeHint
+import com.vaultlens.core.contracts.Utf16Offsets
 import com.vaultlens.core.crypto.KeyEnvelopeService
 import com.vaultlens.core.crypto.KeyUsageBudget
 import com.vaultlens.core.crypto.LockReason
@@ -753,6 +756,95 @@ class RichResponseBinderTest {
             listOf(ArtifactWorkspaceTabKind.DIAGRAM, ArtifactWorkspaceTabKind.OUTLINE),
             dagDiagram.availableTabs,
         )
+    }
+
+    @Test
+    fun `extracts Gemini vaultlens-rich, vaultlens_rich, and json schema fences with CRLF while preserving normal json blocks`() = runTest {
+        seedNormalNoteRecord(revision = 1L)
+        val evidenceTable = EvidenceTable(profileId, policyEpoch = 1L)
+        val noteHandle = evidenceTable.register(
+            RetrievedEvidence(noteRecordId, 1L, 1L, StorageTier.NORMAL, "Editable Field Note", "Draft note markdown for Q3 review", 1.0)
+        )
+        val binder = RichResponseBinder(
+            db = db,
+            vaultSession = vaultSession,
+            activeEpochProvider = { 1L },
+        )
+        val key = ChatRunKey(profileId, chatId, "turn_fences", "attempt_fences", policyEpoch = 1L)
+
+        // 1. Streaming strips unclosed vaultlens-rich, vaultlens_rich, and speculative/partial json rich fences
+        assertEquals(
+            "Streaming summary",
+            RichResponseBinder.stripRichProposalFence("Streaming summary\r\n```vaultlens-rich\r\n{\"schemaVersion\":1,\"blocks\":["),
+        )
+        assertEquals(
+            "Streaming summary",
+            RichResponseBinder.stripRichProposalFence("Streaming summary\n```vaultlens_rich\n{\"schemaVersion\":1"),
+        )
+        assertEquals(
+            "Streaming summary",
+            RichResponseBinder.stripRichProposalFence("Streaming summary\n```json\n{\n  \"schemaVersion\": 1,\n  \"blocks\": ["),
+        )
+        assertEquals(
+            "Streaming summary",
+            RichResponseBinder.stripRichProposalFence("Streaming summary\n```json\n{\n  \"schem"),
+        )
+
+        // 2. Normal non-proposal JSON code block is preserved untouched during streaming and completion
+        val userJsonReply = "Sample config:\n```json\n{\n  \"name\": \"Alice\",\n  \"port\": 8080\n}\n```"
+        assertEquals(userJsonReply, RichResponseBinder.stripRichProposalFence(userJsonReply))
+        val (cleanNormalJson, extractedNormal) = RichResponseBinder.extractFence(userJsonReply)
+        assertEquals(userJsonReply, cleanNormalJson)
+        assertEquals(null, extractedNormal)
+
+        // 3. Completed turn with ```json fence + CRLF + trailing spaces binds cleanly & rebases highlightOffsets
+        val jsonFencedFinal = "Reviewed your field note.\r\n```json  \r\n" +
+            "{\"schemaVersion\":1,\"blocks\":[" +
+            "{\"kind\":\"DIAGRAM\",\"blockId\":\"d_json\",\"title\":\"Flow\",\"diagramKind\":\"FLOWCHART\",\"groundingMode\":\"ILLUSTRATIVE\",\"nodes\":[{\"nodeId\":\"n1\",\"label\":\"Start\"},{\"nodeId\":\"n2\",\"label\":\"Done\"}],\"edges\":[{\"fromNodeId\":\"n1\",\"toNodeId\":\"n2\",\"label\":\"next\",\"directed\":true}]}," +
+            "{\"kind\":\"SOURCE_PREVIEW\",\"blockId\":\"s_rebased\",\"title\":\"Note Excerpt\",\"evidenceHandle\":\"$noteHandle\",\"highlightOffsets\":{\"start\":6,\"end\":19}}" +
+            "]}\r\n  ```"
+
+        val outcome = binder.bind(
+            richResponsesEnabled = true,
+            event = ChatRunEvent.Completed(key, jsonFencedFinal, evidenceTable.allEntries(), sampleTrace(key, ObservedInferenceSource.IN_CLOUD)),
+            expectedKey = key,
+            evidenceTable = evidenceTable,
+        )
+        assertEquals("Reviewed your field note.", outcome.safeMarkdownBody)
+        assertEquals(2, outcome.boundBlocks.size)
+        val preview = outcome.boundBlocks.filterIsInstance<RichArtifactBlockUi.SourcePreviewBlockUi>().single()
+        assertNotNull(preview.highlightOffsets)
+        assertTrue(preview.highlightOffsets!!.isValidFor(preview.excerpt))
+        assertEquals("note markdown", preview.excerpt.substring(preview.highlightOffsets!!.start.toInt(), preview.highlightOffsets!!.end.toInt()))
+
+        // 4. Illustrative table with comma and signed currency cells parses exact BigDecimal numericValues
+        val tableProposal = RichResponseEnvelopeProposal(
+            schemaVersion = 1,
+            blocks = listOf(
+                RichResponseProposal.DataTableProposal(
+                    blockId = "t_money",
+                    title = "Formatted Money",
+                    groundingMode = ProposalGroundingMode.ILLUSTRATIVE,
+                    columns = listOf(
+                        TableColumnProposal("Item", TableColumnTypeHint.TEXT),
+                        TableColumnProposal("Amount", TableColumnTypeHint.MONEY),
+                    ),
+                    illustrativeRows = listOf(
+                        listOf("Enterprise", "$1,240.50"),
+                        listOf("Credit", "-$42.50"),
+                    ),
+                )
+            ),
+        )
+        val moneyOutcome = binder.bind(
+            richResponsesEnabled = true,
+            event = ChatRunEvent.Completed(key, "Money parsed.", emptyList(), sampleTrace(key, ObservedInferenceSource.ON_DEVICE)),
+            expectedKey = key,
+            proposal = tableProposal,
+        )
+        val boundTable = moneyOutcome.boundBlocks.single() as RichArtifactBlockUi.DataTableBlockUi
+        assertEquals(0, BigDecimal("1240.50").compareTo(boundTable.rows[0].cells[1].numericValue))
+        assertEquals(0, BigDecimal("-42.50").compareTo(boundTable.rows[1].cells[1].numericValue))
     }
 
     private suspend fun seedNormalDatasetRecord(revision: Long) {

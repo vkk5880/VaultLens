@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -126,7 +127,7 @@ private val NUMERIC_HINTS = setOf(
     TableColumnTypeHint.INTEGER,
 )
 
-private val CURRENCY_PREFIX_CLEAN_REGEX = Regex("""^[A-Za-z]{3}\s+""")
+private val CURRENCY_PREFIX_CLEAN_REGEX = Regex("""^(?:[A-Za-z]{3}\s+|[\$€£¥₹]\s*)""")
 
 internal fun columnTypeBadgeLabel(hint: TableColumnTypeHint): String = when (hint) {
     TableColumnTypeHint.MONEY -> "$ MONEY"
@@ -141,11 +142,19 @@ internal fun isRightAlignedColumn(hint: TableColumnTypeHint): Boolean = hint in 
 private fun extractExactBigDecimal(cell: DataTableCellUi): BigDecimal? {
     cell.numericValue?.let { return it }
     val raw = cell.rawText?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    val normalized = raw
+    val (parenNeg, unwrapped) = if (raw.length >= 3 && raw.startsWith("(") && raw.endsWith(")")) {
+        true to raw.substring(1, raw.length - 1).trim()
+    } else {
+        false to raw
+    }
+    val leadingNeg = unwrapped.startsWith("-")
+    val unsigned = unwrapped.removePrefix("-").removePrefix("+").trim()
         .replace(CURRENCY_PREFIX_CLEAN_REGEX, "")
         .replace(",", "")
         .trim()
-    return runCatching { BigDecimal(normalized) }.getOrNull()
+    val parsed = runCatching { BigDecimal(unsigned) }.getOrNull() ?: return null
+    val isNeg = parenNeg xor (leadingNeg || parsed.signum() < 0)
+    return if (isNeg) parsed.abs().negate() else parsed.abs()
 }
 
 /**
@@ -422,14 +431,20 @@ fun ResponseDataTable(
                 )
             }
 
-            // Zone 2: Bounded 2-axis grid (sticky header + virtualized rows)
-            Column(
+            // Zone 2: Bounded 2-axis grid (sticky header + virtualized rows, adaptive column stretch on 700dp/1000dp)
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(VaultShapes.small)
                     .border(1.dp, trust.outlineSubtle, VaultShapes.small)
                     .clipToBounds(),
             ) {
+                val effectiveColumnWidth = if (block.columns.isNotEmpty() && maxWidth > columnWidth * block.columns.size) {
+                    (maxWidth / block.columns.size).coerceAtLeast(columnWidth)
+                } else {
+                    columnWidth
+                }
+                Column(modifier = Modifier.fillMaxWidth()) {
                 // Sticky Accessible Header Row
                 Row(
                     modifier = Modifier
@@ -450,7 +465,7 @@ fun ResponseDataTable(
 
                         Column(
                             modifier = Modifier
-                                .width(columnWidth)
+                                .width(effectiveColumnWidth)
                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .clickable(role = Role.Button) {
                                     val nextDir = activeDir.next()
@@ -585,7 +600,7 @@ fun ResponseDataTable(
 
                                     Box(
                                         modifier = Modifier
-                                            .width(columnWidth)
+                                            .width(effectiveColumnWidth)
                                             .padding(horizontal = 10.dp, vertical = 8.dp)
                                             .semantics {
                                                 collectionItemInfo = CollectionItemInfo(
@@ -631,14 +646,15 @@ fun ResponseDataTable(
                         }
                     }
                 }
+                }
             }
 
             // Pagination Bar (Workspace Mode) or Inline Preview Prompt
             if (isInline) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = if (reportedTotalRows > visibleRows.size || onOpenWorkspace != null) {
@@ -648,7 +664,7 @@ fun ResponseDataTable(
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = trust.mutedMetadata,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.align(Alignment.CenterVertically),
                     )
                     if (onOpenWorkspace != null) {
                         FilledTonalButton(
@@ -669,10 +685,10 @@ fun ResponseDataTable(
             } else {
                 val startOneBased = if (sortedRows.isEmpty()) 0 else safePage * pageCap + 1
                 val endOneBased = if (sortedRows.isEmpty()) 0 else safePage * pageCap + visibleRows.size
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = if (sortedRows.isEmpty()) {
@@ -682,7 +698,7 @@ fun ResponseDataTable(
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = trust.mutedMetadata,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.align(Alignment.CenterVertically),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(

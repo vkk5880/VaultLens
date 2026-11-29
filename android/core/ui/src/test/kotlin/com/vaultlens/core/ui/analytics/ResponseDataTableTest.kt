@@ -229,6 +229,19 @@ class ResponseDataTableTest {
             dateAsc.map { it.cells[0].formattedText },
         )
 
+        // Currency-symbol & comma-formatted cells without pre-parsed numericValue still sort by exact BigDecimal
+        val symbolRows = listOf(
+            DataTableRowUi(0, listOf(DataTableCellUi("Big", "Big"), DataTableCellUi("$1,200.00", "$1,200.00"), DataTableCellUi("2026-01-01", "2026-01-01"))),
+            DataTableRowUi(1, listOf(DataTableCellUi("Small", "Small"), DataTableCellUi("$9.99", "$9.99"), DataTableCellUi("2026-01-01", "2026-01-01"))),
+            DataTableRowUi(2, listOf(DataTableCellUi("Debit", "Debit"), DataTableCellUi("-$45.00", "-$45.00"), DataTableCellUi("2026-01-01", "2026-01-01"))),
+        )
+        val symbolAsc = sortDataTableRows(
+            rows = symbolRows,
+            columns = columns,
+            sortState = TableSortState(columnIndex = 1, direction = TableSortDirection.ASCENDING),
+        )
+        assertEquals(listOf("Debit", "Small", "Big"), symbolAsc.map { it.cells[0].formattedText })
+
         val block = RichArtifactBlockUi.DataTableBlockUi(
             blockId = "tbl_sort",
             title = "Balance Adjustments",

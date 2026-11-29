@@ -9,6 +9,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -115,7 +116,7 @@ data class SheetCellRange(
 @Immutable
 enum class SelectionStatsOmissionReason(val displayNotice: String) {
     ALL_NULL("All selected cells are NULL — sum omitted"),
-    NON_NUMERIC("Mixed currencies/types — sum omitted"),
+    NON_NUMERIC("Text selection — numeric stats omitted"),
     MIXED_TYPES("Mixed currencies/types — sum omitted"),
     MIXED_CURRENCIES("Mixed currencies/types — sum omitted"),
 }
@@ -133,13 +134,19 @@ data class SheetSelectionQuickStats(
     val formattedMin: String? = null,
     val formattedMax: String? = null,
     val omissionReason: SelectionStatsOmissionReason? = null,
+    val avg: BigDecimal? = null,
+    val formattedAvg: String? = null,
 ) {
     val hasNumericAggregates: Boolean
         get() = sum != null && min != null && max != null && omissionReason == null
 
     fun summaryText(): String = if (hasNumericAggregates) {
-        "Selected: $selectedCount · Non-Null: $nonNullCount · Nulls: $nullCount · " +
-            "Sum: $formattedSum · Min: $formattedMin · Max: $formattedMax"
+        buildString {
+            append("Selected: $selectedCount · Non-Null: $nonNullCount · Nulls: $nullCount · ")
+            append("Sum: $formattedSum")
+            formattedAvg?.let { append(" · Avg: $it") }
+            append(" · Min: $formattedMin · Max: $formattedMax")
+        }
     } else {
         val reason = omissionReason?.displayNotice ?: "Mixed currencies/types — sum omitted"
         "Selected: $selectedCount · Non-Null: $nonNullCount · Nulls: $nullCount · $reason"
@@ -152,7 +159,8 @@ private val NUMERIC_COLUMN_TYPES = setOf(
     TableColumnTypeHint.INTEGER,
 )
 
-private val LEADING_ISO_CURRENCY_REGEX = Regex("""^([A-Za-z]{3})\s+(.+)$""")
+private val LEADING_ISO_CURRENCY_REGEX = Regex("""^[+\-]?\s*([A-Za-z]{3})\s+(.+)$""")
+private val LEADING_SYMBOL_CURRENCY_REGEX = Regex("""^[+\-]?\s*([\$€£¥₹])\s*(.+)$""")
 
 /**
  * Converts a 0-based column index (`0..63`) into standard spreadsheet column letters (`A..Z`, `AA..BL`).
@@ -174,21 +182,38 @@ private fun parseNumericCellAndUnit(
 ): Pair<BigDecimal, String?>? {
     val colUnit = column.unitOrCurrency?.trim()?.takeIf { it.isNotEmpty() }?.uppercase(Locale.ROOT)
     val formattedTrimmed = cell.formattedText.trim()
-    val leadingMatch = LEADING_ISO_CURRENCY_REGEX.matchEntire(formattedTrimmed)
-    val detectedUnit = colUnit ?: leadingMatch?.groupValues?.get(1)?.uppercase(Locale.ROOT)
+    val unwrappedFormatted = if (formattedTrimmed.length >= 3 && formattedTrimmed.startsWith("(") && formattedTrimmed.endsWith(")")) {
+        formattedTrimmed.substring(1, formattedTrimmed.length - 1).trim()
+    } else {
+        formattedTrimmed
+    }
+    val leadingIso = LEADING_ISO_CURRENCY_REGEX.matchEntire(unwrappedFormatted)
+    val leadingSym = LEADING_SYMBOL_CURRENCY_REGEX.matchEntire(unwrappedFormatted)
+    val detectedUnit = colUnit
+        ?: leadingIso?.groupValues?.get(1)?.uppercase(Locale.ROOT)
+        ?: leadingSym?.groupValues?.get(1)
 
     cell.numericValue?.let { exact ->
         return exact to detectedUnit
     }
     if (column.typeHint !in NUMERIC_COLUMN_TYPES) return null
 
-    val rawCandidate = (leadingMatch?.groupValues?.get(2) ?: cell.rawText.orEmpty())
+    val rawSource = cell.rawText?.trim().orEmpty().ifEmpty { formattedTrimmed }
+    val (parenNeg, unwrappedRaw) = if (rawSource.length >= 3 && rawSource.startsWith("(") && rawSource.endsWith(")")) {
+        true to rawSource.substring(1, rawSource.length - 1).trim()
+    } else {
+        false to rawSource
+    }
+    val leadingNeg = unwrappedRaw.startsWith("-")
+    val unsigned = unwrappedRaw.removePrefix("-").removePrefix("+").trim()
         .replace(LEADING_ISO_CURRENCY_REGEX, "$2")
+        .replace(LEADING_SYMBOL_CURRENCY_REGEX, "$2")
         .replace(",", "")
         .trim()
-    if (rawCandidate.isEmpty()) return null
-    val parsed = runCatching { BigDecimal(rawCandidate) }.getOrNull() ?: return null
-    return parsed to detectedUnit
+    if (unsigned.isEmpty()) return null
+    val parsed = runCatching { BigDecimal(unsigned) }.getOrNull() ?: return null
+    val finalDec = if (parenNeg xor (leadingNeg || parsed.signum() < 0)) parsed.abs().negate() else parsed.abs()
+    return finalDec to detectedUnit
 }
 
 private fun formatWithOptionalUnit(value: BigDecimal, unitOrCurrency: String?): String =
@@ -302,6 +327,7 @@ fun computeSelectionQuickStats(
     val rawMax = decimals.maxWith { a, b -> a.compareTo(b) }
 
     val exactSum = rawSum.setScale(targetScale, RoundingMode.HALF_EVEN)
+    val exactAvg = rawSum.divide(BigDecimal(decimals.size), targetScale, RoundingMode.HALF_EVEN)
     val exactMin = rawMin.setScale(targetScale, RoundingMode.HALF_EVEN)
     val exactMax = rawMax.setScale(targetScale, RoundingMode.HALF_EVEN)
 
@@ -317,6 +343,8 @@ fun computeSelectionQuickStats(
         formattedMin = formatWithOptionalUnit(exactMin, singleUnit),
         formattedMax = formatWithOptionalUnit(exactMax, singleUnit),
         omissionReason = null,
+        avg = exactAvg,
+        formattedAvg = formatWithOptionalUnit(exactAvg, singleUnit),
     )
 }
 
@@ -457,14 +485,23 @@ fun SheetResultExplorer(
                 )
             }
 
-            // 2D Spreadsheet Grid (Pinned Row Gutter + Synced Horizontal Scroll)
-            Column(
+            // 2D Spreadsheet Grid (Pinned Row Gutter + Synced Horizontal Scroll, adaptive stretch on 700dp/1000dp)
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(VaultShapes.small)
                     .border(1.dp, trust.outlineSubtle, VaultShapes.small)
                     .clipToBounds(),
             ) {
+                val availableDataWidth = (maxWidth - 48.dp).coerceAtLeast(columnWidth)
+                val effectiveColumnWidth = if (visibleColumns.isNotEmpty() &&
+                    availableDataWidth > columnWidth * visibleColumns.size
+                ) {
+                    (availableDataWidth / visibleColumns.size).coerceAtLeast(columnWidth)
+                } else {
+                    columnWidth
+                }
+                Column(modifier = Modifier.fillMaxWidth()) {
                 // Sticky Column Letter + Schema Header Row
                 Row(
                     modifier = Modifier
@@ -499,7 +536,7 @@ fun SheetResultExplorer(
                             val letter = spreadsheetColumnLetter(colIdx)
                             Column(
                                 modifier = Modifier
-                                    .width(columnWidth)
+                                    .width(effectiveColumnWidth)
                                     .heightIn(min = 48.dp)
                                     .border(width = 0.5.dp, color = trust.outlineSubtle)
                                     .padding(horizontal = 8.dp, vertical = 6.dp)
@@ -635,7 +672,7 @@ fun SheetResultExplorer(
 
                                         Box(
                                             modifier = Modifier
-                                                .width(columnWidth)
+                                                .width(effectiveColumnWidth)
                                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                                 .background(cellBg)
                                                 .border(width = borderWidth, color = borderColor)
@@ -703,6 +740,7 @@ fun SheetResultExplorer(
                             }
                         }
                     }
+                }
                 }
             }
 
@@ -777,16 +815,16 @@ fun SheetResultExplorer(
 
             // Pagination Bar or Inline Workspace Expansion CTA
             if (isInline) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = "Previewing ${visibleRows.size} of $reportedTotalRows rows × ${visibleColumns.size} of ${allColumns.size} cols",
                         style = MaterialTheme.typography.labelMedium,
                         color = trust.mutedMetadata,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.align(Alignment.CenterVertically),
                     )
                     if (onOpenWorkspace != null) {
                         FilledTonalButton(
@@ -804,16 +842,16 @@ fun SheetResultExplorer(
             } else if (totalPages > 1) {
                 val startOneBased = safePage * pageCap + 1
                 val endOneBased = safePage * pageCap + visibleRows.size
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = "Rows $startOneBased–$endOneBased of ${allRows.size}",
                         style = MaterialTheme.typography.labelMedium,
                         color = trust.mutedMetadata,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.align(Alignment.CenterVertically),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
@@ -974,6 +1012,7 @@ private fun ActiveCellInspectorBar(
                     color = trust.primaryInk,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
             }
 

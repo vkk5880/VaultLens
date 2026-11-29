@@ -488,6 +488,71 @@ class ArtifactWorkspaceTest {
         composeRule.onNodeWithTag("artifact_open_workspace_b-scroll-target").assertIsFocused()
     }
 
+    @Test
+    @Config(qualifiers = "w700dp-h840dp")
+    fun `foldable 700dp docks ArtifactWorkspace side-by-side while retaining live chat`() {
+        val chartBlock = sampleChartBlock("b-fold", "Foldable Revenue")
+        var workspaceState by mutableStateOf(
+            ArtifactWorkspaceUiState(
+                isOpen = true,
+                selection = ArtifactSelectionKey("c1", "t1", "a1", "b-fold", 1L, ArtifactWorkspaceTabKind.CHART),
+                turnBlocks = listOf(chartBlock),
+                activeBlock = chartBlock,
+                activeTab = ArtifactWorkspaceTabKind.CHART,
+            )
+        )
+
+        composeRule.setContent {
+            VaultLensTheme {
+                CompositionLocalProvider(
+                    LocalAdaptiveShellPosture provides AdaptiveShellPosture(
+                        widthDp = 700,
+                        suiteType = NavigationSuiteType.NavigationRail,
+                    )
+                ) {
+                    ArtifactWorkspaceAdaptiveLayout(
+                        workspaceState = workspaceState,
+                        showInspector = false,
+                        isVaultUnlocked = false,
+                        onSelectArtifact = {},
+                        onSelectTab = { tab -> workspaceState = workspaceState.copy(activeTab = tab) },
+                        onToggleFullscreen = { fs -> workspaceState = workspaceState.copy(isFullscreenOverride = fs) },
+                        onCloseWorkspace = { workspaceState = ArtifactWorkspaceUiState() },
+                        inspectorContent = {},
+                        chatContent = {
+                            HybridChatScreen(
+                                state = ChatUiState(
+                                    activeChatId = "c1",
+                                    threads = listOf(ChatThreadSummaryUi("c1", "Fold Chat", false, "Now")),
+                                    turns = emptyList(),
+                                    draftText = "Foldable draft",
+                                ),
+                                onSelectThread = {},
+                                onDraftChange = {},
+                                onSelectMode = {},
+                                onToggleDeviceOnly = {},
+                                onSend = {},
+                                onStop = {},
+                                onRegenerate = {},
+                                onEditAndResend = {},
+                                onSaveAsNote = {},
+                                onCitationClick = {},
+                                onPickPhoto = {},
+                                onPickDocument = {},
+                                onDismissModeExplanation = {},
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("artifact_workspace_side_pane").assertIsDisplayed()
+        composeRule.onNodeWithTag("chat_composer_input").assertIsDisplayed()
+    }
+
     private fun sampleChartBlock(blockId: String, title: String) = RichArtifactBlockUi.ChartBlockUi(
         blockId = blockId,
         title = title,

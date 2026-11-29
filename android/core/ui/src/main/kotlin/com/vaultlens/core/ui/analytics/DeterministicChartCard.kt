@@ -31,6 +31,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -51,11 +52,14 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.ui.theme.LocalReducedMotion
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.roundToInt
 
 @Immutable
@@ -324,6 +328,7 @@ fun DeterministicChartCard(
                         else -> (compactHeightDp ?: 200).dp
                     }
 
+                    val safeSelectedIndex = selectedIndex?.takeIf { it in activePoints.indices }
                     val updateSelection: (Int) -> Unit = { nextIdx ->
                         val clamped = nextIdx.coerceIn(0, activePoints.lastIndex)
                         if (selectedIndex != clamped) {
@@ -344,7 +349,7 @@ fun DeterministicChartCard(
                                         offset = offset,
                                         width = size.width.toFloat(),
                                         height = size.height.toFloat(),
-                                        count = activePoints.size,
+                                        points = activePoints,
                                         kind = effectiveKind,
                                     )
                                     updateSelection(idx)
@@ -357,7 +362,7 @@ fun DeterministicChartCard(
                                         offset = change.position,
                                         width = size.width.toFloat(),
                                         height = size.height.toFloat(),
-                                        count = activePoints.size,
+                                        points = activePoints,
                                         kind = effectiveKind,
                                     )
                                     updateSelection(idx)
@@ -370,7 +375,7 @@ fun DeterministicChartCard(
                             kind = effectiveKind,
                             points = activePoints,
                             groups = activeGroups,
-                            selectedIndex = selectedIndex,
+                            selectedIndex = safeSelectedIndex,
                             positiveColor = trust.onDeviceTeal,
                             negativeColor = trust.blockedCrimson,
                             axisColor = trust.outlineStrong,
@@ -379,7 +384,7 @@ fun DeterministicChartCard(
                         )
                     }
 
-                    selectedIndex?.let { idx ->
+                    safeSelectedIndex?.let { idx ->
                         activePoints.getOrNull(idx)?.let { point ->
                             Surface(
                                 shape = MaterialTheme.shapes.small,
@@ -399,7 +404,13 @@ fun DeterministicChartCard(
                                         modifier = Modifier.weight(1f),
                                         verticalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
-                                        Text(point.label, style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                                        Text(
+                                            text = point.label,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = trust.primaryInk,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                         if (effectiveKind == DeterministicChartKind.GROUPED_BAR && activeGroups.size > 1) {
                                             activeGroups.forEach { grp ->
                                                 grp.points.getOrNull(idx)?.let { gp ->
@@ -425,13 +436,14 @@ fun DeterministicChartCard(
                         }
                     }
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         OutlinedButton(
                             onClick = {
-                                val next = when (val cur = selectedIndex) {
+                                val next = when (val cur = safeSelectedIndex) {
                                     null -> activePoints.lastIndex
                                     0 -> activePoints.lastIndex
                                     else -> cur - 1
@@ -445,7 +457,7 @@ fun DeterministicChartCard(
 
                         OutlinedButton(
                             onClick = {
-                                val next = when (val cur = selectedIndex) {
+                                val next = when (val cur = safeSelectedIndex) {
                                     null -> 0
                                     activePoints.lastIndex -> 0
                                     else -> cur + 1
@@ -456,10 +468,23 @@ fun DeterministicChartCard(
                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("chart_next_point_${state.chartId}"),
                         ) { Text("Next") }
+
+                        if (safeSelectedIndex != null) {
+                            TextButton(
+                                onClick = { selectedIndex = null },
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("chart_clear_point_${state.chartId}"),
+                            ) {
+                                Text("Clear (${safeSelectedIndex + 1}/${activePoints.size})")
+                            }
+                        }
                     }
 
-                    if (selectedIndex == null) {
-                        activePoints.forEach { bar ->
+                    if (safeSelectedIndex == null) {
+                        val maxLegendRows = if (embedded) 6 else 12
+                        val legendSlice = activePoints.take(maxLegendRows)
+                        legendSlice.forEach { bar ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -469,6 +494,8 @@ fun DeterministicChartCard(
                                     text = bar.label,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = trust.primaryInk,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
                                 Text(
@@ -477,6 +504,13 @@ fun DeterministicChartCard(
                                     color = if (bar.signedRatio < 0f) trust.blockedCrimson else trust.onDeviceTeal,
                                 )
                             }
+                        }
+                        if (activePoints.size > maxLegendRows) {
+                            Text(
+                                text = "+${activePoints.size - maxLegendRows} more categories — tap chart or switch to Table",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = trust.mutedMetadata,
+                            )
                         }
                     }
                 }
@@ -596,18 +630,35 @@ private fun ChartTableFallbackView(
     }
 }
 
-private fun resolvePointIndexFromOffset(
+internal fun resolvePointIndexFromOffset(
     offset: Offset,
     width: Float,
     height: Float,
-    count: Int,
+    points: List<ChartSeriesBarUi>,
     kind: DeterministicChartKind,
 ): Int {
+    val count = points.size
     if (count <= 1) return 0
     return when (kind) {
         DeterministicChartKind.HORIZONTAL_BAR -> {
             val fraction = (offset.y / height.coerceAtLeast(1f)).coerceIn(0f, 0.9999f)
             (fraction * count).toInt().coerceIn(0, count - 1)
+        }
+        DeterministicChartKind.VALIDATED_DONUT -> {
+            val cx = width / 2f
+            val cy = height / 2f
+            val angleDeg = ((atan2((offset.y - cy).toDouble(), (offset.x - cx).toDouble()) * 180.0 / PI) + 90.0 + 360.0) % 360.0
+            val sum = points.sumOf { if (it.isZero) 0.0 else abs(it.signedRatio.toDouble()) }.coerceAtLeast(1e-6)
+            var cumulative = 0.0
+            for (i in points.indices) {
+                val pt = points[i]
+                val v = if (pt.isZero) 0.0 else abs(pt.signedRatio.toDouble())
+                cumulative += (v / sum) * 360.0
+                if (angleDeg <= cumulative || i == points.lastIndex) {
+                    return i
+                }
+            }
+            0
         }
         else -> {
             val fraction = (offset.x / width.coerceAtLeast(1f)).coerceIn(0f, 1f)
@@ -779,18 +830,21 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChar
             }
         }
         DeterministicChartKind.LINE_TREND -> {
-            val zeroY = size.height * (1f - zeroFraction)
-            drawLine(axisColor, Offset(0f, zeroY), Offset(size.width, zeroY), strokeWidth = 1.dp.toPx())
+            val insetPx = 8.dp.toPx().coerceAtMost(minOf(size.width, size.height) * 0.2f)
+            val plotW = (size.width - insetPx * 2f).coerceAtLeast(1f)
+            val plotH = (size.height - insetPx * 2f).coerceAtLeast(1f)
+            val zeroY = insetPx + plotH * (1f - zeroFraction)
+            drawLine(axisColor, Offset(insetPx, zeroY), Offset(size.width - insetPx, zeroY), strokeWidth = 1.dp.toPx())
             val coords = points.mapIndexed { idx, pt ->
-                val x = if (points.size == 1) size.width / 2f else idx * (size.width / (points.size - 1))
+                val x = if (points.size == 1) size.width / 2f else insetPx + idx * (plotW / (points.size - 1))
                 val y = if (pt.isZero || pt.signedRatio == 0f) {
                     zeroY
                 } else if (pt.signedRatio >= 0f) {
-                    zeroY - computeSignedSpanExtentPx(pt.signedRatio, isZero = false, size.height, totalRatioSpan)
+                    zeroY - computeSignedSpanExtentPx(pt.signedRatio, isZero = false, plotH, totalRatioSpan)
                 } else {
-                    zeroY + computeSignedSpanExtentPx(pt.signedRatio, isZero = false, size.height, totalRatioSpan)
+                    zeroY + computeSignedSpanExtentPx(pt.signedRatio, isZero = false, plotH, totalRatioSpan)
                 }
-                Offset(x, y)
+                Offset(x, y.coerceIn(insetPx, size.height - insetPx))
             }
             if (coords.size >= 2) {
                 val path = Path().apply {
@@ -812,16 +866,20 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawInteractiveChar
             }
         }
         DeterministicChartKind.SCATTER -> {
-            val zeroY = size.height * (1f - zeroFraction)
-            drawLine(axisColor, Offset(0f, zeroY), Offset(size.width, zeroY), strokeWidth = 1.dp.toPx())
+            val insetPx = 8.dp.toPx().coerceAtMost(minOf(size.width, size.height) * 0.2f)
+            val plotW = (size.width - insetPx * 2f).coerceAtLeast(1f)
+            val plotH = (size.height - insetPx * 2f).coerceAtLeast(1f)
+            val zeroY = insetPx + plotH * (1f - zeroFraction)
+            drawLine(axisColor, Offset(insetPx, zeroY), Offset(size.width - insetPx, zeroY), strokeWidth = 1.dp.toPx())
             points.forEachIndexed { idx, pt ->
                 val xFrac = pt.xProportion ?: if (points.size == 1) 0.5f else idx.toFloat() / (points.size - 1)
-                val x = (xFrac.coerceIn(0f, 1f)) * size.width
-                val y = if (pt.signedRatio >= 0f) {
-                    zeroY - computeSignedSpanExtentPx(pt.signedRatio, pt.isZero, size.height, totalRatioSpan)
+                val x = insetPx + (xFrac.coerceIn(0f, 1f)) * plotW
+                val rawY = if (pt.signedRatio >= 0f) {
+                    zeroY - computeSignedSpanExtentPx(pt.signedRatio, pt.isZero, plotH, totalRatioSpan)
                 } else {
-                    zeroY + computeSignedSpanExtentPx(pt.signedRatio, pt.isZero, size.height, totalRatioSpan)
+                    zeroY + computeSignedSpanExtentPx(pt.signedRatio, pt.isZero, plotH, totalRatioSpan)
                 }
+                val y = rawY.coerceIn(insetPx, size.height - insetPx)
                 drawCircle(
                     color = if (pt.signedRatio < 0f) negativeColor else positiveColor,
                     radius = if (selectedIndex == idx) 7.dp.toPx() else 5.dp.toPx(),
