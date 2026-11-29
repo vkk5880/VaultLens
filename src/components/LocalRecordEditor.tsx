@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { NormalRecord } from '../core/storage/schema';
-import { SafeMarkdown } from './SafeMarkdown';
+import { MarkdownEditor } from './MarkdownEditor';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiTextarea, UiTextInput } from './UiField';
@@ -29,11 +29,6 @@ export function LocalRecordEditor({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
-  const [preview, setPreview] = useState(false);
-
-  useEffect(() => {
-    setPreview(false);
-  }, [lockEpoch]);
 
   useEffect(() => {
     const nextFields = record.payload.fields as { text: string; parser?: unknown };
@@ -42,7 +37,13 @@ export function LocalRecordEditor({
     setTags(record.payload.tags.join(', '));
     setError('');
     setStatus('');
-  }, [record.metadata.id, record.metadata.revision, record.payload.title, record.payload.tags, record.payload.fields]);
+  }, [
+    record.metadata.id,
+    record.metadata.revision,
+    record.payload.title,
+    record.payload.tags,
+    record.payload.fields,
+  ]);
 
   const isParsedDocument = Boolean(fields.parser);
   const dirty =
@@ -108,34 +109,27 @@ export function LocalRecordEditor({
         onChange={event => setTitle(event.target.value)}
       />
 
-      <UiTextarea
-        label="Content"
-        value={text}
-        minRows={6}
-        maxHeight={360}
-        maxLength={131072}
-        readOnly={isParsedDocument}
-        disabled={busy}
-        onChange={event => setText(event.target.value)}
-      />
-
       {record.metadata.kind === 'note' ? (
-        <div className="vl-record-editor__preview-wrap">
-          <UiButton
-            variant="outline"
-            icon={preview ? 'eye-off' : 'eye'}
-            aria-expanded={preview}
-            onClick={() => setPreview(value => !value)}
-          >
-            {preview ? 'Hide preview' : 'Preview Markdown'}
-          </UiButton>
-          {preview ? (
-            <div className="vl-record-editor__preview">
-              <SafeMarkdown text={text} enhanced />
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+        <MarkdownEditor
+          label="Content"
+          value={text}
+          onChange={setText}
+          disabled={busy || isParsedDocument}
+          styleNonce={workspace.markdownEditorNonce}
+          sessionKey={lockEpoch}
+        />
+      ) : (
+        <UiTextarea
+          label="Content"
+          value={text}
+          minRows={6}
+          maxHeight={360}
+          maxLength={131072}
+          readOnly={isParsedDocument}
+          disabled={busy}
+          onChange={event => setText(event.target.value)}
+        />
+      )}
 
       <UiTextInput
         label="Tags"
