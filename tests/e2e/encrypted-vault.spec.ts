@@ -14,7 +14,7 @@ async function selectSection(
   label: 'Chats' | 'Knowledge' | 'Notes' | 'Analytics' | 'Settings' | RegExp,
 ) {
   const button = page
-    .getByRole('navigation', { name: 'Workspace sections' })
+    .getByRole('complementary', { name: 'Workspace navigation' })
     .getByRole('button', { name: label });
   await button.click();
   await expect(button).toHaveAttribute('aria-current', 'page');
@@ -58,9 +58,9 @@ test('Vault persists records, enforces secret/attachment dialogs, and wipes all 
   await vault.getByLabel('Title', { exact: true }).fill(secretTitle);
   await vault.getByLabel('Content', { exact: true }).fill(secretValue);
   await vault.getByRole('button', { name: 'Save encrypted record' }).click();
-  await expect(vault.getByRole('button', { name: secretTitle + ' (secret)' })).toBeVisible();
+  await expect(vault.getByRole('button', { name: 'Protected secret (secret)' })).toBeVisible();
 
-  await vault.getByRole('button', { name: secretTitle + ' (secret)' }).click();
+  await vault.getByRole('button', { name: 'Protected secret (secret)' }).click();
   const secretDialog = page.getByRole('dialog', { name: 'Reveal protected secret' });
   await expect(secretDialog).toBeVisible();
   await secretDialog.getByRole('button', { name: 'Reveal secret' }).click();
@@ -100,7 +100,7 @@ test('Vault persists records, enforces secret/attachment dialogs, and wipes all 
   await expect(vault.getByRole('button', { name: title + ' (note)' })).toBeVisible({ timeout: 30_000 });
   await expect(hud.getByText('Vault unlocked')).toBeVisible();
 
-  await vault.getByRole('button', { name: secretTitle + ' (secret)' }).click();
+  await vault.getByRole('button', { name: 'Protected secret (secret)' }).click();
   await page.getByRole('dialog', { name: 'Reveal protected secret' }).getByRole('button', { name: 'Reveal secret' }).click();
   await expect(vault.getByLabel('Content', { exact: true })).toHaveValue(secretValue);
 

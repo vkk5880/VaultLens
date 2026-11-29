@@ -3,10 +3,12 @@
 .vl-shell {
   display: grid;
   grid-template-columns: 264px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   width: 100%;
   min-width: 0;
   min-height: 100dvh;
   height: 100dvh;
+  overflow: clip;
   background-color: var(--color-canvas);
   color: var(--color-text);
 }
@@ -263,6 +265,8 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  height: 100%;
+  overflow: clip;
   position: relative;
 }
 
@@ -270,6 +274,7 @@
   position: sticky;
   top: 0;
   z-index: 20;
+  flex-shrink: 0;
   height: 64px;
   min-height: 64px;
   display: flex;
@@ -373,6 +378,7 @@
   min-height: 0;
   overflow-y: auto;
   padding-bottom: env(safe-area-inset-bottom, 0px);
+  scroll-padding-top: var(--space-6);
   scroll-padding-bottom: calc(var(--space-16) + env(safe-area-inset-bottom, 0px));
 }
 
@@ -658,7 +664,7 @@
 @media (max-width: 767px) {
   .vl-shell__topbar {
     height: auto;
-    min-height: 64px;
+    min-height: 56px;
     flex-wrap: wrap;
     padding: var(--space-2) var(--space-3);
   }
@@ -668,7 +674,7 @@
   .vl-shell[data-sidebar-collapsed="true"],
   .vl-shell[data-sidebar-collapsed="true"][data-has-studio="true"] {
     grid-template-columns: minmax(0, 1fr);
-    height: auto;
+    height: 100dvh;
     min-height: 100dvh;
   }
 
@@ -850,13 +856,16 @@
 .vl-shell__split-pane {
   flex: 1 1 0%;
   min-height: 0;
+  overflow: clip;
 }
 
 .vl-shell__split-pane > .vl-split-pane__main {
   display: flex;
   flex-direction: column;
+  flex: 1 1 0%;
   min-height: 0;
   min-width: 0;
+  overflow: clip;
 }
 
 .vl-shell__split-pane > .vl-split-pane__side {
@@ -874,6 +883,11 @@
 }
 
 .vl-shell__studio--drawer {
+  position: static;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  flex: 1 1 0%;
   border-left: 0;
   padding: 0;
 }

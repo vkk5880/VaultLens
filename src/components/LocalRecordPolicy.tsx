@@ -61,8 +61,11 @@ export function LocalRecordPolicy({
     setSyncConfirmed(false);
     setConfirmOpen(false);
     setError('');
-    setStatus('');
   }, [record.metadata.id, record.metadata.revision, policy.version, policy.egress, policy.sync, lockEpoch]);
+
+  useEffect(() => {
+    setStatus('');
+  }, [record.metadata.id, lockEpoch]);
 
   const publicChange = egress === 'APPROVED_CLOUD' && policy.egress !== 'APPROVED_CLOUD';
   const syncChange = sync === 'CIPHERTEXT_OPT_IN' && policy.sync !== 'CIPHERTEXT_OPT_IN';
@@ -104,8 +107,9 @@ export function LocalRecordPolicy({
   return (
     <section className="vl-card vl-record-policy" aria-label="Record privacy">
       <fieldset disabled={busy} className="vl-record-policy__fieldset">
+        <legend className="vl-sr-only">Record privacy</legend>
         <div className="vl-record-policy__header">
-          <legend className="vl-heading-card">Record privacy</legend>
+          <h3 className="vl-heading-card">Record privacy</h3>
           <UiStatusPill
             tone={
               policy.egress === 'NEVER'

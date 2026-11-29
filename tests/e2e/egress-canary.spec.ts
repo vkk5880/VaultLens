@@ -9,7 +9,7 @@ async function selectSection(
   label: 'Chats' | 'Knowledge' | 'Notes' | 'Analytics' | 'Settings' | RegExp,
 ) {
   const button = page
-    .getByRole('navigation', { name: 'Workspace sections' })
+    .getByRole('complementary', { name: 'Workspace navigation' })
     .getByRole('button', { name: label });
   await button.click();
   await expect(button).toHaveAttribute('aria-current', 'page');
@@ -54,7 +54,7 @@ test('connected local workspace does not transmit synthetic note, chat, Vault, o
           await expect(second.getByText('Local storage ready.')).toBeVisible();
           await selectSection(second, 'Knowledge');
           await second.getByRole('button', { name: new RegExp(privateCanaries[1]) }).click();
-          await expect(second.getByLabel('Content')).toContainText(privateCanaries[0]);
+          await expect(second.getByRole('textbox', { name: 'Content' })).toContainText(privateCanaries[0]);
         } finally {
           await second.close();
         }
@@ -82,13 +82,13 @@ test('connected local workspace does not transmit synthetic note, chat, Vault, o
         await vault.getByLabel('Title', { exact: true }).fill('Canary Secret');
         await vault.getByLabel('Content', { exact: true }).fill(privateCanaries[0]);
         await vault.getByRole('button', { name: 'Save encrypted record' }).click();
-        await expect(vault.getByRole('button', { name: 'Canary Secret (secret)' })).toBeVisible();
+        await expect(vault.getByRole('button', { name: 'Protected secret (secret)' })).toBeVisible();
         await page.getByRole('region', { name: 'Global privacy HUD' }).getByRole('button', { name: 'Lock' }).click();
         await expect(vault.getByRole('button', { name: 'Unlock', exact: true })).toBeVisible();
 
         // 4. Settings theme switch + #about transition + Launch workspace
         await selectSection(page, 'Settings');
-        await page.getByLabel('Appearance').selectOption('dark');
+        await page.getByLabel('Appearance', { exact: true }).selectOption('dark');
         await page.getByRole('tab', { name: 'About' }).click();
         await page.getByRole('button', { name: 'Product overview' }).click();
         await expect(page.getByRole('main', { name: 'VaultLens product overview' })).toBeVisible();
@@ -216,7 +216,7 @@ test('FIX-06: CSV analytics and denied export lifecycle leak zero synthetic cana
 
         const csvPanel = attachments.getByRole('region', { name: 'CSV import and analysis' });
         await csvPanel.getByRole('button', { name: 'Inspect CSV' }).click();
-        const amountFieldset = csvPanel.locator('fieldset', { hasText: 'amount (c2)' });
+        const amountFieldset = csvPanel.locator('fieldset.vl-analytics-col-card', { hasText: 'amount (c2)' });
         await amountFieldset.getByLabel('Type').selectOption('decimal');
         await amountFieldset.getByLabel('Decimal scale').fill('2');
         await csvPanel.getByRole('button', { name: 'Validate typed rows' }).click();

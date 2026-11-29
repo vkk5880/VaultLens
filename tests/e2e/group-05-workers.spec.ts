@@ -431,14 +431,17 @@ test('FIX-06: CSV export produces zero download, ObjectURL, clipboard, or networ
     await attachments.getByRole('button', { name: 'Attach original' }).click();
 
     const csvPanel = attachments.getByRole('region', { name: 'CSV import and analysis' });
-    await csvPanel.getByRole('button', { name: 'Inspect CSV' }).click();
-    const amountFieldset = csvPanel.locator('fieldset', { hasText: 'amount (c2)' });
-    await amountFieldset.getByLabel('Type').selectOption('decimal');
-    await amountFieldset.getByLabel('Decimal scale').fill('2');
-    await amountFieldset.getByLabel('Currency (optional ISO code)').fill('USD');
-    await csvPanel.getByRole('button', { name: 'Validate typed rows' }).click();
-    await expect(csvPanel.getByText('2 accepted; 0 rejected.')).toBeVisible();
-    await csvPanel.getByRole('button', { name: 'Confirm immutable dataset' }).click();
+    const confirmLedgerDataset = async (panel: typeof csvPanel) => {
+      await panel.getByRole('button', { name: 'Inspect CSV' }).click();
+      const amountFieldset = panel.locator('fieldset.vl-analytics-col-card', { hasText: 'amount (c2)' });
+      await amountFieldset.getByLabel('Type').selectOption('decimal');
+      await amountFieldset.getByLabel('Decimal scale').fill('2');
+      await amountFieldset.getByLabel('Currency (optional ISO code)').fill('USD');
+      await panel.getByRole('button', { name: 'Validate typed rows' }).click();
+      await expect(panel.getByText('2 accepted; 0 rejected.')).toBeVisible();
+      await panel.getByRole('button', { name: 'Confirm immutable dataset' }).click();
+    };
+    await confirmLedgerDataset(csvPanel);
 
     const analysis = csvPanel.getByRole('region', { name: 'Local CSV analysis' });
     await analysis.getByLabel('Operation').selectOption('sum');
@@ -464,6 +467,12 @@ test('FIX-06: CSV export produces zero download, ObjectURL, clipboard, or networ
     await page.getByRole('dialog', { name: 'Confirm record privacy change' }).getByRole('button', { name: 'Confirm permission change' }).click();
     await expect(policy.getByText('Privacy permission updated.')).toBeVisible();
 
+    await confirmLedgerDataset(csvPanel);
+    await analysis.getByLabel('Operation').selectOption('sum');
+    await analysis.getByLabel('Column').selectOption('c2');
+    await analysis.getByLabel('Group by').selectOption('c1');
+    await analysis.getByRole('button', { name: 'Calculate locally' }).click();
+    await expect(results).toBeVisible({ timeout: 20_000 });
     await results.getByRole('button', { name: 'Export formula-neutral CSV' }).click();
     await expect(results.getByText('CSV export denied by privacy policy or stale source.')).toBeVisible();
 
@@ -502,6 +511,7 @@ test('FIX-06: CSV export produces zero download, ObjectURL, clipboard, or networ
     // 4. Re-open tightened record, verify NEVER policy denies export with zero effects
     await knowledge.getByRole('button', { name: /FIX-06 Scoped Ledger/ }).click();
     await expect(policy.getByLabel('Allowed transfer')).toHaveValue('NEVER');
+    await confirmLedgerDataset(csvPanel);
     await analysis.getByRole('button', { name: 'Calculate locally' }).click();
     await expect(results).toBeVisible({ timeout: 20_000 });
     await results.getByRole('button', { name: 'Export formula-neutral CSV' }).click();
@@ -517,12 +527,12 @@ test('FIX-06: CSV export produces zero download, ObjectURL, clipboard, or networ
     await analyticsResults.getByRole('button', { name: 'Export formula-neutral CSV' }).click();
     await expect(analyticsResults.getByText('CSV export denied by privacy policy or stale source.')).toBeVisible();
 
-    // 6. Bump source revision (rev 2 -> rev 3) in Knowledge and verify stale revision tears down prior export surface with zero effects
+    // 6. Bump source revision (rev 4 -> rev 5) in Knowledge and verify stale revision tears down prior export surface with zero effects
     await nav.getByRole('button', { name: 'Knowledge' }).click();
     await knowledge.getByRole('button', { name: /FIX-06 Scoped Ledger/ }).click();
-    await knowledge.getByLabel('Title', { exact: true }).fill('FIX-06 Scoped Ledger Revised');
+    await knowledge.getByRole('form', { name: 'Edit local record' }).getByLabel('Title', { exact: true }).fill('FIX-06 Scoped Ledger Revised');
     await knowledge.getByRole('button', { name: 'Save revision' }).click();
-    await expect(knowledge.getByText(/^Revision 3\b/).first()).toBeVisible();
+    await expect(knowledge.getByText(/^Revision 5\b/).first()).toBeVisible();
     await expect(knowledge.getByRole('region', { name: 'Analytics results' })).toHaveCount(0);
     await expect(knowledge.getByRole('button', { name: 'Export formula-neutral CSV' })).toHaveCount(0);
 

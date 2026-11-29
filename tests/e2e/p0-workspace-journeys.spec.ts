@@ -80,7 +80,7 @@ async function selectWorkspaceSection(
   page: Page,
   label: 'Chats' | 'Knowledge' | 'Notes' | 'Analytics' | 'Settings' | RegExp,
 ) {
-  const nav = page.getByRole('navigation', { name: 'Workspace sections' });
+  const nav = page.getByRole('complementary', { name: 'Workspace navigation' });
   const button = nav.getByRole('button', { name: label });
   await button.click();
   await expect(button).toHaveAttribute('aria-current', 'page');
@@ -109,6 +109,8 @@ test('cold start keeps P1/F09 gates off, meets WCAG shell basics, and sanitizes 
     // WCAG keyboard skip-link + mobile narrow viewport + drawer navigation
     await page.keyboard.press('Tab');
     await expect(page.getByRole('link', { name: 'Skip to workspace content' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(main).toBeFocused();
     await page.setViewportSize({ width: 375, height: 812 });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(4);
@@ -116,11 +118,13 @@ test('cold start keeps P1/F09 gates off, meets WCAG shell basics, and sanitizes 
     await page.getByRole('button', { name: 'Open navigation menu' }).click();
     const drawer = page.getByRole('dialog', { name: 'VaultLens' });
     await expect(drawer).toBeVisible();
-    await drawer.getByRole('navigation', { name: 'Workspace sections' }).getByRole('button', { name: 'Settings' }).click();
+    await drawer.getByRole('button', { name: 'Settings' }).click();
     await expect(drawer).toHaveCount(0);
 
     await page.setViewportSize({ width: 1280, height: 800 });
-    await expect(nav.getByRole('button', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
+    await expect(
+      page.getByRole('complementary', { name: 'Workspace navigation' }).getByRole('button', { name: 'Settings' }),
+    ).toHaveAttribute('aria-current', 'page');
 
     // P0 privacy defaults & P1/F09 gates remain disabled end-to-end across Settings sections
     await page.getByRole('tab', { name: 'Privacy & security' }).click();
@@ -206,7 +210,7 @@ test('document CSV workflow runs DuckDB-Wasm analytics, deterministic charts, an
     await expect(csvPanel).toBeVisible();
     await csvPanel.getByRole('button', { name: 'Inspect CSV' }).click();
 
-    const amountFieldset = csvPanel.locator('fieldset', { hasText: 'amount (c2)' });
+    const amountFieldset = csvPanel.locator('fieldset.vl-analytics-col-card', { hasText: 'amount (c2)' });
     await expect(amountFieldset).toBeVisible();
     await amountFieldset.getByLabel('Type').selectOption('decimal');
     await amountFieldset.getByLabel('Decimal scale').fill('2');
@@ -382,7 +386,7 @@ test('chat lifecycle, inspector metadata, RecordActions dialogs, CAS cross-tab s
     await chat.getByRole('button', { name: 'More actions' }).click();
     await chat.getByRole('menuitem', { name: 'Save message' }).click();
     await expect(chat.getByRole('group', { name: 'Conversation branches' })).toBeVisible();
-    await expect(chat.getByLabel('Conversation branch')).toContainText('Branch 2 of 2');
+    await expect(chat.getByLabel('Conversation branch', { exact: true })).toContainText('Branch 2 of 2');
 
     // Rename chat via RecordActions UiDialog
     await knowledge.getByRole('button', { name: 'Rename chat' }).click();

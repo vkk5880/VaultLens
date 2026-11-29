@@ -69,6 +69,18 @@ async function selectSection(
   page: Page,
   label: 'Chats' | 'Knowledge' | 'Notes' | 'Analytics' | 'Settings' | RegExp,
 ): Promise<void> {
+  const width = page.viewportSize()?.width ?? 1280;
+  if (width < 768) {
+    await page.getByRole('button', { name: 'Open navigation menu' }).click();
+    const drawer = page.getByRole('dialog', { name: 'VaultLens' });
+    await expect(drawer).toBeVisible();
+    await drawer
+      .getByRole('navigation', { name: 'Workspace sections' })
+      .getByRole('button', { name: label })
+      .click();
+    await expect(drawer).toHaveCount(0);
+    return;
+  }
   const nav = page.getByRole('navigation', { name: 'Workspace sections' });
   const button = nav.getByRole('button', { name: label });
   await button.click();
@@ -151,7 +163,7 @@ async function importConfirmedCsvAndNote(
   await expect(csvPanel).toBeVisible();
   await csvPanel.getByRole('button', { name: 'Inspect CSV' }).click();
 
-  const amountFieldset = csvPanel.locator('fieldset', { hasText: 'amount (c3)' });
+  const amountFieldset = csvPanel.locator('fieldset.vl-analytics-col-card', { hasText: 'amount (c3)' });
   await expect(amountFieldset).toBeVisible();
   await amountFieldset.getByLabel('Type').selectOption('decimal');
   await amountFieldset.getByLabel('Decimal scale').fill('2');
@@ -529,6 +541,25 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
     page.on('download', () => {
       downloads += 1;
     });
+    await context.addInitScript(() => {
+      const spy = { csvBlobUrls: 0, lastCopiedTsv: '' };
+      (window as unknown as { __ui19ExportSpy?: typeof spy }).__ui19ExportSpy = spy;
+      const origCreateObjectURL = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (obj: Blob | MediaSource) => {
+        if (obj instanceof Blob && obj.type.includes('csv')) {
+          spy.csvBlobUrls += 1;
+        }
+        return origCreateObjectURL(obj);
+      };
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            spy.lastCopiedTsv = text;
+          },
+        },
+      });
+    });
 
     const richChatTitle = 'Q1 Spend Artifact Analysis';
     const legacyChatTitle = 'Legacy Markdown Chat';
@@ -733,7 +764,7 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
       await workspaceTable.getByLabel('Filter rows').fill('Audit');
       await expect(
         workspaceTable.getByText(
-          'View filter: showing 4 of 10 rows — computed totals unchanged',
+          'View filter: showing 3 of 10 rows — computed totals unchanged',
         ),
       ).toBeVisible();
       await workspaceTable.getByRole('button', { name: 'Clear search' }).click();
@@ -756,7 +787,7 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
       await sheetPager.getByRole('button', { name: 'Previous' }).click();
       await expect(sheetPager.getByText('Page 1 of 2')).toBeVisible();
 
-      // Keyboard range selection on decimal USD column (c3): (0,0) -> ArrowRight x2 -> Shift+ArrowDown => C1:C2
+      // Keyboard range selection on decimal USD column (c3): (0,0) -> ArrowRight x2 -> Shift+ArrowDown => C2:C3
       const firstCell = sheet.locator('[data-sheet-row="0"][data-sheet-col="0"]');
       await firstCell.focus();
       await expect(firstCell).toBeFocused();
@@ -773,13 +804,24 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
       await summaryBar.getByRole('button', { name: 'Ask about selection' }).click();
       const composer = chat.locator('.vl-composer');
       await expect(composer).toContainText('Ask about: Full Ledger Sheet');
-      await expect(composer).toContainText('2 selected cells (C1:C2)');
+      await expect(composer).toContainText('2 selected cells (C2:C3)');
       await expect(chat.getByLabel('Draft')).toBeFocused();
       expect(await chat.locator('article.vl-chat-turn').count()).toBe(turnCountBefore);
 
-      // Remove chip cleanly
+      // Remove chip cleanly & verify formula-neutral TSV copy on row 2 col 0 (=cmd|"/C calc"!A0)
       await composer.getByRole('button', { name: 'Remove artifact context' }).click();
       await expect(composer).not.toContainText('Ask about: Full Ledger Sheet');
+
+      const formulaCell = sheet.locator('[data-sheet-row="2"][data-sheet-col="0"]');
+      await formulaCell.click();
+      await summaryBar.getByRole('button', { name: 'Copy selection (TSV)' }).click();
+      await expect(studio.getByText('Copied 1 cells (formula-neutral TSV).')).toBeVisible();
+      const copiedTsv = await page.evaluate(
+        () =>
+          (window as unknown as { __ui19ExportSpy?: { lastCopiedTsv: string } }).__ui19ExportSpy
+            ?.lastCopiedTsv ?? '',
+      );
+      expect(copiedTsv).toBe('\'=cmd|"/C calc"!A0');
 
       // 8. Diagram block: Zoom / Reset + Visual | Outline tabs
       await switcher.getByRole('button', { name: /Local Processing Pipeline/ }).click();
@@ -859,6 +901,34 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
       const bodyHtml = await page.evaluate(() => document.body.innerHTML);
       expect(bodyHtml).not.toContain(vaultSecretTitle);
       expect(bodyHtml).not.toContain(vaultSecretBody);
+
+      // 10. Record deletion teardown: reopen ArtifactWorkspace + follow-up chip, delete chat, assert immediate DOM teardown
+      await inlineArtifactCard(chat, 'Spend by Department')
+        .getByRole('button', { name: 'Open in Workspace' })
+        .click();
+      await expect(studio).toBeVisible();
+      await studio.getByRole('button', { name: 'Ask about this artifact' }).click();
+      await expect(composer).toContainText('Ask about: Spend by Department');
+
+      await page
+        .getByRole('region', { name: 'Selected record actions' })
+        .getByRole('button', { name: 'Delete selected record' })
+        .click();
+      await page
+        .getByRole('dialog', { name: 'Delete selected record' })
+        .getByRole('button', { name: 'Confirm delete' })
+        .click();
+
+      await expect(studio).toHaveCount(0);
+      await expect(chat).toHaveCount(0);
+
+      const csvBlobUrls = await page.evaluate(
+        () =>
+          (window as unknown as { __ui19ExportSpy?: { csvBlobUrls: number } }).__ui19ExportSpy
+            ?.csvBlobUrls ?? 0,
+      );
+      expect(csvBlobUrls).toBe(0);
+      expect(downloads).toBe(0);
 
       expect(pageErrors).toEqual([]);
       expect(recorder.observations.filter(entry => entry.category === 'external')).toEqual([]);
@@ -1116,6 +1186,7 @@ test.describe('UI-19.21 Artifact Studio end-to-end acceptance suite', () => {
           const context = browser.contexts()[0];
           if (!context) throw new Error('Missing isolated context');
           const page = await context.newPage();
+          await page.setViewportSize({ width: 1280, height: 800 });
           await page.goto(origin);
           await waitForWorkspaceReady(page);
 

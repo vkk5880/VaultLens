@@ -855,7 +855,7 @@ export function AnalyticsChart({
               x1={hLeft}
               x2="620"
               y1={yHorizCenter(safeActiveIndex)}
-              y2={yHorizCenter(safeActiveIndex)}
+              y2={yHorizCenter(safeActiveIndex) + 0.01}
               stroke="var(--color-text)"
               strokeDasharray="3 3"
               strokeWidth={1}
@@ -1003,7 +1003,7 @@ export function AnalyticsChart({
           <line
             data-chart-crosshair="true"
             x1={crossX}
-            x2={crossX}
+            x2={crossX + 0.01}
             y1="24"
             y2="180"
             stroke="var(--color-text)"

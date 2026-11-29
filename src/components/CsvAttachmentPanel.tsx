@@ -280,7 +280,7 @@ export function CsvAttachmentPanel({
                             {label || 'Unnamed column'}
                           </span>
                           <span className="vl-analytics-col-card__id">
-                            (c{index + 1})
+                            {' '}(c{index + 1})
                           </span>
                         </legend>
 

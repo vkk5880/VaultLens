@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { VaultWorkspace } from '../core/knowledge/vault-workspace';
 import { UiBanner, UiProgress } from './UiFeedback';
@@ -75,13 +75,15 @@ function ConnectedVault({
 }) {
   const view = useSyncExternalStore(vault.subscribe, vault.snapshot, vault.snapshot);
   const [transition, setTransition] = useState('');
+  const onLockRef = useRef(onLock);
+  onLockRef.current = onLock;
 
   useEffect(() => {
     setTransition('');
     if (!view.unlocked) {
-      onLock?.();
+      onLockRef.current?.();
     }
-  }, [view.generation, view.unlocked, onLock]);
+  }, [view.generation, view.unlocked]);
 
   const showUnlocked = view.unlocked && !view.pending;
 

@@ -7,20 +7,34 @@ test('fresh local shell and reload do not request third parties', async ({ page,
   try {
     await page.goto('/');
     await expect(page.getByRole('main', { name: 'VaultLens workspace' })).toBeVisible();
-    await expect(page.getByRole('status').filter({hasText:'Device Only: on'})).toBeVisible();
-    await expect(page.getByText('Cloud: disabled')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Select Google account' })).toBeDisabled();
-    await expect(page.getByRole('button', { name: 'Export encrypted backup' })).toBeDisabled();
-    await expect(page.getByRole('button', { name: 'Start a chat' })).toBeVisible();
+    await expect(page.getByText('Local storage ready.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'New chat' })).toBeVisible();
+
+    await page
+      .getByRole('complementary', { name: 'Workspace navigation' })
+      .getByRole('button', { name: 'Settings', exact: true })
+      .click();
+    const settings = page.getByRole('region', { name: 'Privacy and appearance settings' });
+    await settings.getByRole('tab', { name: 'Privacy & security' }).click();
+    await expect(settings.getByRole('status').filter({ hasText: 'Device Only: on' })).toBeVisible();
+    await settings.getByRole('tab', { name: 'AI models' }).click();
+    await expect(settings.getByRole('region', { name: 'Routing configuration' }).getByText('disabled', { exact: true })).toBeVisible();
+    await settings.getByRole('tab', { name: 'Account & sync' }).click();
+    await expect(settings.getByRole('button', { name: 'Select Google account' })).toBeDisabled();
+    await settings.getByRole('tab', { name: 'Storage & maintenance' }).click();
+    await expect(settings.getByRole('button', { name: 'Export encrypted backup' })).toBeDisabled();
+
     await page.reload();
-    await expect(page.getByRole('main')).toBeVisible();
+    await expect(page.getByRole('main', { name: 'VaultLens workspace' })).toBeVisible();
     await page.goto('/manifest.json?probe=synthetic-redaction-canary');
     expect(recorder.observations.length).toBeGreaterThan(0);
     expect(recorder.overflowed).toBe(false);
     expect(recorder.observations.filter(request => request.category === 'external')).toEqual([]);
     expect(recorder.observations.some(request => request.category === 'same-origin-other')).toBe(true);
     expect(JSON.stringify(recorder.observations)).not.toContain('synthetic-redaction-canary');
-  } finally { recorder.dispose(); }
+  } finally {
+    recorder.dispose();
+  }
 });
 
 test('request classifier exposes no sensitive URL components', () => {

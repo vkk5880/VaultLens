@@ -15,9 +15,8 @@
 
 .vl-chat-transcript {
   position: relative;
-  max-height: min(65vh, 44rem);
-  overflow-y: auto;
   padding-block: var(--space-4);
+  scroll-padding-top: var(--space-4);
   scroll-padding-bottom: var(--space-16);
   min-width: 0;
 }
@@ -173,12 +172,10 @@
   }
 }
 
-/* Sticky 2-row chat composer (UI-05.02) */
+/* Chat composer dock (UI-05.02) */
 
 .vl-composer-dock {
-  position: sticky;
-  bottom: var(--space-2);
-  z-index: 20;
+  position: relative;
   display: grid;
   gap: var(--space-2);
   min-width: 0;
@@ -281,7 +278,7 @@
 
 @media (max-width: 767px), (pointer: coarse) {
   .vl-composer-dock {
-    bottom: env(safe-area-inset-bottom, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 }
 
