@@ -312,6 +312,100 @@
   min-height: 18px;
 }
 
+.vl-record-editor,
+.vl-record-policy {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-record-editor__header,
+.vl-record-policy__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-record-editor__meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-record-editor__preview-wrap {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+  min-width: 0;
+}
+
+.vl-record-editor__preview {
+  width: 100%;
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-record-editor__actions,
+.vl-record-policy__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-record-policy__fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-record-policy__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: var(--space-3);
+  align-items: start;
+  min-width: 0;
+}
+
+.vl-record-policy__check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-height: var(--touch-target-min);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  cursor: pointer;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+.vl-record-policy__check input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  margin-top: 3px;
+  flex-shrink: 0;
+  padding: 0;
+}
+
+.vl-record-policy__summary {
+  display: grid;
+  gap: var(--space-2);
+}
+
 @media (max-width: 640px) {
   .vl-capture-grid {
     grid-template-columns: 1fr;
@@ -323,7 +417,9 @@
   .vl-knowledge-toolbar .vl-btn,
   .vl-knowledge-section-header .vl-btn,
   .vl-capture-actions .vl-btn,
-  .vl-capture-card__header .vl-btn {
+  .vl-capture-card__header .vl-btn,
+  .vl-record-editor__actions .vl-btn,
+  .vl-record-policy__actions .vl-btn {
     min-height: var(--touch-target-min);
   }
 }
