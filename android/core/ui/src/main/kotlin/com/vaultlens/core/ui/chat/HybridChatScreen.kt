@@ -3,7 +3,6 @@ package com.vaultlens.core.ui.chat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -29,15 +28,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -61,9 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -82,6 +78,7 @@ data class ChatThreadSummaryUi(
     val title: String,
     val isVault: Boolean,
     val updatedLabel: String,
+    val dateBucket: String? = null,
 )
 
 @Immutable
@@ -129,6 +126,10 @@ data class ChatUiState(
     val isGenerating: Boolean = false,
     val statusAnnouncement: String = "",
     val lockedModeExplanation: String? = null,
+    val pendingAttachments: List<PendingAttachmentChipUi> = emptyList(),
+    val scopedContext: ScopedContextChipUi? = null,
+    val speechGateEnabled: Boolean = false,
+    val speechDisabledReason: String = "Offline dictation disabled pending A08.01 device verification.",
 )
 
 @OptIn(ExperimentalMaterial3AdaptiveApi::class, ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -156,9 +157,12 @@ fun HybridChatScreen(
     onCopyTurnOrCode: (String) -> Unit = {},
     evaluateUrlPolicy: ((String, Boolean) -> SafeLinkPolicyDecision)? = null,
     evaluateClipboardPolicy: (() -> SafeClipboardPolicyDecision)? = null,
+    onNewChat: (() -> Unit)? = null,
+    onRemoveAttachment: (String) -> Unit = {},
+    onRemoveScopedContext: () -> Unit = {},
+    onStartDictation: () -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
-    val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val reducedMotion = LocalReducedMotion.current
     val navigator = rememberListDetailPaneScaffoldNavigator<String>(
@@ -237,39 +241,126 @@ fun HybridChatScreen(
         modifier = modifier.fillMaxSize(),
         listPane = {
             AnimatedPane {
+                var threadQuery by remember { mutableStateOf("") }
+                val visibleThreads = remember(state.threads, state.isVaultUnlocked, threadQuery) {
+                    val q = threadQuery.trim().lowercase()
+                    state.threads.filter { thread ->
+                        (!thread.isVault || state.isVaultUnlocked) &&
+                            (q.isEmpty() || thread.title.lowercase().contains(q))
+                    }
+                }
+                val groupedThreads = remember(visibleThreads) {
+                    val bucketOrder = listOf("Today", "Previous 7 Days", "Older")
+                    val grouped = visibleThreads.groupBy { resolveThreadDateBucket(it) }
+                    bucketOrder.mapNotNull { bucket ->
+                        grouped[bucket]?.takeIf { it.isNotEmpty() }?.let { bucket to it }
+                    }
+                }
+
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("Threads", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
-                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(state.threads, key = { it.chatId }) { thread ->
-                            Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .sizeIn(minHeight = 48.dp)
-                                    .clickable {
-                                        onSelectThread(thread.chatId)
-                                        scope.launch {
-                                            navigator.navigateTo(
-                                                ListDetailPaneScaffoldRole.Detail,
-                                                thread.chatId,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Threads", style = MaterialTheme.typography.titleLarge, color = trust.primaryInk)
+                        FilledTonalButton(
+                            onClick = { onNewChat?.invoke() },
+                            enabled = onNewChat != null,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("chat_new_chat_btn"),
+                        ) {
+                            Icon(
+                                imageVector = VaultIcons.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(" New Chat")
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = threadQuery,
+                        onValueChange = { threadQuery = it },
+                        singleLine = true,
+                        label = { Text("Filter chats") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = VaultIcons.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        trailingIcon = if (threadQuery.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { threadQuery = "" },
+                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = VaultIcons.Close,
+                                        contentDescription = "Clear thread filter",
+                                    )
+                                }
+                            }
+                        } else null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("chat_thread_search_input"),
+                    )
+
+                    if (groupedThreads.isEmpty()) {
+                        Text(
+                            text = if (threadQuery.isNotBlank()) "No chats match \"$threadQuery\"" else "No conversations yet",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = trust.mutedMetadata,
+                        )
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            groupedThreads.forEach { (bucket, itemsInBucket) ->
+                                item(key = "bucket_$bucket") {
+                                    Text(
+                                        text = bucket,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = trust.mutedMetadata,
+                                        modifier = Modifier
+                                            .padding(top = 4.dp)
+                                            .testTag("thread_bucket_header_$bucket"),
+                                    )
+                                }
+                                items(itemsInBucket, key = { it.chatId }) { thread ->
+                                    Card(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .sizeIn(minHeight = 48.dp)
+                                            .clickable {
+                                                onSelectThread(thread.chatId)
+                                                scope.launch {
+                                                    navigator.navigateTo(
+                                                        ListDetailPaneScaffoldRole.Detail,
+                                                        thread.chatId,
+                                                    )
+                                                }
+                                            },
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = if (thread.chatId == state.activeChatId) trust.responseSurface else trust.surfaceContainer
+                                        ),
+                                    ) {
+                                        Column(modifier = Modifier.padding(12.dp)) {
+                                            Text(thread.title, color = trust.primaryInk)
+                                            Text(
+                                                text = "${if (thread.isVault) "VAULT · " else ""}${thread.updatedLabel}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = trust.mutedMetadata,
                                             )
                                         }
-                                    },
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (thread.chatId == state.activeChatId) trust.responseSurface else trust.surfaceContainer
-                                ),
-                            ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    Text(thread.title, color = trust.primaryInk)
-                                    Text(
-                                        text = "${if (thread.isVault) "VAULT · " else ""}${thread.updatedLabel}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = trust.mutedMetadata,
-                                    )
+                                    }
                                 }
                             }
                         }
@@ -445,87 +536,47 @@ fun HybridChatScreen(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // 5-Mode Composer Dock
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        state.composerModes.forEach { mode ->
-                            val selected = mode.id == state.selectedModeId
-                            FilterChip(
-                                selected = selected,
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSelectMode(mode.id)
-                                },
-                                label = {
-                                    Text(if (mode.isLocked) "Locked · ${mode.label}" else mode.label)
-                                },
-                                modifier = Modifier
-                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                    .testTag("mode_chip_${mode.id}"),
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Row(
+                    Box(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        contentAlignment = Alignment.Center,
                     ) {
-                        OutlinedButton(
-                            onClick = onPickPhoto,
-                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                        ) { Text("Photo") }
-                        OutlinedButton(
-                            onClick = onPickDocument,
-                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                        ) { Text("Doc") }
-                    }
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedTextField(
-                            value = state.draftText,
-                            onValueChange = onDraftChange,
-                            placeholder = { Text("Ask VaultLens...") },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("chat_composer_input"),
+                        ChatComposerCard(
+                            draftText = state.draftText,
+                            isDeviceOnly = state.isDeviceOnly,
+                            isVaultUnlocked = state.isVaultUnlocked,
+                            isGenerating = state.isGenerating,
+                            selectedModeId = state.selectedModeId,
+                            composerModes = state.composerModes,
+                            onDraftChange = onDraftChange,
+                            onSelectMode = onSelectMode,
+                            onSend = onSend,
+                            onStop = onStop,
+                            onPickPhoto = onPickPhoto,
+                            onPickDocument = onPickDocument,
+                            pendingAttachments = state.pendingAttachments,
+                            scopedContext = state.scopedContext,
+                            speechGateEnabled = state.speechGateEnabled,
+                            speechDisabledReason = state.speechDisabledReason,
+                            onRemoveAttachment = onRemoveAttachment,
+                            onRemoveScopedContext = onRemoveScopedContext,
+                            onStartDictation = onStartDictation,
+                            modifier = Modifier.widthIn(max = 760.dp),
                         )
-                        if (state.isGenerating) {
-                            Button(
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onStop()
-                                },
-                                modifier = Modifier
-                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                    .testTag("stop_generation_btn"),
-                            ) { Text("Stop") }
-                        } else {
-                            Button(
-                                onClick = onSend,
-                                enabled = state.draftText.isNotBlank(),
-                                modifier = Modifier
-                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                    .testTag("send_generation_btn"),
-                            ) { Text("Send") }
-                        }
                     }
                 }
             }
         },
     )
+}
+
+private fun resolveThreadDateBucket(thread: ChatThreadSummaryUi): String {
+    thread.dateBucket?.takeIf { it.isNotBlank() }?.let { return it }
+    val normalized = thread.updatedLabel.trim().lowercase()
+    return when {
+        normalized == "now" || normalized.contains("today") || normalized.endsWith("m") || normalized.endsWith("h") -> "Today"
+        normalized.contains("yesterday") || normalized.contains("day") || normalized.endsWith("d") -> "Previous 7 Days"
+        else -> "Older"
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
