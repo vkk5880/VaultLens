@@ -154,6 +154,51 @@
   font-weight: var(--font-weight-nav);
 }
 
+/* Wide Side-by-Side / Stacked Conflict Review Modal (UI-13.07) */
+
+.vl-sync-conflict-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.vl-sync-conflict-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+@media (min-width: 768px) {
+  .vl-sync-conflict-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.vl-sync-conflict-pane {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+  background-color: var(--color-surface-muted);
+}
+
+.vl-sync-conflict-editor {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+
+.vl-sync-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 @media (max-width: 767px), (pointer: coarse) {
   .vl-sync-tiers .vl-switch__row {
     min-height: var(--touch-target-min);
