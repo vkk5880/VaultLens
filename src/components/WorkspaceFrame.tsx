@@ -1,11 +1,16 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
+import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import { ExecutionInspector } from './ExecutionInspector';
+import { InferenceStatus, type VaultHudTarget } from './InferenceStatus';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
 import './workspace-frame.css';
 
@@ -32,7 +37,15 @@ export const WORKSPACE_SECTIONS: readonly {
 
 const PRIMARY_NAV_SECTIONS = WORKSPACE_SECTIONS.filter(s => s.id !== 'settings');
 
+export interface WorkspaceInspectorTarget {
+  id: string;
+  revision: number;
+  lockEpoch?: number | undefined;
+}
+
 export interface WorkspaceFrameConfig {
+  workspace?: LocalWorkspace | null | undefined;
+  vault?: VaultHudTarget | null | undefined;
   sidebar?: ReactNode | undefined;
   sidebarBody?: ReactNode | undefined;
   topbar?: ReactNode | undefined;
@@ -43,6 +56,10 @@ export interface WorkspaceFrameConfig {
   newChatDisabled?: boolean | undefined;
   onSearch?: (() => void) | undefined;
   vaultUnlocked?: boolean | undefined;
+  onLockVault?: (() => void | Promise<void>) | undefined;
+  inspectorTarget?: WorkspaceInspectorTarget | null | undefined;
+  inspectorOpen?: boolean | undefined;
+  onInspectorOpenChange?: ((open: boolean) => void) | undefined;
   rightSlot?: ReactNode | undefined;
   rightSlotLabel?: string | undefined;
   sidebarCollapsed?: boolean | undefined;
@@ -71,8 +88,12 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   const [overrideConfig, setOverrideConfig] = useState<WorkspaceFrameConfig | null>(null);
   const [internalMobileOpen, setInternalMobileOpen] = useState(false);
   const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const [internalInspectorOpen, setInternalInspectorOpen] = useState(false);
+  const inspectorTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const {
+    workspace,
+    vault,
     sidebar,
     sidebarBody,
     topbar,
@@ -83,6 +104,10 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     newChatDisabled,
     onSearch,
     vaultUnlocked,
+    onLockVault,
+    inspectorTarget,
+    inspectorOpen,
+    onInspectorOpenChange,
     rightSlot,
     rightSlotLabel,
     sidebarCollapsed,
@@ -95,6 +120,8 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   useLayoutEffect(() => {
     if (!host) return;
     host.updateConfig({
+      workspace,
+      vault,
       sidebar,
       sidebarBody,
       topbar,
@@ -105,6 +132,10 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
       newChatDisabled,
       onSearch,
       vaultUnlocked,
+      onLockVault,
+      inspectorTarget,
+      inspectorOpen,
+      onInspectorOpenChange,
       rightSlot,
       rightSlotLabel,
       sidebarCollapsed,
@@ -114,6 +145,8 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     });
   }, [
     host,
+    workspace,
+    vault,
     sidebar,
     sidebarBody,
     topbar,
@@ -124,6 +157,10 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     newChatDisabled,
     onSearch,
     vaultUnlocked,
+    onLockVault,
+    inspectorTarget,
+    inspectorOpen,
+    onInspectorOpenChange,
     rightSlot,
     rightSlotLabel,
     sidebarCollapsed,
@@ -137,13 +174,28 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     return () => host.updateConfig(null);
   }, [host]);
 
+  const active = overrideConfig ?? props;
+  const activeRightSlot = active.rightSlot;
+  const activeInspectorTarget = active.inspectorTarget ?? null;
+  const activeLockEpoch = activeInspectorTarget?.lockEpoch ?? 0;
+  const prevLockEpochRef = useRef(activeLockEpoch);
+
+  // Close internal inspector when an exclusive rightSlot (e.g. ArtifactWorkspace) opens or Vault locks.
+  useEffect(() => {
+    if (host) return;
+    const lockAdvanced = prevLockEpochRef.current !== activeLockEpoch;
+    prevLockEpochRef.current = activeLockEpoch;
+    if (activeRightSlot || !activeInspectorTarget || lockAdvanced) {
+      setInternalInspectorOpen(false);
+    }
+  }, [host, activeRightSlot, activeInspectorTarget, activeLockEpoch]);
+
   // If mounted inside an outer WorkspaceFrame (e.g. App -> LocalKnowledge), delegate chrome slots upward
   // while preserving a single #workspace-main landmark and avoiding remounting LocalKnowledge.
   if (host) {
     return <>{children}</>;
   }
 
-  const active = overrideConfig ?? props;
   const resolvedMobileOpen = active.mobileNavOpen ?? internalMobileOpen;
   const setMobileOpen = (next: boolean) => {
     if (active.onMobileNavOpenChange) {
@@ -160,8 +212,38 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
       setInternalCollapsed(next);
     }
   };
-  const hasStudio = Boolean(active.rightSlot);
+
+  const canInspect = Boolean(active.workspace && activeInspectorTarget);
+  const resolvedInspectorOpen = active.inspectorOpen ?? internalInspectorOpen;
+  const setInspectorOpen = (next: boolean) => {
+    if (active.onInspectorOpenChange) {
+      active.onInspectorOpenChange(next);
+    } else {
+      setInternalInspectorOpen(next);
+    }
+  };
+
+  // Exclusive right studio slot: explicit rightSlot (ArtifactWorkspace / custom panel) supersedes ExecutionInspector
+  const showInspectorStudio =
+    !activeRightSlot && canInspect && resolvedInspectorOpen;
+  const hasStudio = Boolean(activeRightSlot) || showInspectorStudio;
   const settingsActive = active.activeSection === 'settings';
+  const vaultSnap = active.vault ? active.vault.snapshot() : null;
+  const effectiveVaultUnlocked = vaultSnap
+    ? Boolean(vaultSnap.unlocked && !vaultSnap.pending)
+    : Boolean(active.vaultUnlocked);
+
+  // Never expose protected titles in the Topbar when inside Vault.
+  const displayTitle =
+    active.activeSection === 'vault'
+      ? 'Vault'
+      : (active.title ?? sectionTitle(active.activeSection));
+
+  const showPrivacyHud =
+    !active.topbar ||
+    active.workspace !== undefined ||
+    active.vault !== undefined ||
+    active.vaultUnlocked !== undefined;
 
   const defaultSidebar = (
     <div className="vl-shell__sidebar-inner">
@@ -209,7 +291,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
             const isCurrent = active.activeSection === section.id;
             const iconName: UiIconName =
               section.id === 'vault'
-                ? active.vaultUnlocked
+                ? effectiveVaultUnlocked
                   ? 'unlock'
                   : 'lock'
                 : section.icon;
@@ -225,14 +307,14 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 aria-current={isCurrent ? 'page' : undefined}
                 aria-label={
                   section.id === 'vault'
-                    ? active.vaultUnlocked
+                    ? effectiveVaultUnlocked
                       ? 'Vault (unlocked)'
                       : 'Vault (locked)'
                     : section.label
                 }
                 data-vault-unlocked={
                   section.id === 'vault'
-                    ? active.vaultUnlocked
+                    ? effectiveVaultUnlocked
                       ? 'true'
                       : 'false'
                     : undefined
@@ -340,13 +422,43 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 onClick={() => setMobileOpen(!resolvedMobileOpen)}
               />
               {active.topbar ? null : (
-                <span className="vl-shell__topbar-title">
-                  {active.title ?? sectionTitle(active.activeSection)}
-                </span>
+                <span className="vl-shell__topbar-title">{displayTitle}</span>
               )}
+              {canInspect ? (
+                <UiButton
+                  ref={inspectorTriggerRef}
+                  variant={showInspectorStudio ? 'secondary' : 'ghost'}
+                  icon="info"
+                  iconSize={16}
+                  aria-expanded={showInspectorStudio}
+                  aria-controls={
+                    showInspectorStudio ? 'vl-execution-inspector-drawer' : undefined
+                  }
+                  className="vl-shell__inspector-toggle"
+                  onClick={() => setInspectorOpen(!showInspectorStudio)}
+                >
+                  Execution inspector
+                </UiButton>
+              ) : null}
             </div>
             {active.topbar ? (
               <div className="vl-shell__topbar-slot">{active.topbar}</div>
+            ) : null}
+            {showPrivacyHud ? (
+              <div className="vl-shell__topbar-hud">
+                <InferenceStatus
+                  workspace={active.workspace}
+                  compact
+                  vault={active.vault}
+                  vaultUnlocked={effectiveVaultUnlocked}
+                  onLockVault={active.onLockVault}
+                  onOpenVault={
+                    active.onSelectSection
+                      ? () => active.onSelectSection?.('vault')
+                      : undefined
+                  }
+                />
+              </div>
             ) : null}
           </header>
 
@@ -360,9 +472,27 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
         {hasStudio ? (
           <aside
             className="vl-shell__studio"
-            aria-label={active.rightSlotLabel ?? 'Detail panel'}
+            data-inspector-studio={showInspectorStudio ? 'true' : undefined}
+            aria-label={
+              activeRightSlot
+                ? (active.rightSlotLabel ?? 'Detail panel')
+                : 'Execution inspector'
+            }
           >
-            {active.rightSlot}
+            {activeRightSlot ? (
+              activeRightSlot
+            ) : active.workspace && activeInspectorTarget ? (
+              <ExecutionInspector
+                workspace={active.workspace}
+                id={activeInspectorTarget.id}
+                revision={activeInspectorTarget.revision}
+                lockEpoch={activeInspectorTarget.lockEpoch}
+                open={showInspectorStudio}
+                onClose={() => setInspectorOpen(false)}
+                drawerMode="docked"
+                returnFocusRef={inspectorTriggerRef}
+              />
+            ) : null}
           </aside>
         ) : null}
       </div>
