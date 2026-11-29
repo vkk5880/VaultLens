@@ -1,4 +1,4 @@
-/* Application shell frame & viewport layout (UI-03.01) */
+/* Application shell frame & viewport layout (UI-03.01, UI-03.04) */
 
 .vl-shell {
   display: grid;
@@ -30,14 +30,30 @@
   min-height: 0;
   background-color: var(--color-sidebar);
   border-right: 1px solid var(--color-border);
-  overflow-y: auto;
+  overflow: hidden;
 }
 
-.vl-shell__sidebar-default {
+.vl-shell__sidebar-inner {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
-  padding: var(--space-4);
+  height: 100%;
+  min-height: 0;
+}
+
+.vl-shell__sidebar-brand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  height: 64px;
+  min-height: 64px;
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.vl-shell[data-sidebar-collapsed="true"] .vl-shell__sidebar-brand {
+  justify-content: center;
+  padding: 0 var(--space-2);
 }
 
 .vl-shell__brand {
@@ -53,6 +69,185 @@
 .vl-shell__brand-icon {
   color: var(--color-primary);
   flex-shrink: 0;
+}
+
+.vl-shell__sidebar-cta {
+  padding: var(--space-3) var(--space-3) var(--space-2);
+}
+
+.vl-shell[data-sidebar-collapsed="true"] .vl-shell__sidebar-cta {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3) var(--space-2) var(--space-2);
+}
+
+.vl-shell__nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+}
+
+.vl-shell[data-sidebar-collapsed="true"] .vl-shell__nav-list {
+  align-items: center;
+  padding: var(--space-2);
+}
+
+.vl-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--control-height-button);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--color-text);
+  text-align: left;
+}
+
+.vl-shell[data-sidebar-collapsed="true"] .vl-nav-item {
+  justify-content: center;
+  width: 40px;
+  padding: var(--space-2);
+}
+
+.vl-nav-item:hover:not(:disabled) {
+  background-color: var(--color-surface-muted);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.vl-nav-item[aria-current="page"] {
+  background-color: var(--color-selected);
+  font-weight: var(--font-weight-card);
+}
+
+.vl-nav-item[aria-current="page"]::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 9999px;
+  background-color: var(--color-primary);
+}
+
+.vl-nav-item__label {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vl-nav-item__shortcut {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  background-color: var(--color-surface);
+}
+
+.vl-shell__sidebar-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--color-border);
+}
+
+.vl-shell__sidebar-footer {
+  margin-top: auto;
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border-top: 1px solid var(--color-border);
+}
+
+.vl-shell[data-sidebar-collapsed="true"] .vl-shell__sidebar-footer {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-2);
+}
+
+/* Chat history sidebar (UI-03.04) */
+.vl-chat-history {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-chat-history__empty {
+  color: var(--color-muted);
+  font-size: var(--font-size-meta);
+  padding: var(--space-2) var(--space-1);
+}
+
+.vl-chat-history__group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.vl-chat-history__heading {
+  padding: var(--space-1) var(--space-2);
+  color: var(--color-muted);
+  font-weight: var(--font-weight-card);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.vl-chat-history__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vl-chat-history__item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 36px;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--color-text);
+  text-align: left;
+}
+
+.vl-chat-history__item:hover:not(:disabled) {
+  background-color: var(--color-surface-muted);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.vl-chat-history__item[aria-current="true"] {
+  background-color: var(--color-selected);
+  font-weight: var(--font-weight-card);
+}
+
+.vl-chat-history__label {
+  display: block;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .vl-shell__center {
@@ -144,6 +339,13 @@
     width: min(90vw, 480px);
     z-index: 40;
     box-shadow: var(--vl-overlay-shadow, 0 12px 32px rgba(12, 15, 23, 0.14));
+  }
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-nav-item,
+  .vl-chat-history__item {
+    min-height: var(--touch-target-min);
   }
 }
 

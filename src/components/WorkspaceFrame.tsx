@@ -5,7 +5,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { UiButton, UiIcon } from './UiButton';
+import { UiButton, UiIcon, type UiIconName } from './UiButton';
 import './workspace-frame.css';
 
 export type WorkspaceSection =
@@ -16,14 +16,20 @@ export type WorkspaceSection =
   | 'analytics'
   | 'settings';
 
-export const WORKSPACE_SECTIONS: readonly { id: WorkspaceSection; label: string }[] = [
-  { id: 'chats', label: 'Chats' },
-  { id: 'knowledge', label: 'Knowledge' },
-  { id: 'vault', label: 'Vault' },
-  { id: 'notes', label: 'Notes' },
-  { id: 'analytics', label: 'Analytics' },
-  { id: 'settings', label: 'Settings' },
+export const WORKSPACE_SECTIONS: readonly {
+  id: WorkspaceSection;
+  label: string;
+  icon: UiIconName;
+}[] = [
+  { id: 'chats', label: 'Chats', icon: 'chat' },
+  { id: 'knowledge', label: 'Knowledge', icon: 'document' },
+  { id: 'vault', label: 'Vault', icon: 'lock' },
+  { id: 'notes', label: 'Notes', icon: 'note' },
+  { id: 'analytics', label: 'Analytics', icon: 'chart' },
+  { id: 'settings', label: 'Settings', icon: 'info' },
 ];
+
+const PRIMARY_NAV_SECTIONS = WORKSPACE_SECTIONS.filter(s => s.id !== 'settings');
 
 export interface WorkspaceFrameConfig {
   sidebar?: ReactNode | undefined;
@@ -32,6 +38,10 @@ export interface WorkspaceFrameConfig {
   title?: string | undefined;
   activeSection?: WorkspaceSection | undefined;
   onSelectSection?: ((section: WorkspaceSection) => void) | undefined;
+  onNewChat?: (() => void) | undefined;
+  newChatDisabled?: boolean | undefined;
+  onSearch?: (() => void) | undefined;
+  vaultUnlocked?: boolean | undefined;
   rightSlot?: ReactNode | undefined;
   rightSlotLabel?: string | undefined;
   sidebarCollapsed?: boolean | undefined;
@@ -59,6 +69,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   const host = useContext(WorkspaceFrameHostContext);
   const [overrideConfig, setOverrideConfig] = useState<WorkspaceFrameConfig | null>(null);
   const [internalMobileOpen, setInternalMobileOpen] = useState(false);
+  const [internalCollapsed, setInternalCollapsed] = useState(false);
 
   const {
     sidebar,
@@ -67,6 +78,10 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     title,
     activeSection,
     onSelectSection,
+    onNewChat,
+    newChatDisabled,
+    onSearch,
+    vaultUnlocked,
     rightSlot,
     rightSlotLabel,
     sidebarCollapsed,
@@ -85,6 +100,10 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
       title,
       activeSection,
       onSelectSection,
+      onNewChat,
+      newChatDisabled,
+      onSearch,
+      vaultUnlocked,
       rightSlot,
       rightSlotLabel,
       sidebarCollapsed,
@@ -100,6 +119,10 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     title,
     activeSection,
     onSelectSection,
+    onNewChat,
+    newChatDisabled,
+    onSearch,
+    vaultUnlocked,
     rightSlot,
     rightSlotLabel,
     sidebarCollapsed,
@@ -128,37 +151,138 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
       setInternalMobileOpen(next);
     }
   };
+  const collapsed = active.sidebarCollapsed ?? internalCollapsed;
+  const setCollapsed = (next: boolean) => {
+    if (active.onSidebarCollapsedChange) {
+      active.onSidebarCollapsedChange(next);
+    } else {
+      setInternalCollapsed(next);
+    }
+  };
   const hasStudio = Boolean(active.rightSlot);
-  const collapsed = Boolean(active.sidebarCollapsed);
+  const settingsActive = active.activeSection === 'settings';
 
   const defaultSidebar = (
-    <div className="vl-shell__sidebar-default">
-      <div className="vl-shell__brand">
-        <UiIcon name="shield" size={24} className="vl-shell__brand-icon" />
-        <span>VaultLens</span>
+    <div className="vl-shell__sidebar-inner">
+      <div className="vl-shell__sidebar-brand">
+        {!collapsed ? (
+          <div className="vl-shell__brand">
+            <UiIcon name="shield" size={24} className="vl-shell__brand-icon" />
+            <span>VaultLens</span>
+          </div>
+        ) : null}
+        <UiButton
+          variant="icon"
+          icon={collapsed ? 'expand' : 'chevron'}
+          aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          aria-expanded={!collapsed}
+          tooltip={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          onClick={() => setCollapsed(!collapsed)}
+        />
       </div>
+
+      {active.onNewChat ? (
+        <div className="vl-shell__sidebar-cta">
+          <UiButton
+            variant="primary"
+            icon="plus"
+            block={!collapsed}
+            disabled={active.newChatDisabled}
+            aria-label="New chat"
+            title="New chat"
+            onClick={() => {
+              active.onNewChat?.();
+              setMobileOpen(false);
+            }}
+          >
+            {collapsed ? null : 'New chat'}
+          </UiButton>
+        </div>
+      ) : null}
+
       {active.onSelectSection ? (
-        <nav aria-label="Workspace sections" className="vl-nav" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-          {WORKSPACE_SECTIONS.map(section => {
+        <nav aria-label="Workspace sections" className="vl-shell__nav-list">
+          {PRIMARY_NAV_SECTIONS.map(section => {
             const isCurrent = active.activeSection === section.id;
+            const iconName: UiIconName =
+              section.id === 'vault'
+                ? active.vaultUnlocked
+                  ? 'unlock'
+                  : 'lock'
+                : section.icon;
             return (
               <button
                 key={section.id}
                 type="button"
-                className={isCurrent ? 'vl-button-block vl-selected' : 'vl-button-block'}
+                className={
+                  isCurrent
+                    ? 'vl-nav-item vl-text-nav vl-selected'
+                    : 'vl-nav-item vl-text-nav'
+                }
                 aria-current={isCurrent ? 'page' : undefined}
+                aria-label={section.label}
+                title={section.label}
                 onClick={() => {
                   active.onSelectSection?.(section.id);
                   setMobileOpen(false);
                 }}
               >
-                {section.label}
+                <UiIcon name={iconName} size={18} />
+                {collapsed ? null : <span className="vl-nav-item__label">{section.label}</span>}
               </button>
             );
           })}
+          {active.onSearch ? (
+            <button
+              type="button"
+              className="vl-nav-item vl-text-nav"
+              aria-label="Search"
+              title="Search (/)"
+              onClick={() => {
+                active.onSearch?.();
+                setMobileOpen(false);
+              }}
+            >
+              <UiIcon name="search" size={18} />
+              {collapsed ? null : (
+                <>
+                  <span className="vl-nav-item__label">Search</span>
+                  <kbd className="vl-nav-item__shortcut" aria-hidden="true">
+                    /
+                  </kbd>
+                </>
+              )}
+            </button>
+          ) : null}
         </nav>
       ) : null}
-      {active.sidebarBody}
+
+      {!collapsed && active.sidebarBody ? (
+        <div className="vl-shell__sidebar-scroll">{active.sidebarBody}</div>
+      ) : null}
+
+      {active.onSelectSection ? (
+        <div className="vl-shell__sidebar-footer">
+          <button
+            type="button"
+            className={
+              settingsActive
+                ? 'vl-nav-item vl-text-nav vl-selected'
+                : 'vl-nav-item vl-text-nav'
+            }
+            aria-current={settingsActive ? 'page' : undefined}
+            aria-label="Settings"
+            title="Settings"
+            onClick={() => {
+              active.onSelectSection?.('settings');
+              setMobileOpen(false);
+            }}
+          >
+            <UiIcon name="info" size={18} />
+            {collapsed ? null : <span className="vl-nav-item__label">Settings</span>}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 
