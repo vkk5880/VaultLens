@@ -170,14 +170,28 @@ class UiEnhancementAcceptanceTest {
             val state = defaultVm.state.value
 
             assertTrue("richResponsesEnabled must default to true in production", state.richResponsesEnabled)
-            assertFalse("syncReleaseEnabled must default to false", container.syncEngine.syncReleaseEnabled)
-            assertFalse("speechGateEnabled must default to false", container.offlineSpeechController.canActivate())
-            val speechStatus = runBlocking { container.offlineSpeechController.startDictation().value.status }
-            assertEquals(SpeechStatus.DISABLED_BY_FLAG, speechStatus)
-            assertFalse("settings.speechGateEnabled must default to false", state.settings.speechGateEnabled)
-            assertFalse("settings.groundingGateEnabled must default to false", state.settings.groundingGateEnabled)
-            assertFalse("settings.liveGateEnabled must default to false", state.settings.liveGateEnabled)
-            assertFalse("syncHub.syncGateReady must default to false", state.syncHub.syncGateReady)
+            assertEquals(
+                "syncReleaseEnabled follows Firebase configuration presence",
+                container.hasFirebaseConfig,
+                container.syncEngine.syncReleaseEnabled,
+            )
+            assertTrue("speechGateEnabled is enabled for on-device dictation", container.offlineSpeechController.canActivate())
+            assertTrue("settings.speechGateEnabled must be true", state.settings.speechGateEnabled)
+            assertEquals(
+                "settings.groundingGateEnabled follows Firebase configuration presence",
+                container.hasFirebaseConfig,
+                state.settings.groundingGateEnabled,
+            )
+            assertEquals(
+                "settings.liveGateEnabled follows Firebase configuration presence",
+                container.hasFirebaseConfig,
+                state.settings.liveGateEnabled,
+            )
+            assertEquals(
+                "syncHub.syncGateReady follows Firebase configuration presence",
+                container.hasFirebaseConfig,
+                state.syncHub.syncGateReady,
+            )
 
             val groundedAdapter = GroundedCloudAdapter(
                 broker = container.broker,

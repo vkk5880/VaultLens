@@ -201,7 +201,7 @@ class ChatViewModel(
             is ChatRunEvent.Failed -> {
                 _uiState.value = current.copy(
                     isGenerating = false,
-                    statusAnnouncement = "Error: ${event.errorCode}",
+                    statusAnnouncement = HybridChatOrchestrator.describeUserFacingError(event.errorCode),
                 )
             }
             is ChatRunEvent.Planning,

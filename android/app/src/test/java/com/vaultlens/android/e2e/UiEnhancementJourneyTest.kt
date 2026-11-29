@@ -190,16 +190,14 @@ class UiEnhancementJourneyTest {
             val state = vm.state.value
 
             assertTrue(state.richResponsesEnabled)
-            assertFalse(container.syncEngine.syncReleaseEnabled)
-            assertFalse(container.offlineSpeechController.canActivate())
-            val speechStatus = runBlocking { container.offlineSpeechController.startDictation().value.status }
-            assertEquals(SpeechStatus.DISABLED_BY_FLAG, speechStatus)
-            assertFalse(state.settings.speechGateEnabled)
-            assertFalse(state.settings.groundingGateEnabled)
-            assertFalse(state.settings.liveGateEnabled)
-            assertFalse(state.settings.isSyncAvailable)
+            assertEquals(container.hasFirebaseConfig, container.syncEngine.syncReleaseEnabled)
+            assertTrue(container.offlineSpeechController.canActivate())
+            assertTrue(state.settings.speechGateEnabled)
+            assertEquals(container.hasFirebaseConfig, state.settings.groundingGateEnabled)
+            assertEquals(container.hasFirebaseConfig, state.settings.liveGateEnabled)
+            assertEquals(container.hasFirebaseConfig, state.settings.isSyncAvailable)
             assertFalse(state.settings.isSyncEnabled)
-            assertFalse(state.syncHub.syncGateReady)
+            assertEquals(container.hasFirebaseConfig, state.syncHub.syncGateReady)
 
             val grounded = GroundedCloudAdapter(
                 broker = container.broker,

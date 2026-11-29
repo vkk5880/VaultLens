@@ -1,17 +1,23 @@
 package com.vaultlens.android
 
+import android.Manifest
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -21,9 +27,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -42,8 +53,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.vaultlens.android.ui.AttachmentIngressStage
@@ -53,7 +68,6 @@ import com.vaultlens.android.ui.BoundedReadOutcome
 import com.vaultlens.android.ui.ContentResolverAttachmentStreamOpener
 import com.vaultlens.android.ui.VaultLensWorkspaceViewModel
 import com.vaultlens.android.ui.WorkspaceUiState
-import com.vaultlens.core.ui.analytics.DeterministicChartCard
 import com.vaultlens.core.ui.artifact.ArtifactWorkspaceTabKind
 import com.vaultlens.core.ui.chat.HybridChatScreen
 import com.vaultlens.core.ui.consent.NanoSetupCard
@@ -67,16 +81,18 @@ import com.vaultlens.core.ui.shell.TopLevelDestination
 import com.vaultlens.core.ui.shell.VaultLensAdaptiveShell
 import com.vaultlens.core.ui.sync.SyncHubScreen
 import com.vaultlens.core.ui.theme.LocalTrustColors
+import com.vaultlens.core.ui.theme.VaultIcons
 import com.vaultlens.core.ui.theme.VaultLensTheme
 import com.vaultlens.core.ui.vault.VaultScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import javax.crypto.Cipher
 
 /**
  * Primary adaptive launcher activity hosting VaultLens across Chats, Knowledge, Vault, Sync, and Settings.
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private val viewModel: VaultLensWorkspaceViewModel by viewModels {
         val app = application as VaultLensApplication
@@ -130,6 +146,7 @@ private fun VaultLensRootContent(
     viewModel: VaultLensWorkspaceViewModel,
 ) {
     val context = LocalContext.current
+    val activity = context as? FragmentActivity
     val coroutineScope = rememberCoroutineScope()
     val attachmentReader = remember(context) {
         BoundedAttachmentReader(
@@ -139,10 +156,32 @@ private fun VaultLensRootContent(
     val ingressStatus by attachmentReader.ingressStatus.collectAsStateWithLifecycle()
     var activeImportJob by remember { mutableStateOf<Job?>(null) }
     var pendingCsvExportPayload by remember { mutableStateOf<String?>(null) }
+    var pendingVaultBackupPayload by remember { mutableStateOf<String?>(null) }
+    var pendingVaultArchiveBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var archivePassphraseInput by remember { mutableStateOf("") }
+    var showArchivePassphrase by remember { mutableStateOf(false) }
+
+    LaunchedEffect(context) {
+        val bioStatus = runCatching {
+            BiometricManager.from(context).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        }.getOrDefault(BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE)
+        val hardwareReady = bioStatus == BiometricManager.BIOMETRIC_SUCCESS
+        val reason = when (bioStatus) {
+            BiometricManager.BIOMETRIC_SUCCESS -> "Ready for biometric unlock"
+            BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ->
+                "Enroll a fingerprint or face credential in Android Settings to enable Biometric Unlock."
+            else -> "Biometric unlock unavailable on this device."
+        }
+        viewModel.updateBiometricAvailability(hardwareAvailable = hardwareReady, gateReason = reason)
+    }
 
     LaunchedEffect(state.vault.isUnlocked, state.chat.isDeviceOnly) {
         if (!state.vault.isUnlocked) {
             pendingCsvExportPayload = null
+            pendingVaultBackupPayload = null
+            pendingVaultArchiveBytes = null
+            archivePassphraseInput = ""
+            showArchivePassphrase = false
         }
     }
 
@@ -150,6 +189,9 @@ private fun VaultLensRootContent(
         onDispose {
             activeImportJob?.cancel()
             pendingCsvExportPayload = null
+            pendingVaultBackupPayload = null
+            pendingVaultArchiveBytes = null
+            archivePassphraseInput = ""
         }
     }
 
@@ -166,6 +208,25 @@ private fun VaultLensRootContent(
                     }
                 }
             }
+        }
+    }
+
+    val createVaultBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val payload = pendingVaultBackupPayload
+        pendingVaultBackupPayload = null
+        if (uri != null && payload != null) {
+            coroutineScope.launch(Dispatchers.IO) {
+                val ok = runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(payload.toByteArray(Charsets.UTF_8))
+                    } != null
+                }.getOrDefault(false)
+                viewModel.onVaultBackupSaved(ok)
+            }
+        } else {
+            viewModel.onVaultBackupSaved(false)
         }
     }
 
@@ -194,7 +255,7 @@ private fun VaultLensRootContent(
         }
     }
 
-    val pickDocumentLauncher = rememberLauncherForActivityResult(
+    val pickChatDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
@@ -206,6 +267,7 @@ private fun VaultLensRootContent(
                             filename = outcome.displayName,
                             mime = outcome.mimeType,
                             bytes = outcome.bytes,
+                            attachToChatScope = true,
                         )
                         attachmentReader.markReady()
                     }
@@ -216,6 +278,176 @@ private fun VaultLensRootContent(
                 }
             }
         }
+    }
+
+    val pickKnowledgeDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            activeImportJob?.cancel()
+            activeImportJob = coroutineScope.launch {
+                when (val outcome = attachmentReader.read(uri, markIndexingOnSuccess = true)) {
+                    is BoundedReadOutcome.Success -> {
+                        viewModel.onImportDocument(
+                            filename = outcome.displayName,
+                            mime = outcome.mimeType,
+                            bytes = outcome.bytes,
+                            attachToChatScope = false,
+                        )
+                        attachmentReader.markReady()
+                    }
+                    is BoundedReadOutcome.QuotaExceeded,
+                    is BoundedReadOutcome.InvalidInput,
+                    is BoundedReadOutcome.Cancelled,
+                    is BoundedReadOutcome.IoFailure -> Unit
+                }
+            }
+        }
+    }
+
+    val pickVaultArchiveLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            activeImportJob?.cancel()
+            activeImportJob = coroutineScope.launch {
+                when (val outcome = attachmentReader.read(uri, markIndexingOnSuccess = false)) {
+                    is BoundedReadOutcome.Success -> {
+                        pendingVaultArchiveBytes = outcome.bytes
+                        archivePassphraseInput = ""
+                        showArchivePassphrase = false
+                    }
+                    is BoundedReadOutcome.QuotaExceeded,
+                    is BoundedReadOutcome.InvalidInput,
+                    is BoundedReadOutcome.Cancelled,
+                    is BoundedReadOutcome.IoFailure -> Unit
+                }
+            }
+        }
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            viewModel.onStartDictation()
+        } else {
+            viewModel.onDictationPermissionDenied()
+        }
+    }
+
+    fun launchBiometricPrompt(
+        title: String,
+        subtitle: String,
+        cipher: Cipher,
+        onAuthenticated: (Cipher?) -> Unit,
+        onFallbackError: () -> Unit,
+    ) {
+        if (activity == null) {
+            onFallbackError()
+            return
+        }
+        val executor = ContextCompat.getMainExecutor(activity)
+        val prompt = BiometricPrompt(
+            activity,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    onAuthenticated(result.cryptoObject?.cipher)
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        errorCode != BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        onFallbackError()
+                    }
+                }
+            },
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setNegativeButtonText("Use Passphrase")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+    }
+
+    if (pendingVaultArchiveBytes != null) {
+        val trust = LocalTrustColors.current
+        AlertDialog(
+            onDismissRequest = {
+                pendingVaultArchiveBytes = null
+                archivePassphraseInput = ""
+                showArchivePassphrase = false
+            },
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Import Encrypted Vault Archive") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Enter the passphrase that originally sealed this .vaultlens.json backup archive.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = trust.mutedMetadata,
+                    )
+                    OutlinedTextField(
+                        value = archivePassphraseInput,
+                        onValueChange = { archivePassphraseInput = it },
+                        label = { Text("Archive Passphrase") },
+                        singleLine = true,
+                        visualTransformation = if (showArchivePassphrase) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false,
+                        ),
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showArchivePassphrase = !showArchivePassphrase },
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (showArchivePassphrase) VaultIcons.EyeOff else VaultIcons.Eye,
+                                    contentDescription = if (showArchivePassphrase) "Hide passphrase" else "Show passphrase",
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("vault_archive_passphrase_input"),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val bytes = pendingVaultArchiveBytes
+                        val pass = archivePassphraseInput
+                        pendingVaultArchiveBytes = null
+                        archivePassphraseInput = ""
+                        showArchivePassphrase = false
+                        if (bytes != null && pass.isNotEmpty()) {
+                            viewModel.onImportVaultBackupArchive(bytes, pass)
+                        }
+                    },
+                    enabled = archivePassphraseInput.isNotEmpty(),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("vault_archive_import_confirm_btn"),
+                ) { Text("Verify & Restore") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingVaultArchiveBytes = null
+                        archivePassphraseInput = ""
+                        showArchivePassphrase = false
+                    },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) { Text("Cancel") }
+            },
+        )
     }
 
     VaultLensTheme(
@@ -237,31 +469,26 @@ private fun VaultLensRootContent(
                     )
                 }
                 when {
-                state.pendingConsent.isOpen -> {
-                    SanitizeConsentSheet(
-                        state = state.pendingConsent,
-                        onPublicQuestionChange = viewModel::onUpdateSanitizeDraft,
-                        onApproveAndSend = viewModel::onApproveAndSendCloud,
-                        onCancel = viewModel::onCancelSanitizeConsent,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                state.showInspector -> {
-                    ExecutionInspectorSheet(
-                        traces = state.traces,
-                        onDismiss = { viewModel.onToggleShowInspector(false) },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                state.showSyncHub -> {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        OutlinedButton(
-                            onClick = { viewModel.onToggleShowSyncHub(false) },
-                            modifier = Modifier.padding(12.dp),
-                        ) { Text("Back to Settings") }
+                    state.pendingConsent.isOpen -> {
+                        SanitizeConsentSheet(
+                            state = state.pendingConsent,
+                            onPublicQuestionChange = viewModel::onUpdateSanitizeDraft,
+                            onApproveAndSend = viewModel::onApproveAndSendCloud,
+                            onCancel = viewModel::onCancelSanitizeConsent,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    state.showInspector -> {
+                        ExecutionInspectorSheet(
+                            traces = state.traces,
+                            onDismiss = { viewModel.onToggleShowInspector(false) },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    state.showSyncHub -> {
                         SyncHubScreen(
                             state = state.syncHub,
-                            onSignInGoogle = viewModel::onSyncSignInGoogle,
+                            onSignInGoogle = { viewModel.onSyncSignInGoogle(context) },
                             onSignOutGoogle = viewModel::onSyncSignOutGoogle,
                             onToggleSync = viewModel::onToggleSyncHubOptIn,
                             onReconcilePending = viewModel::onReconcileSyncPending,
@@ -272,237 +499,289 @@ private fun VaultLensRootContent(
                             onUpdateRecoverySecretInput = viewModel::onUpdateRecoverySecretInput,
                             onImportRecoveryKey = viewModel::onImportRecoveryKey,
                             onDismissRecoverySheet = viewModel::onDismissRecoverySheet,
-                            modifier = Modifier.fillMaxWidth(),
+                            onBack = { viewModel.onToggleShowSyncHub(false) },
+                            onGenerateRecoveryKey = viewModel::onGenerateRecoveryKey,
+                            onCopyExportedEnvelope = { exported ->
+                                val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                clipboard?.setPrimaryClip(ClipData.newPlainText("VaultLens Recovery Key", exported))
+                                viewModel.onRecoveryEnvelopeCopied()
+                            },
+                            modifier = Modifier.fillMaxSize(),
                         )
                     }
-                }
-                state.noteEditor != null &&
-                    !(state.currentDestination == TopLevelDestination.CHATS &&
-                        state.artifactWorkspace.isOpen &&
-                        state.artifactWorkspace.activeTab == ArtifactWorkspaceTabKind.NOTE) -> {
-                    MarkdownNoteEditorScreen(
-                        state = state.noteEditor,
-                        onTitleChange = viewModel::onEditorTitleChange,
-                        onBodyChange = viewModel::onEditorBodyChange,
-                        onTogglePreview = viewModel::onEditorTogglePreview,
-                        onInsertSnippet = viewModel::onEditorInsertSnippet,
-                        onSave = viewModel::onSaveNoteFromEditor,
-                        onBack = viewModel::onCloseNoteEditor,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                else -> when (state.currentDestination) {
-                    TopLevelDestination.CHATS -> {
-                        val activeRecordId = state.artifactWorkspace.activeBlock?.provenance?.sourceRecordId
-                        val associatedSource = activeRecordId?.let { id ->
-                            state.knowledge.sources.firstOrNull { it.sourceId == id }
-                        }
-                        ArtifactWorkspaceAdaptiveLayout(
-                            workspaceState = state.artifactWorkspace,
-                            showInspector = state.showInspector,
-                            isVaultUnlocked = state.vault.isUnlocked,
-                            onSelectArtifact = viewModel::onSelectArtifactInWorkspace,
-                            onSelectTab = viewModel::onSelectArtifactWorkspaceTab,
-                            onToggleFullscreen = viewModel::onToggleArtifactWorkspaceFullscreen,
-                            onCloseWorkspace = viewModel::onCloseArtifactWorkspace,
-                            associatedSource = associatedSource,
-                            noteEditorState = state.noteEditor,
-                            onNoteTitleChange = viewModel::onEditorTitleChange,
-                            onNoteBodyChange = viewModel::onEditorBodyChange,
-                            onNoteTogglePreview = viewModel::onEditorTogglePreview,
-                            onNoteInsertSnippet = viewModel::onEditorInsertSnippet,
-                            onNoteSave = viewModel::onSaveNoteFromEditor,
-                            onNoteBack = viewModel::onCloseNoteEditor,
-                            onInspectSource = viewModel::onCitationClick,
-                            onOpenNote = viewModel::onOpenNoteInEditor,
-                            onMoveSourceToVault = viewModel::onMoveToVault,
-                            onDeleteSource = viewModel::onDeleteNormalSource,
-                            onAskAboutView = { block, tab ->
-                                viewModel.onAskAboutArtifactView(block, tab)
-                            },
-                            onSaveAsNote = { block ->
-                                viewModel.onSaveArtifactAsNote(block)
-                            },
-                            onCopyArtifact = { block ->
-                                viewModel.onCopyArtifact(block) { outcome ->
-                                    if (outcome.allowed && outcome.payload != null) {
-                                        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("VaultLens", outcome.payload))
+                    state.noteEditor != null &&
+                        !(state.currentDestination == TopLevelDestination.CHATS &&
+                            state.artifactWorkspace.isOpen &&
+                            state.artifactWorkspace.activeTab == ArtifactWorkspaceTabKind.NOTE) -> {
+                        MarkdownNoteEditorScreen(
+                            state = state.noteEditor,
+                            onTitleChange = viewModel::onEditorTitleChange,
+                            onBodyChange = viewModel::onEditorBodyChange,
+                            onTogglePreview = viewModel::onEditorTogglePreview,
+                            onInsertSnippet = viewModel::onEditorInsertSnippet,
+                            onSave = viewModel::onSaveNoteFromEditor,
+                            onBack = viewModel::onCloseNoteEditor,
+                            onToggleAllowCloudAi = viewModel::onEditorToggleAllowCloudAi,
+                            onToggleAllowEncryptedSync = viewModel::onEditorToggleAllowEncryptedSync,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    else -> when (state.currentDestination) {
+                        TopLevelDestination.CHATS -> {
+                            val activeRecordId = state.artifactWorkspace.activeBlock?.provenance?.sourceRecordId
+                            val associatedSource = activeRecordId?.let { id ->
+                                state.knowledge.sources.firstOrNull { it.sourceId == id }
+                            }
+                            ArtifactWorkspaceAdaptiveLayout(
+                                workspaceState = state.artifactWorkspace,
+                                showInspector = state.showInspector,
+                                isVaultUnlocked = state.vault.isUnlocked,
+                                onSelectArtifact = viewModel::onSelectArtifactInWorkspace,
+                                onSelectTab = viewModel::onSelectArtifactWorkspaceTab,
+                                onToggleFullscreen = viewModel::onToggleArtifactWorkspaceFullscreen,
+                                onCloseWorkspace = viewModel::onCloseArtifactWorkspace,
+                                associatedSource = associatedSource,
+                                noteEditorState = state.noteEditor,
+                                onNoteTitleChange = viewModel::onEditorTitleChange,
+                                onNoteBodyChange = viewModel::onEditorBodyChange,
+                                onNoteTogglePreview = viewModel::onEditorTogglePreview,
+                                onNoteInsertSnippet = viewModel::onEditorInsertSnippet,
+                                onNoteSave = viewModel::onSaveNoteFromEditor,
+                                onNoteBack = viewModel::onCloseNoteEditor,
+                                onInspectSource = viewModel::onCitationClick,
+                                onOpenNote = viewModel::onOpenNoteInEditor,
+                                onMoveSourceToVault = viewModel::onMoveToVault,
+                                onDeleteSource = viewModel::onDeleteNormalSource,
+                                onAskAboutView = { block, tab ->
+                                    viewModel.onAskAboutArtifactView(block, tab)
+                                },
+                                onSaveAsNote = { block ->
+                                    viewModel.onSaveArtifactAsNote(block)
+                                },
+                                onCopyArtifact = { block ->
+                                    viewModel.onCopyArtifact(block) { outcome ->
+                                        if (outcome.allowed && outcome.payload != null) {
+                                            val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                            clipboard?.setPrimaryClip(ClipData.newPlainText("VaultLens", outcome.payload))
+                                        }
                                     }
-                                }
-                            },
-                            onExportCsv = { block ->
-                                viewModel.onExportArtifactCsv(block) { outcome ->
-                                    if (outcome.allowed && outcome.payload != null) {
-                                        pendingCsvExportPayload = outcome.payload
-                                        val safeName = block.title
-                                            .replace(Regex("[^A-Za-z0-9._-]+"), "_")
-                                            .trim('_')
-                                            .take(48)
-                                            .ifBlank { "vaultlens_export" }
-                                        createCsvLauncher.launch("${safeName}.csv")
-                                    } else {
-                                        pendingCsvExportPayload = null
+                                },
+                                onExportCsv = { block ->
+                                    viewModel.onExportArtifactCsv(block) { outcome ->
+                                        if (outcome.allowed && outcome.payload != null) {
+                                            pendingCsvExportPayload = outcome.payload
+                                            val safeName = block.title
+                                                .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+                                                .trim('_')
+                                                .take(48)
+                                                .ifBlank { "vaultlens_export" }
+                                            createCsvLauncher.launch("${safeName}.csv")
+                                        } else {
+                                            pendingCsvExportPayload = null
+                                        }
                                     }
-                                }
-                            },
-                            inspectorContent = {
-                                ExecutionInspectorSheet(
-                                    traces = state.traces,
-                                    onDismiss = { viewModel.onToggleShowInspector(false) },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            },
-                            chatContent = {
-                                Column(modifier = Modifier.fillMaxSize()) {
-                                    if (state.showNanoCard) {
-                                        NanoSetupCard(
-                                            state = state.nanoSetup,
-                                            onDownload = viewModel::onDownloadNanoModel,
-                                            onRetry = viewModel::onRefreshNanoStatus,
+                                },
+                                inspectorContent = {
+                                    ExecutionInspectorSheet(
+                                        traces = state.traces,
+                                        onDismiss = { viewModel.onToggleShowInspector(false) },
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                },
+                                chatContent = {
+                                    Column(modifier = Modifier.fillMaxSize()) {
+                                        if (state.showNanoCard) {
+                                            NanoSetupCard(
+                                                state = state.nanoSetup,
+                                                onDownload = viewModel::onDownloadNanoModel,
+                                                onRetry = viewModel::onRefreshNanoStatus,
+                                                onDismiss = { viewModel.onToggleShowNanoCard(false) },
+                                            )
+                                        }
+                                        HybridChatScreen(
+                                            state = state.chat,
+                                            onSelectThread = viewModel::onSelectChatThread,
+                                            onDraftChange = viewModel::onChatDraftChanged,
+                                            onSelectMode = viewModel::onSelectComposerMode,
+                                            onToggleDeviceOnly = viewModel::onToggleDeviceOnly,
+                                            onSend = viewModel::onSendChat,
+                                            onStop = viewModel::onStopGeneration,
+                                            onRegenerate = { viewModel.onRegenerateTurn() },
+                                            onEditAndResend = viewModel::onEditAndResendTurn,
+                                            onSaveAsNote = viewModel::onSaveTurnAsNote,
+                                            onCitationClick = viewModel::onCitationClick,
+                                            onPickPhoto = {
+                                                pickPhotoLauncher.launch(
+                                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                                )
+                                            },
+                                            onPickDocument = {
+                                                pickChatDocumentLauncher.launch(
+                                                    arrayOf("application/pdf", "text/plain", "text/markdown", "text/csv", "text/tab-separated-values", "application/json")
+                                                )
+                                            },
+                                            onDismissModeExplanation = viewModel::dismissModeExplanation,
+                                            modifier = Modifier.weight(1f),
+                                            onQuickActionAskLocal = viewModel::onQuickActionAskLocal,
+                                            onQuickActionImportCsv = {
+                                                pickChatDocumentLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/tab-separated-values"))
+                                            },
+                                            onQuickActionNewNote = viewModel::onOpenNewNoteEditor,
+                                            onExternalLinkConfirmed = { url ->
+                                                if (viewModel.onExternalLinkConfirmed(url)) {
+                                                    runCatching {
+                                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                                        context.startActivity(intent)
+                                                    }
+                                                }
+                                            },
+                                            onCopyTurnOrCode = { text ->
+                                                if (viewModel.onCopyChatContent(text)) {
+                                                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                                    clipboard?.setPrimaryClip(ClipData.newPlainText("VaultLens", text))
+                                                }
+                                            },
+                                            evaluateUrlPolicy = { rawUrl, confirmed -> viewModel.evaluateSafeUrl(rawUrl, confirmed) },
+                                            evaluateClipboardPolicy = { viewModel.evaluateSafeClipboardCopy() },
+                                            onNewChat = viewModel::onNewChatThread,
+                                            onRemoveAttachment = viewModel::onRemovePendingAttachment,
+                                            onRemoveScopedContext = viewModel::onClearScopedContext,
+                                            onStartDictation = {
+                                                val granted = ContextCompat.checkSelfPermission(
+                                                    context,
+                                                    Manifest.permission.RECORD_AUDIO,
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                if (granted) {
+                                                    viewModel.onStartDictation()
+                                                } else {
+                                                    recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                }
+                                            },
+                                            onStopDictation = viewModel::onStopDictation,
+                                            onDeleteThread = viewModel::onDeleteChatThread,
+                                            onOpenArtifactWorkspace = { key ->
+                                                viewModel.onOpenArtifactWorkspace(
+                                                    turnId = key.turnId,
+                                                    blockId = key.blockId,
+                                                    initialTab = key.activeTab,
+                                                )
+                                            },
+                                            onOpenNote = viewModel::onOpenNoteInEditor,
+                                            isArtifactWorkspaceOpen = state.artifactWorkspace.isOpen,
+                                            activeArtifactBlockId = state.artifactWorkspace.activeBlock?.blockId,
                                         )
                                     }
-                                    HybridChatScreen(
-                                        state = state.chat,
-                                        onSelectThread = viewModel::onSelectChatThread,
-                                        onDraftChange = viewModel::onChatDraftChanged,
-                                        onSelectMode = viewModel::onSelectComposerMode,
-                                        onToggleDeviceOnly = viewModel::onToggleDeviceOnly,
-                                        onSend = viewModel::onSendChat,
-                                        onStop = viewModel::onStopGeneration,
-                                        onRegenerate = { viewModel.onRegenerateTurn() },
-                                        onEditAndResend = viewModel::onEditAndResendTurn,
-                                        onSaveAsNote = viewModel::onSaveTurnAsNote,
-                                        onCitationClick = viewModel::onCitationClick,
-                                        onPickPhoto = {
-                                            pickPhotoLauncher.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                            )
-                                        },
-                                        onPickDocument = {
-                                            pickDocumentLauncher.launch(
-                                                arrayOf("application/pdf", "text/plain", "text/markdown", "text/csv", "application/json")
-                                            )
-                                        },
-                                        onDismissModeExplanation = viewModel::dismissModeExplanation,
-                                        modifier = Modifier.weight(1f),
-                                        onQuickActionAskLocal = viewModel::onQuickActionAskLocal,
-                                        onQuickActionImportCsv = {
-                                            pickDocumentLauncher.launch(arrayOf("text/csv", "text/comma-separated-values"))
-                                        },
-                                        onQuickActionNewNote = viewModel::onOpenNewNoteEditor,
-                                        onExternalLinkConfirmed = { url ->
-                                            if (viewModel.onExternalLinkConfirmed(url)) {
-                                                runCatching {
-                                                    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
-                                                    context.startActivity(intent)
-                                                }
-                                            }
-                                        },
-                                        onCopyTurnOrCode = { text ->
-                                            if (viewModel.onCopyChatContent(text)) {
-                                                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                                                clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("VaultLens", text))
-                                            }
-                                        },
-                                        evaluateUrlPolicy = { rawUrl, confirmed -> viewModel.evaluateSafeUrl(rawUrl, confirmed) },
-                                        evaluateClipboardPolicy = { viewModel.evaluateSafeClipboardCopy() },
-                                        onNewChat = viewModel::onNewChatThread,
-                                        onRemoveAttachment = viewModel::onRemovePendingAttachment,
-                                        onRemoveScopedContext = viewModel::onClearScopedContext,
-                                        onOpenArtifactWorkspace = { key ->
-                                            viewModel.onOpenArtifactWorkspace(
-                                                turnId = key.turnId,
-                                                blockId = key.blockId,
-                                                initialTab = key.activeTab,
-                                            )
-                                        },
-                                        onOpenNote = viewModel::onOpenNoteInEditor,
-                                        isArtifactWorkspaceOpen = state.artifactWorkspace.isOpen,
-                                        activeArtifactBlockId = state.artifactWorkspace.activeBlock?.blockId,
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                    TopLevelDestination.KNOWLEDGE -> {
-                        Column(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.End,
-                            ) {
-                                OutlinedButton(onClick = viewModel::onOpenNewNoteEditor) {
-                                    Text("New Note")
-                                }
-                            }
-                            state.activeChart?.let { chart ->
-                                DeterministicChartCard(state = chart)
-                            }
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        TopLevelDestination.KNOWLEDGE -> {
                             KnowledgeBrowserScreen(
                                 state = state.knowledge,
                                 onQueryChange = viewModel::onKnowledgeQueryChange,
                                 onFilterChange = viewModel::onKnowledgeFilterChange,
                                 onImportFile = {
-                                    pickDocumentLauncher.launch(
+                                    pickKnowledgeDocumentLauncher.launch(
                                         arrayOf("application/pdf", "text/plain", "text/markdown", "application/json")
                                     )
                                 },
                                 onImportCsv = {
-                                    pickDocumentLauncher.launch(arrayOf("text/csv", "text/comma-separated-values"))
+                                    pickKnowledgeDocumentLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/tab-separated-values"))
                                 },
                                 onSelectSource = viewModel::onSelectKnowledgeSource,
                                 onDismissViewer = viewModel::onDismissSourceViewer,
                                 onMoveToVault = viewModel::onMoveToVault,
                                 onDeleteSource = viewModel::onDeleteNormalSource,
-                                modifier = Modifier.weight(1f),
+                                onNewNote = viewModel::onOpenNewNoteEditor,
+                                onEditNote = { noteId ->
+                                    viewModel.onDismissSourceViewer()
+                                    viewModel.onOpenNoteInEditor(noteId)
+                                },
+                                onAskAboutSource = viewModel::onAskAboutKnowledgeSource,
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
-                    }
-                    TopLevelDestination.VAULT -> {
-                        VaultScreen(
-                            state = state.vault,
-                            onUnlockWithPassphrase = viewModel::onUnlockVaultWithPassphrase,
-                            onUnlockWithBiometric = viewModel::onUnlockWithBiometric,
-                            onLockNow = viewModel::onLockVaultNow,
-                            onExportPackage = viewModel::onExportVaultPackage,
-                            onImportPackage = {
-                                pickDocumentLauncher.launch(arrayOf("application/json", "application/octet-stream"))
-                            },
-                            modifier = Modifier.fillMaxSize(),
-                            onRevealSecret = viewModel::onRevealVaultSecret,
-                            onHideSecret = viewModel::onHideVaultSecret,
-                        )
-                    }
-                    TopLevelDestination.SETTINGS -> {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            NanoSetupCard(
-                                state = state.nanoSetup,
-                                onDownload = viewModel::onDownloadNanoModel,
-                                onRetry = viewModel::onRefreshNanoStatus,
+                        TopLevelDestination.VAULT -> {
+                            VaultScreen(
+                                state = state.vault,
+                                onUnlockWithPassphrase = viewModel::onUnlockVaultWithPassphrase,
+                                onUnlockWithBiometric = {
+                                    coroutineScope.launch {
+                                        val cipher = viewModel.prepareBiometricUnlockCipher()
+                                        if (cipher != null) {
+                                            launchBiometricPrompt(
+                                                title = "Unlock VaultLens Vault",
+                                                subtitle = "Authenticate to unseal your hardware-wrapped Vault key",
+                                                cipher = cipher,
+                                                onAuthenticated = viewModel::onUnlockWithBiometricCipher,
+                                                onFallbackError = viewModel::onUnlockWithBiometric,
+                                            )
+                                        } else {
+                                            viewModel.onUnlockWithBiometric()
+                                        }
+                                    }
+                                },
+                                onLockNow = viewModel::onLockVaultNow,
+                                onExportPackage = {
+                                    viewModel.prepareVaultBackupExport { archiveJson ->
+                                        pendingVaultBackupPayload = archiveJson
+                                        createVaultBackupLauncher.launch("vaultlens_backup.vaultlens.json")
+                                    }
+                                },
+                                onImportPackage = {
+                                    pickVaultArchiveLauncher.launch(arrayOf("application/json", "application/octet-stream"))
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                                onRevealSecret = viewModel::onRevealVaultSecret,
+                                onHideSecret = viewModel::onHideVaultSecret,
+                                onCreateSecret = viewModel::onCreateVaultSecret,
+                                onCreateVaultNote = viewModel::onCreateVaultNote,
+                                onOpenVaultPackage = viewModel::onOpenVaultPackage,
+                                onDeleteVaultItem = viewModel::onDeleteVaultItem,
                             )
+                        }
+                        TopLevelDestination.SETTINGS -> {
                             SettingsScreen(
                                 state = state.settings,
                                 onToggleDeviceOnly = viewModel::onToggleDeviceOnly,
                                 onSelectVaultTimeout = viewModel::onSelectVaultTimeout,
                                 onToggleSync = viewModel::onToggleSyncSetting,
                                 onOpenInspector = { viewModel.onToggleShowInspector(true) },
-                                onExportBackup = viewModel::onExportLocalBackup,
+                                onExportBackup = {
+                                    viewModel.prepareVaultBackupExport { archiveJson ->
+                                        pendingVaultBackupPayload = archiveJson
+                                        createVaultBackupLauncher.launch("vaultlens_backup.vaultlens.json")
+                                    }
+                                },
                                 onConfirmDeleteAll = viewModel::onDeleteAllLocalData,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.fillMaxSize(),
                                 onSelectAppearanceMode = viewModel::onSelectAppearanceMode,
                                 onToggleReducedMotion = viewModel::onToggleReducedMotion,
                                 onOpenSyncHub = { viewModel.onToggleShowSyncHub(true) },
+                                onToggleBiometric = { enabled ->
+                                    if (!enabled || !state.vault.isUnlocked || !state.vault.biometricAvailable) {
+                                        viewModel.onToggleVaultBiometric(enabled)
+                                    } else {
+                                        coroutineScope.launch {
+                                            val cipher = viewModel.prepareBiometricEnrollmentCipher()
+                                            if (cipher != null) {
+                                                launchBiometricPrompt(
+                                                    title = "Enable Biometric Vault Unlock",
+                                                    subtitle = "Confirm biometrics to wrap your Vault key in Android Keystore",
+                                                    cipher = cipher,
+                                                    onAuthenticated = viewModel::onCompleteEnableBiometric,
+                                                    onFallbackError = { viewModel.onToggleVaultBiometric(false) },
+                                                )
+                                            } else {
+                                                viewModel.onToggleVaultBiometric(true)
+                                            }
+                                        }
+                                    }
+                                },
                             )
                         }
                     }
                 }
-            }
             }
         }
     }

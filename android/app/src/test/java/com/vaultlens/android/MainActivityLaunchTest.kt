@@ -66,6 +66,11 @@ class MainActivityLaunchTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("vault_screen").assertIsDisplayed()
         composeRule.onNodeWithTag("vault_passphrase_input").performTextReplacement("test-vault-passphrase-123")
+        composeRule.waitForIdle()
+        if (composeRule.onAllNodesWithTag("vault_confirm_passphrase_input").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithTag("vault_confirm_passphrase_input").performTextReplacement("test-vault-passphrase-123")
+            composeRule.waitForIdle()
+        }
         composeRule.onNodeWithTag("vault_unlock_btn").performClick()
         composeRule.waitUntil(timeoutMillis = 10_000L) {
             runCatching {
@@ -88,7 +93,7 @@ class MainActivityLaunchTest {
         composeRule.onNodeWithTag("nav_settings").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_screen").assertIsDisplayed()
-        composeRule.onNodeWithText("Open Sync Hub (P1)").performClick()
+        composeRule.onNodeWithTag("settings_open_sync_hub_btn").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("sync_hub_screen").assertIsDisplayed()
     }
@@ -180,6 +185,11 @@ class MainActivityLaunchTest {
         composeRule.onNodeWithTag("nav_vault").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("vault_passphrase_input").performTextReplacement("screen-off-pass-123")
+        composeRule.waitForIdle()
+        if (composeRule.onAllNodesWithTag("vault_confirm_passphrase_input").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithTag("vault_confirm_passphrase_input").performTextReplacement("screen-off-pass-123")
+            composeRule.waitForIdle()
+        }
         composeRule.onNodeWithTag("vault_unlock_btn").performClick()
         composeRule.waitUntil(timeoutMillis = 10_000L) {
             runCatching {

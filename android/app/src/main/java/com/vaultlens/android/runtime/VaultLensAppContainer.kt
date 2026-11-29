@@ -1,17 +1,19 @@
 package com.vaultlens.android.runtime
 
 import android.content.Context
-import android.os.Build
-import android.speech.SpeechRecognizer
-import androidx.room.Room
 import com.google.firebase.FirebaseOptions
 import com.vaultlens.android.bootstrap.BootstrapOutcome
 import com.vaultlens.android.bootstrap.FirebaseBootstrap
 import com.vaultlens.android.bootstrap.FirebaseEnv
 import com.vaultlens.android.bootstrap.FirebasePairingConfig
+import com.vaultlens.core.ai.FirebaseGroundedSearchPort
+import com.vaultlens.core.ai.FirebaseLiveTransportHandle
+import com.vaultlens.core.ai.GroundedCloudAdapter
 import com.vaultlens.core.ai.HybridChatOrchestrator
 import com.vaultlens.core.ai.HybridInferenceAdapter
+import com.vaultlens.core.ai.LiveVoiceSessionController
 import com.vaultlens.core.ai.NanoReadinessManager
+import com.vaultlens.core.ai.RemoteRoutingConfigManager
 import com.vaultlens.core.crypto.KeyUsageBudget
 import com.vaultlens.core.crypto.VaultCipher
 import com.vaultlens.core.crypto.VaultLockCoordinator
@@ -30,11 +32,13 @@ import com.vaultlens.core.storage.VaultRamSearchIndex
 import com.vaultlens.core.sync.AccountScopeManager
 import com.vaultlens.core.sync.DurableSyncOutbox
 import com.vaultlens.core.sync.FirestoreSyncStore
+import com.vaultlens.core.sync.GoogleCredentialAuthAdapter
+import com.vaultlens.core.sync.NormalKeyStore
 import com.vaultlens.core.sync.SyncEngine
 import com.vaultlens.core.tools.BoundedToolRegistry
 import com.vaultlens.core.tools.DocumentIngestor
+import com.vaultlens.core.tools.speech.AndroidSpeechRecognizerPort
 import com.vaultlens.core.tools.speech.OfflineSpeechController
-import com.vaultlens.core.tools.speech.RecognizerCapabilityPort
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -54,11 +58,11 @@ class VaultLensAppContainer(
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    val db: VaultLensDatabase = Room.databaseBuilder(
-        appContext,
-        VaultLensDatabase::class.java,
-        "vaultlens.db",
-    ).build()
+    val hasFirebaseConfig: Boolean = runCatching {
+        FirebaseOptions.fromResource(appContext) != null
+    }.getOrDefault(false)
+
+    val db: VaultLensDatabase = VaultLensDatabase.build(appContext)
 
     val writerLock = ProfileWriterLock()
     val epochStore = PolicyEpochStore(db, writerLock)
@@ -71,12 +75,22 @@ class VaultLensAppContainer(
         onEpochBump = { epochStore.bump(profileId) },
     )
 
+    val normalKeyStore: NormalKeyStore by lazy {
+        NormalKeyStore(
+            db = db,
+            writerLock = writerLock,
+            defaultProfileId = profileId,
+            defaultNamespace = namespace,
+        )
+    }
+
     val accountScopeManager: AccountScopeManager by lazy {
         AccountScopeManager(
             initialProfileId = profileId,
             db = db,
             writerLock = writerLock,
             epochStore = epochStore,
+            onClearSyncKeys = { normalKeyStore.clearCachedKeys() },
         )
     }
 
@@ -87,28 +101,46 @@ class VaultLensAppContainer(
         unlockGenerationProvider = { vaultSession.currentGeneration() },
     )
 
+    val googleAuthAdapter: GoogleCredentialAuthAdapter by lazy {
+        GoogleCredentialAuthAdapter(
+            broker = broker,
+            accountScopeManager = accountScopeManager,
+        )
+    }
+
     val ftsIndex = NormalFtsIndex(db)
     val vaultRamIndex = VaultRamSearchIndex(vaultSession, appScope)
     val scopedRetrieval = ScopedRetrieval(db, ftsIndex, vaultRamIndex, vaultSession)
     val budgetLedger = CanonicalBudgetLedger(db, writerLock)
 
-    val vaultCipher = VaultCipher(
-        object : KeyUsageBudget {
-            override suspend fun reserve(
-                profileId: String,
-                namespace: String,
-                keyId: String,
-                policyEpoch: Long,
-                isCancelled: () -> Boolean,
-            ): Long = budgetLedger.reserveKeyInvocation(namespace, keyId)
-        }
-    )
+    val keyUsageBudget: KeyUsageBudget = object : KeyUsageBudget {
+        override suspend fun reserve(
+            profileId: String,
+            namespace: String,
+            keyId: String,
+            policyEpoch: Long,
+            isCancelled: () -> Boolean,
+        ): Long = budgetLedger.reserveKeyInvocation(namespace, keyId)
+    }
+
+    val vaultCipher = VaultCipher(keyUsageBudget)
 
     val tierTransitionEngine = TierTransitionEngine(db, writerLock, ftsIndex, vaultRamIndex, vaultSession)
     val blobStore = AttachmentBlobStore(appContext)
     val documentIngestor = DocumentIngestor(appContext, blobStore)
 
     val nanoReadinessManager = NanoReadinessManager(broker)
+    val remoteRoutingConfigManager = RemoteRoutingConfigManager(broker)
+    val groundedCloudAdapter = GroundedCloudAdapter(
+        broker = broker,
+        port = FirebaseGroundedSearchPort,
+        groundingGateEnabled = hasFirebaseConfig,
+    )
+    val liveVoiceSessionController = LiveVoiceSessionController(
+        broker = broker,
+        transport = FirebaseLiveTransportHandle(),
+        liveGateEnabled = hasFirebaseConfig,
+    )
     val hybridInferenceAdapter = HybridInferenceAdapter(
         broker = broker,
         nanoReadinessManager = nanoReadinessManager,
@@ -135,28 +167,24 @@ class VaultLensAppContainer(
         outbox = syncOutbox,
         broker = broker,
         gateway = firestoreSyncStore,
-        syncReleaseEnabled = false,
+        syncReleaseEnabled = hasFirebaseConfig,
     )
 
     val offlineSpeechController = OfflineSpeechController(
-        port = object : RecognizerCapabilityPort {
-            override fun isOnDeviceRecognizerSupported(): Boolean =
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
-
-            override suspend fun startOfflineRecognition(
-                onPartial: (String) -> Unit,
-                onFinal: (String) -> Unit,
-                onError: (String) -> Unit,
-            ) {
-                onError("Offline speech gate disabled pending device verification.")
-            }
-
-            override fun stop() = Unit
-            override fun destroy() = Unit
-        },
-        speechGateEnabled = false,
+        port = AndroidSpeechRecognizerPort(
+            appContext = appContext,
+            allowStandardRecognizerWhenPermitted = true,
+        ),
+        speechGateEnabled = true,
     )
+
+    fun resolveWebClientId(): String? {
+        val resId = appContext.resources.getIdentifier("default_web_client_id", "string", appContext.packageName)
+        if (resId == 0) return null
+        return runCatching { appContext.getString(resId).trim() }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
+    }
 
     fun ensureOnlineFirebaseReady(): BootstrapOutcome {
         val options = FirebaseOptions.fromResource(appContext)

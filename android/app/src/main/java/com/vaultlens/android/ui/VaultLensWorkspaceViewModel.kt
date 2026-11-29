@@ -1,5 +1,6 @@
 package com.vaultlens.android.ui
 
+import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -12,15 +13,19 @@ import com.vaultlens.core.ai.ChatRunKey
 import com.vaultlens.core.ai.ChatTurnRequest
 import com.vaultlens.core.ai.ComposerMode
 import com.vaultlens.core.ai.ExecutionTrace
+import com.vaultlens.core.ai.HybridChatOrchestrator
 import com.vaultlens.core.ai.LocalImageInput
 import com.vaultlens.core.ai.LocalRequestClassifier
 import com.vaultlens.core.ai.NanoReadinessState
+import com.vaultlens.core.ai.RedactionReviewSession
 import com.vaultlens.core.ai.RequestKind
 import com.vaultlens.core.ai.TraceStatus
 import com.vaultlens.core.contracts.ChartGeometryKind
 import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.KpiTileProposal
 import com.vaultlens.core.contracts.ObservedInferenceSource
+import com.vaultlens.core.contracts.OperationContext
+import com.vaultlens.core.contracts.OperationPurpose
 import com.vaultlens.core.contracts.ProposalGroundingMode
 import com.vaultlens.core.contracts.RecordKind
 import com.vaultlens.core.contracts.RecordMetadata
@@ -36,9 +41,13 @@ import com.vaultlens.core.contracts.RichResponseProposalValidator
 import com.vaultlens.core.contracts.SourceRef
 import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.contracts.SyncPolicy
+import com.vaultlens.core.crypto.Base64UrlCodec
+import com.vaultlens.core.crypto.BiometricSealedEnvelope
 import com.vaultlens.core.crypto.KeyEnvelope
 import com.vaultlens.core.crypto.KeyEnvelopeService
 import com.vaultlens.core.crypto.LockReason
+import com.vaultlens.core.crypto.VaultBackupArchiveCodec
+import com.vaultlens.core.crypto.VaultBiometricKeyStore
 import com.vaultlens.core.crypto.VaultPackage
 import com.vaultlens.core.crypto.VaultPackageCodec
 import com.vaultlens.core.crypto.VaultPackageEntry
@@ -48,14 +57,23 @@ import com.vaultlens.core.policy.PolicyScope
 import com.vaultlens.core.policy.PublicQuestionGuard
 import com.vaultlens.core.policy.SafeContentPolicy
 import com.vaultlens.core.policy.StrictState
+import com.vaultlens.core.storage.ChatCitationCodec
+import com.vaultlens.core.storage.ChatThreadEntity
+import com.vaultlens.core.storage.ChatTurnEntity
 import com.vaultlens.core.storage.NormalRecordEntity
+import com.vaultlens.core.storage.PersistedChatCitation
 import com.vaultlens.core.storage.RetrievalScope
 import com.vaultlens.core.storage.RetrievedEvidence
 import com.vaultlens.core.storage.SettingEntity
 import com.vaultlens.core.storage.TransitionStage
 import com.vaultlens.core.storage.VaultEnvelopeEntity
 import com.vaultlens.core.sync.DurableSyncOutbox
+import com.vaultlens.core.sync.GoogleSignInOutcome
 import com.vaultlens.core.sync.RecoveryTransferCodec
+import com.vaultlens.core.sync.SyncCrypto
+import com.vaultlens.core.sync.SyncDispatchOutcome
+import com.vaultlens.core.sync.SyncEncryptionAccess
+import com.vaultlens.core.sync.SyncWireCodec
 import com.vaultlens.core.tools.AggregateOp
 import com.vaultlens.core.tools.AnalyticsQueryPlan
 import com.vaultlens.core.tools.ChartDataset
@@ -65,6 +83,7 @@ import com.vaultlens.core.tools.CsvParsedTable
 import com.vaultlens.core.tools.DeterministicAnalyticsEngine
 import com.vaultlens.core.tools.EvidenceTable
 import com.vaultlens.core.tools.OpaqueEvidenceHandle
+import com.vaultlens.core.tools.speech.SpeechStatus
 import com.vaultlens.core.ui.analytics.ChartSeriesBarUi
 import com.vaultlens.core.ui.analytics.DeterministicChartKind
 import com.vaultlens.core.ui.analytics.DeterministicChartUiState
@@ -93,6 +112,7 @@ import com.vaultlens.core.ui.knowledge.KnowledgeSourceUi
 import com.vaultlens.core.ui.settings.SettingsUiState
 import com.vaultlens.core.ui.shell.TopLevelDestination
 import com.vaultlens.core.ui.shell.TrustHeaderSummary
+import com.vaultlens.core.ui.sync.ConflictItemUi
 import com.vaultlens.core.ui.sync.ConflictResolutionChoice
 import com.vaultlens.core.ui.sync.RecoveryTransferUiState
 import com.vaultlens.core.ui.sync.SyncHubUiState
@@ -113,8 +133,10 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.security.SecureRandom
 import java.time.Instant
 import java.util.UUID
+import javax.crypto.Cipher
 
 @Immutable
 data class WorkspaceUiState(
@@ -196,7 +218,30 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 ) : ViewModel() {
 
     private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
-    private val _state = MutableStateFlow(WorkspaceUiState(richResponsesEnabled = initialRichResponsesEnabled))
+    private val _state = MutableStateFlow(
+        WorkspaceUiState(richResponsesEnabled = initialRichResponsesEnabled).let { base ->
+            val speechReady = container.offlineSpeechController.canActivate()
+            base.copy(
+                chat = base.chat.copy(
+                    speechGateEnabled = speechReady,
+                    speechDisabledReason = if (speechReady) {
+                        "Voice dictation ready"
+                    } else {
+                        "Offline speech pack unavailable on this device"
+                    },
+                ),
+                syncHub = base.syncHub.copy(
+                    syncGateReady = container.syncEngine.syncReleaseEnabled,
+                ),
+                settings = base.settings.copy(
+                    speechGateEnabled = speechReady,
+                    groundingGateEnabled = container.groundedCloudAdapter.groundingGateEnabled,
+                    liveGateEnabled = container.liveVoiceSessionController.liveGateEnabled,
+                    isSyncAvailable = container.syncEngine.syncReleaseEnabled,
+                ),
+            )
+        }
+    )
     val state: StateFlow<WorkspaceUiState> = _state.asStateFlow()
 
     private val richResponseBinder = RichResponseBinder(
@@ -206,6 +251,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     )
 
     private var pendingImageInput: LocalImageInput? = null
+    private var pendingCloudImageInput: LocalImageInput? = null
     private var lastTurnRequest: ChatTurnRequest? = null
     private var lastTurnScopedRecordId: String? = null
     private var activeChatRunKey: ChatRunKey? = null
@@ -217,6 +263,11 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private val datasetBindingsByHandle = mutableMapOf<String, DeterministicDatasetBinding>()
     private val stagedProposalsByTurnId = mutableMapOf<String, RichResponseEnvelopeProposal>()
     private val completedAttemptIdByTurnId = mutableMapOf<String, String>()
+    private val turnsByChatId = mutableMapOf<String, List<ChatTurnUi>>()
+    private var dictationPrefixText: String = ""
+    private val secureRandom = SecureRandom()
+    private var biometricHardwareAvailable: Boolean = false
+    private var biometricGateReasonOverride: String? = null
 
     private var vaultTimeoutJob: Job? = null
     private var secretRevealJob: Job? = null
@@ -227,34 +278,175 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private var scopedContextForbidsPublicEgress: Boolean = false
     private var lastObservedAccountGeneration: Long = container.accountScopeManager.state.value.accountGeneration
 
+    private fun isClosedDbException(e: IllegalStateException): Boolean =
+        e.message?.contains("closed", ignoreCase = true) == true
+
     init {
         viewModelScope.launch {
-            val loadedPrefs = withContext(Dispatchers.IO) {
-                container.deviceOnlyStore.load()
-                container.epochStore.load()
-                container.ftsIndex.ensureTables()
-                container.nanoReadinessManager.refreshStatus()
-                val settingsDao = container.db.settingDao()
-                val appearance = settingsDao.get(APPEARANCE_MODE_KEY)?.stringValue
-                    ?.let { raw -> AppearanceMode.entries.firstOrNull { it.name == raw } }
-                    ?: AppearanceMode.SYSTEM
-                val reducedMotion = settingsDao.get(REDUCED_MOTION_KEY)?.booleanValue ?: false
-                val timeoutMinutes = settingsDao.get(VAULT_TIMEOUT_MINUTES_KEY)?.longValue?.toInt()
-                    ?.takeIf { it in VALID_VAULT_TIMEOUTS }
-                    ?: 5
-                Triple(appearance, reducedMotion, timeoutMinutes)
-            }
+            val loadedInit = withContext(Dispatchers.IO) {
+                try {
+                    container.deviceOnlyStore.load()
+                    container.epochStore.load()
+                    container.ftsIndex.ensureTables()
+                    container.nanoReadinessManager.refreshStatus()
+                    container.googleAuthAdapter.restorePersistedSession()
+
+                    val settingsDao = container.db.settingDao()
+                    val appearance = settingsDao.get(APPEARANCE_MODE_KEY)?.stringValue
+                        ?.let { raw -> AppearanceMode.entries.firstOrNull { it.name == raw } }
+                        ?: AppearanceMode.SYSTEM
+                    val reducedMotion = settingsDao.get(REDUCED_MOTION_KEY)?.booleanValue ?: false
+                    val timeoutMinutes = settingsDao.get(VAULT_TIMEOUT_MINUTES_KEY)?.longValue?.toInt()
+                        ?.takeIf { it in VALID_VAULT_TIMEOUTS }
+                        ?: 5
+                    val isVaultInitialized = settingsDao.get(VAULT_ENVELOPE_KEY)?.stringValue?.isNotBlank() == true
+                    val isBiometricEnabled = settingsDao.get(VAULT_BIOMETRIC_ENVELOPE_KEY)?.stringValue?.isNotBlank() == true
+
+                    val chatDao = container.db.chatDao()
+                    val persistedThreads = chatDao.listThreadsByProfile(container.profileId)
+                    val firstChatId = persistedThreads.firstOrNull()?.chatId
+                    val firstTurns = if (firstChatId != null) {
+                        chatDao.listTurnsForChat(container.profileId, firstChatId).map { it.toUi() }
+                    } else {
+                        emptyList()
+                    }
+                    LoadedInitData(
+                        appearance = appearance,
+                        reducedMotion = reducedMotion,
+                        timeoutMinutes = timeoutMinutes,
+                        isVaultInitialized = isVaultInitialized,
+                        isBiometricEnabled = isBiometricEnabled,
+                        persistedThreads = persistedThreads,
+                        firstTurns = firstTurns,
+                    )
+                } catch (e: IllegalStateException) {
+                    if (!isClosedDbException(e)) throw e
+                    null
+                }
+            } ?: return@launch
             val cur = _state.value
-            container.vaultLockCoordinator.setIdleTimeoutMs(loadedPrefs.third * 60_000L)
+            container.vaultLockCoordinator.setIdleTimeoutMs(loadedInit.timeoutMinutes * 60_000L)
+            val speechReady = container.offlineSpeechController.canActivate()
+            val canRestorePersistedChats = cur.chat.turns.isEmpty() &&
+                turnsByChatId.isEmpty() &&
+                loadedInit.persistedThreads.isNotEmpty()
+            val nextThreads = if (canRestorePersistedChats) {
+                loadedInit.persistedThreads.map { it.toSummaryUi() }
+            } else {
+                cur.chat.threads
+            }
+            val nextActiveChatId = if (canRestorePersistedChats) {
+                loadedInit.persistedThreads.first().chatId
+            } else {
+                cur.chat.activeChatId
+            }
+            val nextTurns = if (canRestorePersistedChats) {
+                turnsByChatId[nextActiveChatId] = loadedInit.firstTurns
+                loadedInit.firstTurns
+            } else {
+                cur.chat.turns
+            }
+            val nextSelectedMode = if (canRestorePersistedChats) {
+                val desiredMode = loadedInit.persistedThreads.first().selectedModeId
+                cur.chat.composerModes.firstOrNull { it.id == desiredMode && !it.isLocked }?.id
+                    ?: cur.chat.selectedModeId
+            } else {
+                cur.chat.selectedModeId
+            }
             _state.value = cur.copy(
-                vault = cur.vault.copy(timeoutLabel = "Auto-lock in ${loadedPrefs.third}m"),
+                chat = cur.chat.copy(
+                    activeChatId = nextActiveChatId,
+                    threads = nextThreads,
+                    turns = nextTurns,
+                    selectedModeId = nextSelectedMode,
+                    speechGateEnabled = speechReady,
+                    speechDisabledReason = if (speechReady) {
+                        "Voice dictation ready"
+                    } else {
+                        "Offline speech pack unavailable on this device"
+                    },
+                ),
+                vault = cur.vault.copy(
+                    timeoutLabel = "Auto-lock in ${loadedInit.timeoutMinutes}m",
+                    isVaultInitialized = loadedInit.isVaultInitialized,
+                ),
                 settings = cur.settings.copy(
-                    appearanceMode = loadedPrefs.first,
-                    reducedMotion = loadedPrefs.second,
-                    vaultTimeoutMinutes = loadedPrefs.third,
+                    appearanceMode = loadedInit.appearance,
+                    reducedMotion = loadedInit.reducedMotion,
+                    vaultTimeoutMinutes = loadedInit.timeoutMinutes,
+                    isBiometricEnabled = loadedInit.isBiometricEnabled,
+                    speechGateEnabled = speechReady,
+                    groundingGateEnabled = container.groundedCloudAdapter.groundingGateEnabled,
+                    liveGateEnabled = container.liveVoiceSessionController.liveGateEnabled,
+                    isSyncAvailable = container.syncEngine.syncReleaseEnabled,
                 ),
             )
             refreshAllStates()
+        }
+
+        viewModelScope.launch {
+            container.offlineSpeechController.state.collect { speech ->
+                val cur = _state.value
+                when (speech.status) {
+                    SpeechStatus.LISTENING -> {
+                        val combined = combineDictationDraft(dictationPrefixText, speech.text)
+                        _state.value = cur.copy(
+                            chat = cur.chat.copy(
+                                isDictating = true,
+                                draftText = combined,
+                                statusAnnouncement = "Listening on-device...",
+                            )
+                        )
+                    }
+                    SpeechStatus.TRANSCRIBED -> {
+                        val combined = combineDictationDraft(dictationPrefixText, speech.text)
+                        dictationPrefixText = ""
+                        _state.value = cur.copy(
+                            chat = cur.chat.copy(
+                                isDictating = false,
+                                draftText = combined,
+                                statusAnnouncement = "Dictation complete",
+                            )
+                        )
+                    }
+                    SpeechStatus.CANCELLED -> {
+                        dictationPrefixText = ""
+                        _state.value = cur.copy(
+                            chat = cur.chat.copy(
+                                isDictating = false,
+                                statusAnnouncement = "Dictation stopped",
+                            )
+                        )
+                    }
+                    SpeechStatus.ERROR,
+                    SpeechStatus.UNSUPPORTED_OFFLINE,
+                    SpeechStatus.DISABLED_BY_FLAG -> {
+                        dictationPrefixText = ""
+                        _state.value = cur.copy(
+                            chat = cur.chat.copy(
+                                isDictating = false,
+                                statusAnnouncement = speech.errorMessage ?: "Voice dictation unavailable",
+                            )
+                        )
+                    }
+                    SpeechStatus.IDLE -> {
+                        if (cur.chat.isDictating) {
+                            _state.value = cur.copy(chat = cur.chat.copy(isDictating = false))
+                        }
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            container.remoteRoutingConfigManager.config.collect { cfg ->
+                val cur = _state.value
+                if (cur.pendingConsent.targetModelLabel != cfg.cloudModelId) {
+                    _state.value = cur.copy(
+                        pendingConsent = cur.pendingConsent.copy(targetModelLabel = cfg.cloudModelId),
+                    )
+                }
+            }
         }
 
         viewModelScope.launch {
@@ -481,8 +673,9 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         recordUserActivity()
         draftTaintedByVault = false
         clearScopedMetadata()
-        val newChatId = UUID.randomUUID().toString()
         val cur = _state.value
+        turnsByChatId[cur.chat.activeChatId] = cur.chat.turns
+        val newChatId = UUID.randomUUID().toString()
         val newThread = ChatThreadSummaryUi(
             chatId = newChatId,
             title = "New Field Chat",
@@ -490,6 +683,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             updatedLabel = "Now",
             dateBucket = "Today",
         )
+        turnsByChatId[newChatId] = emptyList()
         _state.value = cur.copy(
             chat = cur.chat.copy(
                 activeChatId = newChatId,
@@ -503,9 +697,64 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
     }
 
+    fun onDeleteChatThread(chatId: String) {
+        recordUserActivity()
+        val cur = _state.value
+        turnsByChatId.remove(chatId)
+        val remaining = cur.chat.threads.filterNot { it.chatId == chatId }
+        val deletingActive = cur.chat.activeChatId == chatId
+        if (remaining.isEmpty()) {
+            val freshId = UUID.randomUUID().toString()
+            val freshThread = ChatThreadSummaryUi(
+                chatId = freshId,
+                title = "New Field Chat",
+                isVault = cur.vault.isUnlocked && cur.currentDestination == TopLevelDestination.VAULT,
+                updatedLabel = "Now",
+                dateBucket = "Today",
+            )
+            turnsByChatId[freshId] = emptyList()
+            clearScopedMetadata()
+            _state.value = cur.copy(
+                chat = cur.chat.copy(
+                    activeChatId = freshId,
+                    threads = listOf(freshThread),
+                    turns = emptyList(),
+                    scopedContext = null,
+                ),
+                artifactWorkspace = ArtifactWorkspaceUiState(),
+            )
+        } else if (deletingActive) {
+            val nextThread = remaining.first()
+            val cachedTurns = turnsByChatId[nextThread.chatId].orEmpty()
+            clearScopedMetadata()
+            _state.value = cur.copy(
+                chat = cur.chat.copy(
+                    activeChatId = nextThread.chatId,
+                    threads = remaining,
+                    turns = cachedTurns,
+                    scopedContext = null,
+                ),
+                artifactWorkspace = ArtifactWorkspaceUiState(),
+            )
+            if (cachedTurns.isEmpty() && !nextThread.isVault) {
+                loadThreadTurnsFromDb(nextThread.chatId)
+            }
+        } else {
+            _state.value = cur.copy(
+                chat = cur.chat.copy(threads = remaining),
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                container.db.chatDao().deleteThreadWithTurns(container.profileId, chatId)
+            }
+        }
+    }
+
     fun onRemovePendingAttachment(attachmentId: String) {
         recordUserActivity()
         pendingImageInput = null
+        pendingCloudImageInput = null
         val cur = _state.value
         _state.value = cur.copy(
             pendingImageName = null,
@@ -525,6 +774,9 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onSelectChatThread(chatId: String) {
         val cur = _state.value
         val threadChanged = cur.chat.activeChatId != chatId
+        if (threadChanged && cur.chat.activeChatId.isNotBlank()) {
+            turnsByChatId[cur.chat.activeChatId] = cur.chat.turns
+        }
         val nextWorkspace = if (!threadChanged && cur.artifactWorkspace.selection?.chatId == chatId) {
             cur.artifactWorkspace
         } else {
@@ -536,10 +788,39 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         } else {
             cur.chat.scopedContext
         }
+        val nextTurns = if (threadChanged) {
+            turnsByChatId[chatId].orEmpty()
+        } else {
+            cur.chat.turns
+        }
         _state.value = cur.copy(
-            chat = cur.chat.copy(activeChatId = chatId, scopedContext = nextScoped),
+            chat = cur.chat.copy(
+                activeChatId = chatId,
+                turns = nextTurns,
+                scopedContext = nextScoped,
+            ),
             artifactWorkspace = nextWorkspace,
         )
+        val selectedThread = cur.chat.threads.firstOrNull { it.chatId == chatId }
+        if (threadChanged && nextTurns.isEmpty() && selectedThread?.isVault != true) {
+            loadThreadTurnsFromDb(chatId)
+        }
+    }
+
+    private fun loadThreadTurnsFromDb(chatId: String) {
+        viewModelScope.launch {
+            val loadedTurns = withContext(Dispatchers.IO) {
+                container.db.chatDao().listTurnsForChat(container.profileId, chatId).map { it.toUi() }
+            }
+            if (loadedTurns.isEmpty()) return@launch
+            turnsByChatId[chatId] = loadedTurns
+            val latest = _state.value
+            if (latest.chat.activeChatId == chatId && latest.chat.turns.isEmpty()) {
+                _state.value = latest.copy(
+                    chat = latest.chat.copy(turns = loadedTurns),
+                )
+            }
+        }
     }
 
     fun onSelectComposerMode(modeId: String) {
@@ -569,6 +850,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     container.broker.enterStrict(container.profileId)
                 }
                 refreshPrivacyHeaders(status = "Device Only Shield enabled — cloud egress torn down.")
+                refreshSyncState()
             } else {
                 val outcome = withContext(Dispatchers.IO) {
                     container.ensureOnlineFirebaseReady()
@@ -577,8 +859,32 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     BootstrapOutcome.Ready -> {
                         withContext(Dispatchers.IO) {
                             container.deviceOnlyStore.setDeviceOnlyEnabled(false, container.epochStore, container.profileId)
+                            val epoch = container.epochStore.epoch.value
+                            val acctGen = container.accountScopeManager.currentGeneration()
+                            val unlockGen = container.vaultSession.currentGeneration()
+                            val fetchGrant = EffectRequest.mint(
+                                operationId = UUID.randomUUID().toString(),
+                                profileId = container.profileId,
+                                policyEpoch = epoch,
+                                accountGeneration = acctGen,
+                                unlockGeneration = unlockGen,
+                                effectKind = EffectKind.CLOUD_AI,
+                                humanConfirmed = true,
+                            )
+                            runCatching { container.remoteRoutingConfigManager.refresh(fetchGrant) }
+                            val rtGrant = EffectRequest.mint(
+                                operationId = UUID.randomUUID().toString(),
+                                profileId = container.profileId,
+                                policyEpoch = epoch,
+                                accountGeneration = acctGen,
+                                unlockGeneration = unlockGen,
+                                effectKind = EffectKind.CLOUD_AI,
+                                humanConfirmed = true,
+                            )
+                            runCatching { container.remoteRoutingConfigManager.startRealtimeUpdates(rtGrant) }
                         }
                         refreshPrivacyHeaders(status = "Hybrid Online enabled (approval-gated).")
+                        refreshSyncState()
                     }
                     is BootstrapOutcome.Rejected -> {
                         refreshPrivacyHeaders(status = "Firebase config invalid: ${outcome.code}")
@@ -594,8 +900,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onSendChat() {
         recordUserActivity()
         val currentChat = _state.value.chat
-        val prompt = currentChat.draftText.trim()
-        if (prompt.isEmpty() || currentChat.isGenerating) return
+        if (currentChat.isGenerating) return
+        val rawPrompt = currentChat.draftText.trim()
+        val scopedContext = currentChat.scopedContext
+        val hasAttachmentOrScope = pendingImageInput != null ||
+            currentChat.pendingAttachments.isNotEmpty() ||
+            scopedContext != null
+        val prompt = when {
+            rawPrompt.isNotEmpty() -> rawPrompt
+            pendingImageInput != null -> "Analyze the attached image."
+            scopedContext != null ->
+                "Summarize and analyze ${scopedContext.label.removePrefix("Scoped: ")}."
+            hasAttachmentOrScope -> "Summarize the attached file."
+            else -> return
+        }
 
         val mode = ComposerMode.entries.firstOrNull { it.name == currentChat.selectedModeId } ?: ComposerMode.AUTO
         val userTurn = ChatTurnUi(
@@ -610,6 +928,33 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
         val chatId = currentChat.activeChatId.ifBlank { UUID.randomUUID().toString() }
         val vaultAccessFuture = _state.value.vault.isUnlocked
+        val activeThread = currentChat.threads.firstOrNull { it.chatId == chatId }
+        val isVaultThread = activeThread?.isVault == true ||
+            (vaultAccessFuture && _state.value.currentDestination == TopLevelDestination.VAULT) ||
+            scopedContextIsVault
+        val updatedTitle = if (currentChat.turns.isEmpty() &&
+            (activeThread == null || activeThread.title == "New Field Chat" || activeThread.title == "Current Field Chat")
+        ) {
+            prompt.replace('\n', ' ').trim().take(42).ifBlank { "Field Chat" }
+        } else {
+            activeThread?.title ?: "Field Chat"
+        }
+        val nextThreads = if (activeThread != null) {
+            currentChat.threads.map { t ->
+                if (t.chatId == chatId) t.copy(title = updatedTitle, updatedLabel = "Now") else t
+            }
+        } else {
+            listOf(
+                ChatThreadSummaryUi(
+                    chatId = chatId,
+                    title = updatedTitle,
+                    isVault = isVaultThread,
+                    updatedLabel = "Now",
+                    dateBucket = "Today",
+                )
+            ) + currentChat.threads
+        }
+
         val scopedPrefix = currentChat.scopedContext?.let { listOf("[Scoped Artifact Context] ${it.label}") }.orEmpty()
         val capturedScopedSourceId = scopedContextSourceRecordId
         val capturedScopedIsVault = scopedContextIsVault
@@ -618,6 +963,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val recentTurnsHistory = currentChat.turns.takeLast(historyLimit).map {
             "${if (it.isUser) "User" else "Assistant"}: ${it.markdownBody}"
         }
+        val attachedImg = pendingImageInput
         val req = ChatTurnRequest(
             profileId = container.profileId,
             chatId = chatId,
@@ -631,9 +977,11 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             exactApproval = false,
             fallbackVerified = false,
             cloudReady = !currentChat.isDeviceOnly,
-            imageInput = pendingImageInput,
+            routingConfig = container.remoteRoutingConfigManager.config.value,
+            imageInput = attachedImg,
             richResponsesEnabled = _state.value.richResponsesEnabled,
         )
+        pendingCloudImageInput = attachedImg?.takeIf { !it.isPrivateOrVault }
         pendingImageInput = null
         draftTaintedByVault = false
         clearScopedMetadata()
@@ -642,20 +990,35 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         pendingCloudOriginalPrompt = prompt
         pendingCloudMode = mode
 
+        val nextTurnsList = currentChat.turns + userTurn
+        turnsByChatId[chatId] = nextTurnsList
         _state.value = _state.value.copy(
             pendingImageName = null,
             chat = currentChat.copy(
                 activeChatId = chatId,
+                threads = nextThreads,
                 draftText = "",
                 pendingAttachments = emptyList(),
                 scopedContext = null,
-                turns = currentChat.turns + userTurn,
+                turns = nextTurnsList,
                 isGenerating = true,
                 statusAnnouncement = "Running local route & retrieval...",
             ),
         )
 
+        val userTurnSequenceIndex = currentChat.turns.size
         viewModelScope.launch {
+            if (!isVaultThread && !vaultAccessFuture && !req.vaultActive) {
+                withContext(Dispatchers.IO) {
+                    persistNormalThreadAndTurnLocked(
+                        chatId = chatId,
+                        title = updatedTitle,
+                        selectedModeId = mode.name,
+                        turn = userTurn,
+                        sequenceIndex = userTurnSequenceIndex,
+                    )
+                }
+            }
             val access = container.vaultSession.currentAccess(container.epochStore.epoch.value)
             val (dbScopedVault, dbScopedForbidsPublic) = if (capturedScopedSourceId != null) {
                 withContext(Dispatchers.IO) {
@@ -808,15 +1171,32 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val secureNow = container.vaultLockCoordinator.requireSecureWindow.value ||
             bindOutcome.requiresSecureWindow ||
             hasVaultRichArtifacts(nextBlocks, cur.artifactWorkspace)
+        val updatedTurns = cur.chat.turns + assistantTurn
+        turnsByChatId[request.chatId] = updatedTurns
         _state.value = cur.copy(
             chat = cur.chat.copy(
-                turns = cur.chat.turns + assistantTurn,
+                turns = updatedTurns,
                 isGenerating = false,
                 statusAnnouncement = "Local FTS5 search returned ${resolution.matchedHits.size} source(s); Gemini Nano unavailable.",
             ),
             richBlocksByTurnId = nextBlocks,
             requireSecureWindow = secureNow,
         )
+        val isVaultChat = cur.vault.isUnlocked || request.vaultActive ||
+            cur.chat.threads.firstOrNull { it.chatId == request.chatId }?.isVault == true
+        if (!isVaultChat) {
+            val seq = updatedTurns.lastIndex.coerceAtLeast(0)
+            val threadTitle = cur.chat.threads.firstOrNull { it.chatId == request.chatId }?.title ?: "Field Chat"
+            viewModelScope.launch(Dispatchers.IO) {
+                persistNormalThreadAndTurnLocked(
+                    chatId = request.chatId,
+                    title = threadTitle,
+                    selectedModeId = request.mode.name,
+                    turn = assistantTurn,
+                    sequenceIndex = seq,
+                )
+            }
+        }
     }
 
     fun onStopGeneration() {
@@ -828,6 +1208,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onRegenerateTurn() {
         val prev = lastTurnRequest ?: return
         clearScopedMetadata()
+        val refreshed = prev.copy(routingConfig = container.remoteRoutingConfigManager.config.value)
+        lastTurnRequest = refreshed
         viewModelScope.launch {
             _state.value = _state.value.copy(
                 chat = _state.value.chat.copy(
@@ -838,7 +1220,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 artifactWorkspace = ArtifactWorkspaceUiState(),
             )
             withContext(Dispatchers.IO) {
-                container.orchestrator.regenerate(prev)
+                container.orchestrator.regenerate(refreshed)
             }
         }
     }
@@ -970,17 +1352,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     }
 
     fun onUpdateSanitizeDraft(edited: String) {
-        val valid = PublicQuestionGuard.isPublicQuestionValid(edited, emptyList())
+        val violation = PublicQuestionGuard.explainViolation(edited, emptyList())
+        val valid = violation == null && PublicQuestionGuard.isPublicQuestionValid(edited, emptyList())
         _state.value = _state.value.copy(
             pendingConsent = _state.value.pendingConsent.copy(
                 sanitizedDraft = edited,
                 isPublicQuestionValid = valid,
-                validationError = if (valid) null else "Prompt contains private identifiers, URLs, or exceeds 2048 bytes.",
+                validationError = violation,
+                requiresFreshApprovalAfterEdit = true,
             )
         )
     }
 
     fun onCancelSanitizeConsent() {
+        pendingCloudImageInput = null
         _state.value = _state.value.copy(
             pendingConsent = _state.value.pendingConsent.copy(isOpen = false),
             chat = _state.value.chat.copy(
@@ -994,6 +1379,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val consent = _state.value.pendingConsent
         if (!consent.isPublicQuestionValid || consent.sanitizedDraft.isBlank()) return
         val approvedPrompt = consent.sanitizedDraft.trim()
+        val approvedImage = pendingCloudImageInput
+        pendingCloudImageInput = null
+        val activeChatId = _state.value.chat.activeChatId.ifBlank { UUID.randomUUID().toString() }
+        val routingConfig = container.remoteRoutingConfigManager.config.value
         _state.value = _state.value.copy(
             pendingConsent = consent.copy(isOpen = false),
             chat = _state.value.chat.copy(isGenerating = true, statusAnnouncement = "Dispatching approved cloud request..."),
@@ -1009,25 +1398,121 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 effectKind = EffectKind.CLOUD_AI,
                 humanConfirmed = true,
             )
-            val req = ChatTurnRequest(
-                profileId = container.profileId,
-                chatId = _state.value.chat.activeChatId.ifBlank { UUID.randomUUID().toString() },
-                prompt = approvedPrompt,
-                mode = if (pendingCloudMode == ComposerMode.SANITIZE_CLOUD) ComposerMode.CLOUD_ONLY else pendingCloudMode,
-                strictDeviceOnly = false,
-                chatLocalOnly = false,
-                vaultActive = false,
-                publicEligible = true,
-                exactApproval = true,
-                fallbackVerified = true,
-                cloudReady = true,
-                cloudGrant = grant,
-                richResponsesEnabled = _state.value.richResponsesEnabled,
-            )
-            lastTurnRequest = req
-            withContext(Dispatchers.IO) {
-                container.orchestrator.runTurn(req)
+            val canUseGrounding = container.groundedCloudAdapter.groundingGateEnabled &&
+                routingConfig.searchGroundingEnabled &&
+                approvedImage == null &&
+                lastTurnScopedRecordId == null &&
+                PublicQuestionGuard.isPublicQuestionValid(approvedPrompt)
+
+            if (canUseGrounding) {
+                val turnId = UUID.randomUUID().toString()
+                val attemptId = UUID.randomUUID().toString()
+                val runKey = ChatRunKey(container.profileId, activeChatId, turnId, attemptId, epoch)
+                val startMs = System.nanoTime() / 1_000_000L
+                val groundedOutcome = withContext(Dispatchers.IO) {
+                    runCatching {
+                        container.groundedCloudAdapter.query(
+                            modelId = routingConfig.cloudModelId,
+                            publicPrompt = approvedPrompt,
+                            policy = RecordPolicy(StorageTier.NORMAL, EgressPolicy.APPROVED_CLOUD, SyncPolicy.NEVER, 1L),
+                            grant = grant,
+                        )
+                    }
+                }
+                val grounded = groundedOutcome.getOrNull()
+                if (grounded != null) {
+                    val elapsed = maxOf(1L, (System.nanoTime() / 1_000_000L) - startMs)
+                    val groundedMarkdown = buildString {
+                        append(grounded.answerText.trim())
+                        if (grounded.suggestions.isNotEmpty()) {
+                            append("\n\n**Web Sources (Google Search Grounding):**\n")
+                            grounded.suggestions.take(5).forEach { s ->
+                                val label = s.title.ifBlank { s.domain.ifBlank { s.queryText } }
+                                append("- [$label](${s.attributionUrl})\n")
+                            }
+                        }
+                    }.trim()
+                    val trace = ExecutionTrace(
+                        traceId = UUID.randomUUID().toString(),
+                        attemptId = attemptId,
+                        policyEpoch = epoch,
+                        requestedComposerMode = pendingCloudMode,
+                        effectiveSdkMode = RequestedSdkMode.ONLY_IN_CLOUD,
+                        observedSource = ObservedInferenceSource.IN_CLOUD,
+                        routeReason = "grounded-cloud-search",
+                        redactionApplied = consent.redactions.isNotEmpty(),
+                        toolCallCount = grounded.suggestions.size,
+                        firstTokenDurationMs = elapsed,
+                        totalDurationMs = elapsed,
+                        status = TraceStatus.COMPLETED,
+                    )
+                    processChatEvent(
+                        ChatRunEvent.Completed(
+                            key = runKey,
+                            finalText = groundedMarkdown,
+                            citations = emptyList(),
+                            trace = trace,
+                        )
+                    )
+                    return@launch
+                }
+                // If grounded search failed/rejected before execution, mint a fresh grant for standard cloud turn
+                val fallbackGrant = EffectRequest.mint(
+                    operationId = UUID.randomUUID().toString(),
+                    profileId = container.profileId,
+                    policyEpoch = epoch,
+                    accountGeneration = container.accountScopeManager.currentGeneration(),
+                    unlockGeneration = container.vaultSession.currentGeneration(),
+                    effectKind = EffectKind.CLOUD_AI,
+                    humanConfirmed = true,
+                )
+                dispatchApprovedCloudTurn(
+                    chatId = activeChatId,
+                    approvedPrompt = approvedPrompt,
+                    approvedImage = approvedImage,
+                    grant = fallbackGrant,
+                    routingConfig = routingConfig,
+                )
+            } else {
+                dispatchApprovedCloudTurn(
+                    chatId = activeChatId,
+                    approvedPrompt = approvedPrompt,
+                    approvedImage = approvedImage,
+                    grant = grant,
+                    routingConfig = routingConfig,
+                )
             }
+        }
+    }
+
+    private suspend fun dispatchApprovedCloudTurn(
+        chatId: String,
+        approvedPrompt: String,
+        approvedImage: LocalImageInput?,
+        grant: EffectRequest,
+        routingConfig: com.vaultlens.core.ai.RemoteRoutingConfig,
+    ) {
+        val req = ChatTurnRequest(
+            profileId = container.profileId,
+            chatId = chatId,
+            prompt = approvedPrompt,
+            hostConversationHistory = lastTurnRequest?.hostConversationHistory.orEmpty(),
+            mode = if (pendingCloudMode == ComposerMode.SANITIZE_CLOUD) ComposerMode.CLOUD_ONLY else pendingCloudMode,
+            strictDeviceOnly = false,
+            chatLocalOnly = false,
+            vaultActive = false,
+            publicEligible = true,
+            exactApproval = true,
+            fallbackVerified = true,
+            cloudReady = true,
+            routingConfig = routingConfig,
+            imageInput = approvedImage,
+            cloudGrant = grant,
+            richResponsesEnabled = _state.value.richResponsesEnabled,
+        )
+        lastTurnRequest = req
+        withContext(Dispatchers.IO) {
+            container.orchestrator.runTurn(req)
         }
     }
 
@@ -1063,7 +1548,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
     }
 
-    fun onImportDocument(filename: String, mime: String, bytes: ByteArray) {
+    fun onImportDocument(
+        filename: String,
+        mime: String,
+        bytes: ByteArray,
+        attachToChatScope: Boolean = false,
+    ) {
         viewModelScope.launch {
             try {
                 val recordId = UUID.randomUUID().toString()
@@ -1077,7 +1567,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         revision = 1L,
                     )
                 }
-                val isCsv = ingested.detectedMime == "text/csv"
+                val isCsv = ingested.detectedMime == "text/csv" ||
+                    ingested.detectedMime == "text/tab-separated-values"
                 val kind = if (isCsv) "dataset" else "document"
                 val contentText = ingested.normalizedText.ifBlank { "[Binary ${ingested.detectedMime}, ${ingested.blob.bytes} bytes]" }
                 saveNormalNote(
@@ -1092,9 +1583,18 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         _state.value = _state.value.copy(activeChart = chart)
                     }
                 }
-                _state.value = _state.value.copy(
-                    chat = _state.value.chat.copy(statusAnnouncement = "Imported ${ingested.sanitizedFilename}"),
-                )
+                if (attachToChatScope) {
+                    attachRecordAsScopedContext(
+                        recordId = recordId,
+                        title = ingested.sanitizedFilename,
+                        isVault = false,
+                        forbidsPublicEgress = true,
+                    )
+                } else {
+                    _state.value = _state.value.copy(
+                        chat = _state.value.chat.copy(statusAnnouncement = "Imported ${ingested.sanitizedFilename}"),
+                    )
+                }
             } catch (e: Exception) {
                 _state.value = _state.value.copy(
                     chat = _state.value.chat.copy(statusAnnouncement = "Import rejected: ${e.message ?: "INVALID_INPUT"}"),
@@ -1200,6 +1700,22 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         _state.value = _state.value.copy(knowledge = _state.value.knowledge.copy(selectedSource = null))
     }
 
+    fun onAskAboutKnowledgeSource(source: KnowledgeSourceUi) {
+        if (source.isLocked || source.sourceKind.equals("SECRET", ignoreCase = true)) return
+        recordUserActivity()
+        attachRecordAsScopedContext(
+            recordId = source.sourceId,
+            title = source.title,
+            isVault = source.isVault,
+            forbidsPublicEgress = source.isVault ||
+                !source.sensitivity.equals(EgressPolicy.APPROVED_CLOUD.name, ignoreCase = true),
+        )
+        _state.value = _state.value.copy(
+            currentDestination = TopLevelDestination.CHATS,
+            knowledge = _state.value.knowledge.copy(selectedSource = null),
+        )
+    }
+
     fun onOpenNewNoteEditor() {
         _state.value = _state.value.copy(
             noteEditor = NoteEditorUiState(
@@ -1210,6 +1726,26 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 previewMode = false,
                 dirty = false,
                 wordCount = 0,
+                allowCloudAi = true,
+                allowEncryptedSync = true,
+            )
+        )
+    }
+
+    fun onCreateVaultNote() {
+        recordUserActivity()
+        if (!_state.value.vault.isUnlocked) return
+        _state.value = _state.value.copy(
+            noteEditor = NoteEditorUiState(
+                noteId = UUID.randomUUID().toString(),
+                title = "",
+                bodyMarkdown = "",
+                isVaultTier = true,
+                previewMode = false,
+                dirty = false,
+                wordCount = 0,
+                allowCloudAi = false,
+                allowEncryptedSync = false,
             )
         )
     }
@@ -1223,6 +1759,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val normal = container.db.normalRecordDao().getById(container.profileId, noteId)
                 if (normal != null && !normal.kind.equals("secret", ignoreCase = true)) {
                     val words = normal.recordJson.trim().split(Regex("""\s+""")).count { it.isNotBlank() }
+                    val allowCloud = !normal.egressPolicy.equals(EgressPolicy.NEVER.name, ignoreCase = true)
+                    val allowSync = allowCloud && !normal.syncPolicy.equals(SyncPolicy.NEVER.name, ignoreCase = true)
                     NoteEditorUiState(
                         noteId = normal.id,
                         title = normal.title,
@@ -1231,6 +1769,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         previewMode = false,
                         dirty = false,
                         wordCount = words,
+                        allowCloudAi = allowCloud,
+                        allowEncryptedSync = allowSync,
                     )
                 } else if (access != null && container.vaultSession.isCurrent(access, epoch)) {
                     val vaultEnv = container.db.vaultEnvelopeDao().getById(container.profileId, noteId)
@@ -1249,6 +1789,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                             previewMode = false,
                             dirty = false,
                             wordCount = words,
+                            allowCloudAi = false,
+                            allowEncryptedSync = false,
                         )
                     } else {
                         null
@@ -1293,6 +1835,30 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onEditorTogglePreview(preview: Boolean) {
         val ed = _state.value.noteEditor ?: return
         _state.value = _state.value.copy(noteEditor = ed.copy(previewMode = preview))
+    }
+
+    fun onEditorToggleAllowCloudAi(allowed: Boolean) {
+        val ed = _state.value.noteEditor ?: return
+        if (ed.isVaultTier) return
+        _state.value = _state.value.copy(
+            noteEditor = ed.copy(
+                allowCloudAi = allowed,
+                allowEncryptedSync = if (allowed) ed.allowEncryptedSync else false,
+                dirty = true,
+            )
+        )
+    }
+
+    fun onEditorToggleAllowEncryptedSync(allowed: Boolean) {
+        val ed = _state.value.noteEditor ?: return
+        if (ed.isVaultTier) return
+        _state.value = _state.value.copy(
+            noteEditor = ed.copy(
+                allowCloudAi = if (allowed) true else ed.allowCloudAi,
+                allowEncryptedSync = allowed,
+                dirty = true,
+            )
+        )
     }
 
     fun onEditorInsertSnippet(snippet: String) {
@@ -1355,15 +1921,22 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 }
                 refreshKnowledgeAndVault()
             } else {
-                val existing = withContext(Dispatchers.IO) {
-                    container.db.normalRecordDao().getById(container.profileId, ed.noteId)
+                val egressPolicy = if (ed.allowCloudAi) {
+                    EgressPolicy.APPROVED_CLOUD.name
+                } else {
+                    EgressPolicy.NEVER.name
+                }
+                val syncPolicy = if (ed.allowCloudAi && ed.allowEncryptedSync) {
+                    SyncPolicy.CIPHERTEXT_OPT_IN.name
+                } else {
+                    SyncPolicy.NEVER.name
                 }
                 saveNormalNote(
                     noteId = ed.noteId,
                     title = ed.title.ifBlank { "Untitled Note" },
                     body = ed.bodyMarkdown,
-                    egressPolicy = existing?.egressPolicy ?: "NEVER",
-                    syncPolicy = existing?.syncPolicy ?: "NEVER",
+                    egressPolicy = egressPolicy,
+                    syncPolicy = syncPolicy,
                 )
             }
             _state.value = _state.value.copy(
@@ -1390,6 +1963,90 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             noteEditor = null,
             artifactWorkspace = nextWs,
         )
+    }
+
+    fun onCreateVaultSecret(label: String, secretValue: String) {
+        recordUserActivity()
+        if (!_state.value.vault.isUnlocked) return
+        val cleanLabel = label.trim().ifBlank { "Protected Secret" }
+        if (secretValue.isEmpty()) return
+        viewModelScope.launch {
+            val epoch = container.epochStore.epoch.value
+            val access = container.vaultSession.currentAccess(epoch) ?: return@launch
+            val secretId = UUID.randomUUID().toString()
+            val now = Instant.now().toString()
+            val pkg = VaultPackage(
+                value = VaultPackageEntry(
+                    metadata = RecordMetadata(
+                        id = secretId,
+                        profileId = container.profileId,
+                        revision = 1L,
+                        kind = RecordKind.SECRET,
+                        origin = RecordOrigin.CAPTURED,
+                        state = RecordState.ACTIVE,
+                        policy = RecordPolicy(StorageTier.VAULT, EgressPolicy.NEVER, SyncPolicy.NEVER, 1L),
+                        createdAt = now,
+                        updatedAt = now,
+                    ),
+                    title = cleanLabel.take(120),
+                    capturedAt = now,
+                    text = secretValue,
+                )
+            )
+            withContext(Dispatchers.IO) {
+                sealAndStoreVaultPackage(access, pkg)
+            }
+            refreshKnowledgeAndVault()
+        }
+    }
+
+    fun onOpenVaultPackage(packageId: String) {
+        recordUserActivity()
+        if (!_state.value.vault.isUnlocked) return
+        viewModelScope.launch {
+            val epoch = container.epochStore.epoch.value
+            val access = container.vaultSession.currentAccess(epoch) ?: return@launch
+            val env = withContext(Dispatchers.IO) {
+                container.db.vaultEnvelopeDao().getById(container.profileId, packageId)
+            } ?: return@launch
+            val opened = runCatching {
+                VaultPackageCodec.openPackage(access, env.id, env.revision, env.ciphertext)
+            }.getOrNull() ?: return@launch
+            when (opened.value.metadata.kind) {
+                RecordKind.NOTE -> onOpenNoteInEditor(packageId)
+                RecordKind.SECRET -> onRevealVaultSecret(packageId)
+                else -> {
+                    val source = allKnowledgeSources.firstOrNull { it.sourceId == packageId }
+                    if (source != null) {
+                        _state.value = _state.value.copy(
+                            currentDestination = TopLevelDestination.KNOWLEDGE,
+                            knowledge = _state.value.knowledge.copy(selectedSource = source),
+                            activeChart = parsedChartsByRecordId[packageId],
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onDeleteVaultItem(itemId: String) {
+        recordUserActivity()
+        if (!_state.value.vault.isUnlocked) return
+        viewModelScope.launch {
+            decryptedVaultSecretsById.remove(itemId)
+            if (secretRevealJob != null && _state.value.vault.secrets.any { it.secretId == itemId && it.revealedValue != null }) {
+                onHideVaultSecret(itemId)
+            }
+            withContext(Dispatchers.IO) {
+                container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                    container.db.vaultEnvelopeDao().deleteById(container.profileId, itemId)
+                }
+                container.blobStore.deleteAllVaultBlobsForRecord(itemId)
+                container.vaultRamIndex.clear()
+            }
+            purgeRichArtifactsForRecord(itemId)
+            refreshKnowledgeAndVault()
+        }
     }
 
     fun onMoveToVault(recordId: String) {
@@ -1480,11 +2137,19 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     fun onDeleteNormalSource(recordId: String) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            val deletedEntity = withContext(Dispatchers.IO) {
+                val existing = container.db.normalRecordDao().getById(container.profileId, recordId)
                 container.writerLock.withProfileTransaction(container.db, container.profileId) {
                     container.db.normalRecordDao().deleteById(container.profileId, recordId)
                 }
                 container.ftsIndex.deleteRecord(container.profileId, recordId)
+                existing
+            }
+            if (deletedEntity != null && deletedEntity.syncPolicy == SyncPolicy.CIPHERTEXT_OPT_IN.name) {
+                withContext(Dispatchers.IO) {
+                    enqueueSyncTombstoneIfOptedInLocked(deletedEntity)
+                }
+                refreshSyncState()
             }
             purgeRichArtifactsForRecord(recordId)
             _state.value = _state.value.copy(
@@ -1529,6 +2194,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 _state.value = _state.value.copy(
                     vault = _state.value.vault.copy(
                         isBusy = false,
+                        isVaultInitialized = true,
                         unlockAttemptsRemaining = 5,
                         errorMessage = null,
                     )
@@ -1546,13 +2212,181 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         }
     }
 
-    fun onUnlockWithBiometric() {
+    fun updateBiometricAvailability(hardwareAvailable: Boolean, gateReason: String? = null) {
+        biometricHardwareAvailable = hardwareAvailable && VaultBiometricKeyStore.isSupported()
+        biometricGateReasonOverride = gateReason
+        val effectiveReason = gateReason ?: if (biometricHardwareAvailable) {
+            "Ready for biometric unlock"
+        } else {
+            "Biometric unlock disabled until device biometrics are enrolled."
+        }
         val cur = _state.value
         _state.value = cur.copy(
             vault = cur.vault.copy(
-                errorMessage = "Biometric unlock is disabled until hardware enrollment is verified in A09.02 — use your Vault passphrase.",
-            )
+                biometricAvailable = biometricHardwareAvailable,
+                biometricGateReason = effectiveReason,
+            ),
+            settings = cur.settings.copy(
+                biometricAvailable = biometricHardwareAvailable,
+                biometricGateReason = effectiveReason,
+            ),
         )
+    }
+
+    suspend fun prepareBiometricUnlockCipher(): Cipher? = withContext(Dispatchers.IO) {
+        val raw = container.db.settingDao().get(VAULT_BIOMETRIC_ENVELOPE_KEY)?.stringValue ?: return@withContext null
+        val sealed = runCatching { json.decodeFromString(BiometricSealedEnvelope.serializer(), raw) }.getOrNull()
+            ?: return@withContext null
+        VaultBiometricKeyStore.createDecryptCipher(sealed)
+    }
+
+    suspend fun prepareBiometricEnrollmentCipher(): Cipher? = withContext(Dispatchers.IO) {
+        if (!VaultBiometricKeyStore.isSupported()) return@withContext null
+        VaultBiometricKeyStore.createEncryptCipher(requireUserAuth = true)
+    }
+
+    fun onUnlockWithBiometricCipher(cipher: Cipher?) {
+        viewModelScope.launch {
+            _state.value = _state.value.copy(vault = _state.value.vault.copy(isBusy = true, errorMessage = null))
+            try {
+                val epoch = container.epochStore.epoch.value
+                val (keyEnvelope, sealedBio) = withContext(Dispatchers.IO) {
+                    val envJson = container.db.settingDao().get(VAULT_ENVELOPE_KEY)?.stringValue
+                        ?: throw IllegalStateException("VAULT_NOT_INITIALIZED")
+                    val bioJson = container.db.settingDao().get(VAULT_BIOMETRIC_ENVELOPE_KEY)?.stringValue
+                        ?: throw IllegalStateException("BIOMETRIC_NOT_ENROLLED")
+                    json.decodeFromString(KeyEnvelope.serializer(), envJson) to
+                        json.decodeFromString(BiometricSealedEnvelope.serializer(), bioJson)
+                }
+                withContext(Dispatchers.IO) {
+                    container.vaultSession.unlockWithBiometric(
+                        profileId = container.profileId,
+                        sealed = sealedBio,
+                        envelope = keyEnvelope,
+                        policyEpoch = epoch,
+                        cipherOverride = cipher,
+                    )
+                }
+                vaultLockFailures = 0
+                _state.value = _state.value.copy(
+                    vault = _state.value.vault.copy(
+                        isBusy = false,
+                        unlockAttemptsRemaining = 5,
+                        errorMessage = null,
+                    )
+                )
+            } catch (_: Exception) {
+                vaultLockFailures++
+                _state.value = _state.value.copy(
+                    vault = _state.value.vault.copy(
+                        isBusy = false,
+                        unlockAttemptsRemaining = (5 - vaultLockFailures).coerceAtLeast(0),
+                        errorMessage = "Biometric unlock failed or invalidated — use your Vault passphrase.",
+                    )
+                )
+            }
+        }
+    }
+
+    fun onUnlockWithBiometric() {
+        val cur = _state.value
+        val msg = when {
+            !cur.vault.biometricAvailable -> cur.vault.biometricGateReason
+            !cur.settings.isBiometricEnabled -> "Enable Biometric Vault Unlock in Settings after unlocking with your passphrase."
+            else -> "Use your device biometric prompt to unlock the Vault."
+        }
+        _state.value = cur.copy(
+            vault = cur.vault.copy(errorMessage = msg)
+        )
+    }
+
+    fun onToggleVaultBiometric(enabled: Boolean) {
+        recordUserActivity()
+        if (!enabled) {
+            viewModelScope.launch {
+                withContext(Dispatchers.IO) {
+                    VaultBiometricKeyStore.deleteKey()
+                    container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                        container.db.settingDao().upsert(
+                            SettingEntity(key = VAULT_BIOMETRIC_ENVELOPE_KEY, valueType = "string", stringValue = null)
+                        )
+                    }
+                }
+                _state.value = _state.value.copy(
+                    settings = _state.value.settings.copy(
+                        isBiometricEnabled = false,
+                        recentActionStatus = "Biometric Vault unlock disabled.",
+                    )
+                )
+            }
+            return
+        }
+        val cur = _state.value
+        if (!cur.vault.biometricAvailable) {
+            _state.value = cur.copy(
+                settings = cur.settings.copy(
+                    isBiometricEnabled = false,
+                    recentActionStatus = cur.settings.biometricGateReason,
+                )
+            )
+            return
+        }
+        if (!cur.vault.isUnlocked) {
+            _state.value = cur.copy(
+                settings = cur.settings.copy(
+                    isBiometricEnabled = false,
+                    recentActionStatus = "Unlock your Vault with your passphrase first, then enable Biometric Unlock.",
+                )
+            )
+            return
+        }
+        onCompleteEnableBiometric(cipher = null)
+    }
+
+    fun onCompleteEnableBiometric(cipher: Cipher?) {
+        recordUserActivity()
+        viewModelScope.launch {
+            val epoch = container.epochStore.epoch.value
+            val access = container.vaultSession.currentAccess(epoch)
+            if (access == null || !container.vaultSession.isCurrent(access, epoch)) {
+                _state.value = _state.value.copy(
+                    settings = _state.value.settings.copy(
+                        isBiometricEnabled = false,
+                        recentActionStatus = "Unlock your Vault with your passphrase first to enroll biometrics.",
+                    )
+                )
+                return@launch
+            }
+            val enrolled = withContext(Dispatchers.IO) {
+                runCatching {
+                    val sealed = container.vaultSession.sealBiometricQuickUnlock(
+                        access = access,
+                        requireUserAuth = cipher != null,
+                        cipherOverride = cipher,
+                    )
+                    container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                        container.db.settingDao().upsert(
+                            SettingEntity(
+                                key = VAULT_BIOMETRIC_ENVELOPE_KEY,
+                                valueType = "string",
+                                stringValue = json.encodeToString(sealed),
+                            )
+                        )
+                    }
+                    true
+                }.getOrDefault(false)
+            }
+            _state.value = _state.value.copy(
+                settings = _state.value.settings.copy(
+                    isBiometricEnabled = enrolled,
+                    recentActionStatus = if (enrolled) {
+                        "Biometric Vault unlock enabled."
+                    } else {
+                        "Unable to enroll biometric key on this device."
+                    },
+                )
+            )
+        }
     }
 
     fun onLockVaultNow() {
@@ -1656,6 +2490,136 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         }
     }
 
+    suspend fun exportVaultBackupJson(): String? {
+        val epoch = container.epochStore.epoch.value
+        val access = container.vaultSession.currentAccess(epoch)
+        if (access == null || !container.vaultSession.isCurrent(access, epoch)) {
+            _state.value = _state.value.copy(
+                vault = _state.value.vault.copy(
+                    errorMessage = "Unlock Vault first to export an encrypted backup archive."
+                ),
+                settings = _state.value.settings.copy(
+                    recentActionStatus = "Vault is sealed — unlock Vault first to export an encrypted backup archive."
+                ),
+            )
+            return null
+        }
+        return withContext(Dispatchers.IO) {
+            val envJson = container.db.settingDao().get(VAULT_ENVELOPE_KEY)?.stringValue ?: return@withContext null
+            val keyEnvelope = runCatching { json.decodeFromString(KeyEnvelope.serializer(), envJson) }.getOrNull()
+                ?: return@withContext null
+            val rows = container.db.vaultEnvelopeDao().listByProfile(container.profileId)
+            VaultBackupArchiveCodec.encodeRawEnvelopes(
+                namespace = keyEnvelope.namespace,
+                keyEnvelope = keyEnvelope,
+                rawEnvelopes = rows.map { (it.id to it.revision) to it.ciphertext },
+            )
+        }
+    }
+
+    fun prepareVaultBackupExport(onReady: (String) -> Unit) {
+        recordUserActivity()
+        viewModelScope.launch {
+            val archiveJson = exportVaultBackupJson() ?: return@launch
+            onReady(archiveJson)
+        }
+    }
+
+    fun onVaultBackupSaved(saved: Boolean) {
+        val message = if (saved) {
+            "Encrypted Vault backup archive exported (0 cloud egress)."
+        } else {
+            "Vault backup export cancelled."
+        }
+        _state.value = _state.value.copy(
+            settings = _state.value.settings.copy(recentActionStatus = message),
+            chat = _state.value.chat.copy(statusAnnouncement = message),
+        )
+    }
+
+    suspend fun importVaultBackupArchive(bytes: ByteArray, passphrase: String): Boolean {
+        val epoch = container.epochStore.epoch.value
+        val access = container.vaultSession.currentAccess(epoch)
+        if (access == null || !container.vaultSession.isCurrent(access, epoch)) {
+            _state.value = _state.value.copy(
+                vault = _state.value.vault.copy(
+                    errorMessage = "Unlock Vault before importing a backup archive."
+                )
+            )
+            return false
+        }
+        val jsonStr = bytes.toString(Charsets.UTF_8)
+        val restored = withContext(Dispatchers.IO) {
+            runCatching {
+                val decoded = VaultBackupArchiveCodec.restoreArchiveIntoSession(
+                    cipher = container.vaultCipher,
+                    access = access,
+                    jsonString = jsonStr,
+                    passphrase = passphrase,
+                )
+                container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                    for ((pkg, sealedBytes) in decoded) {
+                        val existing = container.db.vaultEnvelopeDao().getById(container.profileId, pkg.value.metadata.id)
+                        if (existing != null && existing.revision >= pkg.value.metadata.revision) {
+                            val nextRev = existing.revision + 1L
+                            val bumpedPkg = pkg.copy(
+                                value = pkg.value.copy(
+                                    metadata = pkg.value.metadata.copy(revision = nextRev),
+                                )
+                            )
+                            val reSealed = VaultPackageCodec.sealPackage(container.vaultCipher, access, bumpedPkg)
+                            container.db.vaultEnvelopeDao().upsert(
+                                VaultEnvelopeEntity(
+                                    profileId = container.profileId,
+                                    id = bumpedPkg.value.metadata.id,
+                                    revision = nextRev,
+                                    envelopeVersion = 1,
+                                    ciphertext = reSealed,
+                                )
+                            )
+                        } else {
+                            container.db.vaultEnvelopeDao().upsert(
+                                VaultEnvelopeEntity(
+                                    profileId = container.profileId,
+                                    id = pkg.value.metadata.id,
+                                    revision = pkg.value.metadata.revision,
+                                    envelopeVersion = 1,
+                                    ciphertext = sealedBytes,
+                                )
+                            )
+                        }
+                    }
+                }
+                decoded.size
+            }
+        }
+        return restored.fold(
+            onSuccess = { count ->
+                refreshKnowledgeAndVault()
+                _state.value = _state.value.copy(
+                    vault = _state.value.vault.copy(errorMessage = null),
+                    chat = _state.value.chat.copy(statusAnnouncement = "Restored $count Vault item(s) from encrypted archive."),
+                )
+                true
+            },
+            onFailure = {
+                _state.value = _state.value.copy(
+                    vault = _state.value.vault.copy(
+                        errorMessage = "Unable to verify Vault archive — check archive passphrase and file integrity."
+                    )
+                )
+                false
+            },
+        )
+    }
+
+    fun onImportVaultBackupArchive(bytes: ByteArray, passphrase: String) {
+        recordUserActivity()
+        viewModelScope.launch {
+            importVaultBackupArchive(bytes, passphrase)
+        }
+    }
+
     fun onToggleSyncSetting(enabled: Boolean) {
         val cur = _state.value
         if (!cur.settings.isSyncAvailable) {
@@ -1682,17 +2646,96 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onSyncSignInGoogle() {
         val cur = _state.value
         val reason = when {
-            cur.syncHub.isDeviceOnly -> "Turn off Device Only Shield to sign in for P1 sync."
-            !cur.syncHub.syncGateReady -> "Google Sign-In for Cloud Sync is disabled until A09.03 rules & cross-device proof pass."
-            else -> "Use activity credential flow after A09.03 verification."
+            cur.syncHub.isDeviceOnly -> "Turn off Device Only Shield to sign in for encrypted sync."
+            !cur.syncHub.syncGateReady -> "Sync unavailable until Firebase is configured and verified."
+            else -> "Tap Sign In from the Sync Hub screen to launch Google Sign-In."
         }
         _state.value = cur.copy(syncHub = cur.syncHub.copy(lastStatusMessage = reason))
+    }
+
+    fun onSyncSignInGoogle(activityContext: Context) {
+        val cur = _state.value
+        when {
+            cur.syncHub.isDeviceOnly -> {
+                _state.value = cur.copy(
+                    syncHub = cur.syncHub.copy(
+                        lastStatusMessage = "Turn off Device Only Shield to sign in for encrypted sync."
+                    )
+                )
+                return
+            }
+            !cur.syncHub.syncGateReady -> {
+                _state.value = cur.copy(
+                    syncHub = cur.syncHub.copy(
+                        lastStatusMessage = "Sync unavailable until Firebase is configured and verified."
+                    )
+                )
+                return
+            }
+        }
+        val serverClientId = container.resolveWebClientId()
+        if (serverClientId.isNullOrBlank()) {
+            _state.value = cur.copy(
+                syncHub = cur.syncHub.copy(
+                    lastStatusMessage = "Google Sign-In unavailable: missing default_web_client_id in Firebase configuration."
+                )
+            )
+            return
+        }
+        viewModelScope.launch {
+            val bootstrap = withContext(Dispatchers.IO) {
+                container.ensureOnlineFirebaseReady()
+            }
+            if (bootstrap != BootstrapOutcome.Ready) {
+                _state.value = _state.value.copy(
+                    syncHub = _state.value.syncHub.copy(
+                        lastStatusMessage = "Firebase unavailable; cannot sign in right now."
+                    )
+                )
+                return@launch
+            }
+            val grant = EffectRequest.mint(
+                operationId = UUID.randomUUID().toString(),
+                profileId = container.profileId,
+                policyEpoch = container.epochStore.epoch.value,
+                accountGeneration = container.accountScopeManager.currentGeneration(),
+                unlockGeneration = container.vaultSession.currentGeneration(),
+                effectKind = EffectKind.ACCOUNT_SELECT,
+                humanConfirmed = true,
+            )
+            val outcome = withContext(Dispatchers.IO) {
+                container.googleAuthAdapter.signIn(activityContext, serverClientId, grant)
+            }
+            val statusMessage = when (outcome) {
+                is GoogleSignInOutcome.Authenticated -> {
+                    val uid = outcome.state.uid
+                    if (!uid.isNullOrBlank()) {
+                        withContext(Dispatchers.IO) {
+                            container.normalKeyStore.getOrCreateNormalKey(
+                                uid = uid,
+                                profileId = container.profileId,
+                                namespace = container.namespace,
+                            )
+                        }
+                    }
+                    "Signed in as ${outcome.state.accountLabel ?: "Google account"}. Turn on Encrypted Sync to begin."
+                }
+                GoogleSignInOutcome.Cancelled -> "Google sign-in cancelled."
+                GoogleSignInOutcome.NoCredentials -> "No Google account found on this device. Add one in Android Settings."
+                GoogleSignInOutcome.CollisionPreservedLocal -> "Account conflict detected; local data preserved without merging."
+                is GoogleSignInOutcome.Denied -> "Google sign-in failed (${outcome.reasonCode})."
+            }
+            refreshAllStates()
+            _state.value = _state.value.copy(
+                syncHub = _state.value.syncHub.copy(lastStatusMessage = statusMessage)
+            )
+        }
     }
 
     fun onSyncSignOutGoogle() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                container.accountScopeManager.signOutOrSwitchAccount()
+                container.googleAuthAdapter.signOut(container.appContext)
             }
             refreshAllStates()
             _state.value = _state.value.copy(
@@ -1704,7 +2747,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onToggleSyncHubOptIn(enabled: Boolean) {
         val cur = _state.value
         val message = when {
-            !cur.syncHub.syncGateReady -> "Encrypted Cloud Sync is disabled until A09.03 rules & cross-device proof pass."
+            !cur.syncHub.syncGateReady -> "Sync unavailable until Firebase is configured and verified."
             cur.syncHub.isDeviceOnly -> "Paused while Device Only Shield is active."
             cur.syncHub.signedInAccountEmail == null -> "Sign in with a verified Google account first."
             else -> null
@@ -1717,45 +2760,192 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         }
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                container.accountScopeManager.setNormalSyncOptIn(enabled)
+                val acct = container.accountScopeManager.setNormalSyncOptIn(enabled)
+                val uid = acct.uid
+                if (enabled && !uid.isNullOrBlank()) {
+                    container.normalKeyStore.getOrCreateNormalKey(
+                        uid = uid,
+                        profileId = container.profileId,
+                        namespace = container.namespace,
+                    )
+                }
             }
             refreshSyncState()
+            if (enabled) {
+                _state.value = _state.value.copy(
+                    syncHub = _state.value.syncHub.copy(
+                        lastStatusMessage = "Encrypted Cloud Sync enabled. Tap Sync Now to push & pull records."
+                    )
+                )
+            }
         }
     }
 
     fun onReconcileSyncPending() {
         val cur = _state.value
-        if (!cur.syncHub.syncGateReady || cur.syncHub.isDeviceOnly) {
+        if (!cur.syncHub.syncGateReady) {
             _state.value = cur.copy(
                 syncHub = cur.syncHub.copy(
-                    lastStatusMessage = "Reconciliation disabled until A09.03 passes and Device Only Shield is off."
+                    lastStatusMessage = "Sync unavailable until Firebase is configured and verified."
+                )
+            )
+            return
+        }
+        if (cur.syncHub.isDeviceOnly) {
+            _state.value = cur.copy(
+                syncHub = cur.syncHub.copy(
+                    lastStatusMessage = "Turn off Device Only Shield to sync with Cloud Firestore."
+                )
+            )
+            return
+        }
+        val acct = container.accountScopeManager.state.value
+        val uid = acct.uid
+        if (!acct.isSignedIn || uid.isNullOrBlank()) {
+            _state.value = cur.copy(
+                syncHub = cur.syncHub.copy(
+                    lastStatusMessage = "Sign in with Google first to sync encrypted records."
                 )
             )
             return
         }
         viewModelScope.launch {
-            val outboxRows = withContext(Dispatchers.IO) {
-                container.syncOutbox.list(container.profileId)
-                    .filter {
-                        it.state == DurableSyncOutbox.STATE_PENDING ||
-                            it.state == DurableSyncOutbox.STATE_UNCERTAIN
-                    }
+            val bootstrap = withContext(Dispatchers.IO) {
+                container.ensureOnlineFirebaseReady()
             }
-            val grant = EffectRequest.mint(
-                operationId = UUID.randomUUID().toString(),
-                profileId = container.profileId,
-                policyEpoch = container.epochStore.epoch.value,
-                accountGeneration = container.accountScopeManager.currentGeneration(),
-                unlockGeneration = container.vaultSession.currentGeneration(),
-                effectKind = EffectKind.SYNC_INSPECT,
-                humanConfirmed = true,
-            )
-            withContext(Dispatchers.IO) {
-                outboxRows.firstOrNull()?.let { row ->
-                    container.syncEngine.dispatchNext(container.profileId, row.operationId, grant)
+            if (bootstrap != BootstrapOutcome.Ready) {
+                _state.value = _state.value.copy(
+                    syncHub = _state.value.syncHub.copy(lastStatusMessage = "Firebase unavailable; sync paused.")
+                )
+                return@launch
+            }
+            val syncResultMessage = withContext(Dispatchers.IO) {
+                runCatching {
+                    val unlockedKey = container.normalKeyStore.getOrCreateNormalKey(
+                        uid = uid,
+                        profileId = container.profileId,
+                        namespace = container.namespace,
+                    )
+                    if (acct.normalSyncOptIn && unlockedKey.canEncrypt) {
+                        enqueueUnqueuedSyncableNotesLocked(uid, unlockedKey)
+                    }
+                    val batch = container.syncEngine.dispatchAllPending(
+                        profileId = container.profileId,
+                        writeGrantBuilder = { mintSyncGrant(EffectKind.SYNC_WRITE) },
+                        inspectGrantBuilder = { mintSyncGrant(EffectKind.SYNC_INSPECT) },
+                    )
+                    for ((opId, outcome) in batch.outcomes) {
+                        if (outcome == SyncDispatchOutcome.Applied ||
+                            outcome == SyncDispatchOutcome.AlreadyConfirmedByReceipt
+                        ) {
+                            val row = container.syncOutbox.list(container.profileId)
+                                .firstOrNull { it.operationId == opId }
+                            if (row != null) {
+                                runCatching { SyncWireCodec.parseOperation(row.wireJson) }.getOrNull()?.let { op ->
+                                    saveRemoteRevisionLocked(uid, op.recordId, if (op.tombstone) null else op.targetRevision)
+                                }
+                            }
+                        }
+                    }
+
+                    val snapshots = container.syncEngine.pullRemoteRecords(
+                        uid = uid,
+                        grant = mintSyncGrant(EffectKind.SYNC_READ),
+                    )
+                    var pulledCount = 0
+                    var foreignKeySkipped = 0
+                    val epoch = container.epochStore.epoch.value
+                    val acctGen = container.accountScopeManager.currentGeneration()
+                    for (snap in snapshots) {
+                        val wire = snap.wire ?: continue
+                        val parsed = runCatching { SyncWireCodec.parseOperation(wire) }.getOrNull() ?: continue
+                        if (parsed.sealed.identity.keyId != unlockedKey.keyId ||
+                            parsed.namespace != unlockedKey.namespace
+                        ) {
+                            foreignKeySkipped++
+                            continue
+                        }
+                        val unsealed = runCatching {
+                            SyncCrypto.unsealRemoteRecord(
+                                dek = unlockedKey.dek,
+                                snapshot = snap,
+                                expectedUid = uid,
+                                expectedNamespace = unlockedKey.namespace,
+                                expectedKeyId = unlockedKey.keyId,
+                                isCancelled = {
+                                    container.epochStore.epoch.value != epoch ||
+                                        container.accountScopeManager.currentGeneration() != acctGen
+                                },
+                            )
+                        }.getOrNull() ?: continue
+
+                        saveRemoteRevisionLocked(
+                            uid = uid,
+                            recordId = unsealed.recordId,
+                            targetRevision = if (unsealed.tombstone) null else unsealed.targetRevision,
+                        )
+                        if (unsealed.tombstone) {
+                            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                                container.db.normalRecordDao().deleteById(container.profileId, unsealed.recordId)
+                            }
+                            container.ftsIndex.deleteRecord(container.profileId, unsealed.recordId)
+                            pulledCount++
+                        } else if (unsealed.tier == StorageTier.NORMAL) {
+                            val existing = container.db.normalRecordDao().getById(container.profileId, unsealed.recordId)
+                            if (existing == null || unsealed.localRevision >= existing.revision) {
+                                val now = Instant.now().toString()
+                                val kindStr = unsealed.kind.name.lowercase()
+                                val title = unsealed.title.ifBlank { "Synced Note" }
+                                container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                                    container.db.normalRecordDao().upsert(
+                                        NormalRecordEntity(
+                                            profileId = container.profileId,
+                                            id = unsealed.recordId,
+                                            revision = unsealed.localRevision,
+                                            kind = kindStr,
+                                            title = title,
+                                            storageTier = "NORMAL",
+                                            egressPolicy = EgressPolicy.APPROVED_CLOUD.name,
+                                            syncPolicy = SyncPolicy.CIPHERTEXT_OPT_IN.name,
+                                            policyVersion = 1L,
+                                            policyEpoch = epoch,
+                                            recordJson = unsealed.body,
+                                            payloadBytes = unsealed.body.toByteArray(Charsets.UTF_8).size.toLong(),
+                                            updatedAt = now,
+                                        )
+                                    )
+                                }
+                                container.ftsIndex.indexNormalRecord(
+                                    profileId = container.profileId,
+                                    recordId = unsealed.recordId,
+                                    title = title,
+                                    body = unsealed.body,
+                                    storageTier = "NORMAL",
+                                    egressPolicy = EgressPolicy.APPROVED_CLOUD.name,
+                                )
+                                pulledCount++
+                            }
+                        }
+                    }
+
+                    if (!unlockedKey.canEncrypt && batch.conflictCount == 0 && foreignKeySkipped == 0) {
+                        container.normalKeyStore.promoteImportedKeyToWritable(uid, container.profileId)
+                    }
+
+                    buildString {
+                        append("Sync complete: pushed ${batch.confirmedCount}, pulled $pulledCount")
+                        if (batch.conflictCount > 0) append(", ${batch.conflictCount} conflict(s)")
+                        if (foreignKeySkipped > 0) append(" ($foreignKeySkipped record(s) need Recovery Key import)")
+                    }
+                }.getOrElse { err ->
+                    "Sync error: ${err.message ?: "SYNC_FAILED"}"
                 }
             }
+            refreshKnowledgeAndVault()
             refreshSyncState()
+            _state.value = _state.value.copy(
+                syncHub = _state.value.syncHub.copy(lastStatusMessage = syncResultMessage)
+            )
         }
     }
 
@@ -1788,6 +2978,77 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
     }
 
+    fun onGenerateRecoveryKey() {
+        val cur = _state.value
+        val sheet = cur.syncHub.recoverySheet ?: return
+        val acct = container.accountScopeManager.state.value
+        val uid = acct.uid
+        if (!acct.isSignedIn || uid.isNullOrBlank()) {
+            _state.value = cur.copy(
+                syncHub = cur.syncHub.copy(
+                    recoverySheet = sheet.copy(
+                        statusMessage = "Sign in with Google first to generate a recovery key."
+                    )
+                )
+            )
+            return
+        }
+        viewModelScope.launch {
+            val chosenPassphrase = sheet.secretInput.takeIf { it.isNotBlank() } ?: run {
+                val randomBytes = ByteArray(18)
+                secureRandom.nextBytes(randomBytes)
+                val generated = Base64UrlCodec.encode(randomBytes)
+                randomBytes.fill(0)
+                generated
+            }
+            val exportedResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    container.normalKeyStore.exportRecoveryBundle(
+                        uid = uid,
+                        recoveryPassphrase = chosenPassphrase,
+                        profileId = container.profileId,
+                        namespace = container.namespace,
+                    )
+                }
+            }
+            val latest = _state.value
+            val latestSheet = latest.syncHub.recoverySheet ?: return@launch
+            exportedResult.fold(
+                onSuccess = { bundleJson ->
+                    _state.value = latest.copy(
+                        syncHub = latest.syncHub.copy(
+                            recoverySheet = latestSheet.copy(
+                                exportedEnvelopeJson = bundleJson,
+                                secretInput = chosenPassphrase,
+                                statusMessage = "Recovery key generated. Share the JSON and passphrase directly with your other device.",
+                            )
+                        )
+                    )
+                },
+                onFailure = {
+                    _state.value = latest.copy(
+                        syncHub = latest.syncHub.copy(
+                            recoverySheet = latestSheet.copy(
+                                statusMessage = "Unable to generate recovery key right now."
+                            )
+                        )
+                    )
+                },
+            )
+        }
+    }
+
+    fun onRecoveryEnvelopeCopied() {
+        val cur = _state.value
+        val sheet = cur.syncHub.recoverySheet
+        _state.value = cur.copy(
+            syncHub = cur.syncHub.copy(
+                lastStatusMessage = "Copied recovery JSON to clipboard.",
+                recoverySheet = sheet?.copy(statusMessage = "Copied recovery JSON to clipboard."),
+            )
+        )
+    }
+
     fun onImportRecoveryKey() {
         val cur = _state.value
         val sheet = cur.syncHub.recoverySheet ?: return
@@ -1795,30 +3056,61 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             _state.value = cur.copy(
                 syncHub = cur.syncHub.copy(
                     recoverySheet = sheet.copy(
-                        statusMessage = "Recovery transfer is disabled until A09.03 rules & cross-device proof pass."
+                        statusMessage = "Sync unavailable until Firebase is configured and verified."
                     )
                 )
             )
             return
         }
-        val parsed = runCatching {
-            RecoveryTransferCodec.parseTransfer(sheet.importedEnvelopeInput)
-        }.getOrNull()
-        if (parsed == null || sheet.secretInput.isBlank()) {
+        val acct = container.accountScopeManager.state.value
+        val uid = acct.uid
+        if (!acct.isSignedIn || uid.isNullOrBlank()) {
             _state.value = cur.copy(
                 syncHub = cur.syncHub.copy(
                     recoverySheet = sheet.copy(
-                        statusMessage = "Provide a valid recovery envelope JSON and recovery secret."
+                        statusMessage = "Sign in with Google first before importing a recovery key."
                     )
                 )
             )
             return
         }
-        _state.value = cur.copy(
-            syncHub = cur.syncHub.copy(
-                recoverySheet = sheet.copy(statusMessage = "Recovery payload validated; awaiting online key verification.")
+        if (sheet.importedEnvelopeInput.isBlank() || sheet.secretInput.isBlank()) {
+            _state.value = cur.copy(
+                syncHub = cur.syncHub.copy(
+                    recoverySheet = sheet.copy(
+                        statusMessage = "Provide a valid recovery envelope JSON and recovery passphrase."
+                    )
+                )
             )
-        )
+            return
+        }
+        viewModelScope.launch {
+            val imported = withContext(Dispatchers.IO) {
+                container.normalKeyStore.importRecoveryBundle(
+                    uid = uid,
+                    envelopeJson = sheet.importedEnvelopeInput,
+                    recoveryPassphrase = sheet.secretInput,
+                    profileId = container.profileId,
+                )
+            }
+            val latest = _state.value
+            val latestSheet = latest.syncHub.recoverySheet ?: return@launch
+            _state.value = latest.copy(
+                syncHub = latest.syncHub.copy(
+                    recoverySheet = if (imported) {
+                        latestSheet.copy(
+                            importedEnvelopeInput = "",
+                            secretInput = "",
+                            statusMessage = "Recovery key verified and unlocked for this device.",
+                        )
+                    } else {
+                        latestSheet.copy(
+                            statusMessage = "Could not verify recovery key — check JSON and passphrase."
+                        )
+                    }
+                )
+            )
+        }
     }
 
     fun onDismissRecoverySheet() {
@@ -1869,7 +3161,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 VaultEnvelopeEntity(
                     profileId = container.profileId,
                     id = pkg.value.metadata.id,
-                    revision = 1L,
+                    revision = pkg.value.metadata.revision,
                     envelopeVersion = 1,
                     ciphertext = sealed,
                 )
@@ -2066,18 +3358,36 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val previewNonPublic = (block as? RichArtifactBlockUi.SourcePreviewBlockUi)?.let {
             !it.egressPolicyLabel.equals(EgressPolicy.APPROVED_CLOUD.name, ignoreCase = true)
         } ?: false
+        val unresolvedNonPublic = block.provenance.sourceRecordId != null && knownSource == null
         scopedContextForbidsPublicEgress = scopedContextIsVault ||
             previewNonPublic ||
+            unresolvedNonPublic ||
             (knownSource != null && knownSource.sensitivity != EgressPolicy.APPROVED_CLOUD.name)
+        val scopeId = "$turnId:${block.blockId}"
         _state.value = cur.copy(
             chat = cur.chat.copy(
                 scopedContext = ScopedContextChipUi(
-                    scopeId = "$turnId:${block.blockId}",
+                    scopeId = scopeId,
                     label = label,
                 ),
                 statusAnnouncement = "Scoped follow-up attached for ${block.title}; press Send when ready.",
             ),
         )
+        val targetRecordId = block.provenance.sourceRecordId
+        if (!scopedContextIsVault && !previewNonPublic && knownSource == null && targetRecordId != null) {
+            viewModelScope.launch {
+                val rec = withContext(Dispatchers.IO) {
+                    runCatching {
+                        container.db.normalRecordDao().getById(container.profileId, targetRecordId)
+                    }.getOrNull()
+                }
+                if (_state.value.chat.scopedContext?.scopeId == scopeId && rec != null) {
+                    scopedContextForbidsPublicEgress =
+                        rec.egressPolicy != EgressPolicy.APPROVED_CLOUD.name ||
+                        rec.kind.equals(RecordKind.SECRET.name, ignoreCase = true)
+                }
+            }
+        }
     }
 
     fun onSaveArtifactAsNote(
@@ -2348,25 +3658,40 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 container.vaultLockCoordinator.lockAndBump(LockReason.MANUAL)
+                VaultBiometricKeyStore.deleteKey()
                 container.db.clearAllTables()
                 container.ftsIndex.ensureTables()
                 container.deviceOnlyStore.setDeviceOnlyEnabled(true, container.epochStore, container.profileId)
+                container.googleAuthAdapter.restorePersistedSession()
             }
             parsedChartsByRecordId.clear()
             datasetBindingsByHandle.clear()
             stagedProposalsByTurnId.clear()
             completedAttemptIdByTurnId.clear()
+            turnsByChatId.clear()
+            pendingImageInput = null
+            pendingCloudImageInput = null
             activeChatRunKey = null
+            val freshChatId = UUID.randomUUID().toString()
+            val freshThread = ChatThreadSummaryUi(freshChatId, "Current Field Chat", false, "Now")
             refreshAllStates()
             _state.value = _state.value.copy(
                 chat = _state.value.chat.copy(
-                    turns = syncTurnRichBlocks(_state.value.chat.turns, emptyMap())
+                    activeChatId = freshChatId,
+                    threads = listOf(freshThread),
+                    turns = emptyList(),
+                    scopedContext = null,
+                    pendingAttachments = emptyList(),
                 ),
                 richBlocksByTurnId = emptyMap(),
                 artifactWorkspace = ArtifactWorkspaceUiState(),
-                vault = _state.value.vault.copy(timeoutLabel = "Auto-lock in 5m"),
+                vault = _state.value.vault.copy(
+                    timeoutLabel = "Auto-lock in 5m",
+                    isVaultInitialized = false,
+                ),
                 settings = _state.value.settings.copy(
                     isBusy = false,
+                    isBiometricEnabled = false,
                     appearanceMode = AppearanceMode.SYSTEM,
                     reducedMotion = false,
                     vaultTimeoutMinutes = 5,
@@ -2386,25 +3711,31 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     ) {
         val now = Instant.now().toString()
         val epoch = container.epochStore.epoch.value
-        withContext(Dispatchers.IO) {
+        val resolvedSyncPolicy = if (egressPolicy == EgressPolicy.NEVER.name) {
+            SyncPolicy.NEVER.name
+        } else {
+            syncPolicy
+        }
+        val savedEntity = withContext(Dispatchers.IO) {
+            val existing = container.db.normalRecordDao().getById(container.profileId, noteId)
+            val nextRevision = (existing?.revision ?: 0L) + 1L
+            val entity = NormalRecordEntity(
+                profileId = container.profileId,
+                id = noteId,
+                revision = nextRevision,
+                kind = kind,
+                title = title,
+                storageTier = "NORMAL",
+                egressPolicy = egressPolicy,
+                syncPolicy = resolvedSyncPolicy,
+                policyVersion = 1L,
+                policyEpoch = epoch,
+                recordJson = body,
+                payloadBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                updatedAt = now,
+            )
             container.writerLock.withProfileTransaction(container.db, container.profileId) {
-                container.db.normalRecordDao().upsert(
-                    NormalRecordEntity(
-                        profileId = container.profileId,
-                        id = noteId,
-                        revision = 1L,
-                        kind = kind,
-                        title = title,
-                        storageTier = "NORMAL",
-                        egressPolicy = egressPolicy,
-                        syncPolicy = syncPolicy,
-                        policyVersion = 1L,
-                        policyEpoch = epoch,
-                        recordJson = body,
-                        payloadBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
-                        updatedAt = now,
-                    )
-                )
+                container.db.normalRecordDao().upsert(entity)
             }
             container.ftsIndex.indexNormalRecord(
                 profileId = container.profileId,
@@ -2414,6 +3745,11 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 storageTier = "NORMAL",
                 egressPolicy = egressPolicy,
             )
+            enqueueSyncUpsertIfOptedInLocked(entity)
+            entity
+        }
+        if (savedEntity.syncPolicy == SyncPolicy.CIPHERTEXT_OPT_IN.name) {
+            refreshSyncState()
         }
         refreshKnowledgeAndVault()
     }
@@ -2429,6 +3765,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val strict = strictState != StrictState.ONLINE_ALLOWED
         val isPending = strictState == StrictState.STRICT_PENDING
         val epoch = container.epochStore.epoch.value
+        val speechReady = container.offlineSpeechController.canActivate()
         val cur = _state.value
         val nextModes = buildComposerModes(strict, cur.vault.isUnlocked)
         val selectedStillValid = nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false
@@ -2438,12 +3775,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 policyEpoch = epoch,
                 composerModes = nextModes,
                 selectedModeId = if (selectedStillValid) cur.chat.selectedModeId else ComposerMode.AUTO.name,
+                speechGateEnabled = speechReady,
                 statusAnnouncement = status ?: cur.chat.statusAnnouncement,
             ),
-            syncHub = cur.syncHub.copy(isDeviceOnly = strict),
+            syncHub = cur.syncHub.copy(
+                isDeviceOnly = strict,
+                syncGateReady = container.syncEngine.syncReleaseEnabled,
+            ),
             settings = cur.settings.copy(
                 isDeviceOnly = strict,
                 isStrictPending = isPending,
+                speechGateEnabled = speechReady,
+                groundingGateEnabled = container.groundedCloudAdapter.groundingGateEnabled,
+                liveGateEnabled = container.liveVoiceSessionController.liveGateEnabled,
+                isSyncAvailable = container.syncEngine.syncReleaseEnabled,
                 privacyAuditSummary = if (strict) {
                     "STRICT_READY (epoch $epoch) — Zero cloud egress"
                 } else {
@@ -2457,12 +3802,17 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private suspend fun refreshKnowledgeAndVault() {
         val epoch = container.epochStore.epoch.value
         val access = container.vaultSession.currentAccess(epoch)
-        val normalRows = withContext(Dispatchers.IO) {
-            container.db.normalRecordDao().listByProfile(container.profileId)
-        }
-        val vaultRows = withContext(Dispatchers.IO) {
-            container.db.vaultEnvelopeDao().listByProfile(container.profileId)
-        }
+        val (normalRows, vaultRows, isVaultInitialized) = withContext(Dispatchers.IO) {
+            try {
+                val normals = container.db.normalRecordDao().listByProfile(container.profileId)
+                val vaults = container.db.vaultEnvelopeDao().listByProfile(container.profileId)
+                val initialized = container.db.settingDao().get(VAULT_ENVELOPE_KEY)?.stringValue?.isNotBlank() == true
+                Triple(normals, vaults, initialized)
+            } catch (e: IllegalStateException) {
+                if (!isClosedDbException(e)) throw e
+                null
+            }
+        } ?: return
 
         val normalSources = normalRows.map { row ->
             if (row.kind.equals("dataset", ignoreCase = true) && row.storageTier == "NORMAL") {
@@ -2574,6 +3924,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         _state.value = cur.copy(
             knowledge = cur.knowledge.copy(hasAnyCorpus = allKnowledgeSources.isNotEmpty()),
             vault = cur.vault.copy(
+                isVaultInitialized = isVaultInitialized,
                 packages = if (access != null) vaultSummaries else emptyList(),
                 secrets = if (access != null) vaultSecrets else emptyList(),
             ),
@@ -2600,20 +3951,47 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     private suspend fun refreshSyncState() {
         val outbox = withContext(Dispatchers.IO) {
-            container.syncOutbox.list(container.profileId)
-        }
+            try {
+                container.syncOutbox.list(container.profileId)
+            } catch (e: IllegalStateException) {
+                if (!isClosedDbException(e)) throw e
+                null
+            }
+        } ?: return
         val acct = container.accountScopeManager.state.value
         val cur = _state.value
+        val syncAvailable = container.syncEngine.syncReleaseEnabled
+        val syncEnabled = acct.normalSyncOptIn && syncAvailable
+        val conflicts = outbox.filter { it.state == DurableSyncOutbox.STATE_CONFLICT }.map { row ->
+            val parsedOp = runCatching { SyncWireCodec.parseOperation(row.wireJson) }.getOrNull()
+            ConflictItemUi(
+                conflictId = row.operationId,
+                title = parsedOp?.recordId?.let { recId ->
+                    allKnowledgeSources.firstOrNull { it.sourceId == recId }?.title ?: "Record ${recId.take(8)}"
+                } ?: "Record ${row.recordId.take(8)}",
+                localUpdatedLabel = "rev ${parsedOp?.localRevision ?: 1L}",
+                remoteUpdatedLabel = "Cloud revision differs",
+                localSnippet = "Encrypted local update waiting for choice",
+                remoteSnippet = "Remote cloud record updated concurrently",
+            )
+        }
         _state.value = cur.copy(
             syncHub = cur.syncHub.copy(
-                signedInAccountEmail = acct.uid,
-                syncGateReady = container.syncEngine.syncReleaseEnabled,
-                isSyncEnabled = acct.normalSyncOptIn && container.syncEngine.syncReleaseEnabled,
+                signedInAccountEmail = acct.accountLabel,
+                syncGateReady = syncAvailable,
+                isSyncEnabled = syncEnabled,
                 pendingCount = outbox.count { it.state == DurableSyncOutbox.STATE_PENDING },
                 uncertainCount = outbox.count { it.state == DurableSyncOutbox.STATE_UNCERTAIN },
-                conflictCount = outbox.count { it.state == DurableSyncOutbox.STATE_CONFLICT },
+                conflictCount = conflicts.size,
                 quarantinedCount = outbox.count { it.state == DurableSyncOutbox.STATE_QUARANTINED },
-            )
+                activeConflicts = conflicts,
+            ),
+            settings = cur.settings.copy(
+                isSyncAvailable = syncAvailable,
+                isSyncEnabled = syncEnabled && !cur.settings.isDeviceOnly,
+                groundingGateEnabled = container.groundedCloudAdapter.groundingGateEnabled,
+                liveGateEnabled = container.liveVoiceSessionController.liveGateEnabled,
+            ),
         )
     }
 
@@ -2817,21 +4195,23 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     bindOutcome.requiresSecureWindow ||
                     hasVaultRichArtifacts(nextBlocks, latest.artifactWorkspace)
 
+                val updatedTurns = upsertAssistantTurn(
+                    latest.chat.turns,
+                    event.key.turnId,
+                    bindOutcome.safeMarkdownBody,
+                    streaming = false,
+                    source = event.trace.observedSource,
+                    durationLabel = "${event.trace.totalDurationMs} ms",
+                    citations = citations,
+                    requestedModeLabel = event.trace.requestedComposerMode.name,
+                    routeFallbackReason = event.trace.routeReason,
+                    attemptId = event.key.attemptId,
+                    richBlocks = boundForTurn,
+                )
+                turnsByChatId[event.key.chatId] = updatedTurns
                 _state.value = latest.copy(
                     chat = latest.chat.copy(
-                        turns = upsertAssistantTurn(
-                            latest.chat.turns,
-                            event.key.turnId,
-                            bindOutcome.safeMarkdownBody,
-                            streaming = false,
-                            source = event.trace.observedSource,
-                            durationLabel = "${event.trace.totalDurationMs} ms",
-                            citations = citations,
-                            requestedModeLabel = event.trace.requestedComposerMode.name,
-                            routeFallbackReason = event.trace.routeReason,
-                            attemptId = event.key.attemptId,
-                            richBlocks = boundForTurn,
-                        ),
+                        turns = updatedTurns,
                         isGenerating = false,
                         statusAnnouncement = "Completed via ${event.trace.observedSource.name}",
                     ),
@@ -2839,6 +4219,26 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     richBlocksByTurnId = nextBlocks,
                     requireSecureWindow = secureNow,
                 )
+
+                val isVaultChat = latest.vault.isUnlocked ||
+                    lastTurnRequest?.vaultActive == true ||
+                    latest.chat.threads.firstOrNull { it.chatId == event.key.chatId }?.isVault == true
+                if (!isVaultChat) {
+                    val savedTurn = updatedTurns.firstOrNull { it.turnId == event.key.turnId }
+                    val seqIdx = updatedTurns.indexOfFirst { it.turnId == event.key.turnId }
+                    val threadTitle = latest.chat.threads.firstOrNull { it.chatId == event.key.chatId }?.title ?: "Field Chat"
+                    if (savedTurn != null && seqIdx >= 0) {
+                        viewModelScope.launch(Dispatchers.IO) {
+                            persistNormalThreadAndTurnLocked(
+                                chatId = event.key.chatId,
+                                title = threadTitle,
+                                selectedModeId = latest.chat.selectedModeId,
+                                turn = savedTurn,
+                                sequenceIndex = seqIdx,
+                            )
+                        }
+                    }
+                }
             }
             is ChatRunEvent.Cancelled -> {
                 stagedProposalsByTurnId.remove(event.key.turnId)
@@ -2857,17 +4257,19 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     clearScopedMetadata()
                 }
                 val cleanPartial = RichResponseBinder.stripRichProposalFence(event.partialText)
+                val updatedTurns = upsertAssistantTurn(
+                    cur.chat.turns,
+                    event.key.turnId,
+                    cleanPartial.ifBlank { "[Generation stopped]" },
+                    streaming = false,
+                    source = event.trace.observedSource,
+                    durationLabel = null,
+                    citations = emptyList(),
+                )
+                turnsByChatId[event.key.chatId] = updatedTurns
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
-                        turns = upsertAssistantTurn(
-                            cur.chat.turns,
-                            event.key.turnId,
-                            cleanPartial.ifBlank { "[Generation stopped]" },
-                            streaming = false,
-                            source = event.trace.observedSource,
-                            durationLabel = null,
-                            citations = emptyList(),
-                        ),
+                        turns = updatedTurns,
                         scopedContext = if (clearScoped) null else cur.chat.scopedContext,
                         isGenerating = false,
                         statusAnnouncement = "Generation stopped",
@@ -2880,8 +4282,46 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 )
             }
             is ChatRunEvent.AwaitingApproval -> {
+                val activeModelId = container.remoteRoutingConfigManager.config.value.cloudModelId
+                val nanoReady = container.nanoReadinessManager.state.value is NanoReadinessState.Ready
+                val summary = if (nanoReady) {
+                    val epoch = container.epochStore.epoch.value
+                    val opCtx = OperationContext(
+                        operationId = UUID.randomUUID().toString(),
+                        profileId = container.profileId,
+                        policyEpoch = epoch,
+                        configVersion = 1L,
+                        capabilityVersion = 1L,
+                        purpose = OperationPurpose.INFER,
+                        deadlineElapsedMs = (System.nanoTime() / 1_000_000L) + 15_000L,
+                    )
+                    val session = RedactionReviewSession(
+                        context = opCtx,
+                        isContextCurrent = { container.epochStore.epoch.value == epoch },
+                        onInvalidateApproval = {},
+                    )
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            session.prepareSanitizedReview(
+                                privateText = pendingCloudOriginalPrompt,
+                                adapter = container.hybridInferenceAdapter,
+                                modelId = activeModelId,
+                                useOnDeviceRewriteIfReady = true,
+                            )
+                        }.getOrElse {
+                            RedactionReviewSession.sanitizePromptForCloudReview(pendingCloudOriginalPrompt)
+                        }
+                    }
+                } else {
+                    RedactionReviewSession.sanitizePromptForCloudReview(pendingCloudOriginalPrompt)
+                }
                 val cur = _state.value
-                val valid = PublicQuestionGuard.isPublicQuestionValid(pendingCloudOriginalPrompt, emptyList())
+                val violation = if (summary.isPublicQuestionValid) {
+                    null
+                } else {
+                    PublicQuestionGuard.explainViolation(summary.sanitizedPrompt)
+                        ?: "Edit prompt to remove personal identifiers, URLs, or secrets."
+                }
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         isGenerating = false,
@@ -2891,11 +4331,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     pendingConsent = SanitizeConsentUiState(
                         isOpen = true,
                         originalQuestion = pendingCloudOriginalPrompt,
-                        sanitizedDraft = pendingCloudOriginalPrompt,
-                        isPublicQuestionValid = valid,
-                        validationError = if (valid) null else "Edit prompt to remove personal identifiers, URLs, or secrets.",
-                        redactions = listOf(RedactionTokenUi("[PII/Secrets]", "Guard", "Must remain omitted")),
+                        sanitizedDraft = summary.sanitizedPrompt,
+                        isPublicQuestionValid = summary.isPublicQuestionValid && violation == null,
+                        validationError = violation,
+                        redactions = summary.spans.map { span ->
+                            RedactionTokenUi(
+                                placeholder = span.placeholder,
+                                category = span.category,
+                                replacementPreview = span.originalPreview,
+                            )
+                        },
                         canConfirmApprove = true,
+                        targetModelLabel = activeModelId,
+                        attachmentCount = if (pendingCloudImageInput != null) 1 else 0,
+                        requiresFreshApprovalAfterEdit = false,
                     ),
                 )
             }
@@ -2924,10 +4373,11 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     activeChatRunKey = null
                 }
                 val cur = _state.value
+                val friendlyError = HybridChatOrchestrator.describeUserFacingError(event.errorCode)
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         isGenerating = false,
-                        statusAnnouncement = "Error: ${event.errorCode}",
+                        statusAnnouncement = friendlyError,
                     ),
                     traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
                 )
@@ -3649,6 +5099,318 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         status = status.name,
     )
 
+    fun onStartDictation() {
+        recordUserActivity()
+        dictationPrefixText = _state.value.chat.draftText
+        viewModelScope.launch {
+            container.offlineSpeechController.startDictation()
+        }
+    }
+
+    fun onStopDictation() {
+        recordUserActivity()
+        container.offlineSpeechController.stopDictation()
+        val cur = _state.value
+        if (cur.chat.isDictating) {
+            _state.value = cur.copy(
+                chat = cur.chat.copy(
+                    isDictating = false,
+                    statusAnnouncement = "Dictation stopped",
+                )
+            )
+        }
+    }
+
+    fun onDictationPermissionDenied() {
+        _state.value = _state.value.copy(
+            chat = _state.value.chat.copy(
+                isDictating = false,
+                statusAnnouncement = "Microphone permission is required for voice dictation.",
+            )
+        )
+    }
+
+    private fun combineDictationDraft(prefix: String, transcript: String): String {
+        val cleanTranscript = transcript.trim()
+        if (cleanTranscript.isEmpty()) return prefix
+        val trimmedPrefix = prefix.trimEnd()
+        return if (trimmedPrefix.isEmpty()) {
+            cleanTranscript
+        } else {
+            "$trimmedPrefix $cleanTranscript"
+        }
+    }
+
+    private fun attachRecordAsScopedContext(
+        recordId: String,
+        title: String,
+        isVault: Boolean,
+        forbidsPublicEgress: Boolean,
+    ) {
+        val cur = _state.value
+        scopedContextSourceRecordId = recordId
+        scopedContextEpoch = container.epochStore.epoch.value
+        scopedContextIsVault = isVault
+        scopedContextForbidsPublicEgress = forbidsPublicEgress
+        val cleanTitle = title.ifBlank { "Attached source" }
+        _state.value = cur.copy(
+            chat = cur.chat.copy(
+                scopedContext = ScopedContextChipUi(
+                    scopeId = "src:$recordId",
+                    label = "Scoped: $cleanTitle",
+                ),
+                statusAnnouncement = "Attached $cleanTitle to chat context",
+            )
+        )
+    }
+
+    private suspend fun persistNormalThreadAndTurnLocked(
+        chatId: String,
+        title: String,
+        selectedModeId: String,
+        turn: ChatTurnUi,
+        sequenceIndex: Int,
+    ) {
+        try {
+            val now = Instant.now().toString()
+            val chatDao = container.db.chatDao()
+            val existingThread = chatDao.getThread(container.profileId, chatId)
+            val threadEntity = ChatThreadEntity(
+                profileId = container.profileId,
+                chatId = chatId,
+                title = title.ifBlank { existingThread?.title ?: "Field Chat" },
+                createdAt = existingThread?.createdAt ?: now,
+                updatedAt = now,
+                selectedModeId = selectedModeId,
+            )
+            val turnEntity = ChatTurnEntity(
+                profileId = container.profileId,
+                turnId = turn.turnId,
+                chatId = chatId,
+                sequenceIndex = sequenceIndex,
+                isUser = turn.isUser,
+                markdownBody = turn.markdownBody,
+                observedSource = turn.observedSource.name,
+                durationLabel = turn.durationLabel,
+                requestedModeLabel = turn.requestedModeLabel,
+                routeFallbackReason = turn.routeFallbackReason,
+                attachedImageLabel = turn.attachedImageLabel,
+                citationsJson = ChatCitationCodec.encode(
+                    turn.citations.map { cit ->
+                        PersistedChatCitation(
+                            handle = cit.handle,
+                            label = cit.label,
+                            isStaleOrRestricted = cit.isStaleOrRestricted,
+                        )
+                    }
+                ),
+                createdAt = now,
+            )
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                chatDao.upsertThread(threadEntity)
+                chatDao.upsertTurn(turnEntity)
+            }
+        } catch (e: IllegalStateException) {
+            if (!isClosedDbException(e)) throw e
+        }
+    }
+
+    private suspend fun enqueueSyncUpsertIfOptedInLocked(entity: NormalRecordEntity) {
+        if (!container.syncEngine.syncReleaseEnabled) return
+        if (entity.syncPolicy != SyncPolicy.CIPHERTEXT_OPT_IN.name ||
+            entity.egressPolicy == EgressPolicy.NEVER.name
+        ) {
+            return
+        }
+        if (!entity.kind.equals("note", ignoreCase = true) &&
+            !entity.kind.equals("chat", ignoreCase = true)
+        ) {
+            return
+        }
+        val acct = container.accountScopeManager.state.value
+        val uid = acct.uid
+        if (!acct.isSignedIn || !acct.normalSyncOptIn || uid.isNullOrBlank()) return
+        val unlockedKey = container.normalKeyStore.getOrCreateNormalKey(
+            uid = uid,
+            profileId = container.profileId,
+            namespace = container.namespace,
+        )
+        if (!unlockedKey.canEncrypt) return
+        val epoch = container.epochStore.epoch.value
+        val acctGen = container.accountScopeManager.currentGeneration()
+        val syncAccess = SyncEncryptionAccess(
+            profileId = container.profileId,
+            keyId = unlockedKey.keyId,
+            namespace = unlockedKey.namespace,
+            policyEpoch = epoch,
+            dek = unlockedKey.dek,
+            isCurrent = {
+                container.epochStore.epoch.value == epoch &&
+                    container.accountScopeManager.currentGeneration() == acctGen
+            },
+        )
+        val deviceId = getOrCreateSyncDeviceIdLocked()
+        val baseRev = loadRemoteRevisionLocked(uid, entity.id)
+        runCatching {
+            container.syncOutbox.enqueueEncryptedUpsert(
+                entity = entity,
+                uid = uid,
+                deviceId = deviceId,
+                generation = acctGen,
+                budget = container.keyUsageBudget,
+                access = syncAccess,
+                baseRevision = baseRev,
+            )
+        }
+    }
+
+    private suspend fun enqueueSyncTombstoneIfOptedInLocked(entity: NormalRecordEntity) {
+        if (!container.syncEngine.syncReleaseEnabled) return
+        val acct = container.accountScopeManager.state.value
+        val uid = acct.uid
+        if (!acct.isSignedIn || !acct.normalSyncOptIn || uid.isNullOrBlank()) return
+        val unlockedKey = container.normalKeyStore.getOrCreateNormalKey(
+            uid = uid,
+            profileId = container.profileId,
+            namespace = container.namespace,
+        )
+        if (!unlockedKey.canEncrypt) return
+        val epoch = container.epochStore.epoch.value
+        val acctGen = container.accountScopeManager.currentGeneration()
+        val syncAccess = SyncEncryptionAccess(
+            profileId = container.profileId,
+            keyId = unlockedKey.keyId,
+            namespace = unlockedKey.namespace,
+            policyEpoch = epoch,
+            dek = unlockedKey.dek,
+            isCurrent = {
+                container.epochStore.epoch.value == epoch &&
+                    container.accountScopeManager.currentGeneration() == acctGen
+            },
+        )
+        val deviceId = getOrCreateSyncDeviceIdLocked()
+        val baseRev = loadRemoteRevisionLocked(uid, entity.id)
+        runCatching {
+            container.syncOutbox.enqueueTombstone(
+                profileId = container.profileId,
+                uid = uid,
+                deviceId = deviceId,
+                generation = acctGen,
+                budget = container.keyUsageBudget,
+                access = syncAccess,
+                recordId = entity.id,
+                localRevision = entity.revision + 1L,
+                baseRevision = baseRev,
+                tier = StorageTier.NORMAL,
+            )
+        }
+    }
+
+    private suspend fun enqueueUnqueuedSyncableNotesLocked(
+        uid: String,
+        unlockedKey: com.vaultlens.core.sync.UnlockedNormalKey,
+    ) {
+        if (!unlockedKey.canEncrypt) return
+        val existingOutbox = container.syncOutbox.list(container.profileId)
+        val activeRecordIds = existingOutbox
+            .filter {
+                it.state == DurableSyncOutbox.STATE_PENDING ||
+                    it.state == DurableSyncOutbox.STATE_UNCERTAIN
+            }
+            .mapTo(HashSet()) { it.recordId }
+        val normalRows = container.db.normalRecordDao().listByProfile(container.profileId)
+        for (row in normalRows) {
+            if (row.id in activeRecordIds) continue
+            if (row.syncPolicy != SyncPolicy.CIPHERTEXT_OPT_IN.name ||
+                row.egressPolicy == EgressPolicy.NEVER.name
+            ) {
+                continue
+            }
+            val syncedRev = loadRemoteRevisionLocked(uid, row.id)
+            if (syncedRev == null) {
+                enqueueSyncUpsertIfOptedInLocked(row)
+            }
+        }
+    }
+
+    private fun mintSyncGrant(kind: EffectKind): EffectRequest = EffectRequest.mint(
+        operationId = UUID.randomUUID().toString(),
+        profileId = container.profileId,
+        policyEpoch = container.epochStore.epoch.value,
+        accountGeneration = container.accountScopeManager.currentGeneration(),
+        unlockGeneration = container.vaultSession.currentGeneration(),
+        effectKind = kind,
+        humanConfirmed = true,
+    )
+
+    private suspend fun getOrCreateSyncDeviceIdLocked(): String {
+        val existing = container.db.settingDao().get(SYNC_DEVICE_ID_KEY)?.stringValue?.trim()
+        if (!existing.isNullOrBlank()) return existing
+        val created = UUID.randomUUID().toString()
+        container.writerLock.withProfileTransaction(container.db, container.profileId) {
+            container.db.settingDao().upsert(
+                SettingEntity(key = SYNC_DEVICE_ID_KEY, valueType = "string", stringValue = created)
+            )
+        }
+        return created
+    }
+
+    private suspend fun loadRemoteRevisionLocked(uid: String, recordId: String): String? =
+        container.db.settingDao().get(remoteRevKey(uid, recordId))?.stringValue?.takeIf { it.isNotBlank() }
+
+    private suspend fun saveRemoteRevisionLocked(uid: String, recordId: String, targetRevision: String?) {
+        container.writerLock.withProfileTransaction(container.db, container.profileId) {
+            container.db.settingDao().upsert(
+                SettingEntity(
+                    key = remoteRevKey(uid, recordId),
+                    valueType = "string",
+                    stringValue = targetRevision,
+                )
+            )
+        }
+    }
+
+    private fun remoteRevKey(uid: String, recordId: String): String =
+        "sync:remote_rev:${container.profileId}:$uid:$recordId"
+
+    private data class LoadedInitData(
+        val appearance: AppearanceMode,
+        val reducedMotion: Boolean,
+        val timeoutMinutes: Int,
+        val isVaultInitialized: Boolean,
+        val isBiometricEnabled: Boolean,
+        val persistedThreads: List<ChatThreadEntity>,
+        val firstTurns: List<ChatTurnUi>,
+    )
+
+    private fun ChatThreadEntity.toSummaryUi(): ChatThreadSummaryUi = ChatThreadSummaryUi(
+        chatId = chatId,
+        title = title,
+        isVault = false,
+        updatedLabel = updatedAt.take(10).ifBlank { "Saved" },
+        dateBucket = "Saved",
+    )
+
+    private fun ChatTurnEntity.toUi(): ChatTurnUi = ChatTurnUi(
+        turnId = turnId,
+        isUser = isUser,
+        markdownBody = markdownBody,
+        isStreaming = false,
+        observedSource = runCatching { ObservedInferenceSource.valueOf(observedSource) }
+            .getOrDefault(ObservedInferenceSource.UNKNOWN),
+        durationLabel = durationLabel,
+        citations = ChatCitationCodec.decode(citationsJson).map { cit ->
+            CitationChipUi(
+                handle = cit.handle,
+                label = cit.label,
+                isStaleOrRestricted = cit.isStaleOrRestricted,
+            )
+        },
+        requestedModeLabel = requestedModeLabel,
+        routeFallbackReason = routeFallbackReason,
+        attachedImageLabel = attachedImageLabel,
+    )
+
     private fun recordUserActivity() {
         container.vaultLockCoordinator.onUserActivity()
         if (_state.value.vault.isUnlocked) {
@@ -3670,11 +5432,14 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         vaultTimeoutJob?.cancel()
         secretRevealJob?.cancel()
         decryptedVaultSecretsById.clear()
+        container.offlineSpeechController.release()
         super.onCleared()
     }
 
     companion object {
         private const val VAULT_ENVELOPE_KEY = "vault:key_envelope"
+        private const val VAULT_BIOMETRIC_ENVELOPE_KEY = "vault:biometric_envelope"
+        private const val SYNC_DEVICE_ID_KEY = "sync:device_id"
         private const val APPEARANCE_MODE_KEY = "ui:appearance_mode"
         private const val REDUCED_MOTION_KEY = "ui:reduced_motion"
         private const val VAULT_TIMEOUT_MINUTES_KEY = "vault:timeout_minutes"
