@@ -305,6 +305,64 @@
   min-width: 0;
 }
 
+.vl-shell__topbar-hud {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+  margin-left: auto;
+}
+
+/* Global Privacy HUD (UI-06.01) */
+.vl-privacy-hud {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-privacy-hud__cluster {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-privacy-hud__pill {
+  max-width: 100%;
+}
+
+.vl-privacy-hud__action.vl-btn {
+  min-height: 32px;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--font-size-meta);
+}
+
+.vl-privacy-hud__vault-trigger {
+  cursor: pointer;
+  min-height: 32px;
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface-muted);
+  color: var(--color-text);
+  box-shadow: none;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.vl-privacy-hud__vault-trigger:hover:not(:disabled) {
+  background-color: var(--color-button-bg-hover);
+  border-color: var(--color-button-border-hover);
+}
+
+.vl-privacy-hud__vault-trigger:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
 .vl-shell__mobile-toggle {
   display: none;
 }
@@ -352,7 +410,9 @@
 
 @media (max-width: 767px), (pointer: coarse) {
   .vl-nav-item,
-  .vl-chat-history__item {
+  .vl-chat-history__item,
+  .vl-privacy-hud__action.vl-btn,
+  .vl-privacy-hud__vault-trigger {
     min-height: var(--touch-target-min);
   }
 
@@ -369,6 +429,14 @@
 }
 
 @media (max-width: 767px) {
+  .vl-shell__topbar {
+    height: auto;
+    min-height: 64px;
+    flex-wrap: wrap;
+    padding-top: var(--space-2);
+    padding-bottom: var(--space-2);
+  }
+
   .vl-shell,
   .vl-shell[data-has-studio="true"],
   .vl-shell[data-sidebar-collapsed="true"],
@@ -428,7 +496,8 @@
   .vl-shell,
   .vl-shell__sidebar,
   .vl-shell__studio,
-  .vl-welcome__card {
+  .vl-welcome__card,
+  .vl-privacy-hud__vault-trigger {
     transition: none;
   }
 }

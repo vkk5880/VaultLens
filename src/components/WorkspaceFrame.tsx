@@ -6,6 +6,8 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import { InferenceStatus, type VaultHudTarget } from './InferenceStatus';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
 import './workspace-frame.css';
 
@@ -33,6 +35,8 @@ export const WORKSPACE_SECTIONS: readonly {
 const PRIMARY_NAV_SECTIONS = WORKSPACE_SECTIONS.filter(s => s.id !== 'settings');
 
 export interface WorkspaceFrameConfig {
+  workspace?: LocalWorkspace | null | undefined;
+  vault?: VaultHudTarget | null | undefined;
   sidebar?: ReactNode | undefined;
   sidebarBody?: ReactNode | undefined;
   topbar?: ReactNode | undefined;
@@ -43,6 +47,7 @@ export interface WorkspaceFrameConfig {
   newChatDisabled?: boolean | undefined;
   onSearch?: (() => void) | undefined;
   vaultUnlocked?: boolean | undefined;
+  onLockVault?: (() => void | Promise<void>) | undefined;
   rightSlot?: ReactNode | undefined;
   rightSlotLabel?: string | undefined;
   sidebarCollapsed?: boolean | undefined;
@@ -73,6 +78,8 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   const [internalCollapsed, setInternalCollapsed] = useState(false);
 
   const {
+    workspace,
+    vault,
     sidebar,
     sidebarBody,
     topbar,
@@ -83,6 +90,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     newChatDisabled,
     onSearch,
     vaultUnlocked,
+    onLockVault,
     rightSlot,
     rightSlotLabel,
     sidebarCollapsed,
@@ -95,6 +103,8 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   useLayoutEffect(() => {
     if (!host) return;
     host.updateConfig({
+      workspace,
+      vault,
       sidebar,
       sidebarBody,
       topbar,
@@ -105,6 +115,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
       newChatDisabled,
       onSearch,
       vaultUnlocked,
+      onLockVault,
       rightSlot,
       rightSlotLabel,
       sidebarCollapsed,
@@ -114,6 +125,8 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     });
   }, [
     host,
+    workspace,
+    vault,
     sidebar,
     sidebarBody,
     topbar,
@@ -124,6 +137,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     newChatDisabled,
     onSearch,
     vaultUnlocked,
+    onLockVault,
     rightSlot,
     rightSlotLabel,
     sidebarCollapsed,
@@ -162,6 +176,22 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   };
   const hasStudio = Boolean(active.rightSlot);
   const settingsActive = active.activeSection === 'settings';
+  const vaultSnap = active.vault ? active.vault.snapshot() : null;
+  const effectiveVaultUnlocked = vaultSnap
+    ? Boolean(vaultSnap.unlocked && !vaultSnap.pending)
+    : Boolean(active.vaultUnlocked);
+
+  // Never expose protected titles in the Topbar when inside Vault.
+  const displayTitle =
+    active.activeSection === 'vault'
+      ? 'Vault'
+      : (active.title ?? sectionTitle(active.activeSection));
+
+  const showPrivacyHud =
+    !active.topbar ||
+    active.workspace !== undefined ||
+    active.vault !== undefined ||
+    active.vaultUnlocked !== undefined;
 
   const defaultSidebar = (
     <div className="vl-shell__sidebar-inner">
@@ -209,7 +239,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
             const isCurrent = active.activeSection === section.id;
             const iconName: UiIconName =
               section.id === 'vault'
-                ? active.vaultUnlocked
+                ? effectiveVaultUnlocked
                   ? 'unlock'
                   : 'lock'
                 : section.icon;
@@ -225,14 +255,14 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 aria-current={isCurrent ? 'page' : undefined}
                 aria-label={
                   section.id === 'vault'
-                    ? active.vaultUnlocked
+                    ? effectiveVaultUnlocked
                       ? 'Vault (unlocked)'
                       : 'Vault (locked)'
                     : section.label
                 }
                 data-vault-unlocked={
                   section.id === 'vault'
-                    ? active.vaultUnlocked
+                    ? effectiveVaultUnlocked
                       ? 'true'
                       : 'false'
                     : undefined
@@ -340,13 +370,27 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 onClick={() => setMobileOpen(!resolvedMobileOpen)}
               />
               {active.topbar ? null : (
-                <span className="vl-shell__topbar-title">
-                  {active.title ?? sectionTitle(active.activeSection)}
-                </span>
+                <span className="vl-shell__topbar-title">{displayTitle}</span>
               )}
             </div>
             {active.topbar ? (
               <div className="vl-shell__topbar-slot">{active.topbar}</div>
+            ) : null}
+            {showPrivacyHud ? (
+              <div className="vl-shell__topbar-hud">
+                <InferenceStatus
+                  workspace={active.workspace}
+                  compact
+                  vault={active.vault}
+                  vaultUnlocked={effectiveVaultUnlocked}
+                  onLockVault={active.onLockVault}
+                  onOpenVault={
+                    active.onSelectSection
+                      ? () => active.onSelectSection?.('vault')
+                      : undefined
+                  }
+                />
+              </div>
             ) : null}
           </header>
 
