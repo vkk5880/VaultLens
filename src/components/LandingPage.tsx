@@ -1,6 +1,8 @@
 import { useId } from 'react';
 import { UiButton, UiIcon } from './UiButton';
+import type { UiIconName } from './UiButton';
 import { UiStatusPill } from './UiStatus';
+import type { UiStatusTone } from './UiStatus';
 import './landing.css';
 
 export interface LandingPageProps {
@@ -14,6 +16,152 @@ const SECTION_LINKS = [
   { label: 'Architecture', href: '#architecture' },
   { label: 'FAQ', href: '#faq' },
 ] as const;
+
+interface BentoFeatureItem {
+  title: string;
+  icon: UiIconName;
+  badgeLabel: string;
+  badgeTone: UiStatusTone;
+  description: string;
+}
+
+const BENTO_FEATURES: readonly BentoFeatureItem[] = [
+  {
+    title: 'Device-Only Default & Privacy HUD',
+    icon: 'shield',
+    badgeLabel: 'Fail-closed default',
+    badgeTone: 'privacy',
+    description:
+      'Starts in Device Only mode on launch. Two independent Global Privacy HUD indicators report verified egress status and Vault lock state without styling pending checks as verified.',
+  },
+  {
+    title: 'On-Device Gemini Nano + Reviewed Cloud Consent',
+    icon: 'chat',
+    badgeLabel: 'Prompt API / per-request gate',
+    badgeTone: 'warning',
+    description:
+      'Runs locally when desktop Chrome Prompt API is ready, and requires standalone redaction review, exact serialized UTF-8 byte inspection, and separate approval before any cloud send.',
+  },
+  {
+    title: 'Deterministic CSV/Workbook Decimal Analytics',
+    icon: 'chart',
+    badgeLabel: 'Exact BigInt math',
+    badgeTone: 'privacy',
+    description:
+      'Executes Count, Sum, Average, Min, and Max queries locally through DuckDB-Wasm and fixed-scale BigInt decimals with formula-neutral CSV export and gated workbook import.',
+  },
+  {
+    title: 'Independent AES-GCM Encrypted Vault',
+    icon: 'lock',
+    badgeLabel: 'Separate PBKDF2 key',
+    badgeTone: 'vault',
+    description:
+      'Protects sensitive notes, chats, secrets, and encrypted attachments under an independent password lifecycle—exposing zero protected counts, titles, or snippets while locked.',
+  },
+  {
+    title: 'Markdown Notes, PDF & Citation Lineage',
+    icon: 'note',
+    badgeLabel: 'Revision-pinned citations',
+    badgeTone: 'neutral',
+    description:
+      'Pairs a distraction-free Markdown editor and bounded local PDF/document ingestion (up to 100 pages) with source-revision citations that resolve verbatim excerpts locally.',
+  },
+  {
+    title: 'Offline-First Static Shell & Encrypted .vlbak Recovery',
+    icon: 'refresh',
+    badgeLabel: 'Warm offline & .vlbak',
+    badgeTone: 'privacy',
+    description:
+      'Caches static application assets for warm offline reloads while supporting password-encrypted .vlbak backup archives and verified local snapshot restoration.',
+  },
+];
+
+interface CapabilityMatrixRow {
+  capability: string;
+  badgeLabel: string;
+  badgeTone: UiStatusTone;
+  badgeIcon: UiIconName;
+  prerequisite: string;
+}
+
+const CAPABILITY_MATRIX: readonly CapabilityMatrixRow[] = [
+  {
+    capability: 'Local Knowledge CRUD, Search, Vault & CSV Analytics',
+    badgeLabel: 'Core local · Active by default',
+    badgeTone: 'privacy',
+    badgeIcon: 'shield',
+    prerequisite:
+      'Runs in modern browsers with IndexedDB and WebAssembly. Requires no AI model, cloud release, or account.',
+  },
+  {
+    capability: 'On-Device Gemini Nano Inference',
+    badgeLabel: 'Hardware & browser prerequisite',
+    badgeTone: 'warning',
+    badgeIcon: 'info',
+    prerequisite:
+      'Requires supported desktop Chrome with the built-in Prompt API enabled and completed local Gemini Nano model download.',
+  },
+  {
+    capability: 'Reviewed Cloud Inference, Public Media & Aggregate Commentary',
+    badgeLabel: 'Online release & consent gated',
+    badgeTone: 'cloud',
+    badgeIcon: 'cloud',
+    prerequisite:
+      'Disabled by default under Device Only. Requires verified online release configuration, explicit session opt-in, and per-request byte approval; public media and aggregate commentary require separate release gates.',
+  },
+  {
+    capability: 'Optional Encrypted Tier Sync',
+    badgeLabel: 'Separate release & tier opt-in',
+    badgeTone: 'vault',
+    badgeIcon: 'lock',
+    prerequisite:
+      'Disabled by default. Optional encrypted sync requires a verified sync release gate, explicit account sign-in, and independent Normal and Vault ciphertext opt-in.',
+  },
+  {
+    capability: 'Optional Office Workbooks (.docx, .xlsx) & Video',
+    badgeLabel: 'Separate parser capability gate',
+    badgeTone: 'warning',
+    badgeIcon: 'table',
+    prerequisite:
+      'Requires separate office or video capability release gates; .xlsx workbooks enforce explicit worksheet, 1900/1904 date-system, and saved-formula value confirmation.',
+  },
+  {
+    capability: 'Local Speech Dictation/Readout & Gemini Live Audio',
+    badgeLabel: 'Separate speech & live gates',
+    badgeTone: 'warning',
+    badgeIcon: 'mic',
+    prerequisite:
+      'Disabled unless local speech prerequisites are met: verified Device Only state, a locked Vault, and a local OS voice (never falling back to cloud speech); Gemini Live requires a separate live-audio release gate and explicit cloud audio consent.',
+  },
+];
+
+interface FaqItem {
+  question: string;
+  answer: string;
+}
+
+const FAQ_ITEMS: readonly FaqItem[] = [
+  {
+    question: 'Does VaultLens send prompts, notes, or files to the cloud by default?',
+    answer:
+      'No. Device Only starts active on every launch. Outbound cloud dispatch stays blocked unless an online release gate is verified, an online session is explicitly permitted, and you review and approve the exact serialized UTF-8 payload for that specific request.',
+  },
+  {
+    question: 'Can I use VaultLens offline or on browsers without Gemini Nano?',
+    answer:
+      'Yes. Capturing knowledge, editing Markdown notes, locking secrets in the AES-GCM Vault, searching local records, and calculating exact CSV decimal aggregates all run locally without any AI model or network connection.',
+  },
+  {
+    question: 'How is the Encrypted Vault isolated from Normal workspace records?',
+    answer:
+      'The Vault uses an independent password-derived encryption key and separate lock state. While locked or unconfigured, zero protected record counts, titles, tags, or previews exist in the DOM, and forgotten Vault passwords cannot be bypassed without valid recovery material.',
+  },
+  {
+    question: 'What happens to .vlbak backups and synced copies when I delete a local record?',
+    answer:
+      'Deleting a local revision removes it from local storage (and queues remote cleanup only when encrypted sync is active for that tier), but never alters previously exported .vlbak archive files stored on disk.',
+  },
+];
 
 function sanitizeRepositoryUrl(candidate: string | undefined): string | null {
   if (!candidate) return null;
@@ -336,7 +484,157 @@ export function LandingPage({ onLaunch, repositoryUrl }: LandingPageProps) {
             </figure>
           </section>
         </section>
+
+        <section
+          id="features"
+          aria-labelledby="vl-landing-features-heading"
+          className="vl-landing__section"
+        >
+          <div className="vl-landing__section-header">
+            <h2
+              id="vl-landing-features-heading"
+              className="vl-heading-section"
+            >
+              Core workspace capabilities
+            </h2>
+            <p className="vl-landing__section-lead">
+              Six calm, cohesive surfaces designed for local capture, exact
+              numeric computation, encrypted secret isolation, and verifiable
+              citations.
+            </p>
+          </div>
+
+          <div className="vl-landing__bento-grid">
+            {BENTO_FEATURES.map(feature => (
+              <article
+                key={feature.title}
+                className="vl-card vl-landing__bento-card"
+              >
+                <div className="vl-landing__bento-top">
+                  <span className="vl-landing__bento-icon" aria-hidden="true">
+                    <UiIcon name={feature.icon} size={20} />
+                  </span>
+                  <UiStatusPill
+                    tone={feature.badgeTone}
+                    label={feature.badgeLabel}
+                  />
+                </div>
+                <h3 className="vl-heading-card">{feature.title}</h3>
+                <p className="vl-landing__bento-copy">{feature.description}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <section
+          id="privacy"
+          aria-labelledby="vl-landing-privacy-heading"
+          className="vl-landing__section"
+        >
+          <div className="vl-landing__section-header">
+            <h2
+              id="vl-landing-privacy-heading"
+              className="vl-heading-section"
+            >
+              Privacy guarantees &amp; capability prerequisites
+            </h2>
+            <p className="vl-landing__section-lead">
+              Optional and hardware-dependent capabilities remain disabled by
+              default until their browser prerequisites, release verification
+              gates, and explicit user consents are satisfied.
+            </p>
+          </div>
+
+          <div className="vl-card vl-landing__matrix-card">
+            <div className="vl-landing__matrix-wrap">
+              <table className="vl-landing__matrix-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Capability</th>
+                    <th scope="col">Gate &amp; default status</th>
+                    <th scope="col">Browser, hardware &amp; consent requirement</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {CAPABILITY_MATRIX.map(row => (
+                    <tr key={row.capability} data-capability-row="true">
+                      <td className="vl-landing__matrix-capability">
+                        {row.capability}
+                      </td>
+                      <td>
+                        <UiStatusPill
+                          tone={row.badgeTone}
+                          icon={row.badgeIcon}
+                          label={row.badgeLabel}
+                        />
+                      </td>
+                      <td className="vl-landing__matrix-detail">
+                        {row.prerequisite}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section
+          id="faq"
+          aria-labelledby="vl-landing-faq-heading"
+          className="vl-landing__section"
+        >
+          <div className="vl-landing__section-header">
+            <h2 id="vl-landing-faq-heading" className="vl-heading-section">
+              Frequently asked questions
+            </h2>
+            <p className="vl-landing__section-lead">
+              Direct answers on local-first defaults, offline behavior, Vault
+              isolation, and backup recovery.
+            </p>
+          </div>
+
+          <div className="vl-landing__faq-list">
+            {FAQ_ITEMS.map(item => (
+              <details
+                key={item.question}
+                className="vl-card vl-landing__faq-item"
+              >
+                <summary className="vl-landing__faq-summary">
+                  <h3 className="vl-heading-card">{item.question}</h3>
+                  <span className="vl-landing__faq-chevron" aria-hidden="true">
+                    <UiIcon name="chevron" direction="down" size={18} />
+                  </span>
+                </summary>
+                <p className="vl-landing__faq-answer">{item.answer}</p>
+              </details>
+            ))}
+          </div>
+        </section>
       </div>
+
+      <footer className="vl-landing__footer">
+        <div className="vl-landing__footer-inner">
+          <div className="vl-landing__footer-copy">
+            <div className="vl-landing__brand">
+              <BrandShieldLensMark />
+              <span>VaultLens</span>
+            </div>
+            <p className="vl-text-meta">
+              Local-first knowledge workspace and deterministic data studio —
+              Device Only by default, zero telemetry or automatic cloud egress.
+            </p>
+          </div>
+
+          <UiButton
+            variant="primary"
+            icon="shield"
+            onClick={() => onLaunch()}
+          >
+            Launch workspace
+          </UiButton>
+        </div>
+      </footer>
     </div>
   );
 }
