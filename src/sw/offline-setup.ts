@@ -267,9 +267,12 @@ export class WorkspaceOnlineRuntime{
     await prepareOfflineShell(manifest,ctx.signal,current,(asset)=>run(asset.path,ticket=>controlled?workerAsset(asset,grant,ticket):fetchAsset(asset,ticket)));
     if(!await cacheReady(manifest,location.origin)||!current())throw new Error('CACHE_INCOMPLETE');
     const registration=await navigator.serviceWorker.getRegistration();
+    const expectedScript=new URL('/service-worker.js',location.origin).href;
+    const sameRegistration=!!registration&&registration.scope===location.origin+'/'&&
+     [registration.active,registration.waiting,registration.installing].some(w=>w?.scriptURL===expectedScript);
     await run('/service-worker.js',ticket=>{
      if(ticket.aborted||!current())throw new Error('CANCELLED');
-     if(registration)return registration.update();
+     if(sameRegistration)return registration.update();
      return navigator.serviceWorker.register('/service-worker.js',{scope:'/',type:'module',updateViaCache:'none'});
     });
    }finally{this.#runtime.finish(ctx);}

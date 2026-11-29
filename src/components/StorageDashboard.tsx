@@ -4,11 +4,25 @@ import { UiBanner, UiProgress, UiToastStatus } from './UiFeedback';
 import { UiStatusPill } from './UiStatus';
 import './settings.css';
 
+export interface StorageMetrics {
+  readonly notes: number;
+  readonly documents: number;
+  readonly datasets: number;
+  readonly attachments: number;
+  readonly chats: number;
+  readonly otherRecords: number;
+  readonly totalNormalRecords: number;
+  readonly partial: boolean;
+  readonly vaultStatus: 'not-configured' | 'locked' | 'unlocked' | 'unavailable';
+  readonly vaultRecords?: number | undefined;
+}
+
 export interface StorageDashboardProps {
   usage: number | null;
   quota: number | null;
   persisted: boolean;
   recoveryEnabled: boolean;
+  metrics?: StorageMetrics | undefined;
   activity?: readonly ActivitySummary[] | undefined;
   onActivity?: (() => Promise<void>) | undefined;
   onRemoveListed?: (() => Promise<void>) | undefined;
@@ -23,11 +37,48 @@ export interface StorageDashboardProps {
   onRestore: (file: File) => Promise<void>;
 }
 
-function formatMiB(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) {
+function formatStorageAmount(value: number | null): string {
+  if (value === null || !Number.isFinite(value) || value < 0) {
     return 'Unavailable';
   }
-  return `${Math.round(value / 1024 / 1024)} MiB`;
+  if (value === 0) {
+    return '0 MiB';
+  }
+  if (value < 1024 * 1024) {
+    return `${Math.max(1, Math.round(value / 1024))} KiB`;
+  }
+  if (value < 1024 * 1024 * 1024) {
+    return `${Math.round(value / 1024 / 1024)} MiB`;
+  }
+  return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function formatVaultStatus(metrics: StorageMetrics): string {
+  switch (metrics.vaultStatus) {
+    case 'not-configured':
+      return 'Not set up';
+    case 'locked':
+      return 'Locked';
+    case 'unlocked':
+      return metrics.vaultRecords !== undefined
+        ? `Unlocked (${metrics.vaultRecords} item${metrics.vaultRecords === 1 ? '' : 's'})`
+        : 'Unlocked';
+    case 'unavailable':
+      return 'Unavailable';
+  }
+}
+
+function formatActivityOutcome(outcome: ActivitySummary['outcome']): string {
+  switch (outcome) {
+    case 'approved':
+      return 'Approved';
+    case 'denied':
+      return 'Blocked by privacy policy';
+    case 'cancelled':
+      return 'Cancelled';
+    case 'failed':
+      return 'Failed';
+  }
 }
 
 export function StorageDashboard({
@@ -35,6 +86,7 @@ export function StorageDashboard({
   quota,
   persisted,
   recoveryEnabled,
+  metrics,
   onRequestPersistence,
   onBackup,
   onRestore,
@@ -69,11 +121,56 @@ export function StorageDashboard({
         </div>
 
         <p className="vl-storage-quota vl-tabular">
-          Browser storage: {formatMiB(usage)} used of approximately {formatMiB(quota)}.
+          Browser storage: {formatStorageAmount(usage)} used of approximately{' '}
+          {formatStorageAmount(quota)}.
         </p>
 
         {progressValue !== null ? (
           <UiProgress label="Browser storage usage" value={progressValue} variant="bar" />
+        ) : null}
+
+        {metrics ? (
+          <dl className="vl-settings__facts vl-tabular" aria-label="Workspace storage breakdown">
+            <div className="vl-settings__fact-row">
+              <dt>Notes</dt>
+              <dd>
+                {metrics.notes}
+                {metrics.partial ? '+' : ''}
+              </dd>
+            </div>
+            <div className="vl-settings__fact-row">
+              <dt>Documents</dt>
+              <dd>
+                {metrics.documents}
+                {metrics.partial ? '+' : ''}
+              </dd>
+            </div>
+            <div className="vl-settings__fact-row">
+              <dt>Attachments</dt>
+              <dd>
+                {metrics.attachments}
+                {metrics.partial ? '+' : ''}
+              </dd>
+            </div>
+            <div className="vl-settings__fact-row">
+              <dt>Datasets</dt>
+              <dd>
+                {metrics.datasets}
+                {metrics.partial ? '+' : ''}
+              </dd>
+            </div>
+            <div className="vl-settings__fact-row">
+              <dt>Other records &amp; chats</dt>
+              <dd>
+                {metrics.chats + metrics.otherRecords}
+                {metrics.partial ? '+' : ''}
+              </dd>
+            </div>
+            <div className="vl-settings__fact-row">
+              <dt>Vault status</dt>
+              <dd>{formatVaultStatus(metrics)}</dd>
+            </div>
+          </dl>
         ) : null}
 
         <p className="vl-settings__lead">
@@ -241,7 +338,7 @@ export function StorageDashboard({
                       <time dateTime={new Date(row.timestamp).toISOString()}>
                         {new Date(row.timestamp).toLocaleString()}
                       </time>
-                      : {row.outcome}
+                      : {formatActivityOutcome(row.outcome)}
                     </li>
                   ))}
                 </ul>
