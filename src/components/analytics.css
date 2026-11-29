@@ -322,6 +322,9 @@
 
 .vl-analytics-chart-figure {
   margin: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
   padding: var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
@@ -367,8 +370,11 @@
 
 .vl-analytics-table-wrap {
   width: 100%;
+  max-width: 100%;
   max-height: 24rem;
   overflow: auto;
+  overflow-x: auto;
+  overflow-y: auto;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
   background-color: var(--color-surface);
@@ -491,7 +497,10 @@
 }
 
 @media (max-width: 767px), (pointer: coarse) {
-  .vl-analytics-check {
+  .vl-analytics-check,
+  .vl-analytics-builder__footer .vl-btn,
+  .vl-analytics-actions .vl-btn,
+  .vl-analytics-result__footer .vl-btn {
     min-height: var(--touch-target-min);
   }
 }

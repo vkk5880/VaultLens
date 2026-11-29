@@ -218,6 +218,31 @@
     height: 100dvh;
     max-height: 100dvh;
     border-radius: 0;
+    min-width: 0;
+    padding: var(--space-4) var(--space-4) calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .vl-overlay-header {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background-color: var(--color-surface-elevated);
+    padding-bottom: var(--space-2);
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .vl-overlay-header .vl-btn--icon,
+  .vl-overlay-header button {
+    min-width: var(--touch-target-min);
+    min-height: var(--touch-target-min);
+  }
+
+  .vl-overlay-footer {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    background-color: var(--color-surface-elevated);
+    padding-bottom: calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
   }
 
   .vl-split-pane {
@@ -236,6 +261,15 @@
   }
 }
 
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-overlay-header .vl-btn--icon,
+  .vl-overlay-footer .vl-btn,
+  .vl-consent-actions .vl-btn {
+    min-height: var(--touch-target-min);
+    min-width: var(--touch-target-min);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .vl-overlay-dialog,
   .vl-drawer--overlay {
@@ -244,6 +278,38 @@
 
   .vl-split-pane__grip {
     transition: none;
+  }
+}
+
+.vl-overlay-dialog:focus-visible,
+.vl-drawer:focus-visible,
+.vl-overlay-header button:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+@media (forced-colors: active) {
+  .vl-overlay-dialog,
+  .vl-drawer,
+  .vl-consent-sheet,
+  .vl-consent-pane,
+  .vl-consent-meta,
+  .vl-consent-payload,
+  .vl-consent-attachment {
+    border: 1px solid CanvasText;
+  }
+
+  .vl-split-pane__handle::before,
+  .vl-split-pane__grip {
+    background-color: CanvasText;
+  }
+
+  .vl-split-pane__handle:focus-visible,
+  .vl-consent-details__summary:focus-visible,
+  .vl-overlay-dialog:focus-visible,
+  .vl-drawer:focus-visible {
+    outline: var(--focus-ring-width) solid Highlight;
+    outline-offset: var(--focus-ring-offset);
   }
 }
 
@@ -336,7 +402,7 @@
 
 .vl-consent-meta {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
   gap: var(--space-3);
   margin: 0;
   padding: var(--space-3);
