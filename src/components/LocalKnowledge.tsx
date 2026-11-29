@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import type { WorkspaceRelease } from '../core/knowledge/local-workspace';
 import { LocalWorkspace } from '../core/knowledge/local-workspace';
+import type { VaultWorkspace } from '../core/knowledge/vault-workspace';
 import { RecordActions } from './RecordActions';
 import { WorkspaceSync } from './WorkspaceSync';
 import { WorkspaceStorage } from './WorkspaceStorage';
@@ -19,7 +20,16 @@ import { LocalChat } from './LocalChat';
 import { LocalRecordPolicy } from './LocalRecordPolicy';
 import { LocalSearchResults, matchesSearchRevision } from './LocalSearchResults';
 import type { LocalSearchView, LocalSearchHit } from './LocalSearchResults';
+import { UiButton } from './UiButton';
+import { UiDialog } from './UiOverlay';
 import { WorkspaceFrame, type WorkspaceSection } from './WorkspaceFrame';
+
+type VaultSnapshot = ReturnType<VaultWorkspace['snapshot']>;
+
+type PendingNavigation =
+  | { kind: 'section'; section: WorkspaceSection }
+  | { kind: 'record'; id: string; record?: NormalRecord | undefined }
+  | { kind: 'new-chat' };
 
 function isSpreadsheetMime(mime: string | null): boolean {
   return mime === 'text/csv' || (mime?.endsWith('spreadsheetml.sheet') ?? false);
@@ -49,6 +59,8 @@ export function LocalKnowledge({
   recoveryVerified?: () => boolean;
 } = {}) {
   const [workspace, setWorkspace] = useState<LocalWorkspace | null>(null);
+  const [vault, setVault] = useState<VaultWorkspace | null>(null);
+  const [vaultSnap, setVaultSnap] = useState<VaultSnapshot | null>(null);
   const [records, setRecords] = useState<NormalRecord[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [status, setStatus] = useState('Opening local storage…');
@@ -57,6 +69,10 @@ export function LocalKnowledge({
   const [query, setQuery] = useState('');
   const [searchView, setSearchView] = useState<LocalSearchView | null>(null);
   const [vaultLockEpoch, setVaultLockEpoch] = useState(0);
+  const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
+  const [cancellingNav, setCancellingNav] = useState(false);
+
+  const lastLockStateRef = useRef<string | null>(null);
   const onVaultLock = useCallback(() => setVaultLockEpoch(n => n + 1), []);
   const current = useRef<LocalWorkspace | null>(null);
   const generation = useRef(0);
@@ -66,8 +82,10 @@ export function LocalKnowledge({
   recordsRef.current = records;
   const sectionRef = useRef<WorkspaceSection>(section);
   sectionRef.current = section;
+  const moveLease = useRef(false);
+  const [moving, setMoving] = useState(false);
 
-  const selectRecord = useCallback((id: string | null, explicitRecord?: NormalRecord) => {
+  const applySelection = useCallback((id: string | null, explicitRecord?: NormalRecord) => {
     selectedRef.current = id;
     setSelected(id);
     if (!id) return;
@@ -79,15 +97,43 @@ export function LocalKnowledge({
     }
   }, []);
 
-  const switchSection = useCallback(
+  const hasActiveOperation = useCallback(() => {
+    if (moveLease.current) return true;
+    const w = current.current;
+    return w !== null && !w.chatAIIdle;
+  }, []);
+
+  const selectRecord = useCallback(
+    (id: string | null, explicitRecord?: NormalRecord) => {
+      if (id && id !== selectedRef.current && hasActiveOperation()) {
+        setPendingNav({ kind: 'record', id, record: explicitRecord });
+        return;
+      }
+      applySelection(id, explicitRecord);
+    },
+    [applySelection, hasActiveOperation],
+  );
+
+  const commitSectionSwitch = useCallback(
     (nextSection: WorkspaceSection) => {
       searchGeneration.current++;
       setSearchView(null);
-      selectRecord(null);
+      applySelection(null);
       sectionRef.current = nextSection;
       setSection(nextSection);
     },
-    [selectRecord],
+    [applySelection],
+  );
+
+  const switchSection = useCallback(
+    (nextSection: WorkspaceSection) => {
+      if (nextSection !== sectionRef.current && hasActiveOperation()) {
+        setPendingNav({ kind: 'section', section: nextSection });
+        return;
+      }
+      commitSectionSwitch(nextSection);
+    },
+    [commitSectionSwitch, hasActiveOperation],
   );
 
   const refresh = useCallback(async () => {
@@ -120,7 +166,7 @@ export function LocalKnowledge({
       recordsRef.current = next;
       setRecords(next);
       if (selectedRef.current && !next.some(row => row.metadata.id === selectedRef.current)) {
-        selectRecord(null);
+        applySelection(null);
       }
       setStatus(
         result.partial ? 'Showing a bounded subset of saved records.' : 'Local storage ready.',
@@ -129,20 +175,25 @@ export function LocalKnowledge({
       if (ticket === generation.current && current.current === w) {
         recordsRef.current = [];
         setRecords([]);
-        selectRecord(null);
+        applySelection(null);
         setStatus('Storage unavailable or changed. Reload to retry.');
       }
     }
-  }, [selectRecord]);
+  }, [applySelection]);
 
   useEffect(() => {
     let disposed = false;
     let opened: LocalWorkspace | null = null;
     setWorkspace(null);
+    setVault(null);
+    setVaultSnap(null);
+    lastLockStateRef.current = null;
     recordsRef.current = [];
     setRecords([]);
-    selectRecord(null);
+    applySelection(null);
     setSearchView(null);
+    setPendingNav(null);
+
     void LocalWorkspace.open(
       () => {
         if (!disposed) {
@@ -150,7 +201,7 @@ export function LocalKnowledge({
           setSearchView(null);
           recordsRef.current = [];
           setRecords([]);
-          selectRecord(null);
+          applySelection(null);
           void refresh();
         }
       },
@@ -181,6 +232,14 @@ export function LocalKnowledge({
         setWorkspace(w);
         void refresh();
         void w
+          .openVault()
+          .then(v => {
+            if (!disposed && current.current === w) {
+              setVault(v);
+            }
+          })
+          .catch(() => {});
+        void w
           .recoverStartup()
           .then(async result => {
             if (!disposed) {
@@ -204,7 +263,74 @@ export function LocalKnowledge({
       opened?.close();
       if (current.current === opened) current.current = null;
     };
-  }, [refresh, release, transitionVerified, recoveryVerified, selectRecord]);
+  }, [refresh, release, transitionVerified, recoveryVerified, applySelection]);
+
+  // Root-level VaultWorkspace lock observation active across all views.
+  useEffect(() => {
+    if (!vault) {
+      setVaultSnap(null);
+      return;
+    }
+    const syncVaultSnapshot = () => {
+      const next = vault.snapshot();
+      setVaultSnap(next);
+      const lockKey = `${next.generation}:${next.unlocked}`;
+      if (!next.unlocked && lastLockStateRef.current !== lockKey) {
+        lastLockStateRef.current = lockKey;
+        onVaultLock();
+      } else if (next.unlocked) {
+        lastLockStateRef.current = lockKey;
+      }
+    };
+    syncVaultSnapshot();
+    return vault.subscribe(syncVaultSnapshot);
+  }, [vault, onVaultLock]);
+
+  const createNewChat = useCallback(async () => {
+    const w = current.current;
+    if (!w) return;
+    try {
+      const receipt = await w.newChat('New chat');
+      await refresh();
+      if (current.current === w) {
+        applySelection(receipt.id);
+      }
+    } catch {
+      setStatus('Unable to create chat.');
+    }
+  }, [applySelection, refresh]);
+
+  const requestNewChat = useCallback(() => {
+    if (!current.current) return;
+    if (hasActiveOperation()) {
+      setPendingNav({ kind: 'new-chat' });
+      return;
+    }
+    void createNewChat();
+  }, [createNewChat, hasActiveOperation]);
+
+  async function confirmCancelAndNavigate() {
+    if (!pendingNav || moveLease.current || cancellingNav) return;
+    const target = pendingNav;
+    const w = current.current;
+    setCancellingNav(true);
+    try {
+      if (w) {
+        w.cancelAI();
+        await w.cancelCloudAI().catch(() => {});
+      }
+      setPendingNav(null);
+      if (target.kind === 'section') {
+        commitSectionSwitch(target.section);
+      } else if (target.kind === 'record') {
+        applySelection(target.id, target.record);
+      } else if (target.kind === 'new-chat') {
+        await createNewChat();
+      }
+    } finally {
+      setCancellingNav(false);
+    }
+  }
 
   const item = records.find(r => r.metadata.id === selected);
   const itemId = item?.metadata.id;
@@ -216,8 +342,6 @@ export function LocalKnowledge({
     pending: boolean;
     remoteCleanupPending: boolean;
   } | null>(null);
-  const [moving, setMoving] = useState(false);
-  const moveLease = useRef(false);
 
   useEffect(() => {
     setPrivacy(null);
@@ -254,7 +378,7 @@ export function LocalKnowledge({
     if (!workspace || current.current !== workspace) return;
     const ticket = ++searchGeneration.current;
     setSearchView(null);
-    selectRecord(null);
+    applySelection(null);
     try {
       const result = await workspace.search(browserQuery(query, filters));
       if (ticket !== searchGeneration.current || current.current !== workspace) return;
@@ -276,7 +400,7 @@ export function LocalKnowledge({
   async function openSearchHit(hit: LocalSearchHit) {
     if (!workspace || current.current !== workspace) return;
     const ticket = ++searchGeneration.current;
-    selectRecord(null);
+    applySelection(null);
     try {
       const record = await workspace.read(hit.id);
       if (ticket !== searchGeneration.current || current.current !== workspace) return;
@@ -290,7 +414,7 @@ export function LocalKnowledge({
         recordsRef.current = next;
         return next;
       });
-      selectRecord(hit.id, record);
+      applySelection(hit.id, record);
     } catch {
       if (ticket === searchGeneration.current && current.current === workspace) {
         setSearchView(null);
@@ -305,7 +429,10 @@ export function LocalKnowledge({
   const renderSelectedDetails = (activeRecord: NormalRecord) => {
     if (!workspace) return null;
     return (
-      <div key={activeRecord.metadata.id + ':' + activeRecord.metadata.revision} className="vl-section">
+      <div
+        key={activeRecord.metadata.id + ':' + activeRecord.metadata.revision}
+        className="vl-section"
+      >
         <RecordActions
           record={activeRecord}
           selectedPrivacy={selectedPrivacy}
@@ -329,7 +456,12 @@ export function LocalKnowledge({
               : undefined
           }
           onMoveToVault={async () => {
-            if (moveLease.current || !selectedPrivacy || selectedPrivacy.locked || selectedPrivacy.pending) {
+            if (
+              moveLease.current ||
+              !selectedPrivacy ||
+              selectedPrivacy.locked ||
+              selectedPrivacy.pending
+            ) {
               return;
             }
             moveLease.current = true;
@@ -341,7 +473,7 @@ export function LocalKnowledge({
                 true,
               );
               setRecords(old => old.filter(row => row.metadata.id !== activeRecord.metadata.id));
-              if (selectedRef.current === activeRecord.metadata.id) selectRecord(null);
+              if (selectedRef.current === activeRecord.metadata.id) applySelection(null);
               await refresh();
               setStatus(
                 'Revision ' +
@@ -363,7 +495,7 @@ export function LocalKnowledge({
                 activeRecord.metadata.revision,
               );
               setRecords(old => old.filter(row => row.metadata.id !== activeRecord.metadata.id));
-              if (selectedRef.current === activeRecord.metadata.id) selectRecord(null);
+              if (selectedRef.current === activeRecord.metadata.id) applySelection(null);
               await refresh();
               setStatus(
                 result.cleanup === 'cleaned'
@@ -406,46 +538,48 @@ export function LocalKnowledge({
       (r.metadata.kind === 'document' && isSpreadsheetMime(r.payload.mime)),
   );
   const knowledgeRecords = records.filter(r => r.metadata.kind !== 'chat');
+  const vaultUnlocked = Boolean(vaultSnap?.unlocked && !vaultSnap?.pending);
 
   return (
     <WorkspaceFrame
       activeSection={section}
       onSelectSection={switchSection}
+      onNewChat={workspace ? requestNewChat : undefined}
+      newChatDisabled={!workspace || moving}
+      onSearch={() => switchSection('knowledge')}
+      vaultUnlocked={vaultUnlocked}
+      sidebarBody={
+        <ChatSidebar
+          records={records}
+          selected={selected}
+          onSelect={id => selectRecord(id)}
+        />
+      }
     >
-      <section aria-label="Local knowledge" className="vl-section">
+      <section
+        aria-label="Local knowledge"
+        className="vl-section"
+        data-vault-lock-epoch={vaultLockEpoch}
+      >
         <p role="status">{status}</p>
         {workspace && (
           <>
             {section === 'chats' && (
               <section id="workspace-chats" aria-label="Chats workspace" className="vl-section">
                 <h2>Ask anything</h2>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void workspace
-                      .newChat('New chat')
-                      .then(async r => {
-                        await refresh();
-                        if (current.current === workspace) {
-                          selectRecord(r.id);
-                        }
-                      })
-                      .catch(() => setStatus('Unable to create chat.'))
-                  }
-                >
+                <button type="button" onClick={requestNewChat}>
                   Start a chat
                 </button>
-                <ChatSidebar
-                  records={records}
-                  selected={selected}
-                  onSelect={id => selectRecord(id)}
-                />
                 {activeItem && renderSelectedDetails(activeItem)}
               </section>
             )}
 
             {section === 'knowledge' && (
-              <section id="workspace-knowledge" aria-label="Knowledge workspace" className="vl-section">
+              <section
+                id="workspace-knowledge"
+                aria-label="Knowledge workspace"
+                className="vl-section"
+              >
                 <h2>Knowledge</h2>
                 <KnowledgeCapture
                   onCapture={async input => {
@@ -465,7 +599,7 @@ export function LocalKnowledge({
                   onFilters={value => {
                     searchGeneration.current++;
                     setSearchView(null);
-                    selectRecord(null);
+                    applySelection(null);
                     setFilters(value);
                   }}
                   onSearch={() => void search()}
@@ -529,7 +663,20 @@ export function LocalKnowledge({
 
             {section === 'vault' && (
               <section id="workspace-vault" aria-label="Vault workspace" className="vl-section">
-                <VaultPanel workspace={workspace} onChanged={refresh} onLock={onVaultLock} />
+                <VaultPanel
+                  workspace={workspace}
+                  onChanged={refresh}
+                  onLock={() => {
+                    const snap = vault?.snapshot();
+                    if (snap && !snap.unlocked) {
+                      const lockKey = `${snap.generation}:${snap.unlocked}`;
+                      if (lastLockStateRef.current !== lockKey) {
+                        lastLockStateRef.current = lockKey;
+                        onVaultLock();
+                      }
+                    }
+                  }}
+                />
               </section>
             )}
 
@@ -554,7 +701,11 @@ export function LocalKnowledge({
             )}
 
             {section === 'analytics' && (
-              <section id="workspace-analytics" aria-label="Analytics workspace" className="vl-section">
+              <section
+                id="workspace-analytics"
+                aria-label="Analytics workspace"
+                className="vl-section"
+              >
                 <h2>Analytics</h2>
                 {analyticsRecords.length === 0 ? (
                   <p>No spreadsheets or datasets available yet.</p>
@@ -584,6 +735,47 @@ export function LocalKnowledge({
             )}
           </>
         )}
+
+        <UiDialog
+          open={pendingNav !== null}
+          onClose={() => {
+            if (!cancellingNav) setPendingNav(null);
+          }}
+          title={moveLease.current ? 'Vault move in progress' : 'Cancel active operation?'}
+          description={
+            moveLease.current
+              ? 'Wait for the current encrypted Vault move to settle before leaving this view.'
+              : 'An active local AI response, cloud review, or model setup is still running.'
+          }
+          closeDisabled={cancellingNav}
+          footer={
+            <>
+              <UiButton
+                variant="outline"
+                disabled={cancellingNav}
+                onClick={() => setPendingNav(null)}
+              >
+                Stay here
+              </UiButton>
+              {!moveLease.current ? (
+                <UiButton
+                  variant="destructive"
+                  destructiveTone="solid"
+                  busy={cancellingNav}
+                  onClick={() => void confirmCancelAndNavigate()}
+                >
+                  Cancel operation and switch
+                </UiButton>
+              ) : null}
+            </>
+          }
+        >
+          <p>
+            {moveLease.current
+              ? 'Leaving mid-transition is paused until the local transition finishes.'
+              : 'Switching views will cancel the active local or cloud session and return to Device Only before unmounting.'}
+          </p>
+        </UiDialog>
       </section>
     </WorkspaceFrame>
   );

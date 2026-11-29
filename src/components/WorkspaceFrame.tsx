@@ -220,7 +220,20 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                     : 'vl-nav-item vl-text-nav'
                 }
                 aria-current={isCurrent ? 'page' : undefined}
-                aria-label={section.label}
+                aria-label={
+                  section.id === 'vault'
+                    ? active.vaultUnlocked
+                      ? 'Vault (unlocked)'
+                      : 'Vault (locked)'
+                    : section.label
+                }
+                data-vault-unlocked={
+                  section.id === 'vault'
+                    ? active.vaultUnlocked
+                      ? 'true'
+                      : 'false'
+                    : undefined
+                }
                 title={section.label}
                 onClick={() => {
                   active.onSelectSection?.(section.id);
