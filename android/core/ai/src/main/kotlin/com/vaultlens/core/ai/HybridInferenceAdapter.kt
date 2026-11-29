@@ -2,13 +2,17 @@
 
 package com.vaultlens.core.ai
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.InferenceMode
 import com.google.firebase.ai.InferenceSource
 import com.google.firebase.ai.OnDeviceConfig
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.PublicPreviewAPI
+import com.google.firebase.ai.type.content
 import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.contracts.OperationContext
@@ -20,9 +24,13 @@ import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.ScopedEffect
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
 
 data class HybridInferenceRequest(
     val context: OperationContext,
@@ -31,6 +39,7 @@ data class HybridInferenceRequest(
     val prompt: String,
     val inputPolicy: RecordPolicy,
     val isSecret: Boolean = false,
+    val imageInput: LocalImageInput? = null,
 )
 
 data class HybridStreamChunk(
@@ -49,6 +58,20 @@ data class HybridInferenceResponse(
 interface HybridTransportPort {
     suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String): Pair<String, ObservedInferenceSource>
     fun stream(mode: RequestedSdkMode, modelId: String, prompt: String): Flow<HybridStreamChunk>
+
+    suspend fun generateWithImage(
+        mode: RequestedSdkMode,
+        modelId: String,
+        prompt: String,
+        imageInput: LocalImageInput,
+    ): Pair<String, ObservedInferenceSource> = generate(mode, modelId, prompt)
+
+    fun streamWithImage(
+        mode: RequestedSdkMode,
+        modelId: String,
+        prompt: String,
+        imageInput: LocalImageInput,
+    ): Flow<HybridStreamChunk> = stream(mode, modelId, prompt)
 }
 
 object FirebaseHybridTransportPort : HybridTransportPort {
@@ -65,42 +88,101 @@ object FirebaseHybridTransportPort : HybridTransportPort {
         else -> ObservedInferenceSource.UNKNOWN
     }
 
+    private fun buildModel(mode: RequestedSdkMode, modelId: String): GenerativeModel {
+        val ai = Firebase.ai(
+            backend = GenerativeBackend.googleAI(),
+            useLimitedUseAppCheckTokens = true,
+        )
+        return ai.generativeModel(
+            modelName = modelId,
+            onDeviceConfig = OnDeviceConfig(mode = toSdkMode(mode)),
+        )
+    }
+
+    internal fun decodeValidatedBitmap(imageInput: LocalImageInput): Bitmap {
+        if (!imageInput.validateBounds()) {
+            throw IllegalArgumentException("INVALID_INPUT")
+        }
+        val decoded = BitmapFactory.decodeByteArray(imageInput.bytes, 0, imageInput.bytes.size)
+            ?: throw IllegalArgumentException("INVALID_IMAGE_DECODE")
+        if (decoded.width !in 1..4096 || decoded.height !in 1..4096) {
+            decoded.recycle()
+            throw IllegalArgumentException("INVALID_IMAGE_DECODE")
+        }
+        return decoded
+    }
+
     override suspend fun generate(
         mode: RequestedSdkMode,
         modelId: String,
         prompt: String,
     ): Pair<String, ObservedInferenceSource> {
-        val ai = Firebase.ai(
-            backend = GenerativeBackend.googleAI(),
-            useLimitedUseAppCheckTokens = true,
-        )
-        val model = ai.generativeModel(
-            modelName = modelId,
-            onDeviceConfig = OnDeviceConfig(mode = toSdkMode(mode)),
-        )
+        val model = buildModel(mode, modelId)
         val response = model.generateContent(prompt)
         return (response.text ?: "") to mapSource(response.inferenceSource)
+    }
+
+    override suspend fun generateWithImage(
+        mode: RequestedSdkMode,
+        modelId: String,
+        prompt: String,
+        imageInput: LocalImageInput,
+    ): Pair<String, ObservedInferenceSource> {
+        val bitmap = decodeValidatedBitmap(imageInput)
+        try {
+            val model = buildModel(mode, modelId)
+            val multimodalContent = content {
+                image(bitmap)
+                text(prompt)
+            }
+            val response = model.generateContent(multimodalContent)
+            return (response.text ?: "") to mapSource(response.inferenceSource)
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     override fun stream(
         mode: RequestedSdkMode,
         modelId: String,
         prompt: String,
-    ): Flow<HybridStreamChunk> {
-        val ai = Firebase.ai(
-            backend = GenerativeBackend.googleAI(),
-            useLimitedUseAppCheckTokens = true,
-        )
-        val model = ai.generativeModel(
-            modelName = modelId,
-            onDeviceConfig = OnDeviceConfig(mode = toSdkMode(mode)),
-        )
-        return model.generateContentStream(prompt).map { chunk ->
-            HybridStreamChunk(
-                textDelta = chunk.text ?: "",
-                observedSource = mapSource(chunk.inferenceSource),
-                isFinal = false,
+    ): Flow<HybridStreamChunk> = flow {
+        val model = buildModel(mode, modelId)
+        model.generateContentStream(prompt).collect { chunk ->
+            emit(
+                HybridStreamChunk(
+                    textDelta = chunk.text ?: "",
+                    observedSource = mapSource(chunk.inferenceSource),
+                    isFinal = false,
+                )
             )
+        }
+    }
+
+    override fun streamWithImage(
+        mode: RequestedSdkMode,
+        modelId: String,
+        prompt: String,
+        imageInput: LocalImageInput,
+    ): Flow<HybridStreamChunk> = flow {
+        val bitmap = decodeValidatedBitmap(imageInput)
+        try {
+            val model = buildModel(mode, modelId)
+            val multimodalContent = content {
+                image(bitmap)
+                text(prompt)
+            }
+            model.generateContentStream(multimodalContent).collect { chunk ->
+                emit(
+                    HybridStreamChunk(
+                        textDelta = chunk.text ?: "",
+                        observedSource = mapSource(chunk.inferenceSource),
+                        isFinal = false,
+                    )
+                )
+            }
+        } finally {
+            bitmap.recycle()
         }
     }
 }
@@ -119,7 +201,12 @@ class HybridInferenceAdapter(
     ): HybridInferenceResponse {
         validateRequest(request)
         val (text, observed) = executeModeGuarded(request, grant) {
-            transport.generate(request.requestedMode, request.modelId, request.prompt)
+            val img = request.imageInput
+            if (img != null) {
+                transport.generateWithImage(request.requestedMode, request.modelId, request.prompt, img)
+            } else {
+                transport.generate(request.requestedMode, request.modelId, request.prompt)
+            }
         }
         enforceObservedSource(request.requestedMode, observed)
         checkContextCurrent(request.context)
@@ -134,33 +221,52 @@ class HybridInferenceAdapter(
     fun stream(
         request: HybridInferenceRequest,
         grant: EffectRequest? = null,
-    ): Flow<HybridStreamChunk> = flow {
-        validateRequest(request)
+    ): Flow<HybridStreamChunk> {
         if (request.requestedMode == RequestedSdkMode.ONLY_ON_DEVICE) {
-            if (nanoReadinessManager.state.value !is NanoReadinessState.Ready) {
-                throw PolicyDeniedException("CAPABILITY_UNAVAILABLE")
-            }
-            transport.stream(request.requestedMode, request.modelId, request.prompt).collect { chunk ->
-                checkContextCurrent(request.context)
-                enforceObservedSource(request.requestedMode, chunk.observedSource)
-                emit(chunk)
-            }
-        } else {
-            val activeGrant = grant ?: throw PolicyDeniedException("POLICY_DENIED")
-            val effect = ScopedEffect.CloudAi(modelId = request.modelId, payloadJson = request.prompt)
-            val collected = broker.executeEffect(activeGrant, effect) {
-                val out = mutableListOf<HybridStreamChunk>()
-                transport.stream(request.requestedMode, request.modelId, request.prompt).collect { chunk ->
-                    checkContextCurrent(request.context)
-                    out.add(chunk)
+            return flow {
+                validateRequest(request)
+                if (nanoReadinessManager.state.value !is NanoReadinessState.Ready) {
+                    throw PolicyDeniedException("CAPABILITY_UNAVAILABLE")
                 }
-                out
-            }
-            for (chunk in collected) {
-                checkContextCurrent(request.context)
-                emit(chunk)
+                val upstream = request.imageInput?.let { img ->
+                    transport.streamWithImage(request.requestedMode, request.modelId, request.prompt, img)
+                } ?: transport.stream(request.requestedMode, request.modelId, request.prompt)
+                upstream.collect { chunk ->
+                    checkContextCurrent(request.context)
+                    enforceObservedSource(request.requestedMode, chunk.observedSource)
+                    emit(chunk)
+                }
             }
         }
+
+        return channelFlow {
+            validateRequest(request)
+            val activeGrant = grant ?: throw PolicyDeniedException("POLICY_DENIED")
+            val effect = buildCloudEffect(request)
+            var activeBrokerJob: Job? = null
+            val completionHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    activeBrokerJob?.cancel(
+                        cause as? CancellationException ?: CancellationException("Stream collector cancelled", cause)
+                    )
+                }
+            }
+            try {
+                broker.executeEffect(activeGrant, effect) {
+                    activeBrokerJob = currentCoroutineContext()[Job]
+                    val upstream = request.imageInput?.let { img ->
+                        transport.streamWithImage(request.requestedMode, request.modelId, request.prompt, img)
+                    } ?: transport.stream(request.requestedMode, request.modelId, request.prompt)
+                    upstream.collect { chunk ->
+                        checkContextCurrent(request.context)
+                        enforceObservedSource(request.requestedMode, chunk.observedSource)
+                        send(chunk)
+                    }
+                }
+            } finally {
+                completionHandle?.dispose()
+            }
+        }.buffer(Channel.RENDEZVOUS)
     }
 
     private suspend fun <T> executeModeGuarded(
@@ -175,11 +281,21 @@ class HybridInferenceAdapter(
             block()
         } else {
             val activeGrant = grant ?: throw PolicyDeniedException("POLICY_DENIED")
-            val effect = ScopedEffect.CloudAi(modelId = request.modelId, payloadJson = request.prompt)
+            val effect = buildCloudEffect(request)
             broker.executeEffect(activeGrant, effect) {
                 block()
             }
         }
+    }
+
+    private fun buildCloudEffect(request: HybridInferenceRequest): ScopedEffect.CloudAi {
+        val payloadDescriptor = request.imageInput?.let { img ->
+            "${request.prompt}\n[image:${img.mime}:${img.width}x${img.height}:${img.bytes.size}]"
+        } ?: request.prompt
+        return ScopedEffect.CloudAi(
+            modelId = request.modelId,
+            payloadJson = payloadDescriptor,
+        )
     }
 
     private fun validateRequest(request: HybridInferenceRequest) {
@@ -188,6 +304,14 @@ class HybridInferenceAdapter(
         }
         if (request.modelId !in ALLOWED_CLOUD_MODELS) {
             throw PolicyDeniedException("INVALID_INPUT")
+        }
+        request.imageInput?.let { img ->
+            if (!img.validateBounds()) {
+                throw PolicyDeniedException("INVALID_INPUT")
+            }
+            if (request.requestedMode != RequestedSdkMode.ONLY_ON_DEVICE && img.isPrivateOrVault) {
+                throw PolicyDeniedException("POLICY_DENIED")
+            }
         }
         checkContextCurrent(request.context)
         if (request.requestedMode != RequestedSdkMode.ONLY_ON_DEVICE) {
@@ -223,6 +347,7 @@ class HybridInferenceAdapter(
             "gemini-3-flash-preview",
             "gemini-3.1-pro-preview",
             "gemini-3.1-flash-lite-preview",
+            "gemini-3.5-flash-lite",
         )
     }
 }

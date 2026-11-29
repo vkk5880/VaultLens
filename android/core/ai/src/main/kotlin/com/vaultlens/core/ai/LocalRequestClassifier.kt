@@ -27,8 +27,20 @@ object LocalRequestClassifier {
     private val URL_REGEX = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
     private val CURRENT_INFO_HINTS = listOf("today", "latest", "current", "news", "2026", "weather", "price")
     private val ANALYTICS_HINTS = listOf("csv", "sum", "total", "average", "avg", "chart", "dataset", "rows")
+    private val RETRIEVAL_HINTS = listOf("note", "notes", "document", "documents", "receipt", "receipts", "record", "records", "file", "files", "summarize", "summary")
     private val SECRET_HINTS = listOf("password", "secret", "api key", "private key", "token")
     private val TOKEN_REGEX = Regex("""[\p{L}\p{N}_-]+""")
+    private val HAS_DIGIT_REGEX = Regex("""\d""")
+
+    private val CONVERSATIONAL_STOP_WORDS = setOf(
+        "the", "and", "for", "with", "from", "into", "onto", "about", "above", "below", "under", "over", "between",
+        "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+        "are", "was", "were", "been", "being", "have", "has", "had", "does", "did",
+        "can", "could", "would", "should", "will", "shall", "may", "might", "must",
+        "this", "that", "these", "those", "there", "their", "them", "they", "your", "ours", "our", "mine",
+        "please", "tell", "show", "give", "find", "explain", "analyze", "compare", "summarize", "summary",
+        "just", "also", "very", "more", "most", "some", "any", "all", "each", "both",
+    )
 
     fun classify(
         prompt: String,
@@ -39,6 +51,7 @@ object LocalRequestClassifier {
         val hasUrl = URL_REGEX.containsMatchIn(prompt)
         val needsCurrent = CURRENT_INFO_HINTS.any { lower.contains(it) }
         val needsAnalytics = hasCsvAttachment || ANALYTICS_HINTS.any { lower.contains(it) }
+        val needsRetrieval = needsAnalytics || inVaultView || RETRIEVAL_HINTS.any { lower.contains(it) }
 
         val intent = when {
             inVaultView -> RequestKind.VAULT_SYNTHESIS
@@ -55,16 +68,25 @@ object LocalRequestClassifier {
             else -> SensitivityLevel.PUBLIC
         }
 
-        val terms = TOKEN_REGEX.findAll(lower)
+        val candidateTokens = TOKEN_REGEX.findAll(lower)
             .map { it.value }
-            .filter { it.length >= 3 }
+            .filter { it.length >= 3 || (it.length == 2 && HAS_DIGIT_REGEX.containsMatchIn(it)) }
             .distinct()
-            .take(8)
             .toList()
+
+        val filteredTerms = candidateTokens
+            .filterNot { it in CONVERSATIONAL_STOP_WORDS }
+            .take(8)
+
+        val terms = if (filteredTerms.isNotEmpty()) {
+            filteredTerms
+        } else {
+            candidateTokens.take(8)
+        }
 
         return LocalClassification(
             intent = intent,
-            needsTool = needsAnalytics,
+            needsTool = needsRetrieval,
             needsCurrentInfo = needsCurrent,
             sensitivity = sensitivity,
             searchTerms = terms,
