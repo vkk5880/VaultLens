@@ -264,6 +264,9 @@ fun ResponseDataTable(
     onOpenWorkspace: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     columnWidth: Dp = 124.dp,
+    showHeader: Boolean = true,
+    showProvenanceFooter: Boolean = true,
+    embedded: Boolean = false,
 ) {
     val trust = LocalTrustColors.current
     // Strictly transient session view state (never rememberSaveable for Vault/private data hygiene)
@@ -302,20 +305,10 @@ fun ResponseDataTable(
         }
     }
 
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("response_table_${block.blockId}"),
-        shape = VaultShapes.medium,
-        color = trust.surfaceContainerHigh,
-        border = BorderStroke(1.dp, trust.outlineSubtle),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            // Zone 1: Title, caption & unaltered summary metrics
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    val tableBody: @Composable () -> Unit = {
+        // Zone 1: Title, caption & unaltered summary metrics
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (showHeader) {
                 Text(
                     text = block.title,
                     style = MaterialTheme.typography.titleMedium,
@@ -328,12 +321,13 @@ fun ResponseDataTable(
                         color = trust.mutedMetadata,
                     )
                 }
-                Text(
-                    text = "$reportedTotalRows rows · Nulls: ${block.nullCount} · Zeros: ${block.zeroCount}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = trust.mutedMetadata,
-                )
             }
+            Text(
+                text = "$reportedTotalRows rows · Nulls: ${block.nullCount} · Zeros: ${block.zeroCount}",
+                style = MaterialTheme.typography.labelSmall,
+                color = trust.mutedMetadata,
+            )
+        }
 
             if (summaryMetrics.isNotEmpty()) {
                 FlowRow(
@@ -735,8 +729,36 @@ fun ResponseDataTable(
                 }
             }
 
-            // Zone 3: Mandatory Provenance Footer
+        // Zone 3: Mandatory Provenance Footer
+        if (showProvenanceFooter) {
             ArtifactProvenanceStrip(provenance = block.provenance)
+        }
+    }
+
+    if (embedded) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag("response_table_${block.blockId}"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            tableBody()
+        }
+    } else {
+        Surface(
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag("response_table_${block.blockId}"),
+            shape = VaultShapes.medium,
+            color = trust.surfaceContainerHigh,
+            border = BorderStroke(1.dp, trust.outlineSubtle),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                tableBody()
+            }
         }
     }
 }

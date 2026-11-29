@@ -59,6 +59,8 @@ fun KpiMetricStripCard(
     modifier: Modifier = Modifier,
     onOpenWorkspace: ((RichArtifactBlockUi.KpiMetricsBlockUi) -> Unit)? = null,
     showProvenanceFooter: Boolean = true,
+    showHeader: Boolean = true,
+    embedded: Boolean = false,
 ) {
     val trust = LocalTrustColors.current
     val boundedTiles = block.tiles.take(RichProposalCaps.MAX_KPI_TILES)
@@ -68,6 +70,8 @@ fun KpiMetricStripCard(
         title = block.title,
         caption = block.caption,
         modifier = modifier,
+        showHeader = showHeader,
+        embedded = embedded,
     ) {
         if (boundedTiles.isEmpty()) {
             Text(
@@ -185,6 +189,8 @@ fun ComparisonCalloutCard(
     modifier: Modifier = Modifier,
     onOpenWorkspace: ((RichArtifactBlockUi.ComparisonCalloutBlockUi) -> Unit)? = null,
     showProvenanceFooter: Boolean = true,
+    showHeader: Boolean = true,
+    embedded: Boolean = false,
 ) {
     val trust = LocalTrustColors.current
     val density = LocalDensity.current
@@ -195,6 +201,8 @@ fun ComparisonCalloutCard(
         title = block.title,
         caption = block.caption,
         modifier = modifier,
+        showHeader = showHeader,
+        embedded = embedded,
     ) {
         if (boundedRows.isEmpty()) {
             Text(
@@ -352,6 +360,8 @@ fun SourcePreviewCard(
     onOpenNote: ((String) -> Unit)? = null,
     onOpenWorkspace: ((RichArtifactBlockUi.SourcePreviewBlockUi) -> Unit)? = null,
     showProvenanceFooter: Boolean = true,
+    showHeader: Boolean = true,
+    embedded: Boolean = false,
 ) {
     val trust = LocalTrustColors.current
     val policyStyle = resolvePolicyBadgeStyle(block.egressPolicyLabel, block.provenance.storageTier, trust)
@@ -361,6 +371,8 @@ fun SourcePreviewCard(
         title = block.title,
         caption = block.caption,
         modifier = modifier,
+        showHeader = showHeader,
+        embedded = embedded,
     ) {
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
@@ -569,21 +581,13 @@ internal fun ArtifactCardContainer(
     title: String,
     caption: String?,
     modifier: Modifier = Modifier,
+    showHeader: Boolean = true,
+    embedded: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val trust = LocalTrustColors.current
-    Card(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag(testTag),
-        shape = MaterialTheme.shapes.medium,
-        border = BorderStroke(1.dp, trust.outlineSubtle),
-        colors = CardDefaults.cardColors(containerColor = trust.surfaceContainerHigh),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+    val body: @Composable () -> Unit = {
+        if (showHeader) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = title,
@@ -598,7 +602,33 @@ internal fun ArtifactCardContainer(
                     )
                 }
             }
-            content()
+        }
+        content()
+    }
+    if (embedded) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag(testTag),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            body()
+        }
+    } else {
+        Card(
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag(testTag),
+            shape = MaterialTheme.shapes.medium,
+            border = BorderStroke(1.dp, trust.outlineSubtle),
+            colors = CardDefaults.cardColors(containerColor = trust.surfaceContainerHigh),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                body()
+            }
         }
     }
 }

@@ -7,24 +7,29 @@ import com.vaultlens.core.contracts.ChartGeometryKind
 import com.vaultlens.core.contracts.DiagramEdgeProposal
 import com.vaultlens.core.contracts.DiagramKind
 import com.vaultlens.core.contracts.DiagramNodeProposal
+import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.contracts.ProposalGroundingMode
 import com.vaultlens.core.contracts.RecordKind
+import com.vaultlens.core.contracts.RecordPolicy
 import com.vaultlens.core.contracts.RichProposalCaps
 import com.vaultlens.core.contracts.RichProposalValidationResult
 import com.vaultlens.core.contracts.RichResponseEnvelopeProposal
 import com.vaultlens.core.contracts.RichResponseProposal
 import com.vaultlens.core.contracts.RichResponseProposalValidator
 import com.vaultlens.core.contracts.StorageTier
+import com.vaultlens.core.contracts.SyncPolicy
 import com.vaultlens.core.contracts.TableColumnTypeHint
 import com.vaultlens.core.crypto.VaultAccessScope
 import com.vaultlens.core.crypto.VaultPackageCodec
 import com.vaultlens.core.crypto.VaultSession
+import com.vaultlens.core.policy.PolicyEvaluator
 import com.vaultlens.core.storage.VaultLensDatabase
 import com.vaultlens.core.tools.AnalyticsQueryPlan
 import com.vaultlens.core.tools.ChartDataset
 import com.vaultlens.core.tools.CsvColumnSchema
 import com.vaultlens.core.tools.CsvColumnType
+import com.vaultlens.core.tools.CsvDatasetParser
 import com.vaultlens.core.tools.CsvParsedTable
 import com.vaultlens.core.tools.DeterministicAnalyticsEngine
 import com.vaultlens.core.tools.EvidenceTable
@@ -75,6 +80,16 @@ data class RichResponseBindOutcome(
     val boundBlocks: List<RichArtifactBlockUi>,
     val rejectedBlockIds: List<String> = emptyList(),
     val requiresSecureWindow: Boolean = boundBlocks.any { it.requiresSecureWindow },
+)
+
+@Immutable
+data class ArtifactActionOutcome(
+    val allowed: Boolean,
+    val payload: String? = null,
+    val notice: String,
+    val deniedReason: String? = null,
+    val savedRecordId: String? = null,
+    val effectivePolicy: RecordPolicy? = null,
 )
 
 /**
@@ -1340,6 +1355,218 @@ class RichResponseBinder(
 
     private fun formatExactBigDecimal(value: BigDecimal): String =
         if (value.compareTo(BigDecimal.ZERO) == 0) "0" else value.stripTrailingZeros().toPlainString()
+
+    /**
+     * Resolves the strictest ancestor [RecordPolicy] and secret flag for [block] using canonical
+     * Room/Vault records intersected via [PolicyEvaluator.intersectAncestorPolicies].
+     */
+    suspend fun resolveAncestorPolicy(
+        profileId: String,
+        block: RichArtifactBlockUi,
+        currentEpoch: Long,
+        vaultAccess: VaultAccessScope?,
+        datasetBinding: DeterministicDatasetBinding? = null,
+    ): Pair<RecordPolicy, Boolean> {
+        val ancestors = mutableListOf<RecordPolicy>()
+        var isSecret = false
+
+        if (block.provenance.storageTier == StorageTier.VAULT) {
+            ancestors += RecordPolicy(
+                storage = StorageTier.VAULT,
+                egress = EgressPolicy.NEVER,
+                sync = SyncPolicy.NEVER,
+                version = 1L,
+            )
+        }
+        if (block is RichArtifactBlockUi.SourcePreviewBlockUi) {
+            if (block.sourceKind.equals("SECRET", ignoreCase = true)) {
+                isSecret = true
+            }
+            val parsedEgress = when {
+                block.egressPolicyLabel.equals("NEVER", ignoreCase = true) ||
+                    block.egressPolicyLabel.equals("Never Egress", ignoreCase = true) -> EgressPolicy.NEVER
+                block.egressPolicyLabel.equals("CIPHERTEXT_ONLY", ignoreCase = true) -> EgressPolicy.CIPHERTEXT_ONLY
+                block.egressPolicyLabel.equals("APPROVED_CLOUD", ignoreCase = true) -> EgressPolicy.APPROVED_CLOUD
+                else -> EgressPolicy.NEVER
+            }
+            ancestors += RecordPolicy(
+                storage = block.provenance.storageTier,
+                egress = parsedEgress,
+                sync = SyncPolicy.NEVER,
+                version = 1L,
+            )
+        }
+
+        val candidateRecordIds = listOfNotNull(
+            block.provenance.sourceRecordId,
+            datasetBinding?.sourceRecordId,
+            (block as? RichArtifactBlockUi.SourcePreviewBlockUi)?.sourceId,
+        ).distinct()
+
+        for (recordId in candidateRecordIds) {
+            val normalRow = db.normalRecordDao().getById(profileId, recordId)
+            if (normalRow != null) {
+                if (normalRow.kind.equals("secret", ignoreCase = true)) {
+                    isSecret = true
+                }
+                val tier = runCatching { StorageTier.valueOf(normalRow.storageTier) }.getOrDefault(StorageTier.NORMAL)
+                val egress = runCatching { EgressPolicy.valueOf(normalRow.egressPolicy) }.getOrDefault(EgressPolicy.NEVER)
+                val sync = runCatching { SyncPolicy.valueOf(normalRow.syncPolicy) }.getOrDefault(SyncPolicy.NEVER)
+                ancestors += RecordPolicy(tier, egress, sync, normalRow.policyVersion)
+            }
+            val vaultEnv = db.vaultEnvelopeDao().getById(profileId, recordId)
+            if (vaultEnv != null) {
+                val opened = if (vaultAccess != null && vaultSession.isCurrent(vaultAccess, currentEpoch)) {
+                    runCatching {
+                        VaultPackageCodec.openPackage(vaultAccess, vaultEnv.id, vaultEnv.revision, vaultEnv.ciphertext)
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                if (opened != null) {
+                    if (opened.value.metadata.kind == RecordKind.SECRET) {
+                        isSecret = true
+                    }
+                    ancestors += opened.value.metadata.policy
+                } else {
+                    ancestors += RecordPolicy(StorageTier.VAULT, EgressPolicy.NEVER, SyncPolicy.NEVER, 1L)
+                }
+            }
+        }
+
+        val effective = PolicyEvaluator.intersectAncestorPolicies(ancestors)
+        return effective to isSecret
+    }
+
+    fun buildScopedFollowUpLabel(
+        block: RichArtifactBlockUi,
+        activeTab: ArtifactWorkspaceTabKind?,
+        selectedDetailLabel: String? = null,
+    ): String {
+        val cleanTitle = block.title.replace(Regex("[\\p{Cntrl}]"), " ").replace(Regex("\\s+"), " ").trim().take(40)
+        val tabPart = activeTab?.let { " · ${it.displayLabel}" }.orEmpty()
+        val detailPart = selectedDetailLabel
+            ?.replace(Regex("[\\p{Cntrl}]"), " ")
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { " (${it.take(32)})" }
+            .orEmpty()
+        return "Scoped: $cleanTitle$tabPart$detailPart".take(120)
+    }
+
+    fun formatSafeCsvExport(block: RichArtifactBlockUi): String {
+        val rows = when (block) {
+            is RichArtifactBlockUi.DataTableBlockUi -> buildList {
+                add(block.columns.map { it.name })
+                block.rows.forEach { row ->
+                    add(block.columns.indices.map { idx -> row.cells.getOrNull(idx)?.rawText ?: "" })
+                }
+            }
+            is RichArtifactBlockUi.SheetViewBlockUi -> buildList {
+                add(block.columns.map { it.name })
+                block.rows.forEach { row ->
+                    add(block.columns.indices.map { idx -> row.cells.getOrNull(idx)?.rawText ?: "" })
+                }
+            }
+            is RichArtifactBlockUi.ChartBlockUi -> buildList {
+                add(listOf(block.xAxisLabel ?: "Category") + block.series.map { it.seriesName })
+                val first = block.series.firstOrNull()?.points.orEmpty()
+                first.indices.forEach { idx ->
+                    val label = first[idx].label
+                    val vals = block.series.map { s -> s.points.getOrNull(idx)?.formattedValue ?: "" }
+                    add(listOf(label) + vals)
+                }
+            }
+            is RichArtifactBlockUi.KpiMetricsBlockUi -> buildList {
+                add(listOf("Metric", "Value", "Unit", "Delta"))
+                block.tiles.forEach { tile ->
+                    add(listOf(tile.label, tile.formattedValue, tile.unitOrCurrency.orEmpty(), tile.deltaLabel.orEmpty()))
+                }
+            }
+            is RichArtifactBlockUi.ComparisonCalloutBlockUi -> buildList {
+                add(listOf("Criterion", block.leftHeader, block.rightHeader))
+                block.rows.forEach { row ->
+                    add(listOf(row.criterion, row.leftValue, row.rightValue))
+                }
+            }
+            is RichArtifactBlockUi.DiagramBlockUi -> buildList {
+                add(listOf("From", "To", "Edge"))
+                block.edges.forEach { e ->
+                    add(listOf(e.fromNodeId, e.toNodeId, e.label.orEmpty()))
+                }
+            }
+            is RichArtifactBlockUi.SourcePreviewBlockUi -> listOf(
+                listOf("Source", "Revision", "Excerpt"),
+                listOf(block.sourceTitle, block.revision.toString(), block.excerpt),
+            )
+        }
+        return rows.joinToString("\n") { line ->
+            line.joinToString(",") { raw ->
+                val neutralized = CsvDatasetParser.sanitizeExportCell(raw)
+                val escaped = neutralized.replace("\"", "\"\"")
+                if (escaped.any { it == ',' || it == '"' || it == '\n' || it == '\r' }) {
+                    "\"$escaped\""
+                } else {
+                    escaped
+                }
+            }
+        }
+    }
+
+    fun formatArtifactNoteMarkdown(block: RichArtifactBlockUi): String = buildString {
+        append("# ").append(block.title).append("\n\n")
+        append("> ").append(block.provenance.groundingBadgeLabel)
+        append(" · ").append(block.provenance.observedSource.name)
+        block.provenance.sourceLineageSummary?.let { append(" · ").append(it) }
+        append("\n\n")
+        when (block) {
+            is RichArtifactBlockUi.KpiMetricsBlockUi -> {
+                block.tiles.forEach { tile ->
+                    append("- **").append(tile.label).append("**: ").append(tile.formattedValue)
+                    tile.unitOrCurrency?.let { append(" ").append(it) }
+                    append("\n")
+                }
+            }
+            is RichArtifactBlockUi.ChartBlockUi -> {
+                block.series.forEach { s ->
+                    append("## ").append(s.seriesName).append("\n")
+                    s.points.forEach { pt ->
+                        append("- ").append(pt.label).append(": ").append(pt.formattedValue).append("\n")
+                    }
+                }
+            }
+            is RichArtifactBlockUi.DataTableBlockUi -> {
+                append(formatSafeCsvExport(block))
+            }
+            is RichArtifactBlockUi.SheetViewBlockUi -> {
+                append(formatSafeCsvExport(block))
+            }
+            is RichArtifactBlockUi.DiagramBlockUi -> {
+                block.edges.forEach { e ->
+                    append("- ").append(e.fromNodeId).append(" -> ").append(e.toNodeId)
+                    e.label?.let { append(" (").append(it).append(")") }
+                    append("\n")
+                }
+            }
+            is RichArtifactBlockUi.ComparisonCalloutBlockUi -> {
+                block.rows.forEach { row ->
+                    append("- **").append(row.criterion).append("**: ")
+                        .append(block.leftHeader).append("=").append(row.leftValue)
+                        .append(" | ").append(block.rightHeader).append("=").append(row.rightValue).append("\n")
+                }
+            }
+            is RichArtifactBlockUi.SourcePreviewBlockUi -> {
+                append(block.excerpt)
+            }
+        }
+    }.trim()
+
+    fun formatArtifactCopyText(block: RichArtifactBlockUi): String = when (block) {
+        is RichArtifactBlockUi.DataTableBlockUi,
+        is RichArtifactBlockUi.SheetViewBlockUi -> formatSafeCsvExport(block)
+        else -> formatArtifactNoteMarkdown(block)
+    }
 
     companion object {
         private val FENCE_REGEX = Regex("""```vaultlens-rich-v1\s*([\s\S]*?)```""")

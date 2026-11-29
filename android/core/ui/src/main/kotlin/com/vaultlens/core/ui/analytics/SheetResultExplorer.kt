@@ -330,6 +330,9 @@ fun SheetResultExplorer(
     onOpenWorkspace: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     columnWidth: Dp = 108.dp,
+    showHeader: Boolean = true,
+    showProvenanceFooter: Boolean = true,
+    embedded: Boolean = false,
 ) {
     val trust = LocalTrustColors.current
 
@@ -409,31 +412,23 @@ fun SheetResultExplorer(
         }
     }
 
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("sheet_explorer_${block.blockId}"),
-        shape = VaultShapes.medium,
-        color = trust.surfaceContainerHigh,
-        border = BorderStroke(1.dp, trust.outlineSubtle),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            // Header + single-sheet dimension badge
+    val sheetBody: @Composable () -> Unit = {
+        // Header + single-sheet dimension badge
+        if (showHeader || resolvedTabs.size <= 1) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = block.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = trust.primaryInk,
-                )
-                block.caption?.takeIf { it.isNotBlank() }?.let { cap ->
+                if (showHeader) {
                     Text(
-                        text = cap,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = trust.mutedMetadata,
+                        text = block.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = trust.primaryInk,
                     )
+                    block.caption?.takeIf { it.isNotBlank() }?.let { cap ->
+                        Text(
+                            text = cap,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = trust.mutedMetadata,
+                        )
+                    }
                 }
                 if (resolvedTabs.size <= 1) {
                     MetricPill(
@@ -444,6 +439,7 @@ fun SheetResultExplorer(
                     )
                 }
             }
+        }
 
             // Active-Cell Raw-Value Inspector Bar & Range Toggle (Workspace Mode)
             if (!isInline) {
@@ -858,8 +854,36 @@ fun SheetResultExplorer(
                 }
             }
 
-            // Mandatory Provenance Footer
+        // Mandatory Provenance Footer
+        if (showProvenanceFooter) {
             ArtifactProvenanceStrip(provenance = block.provenance)
+        }
+    }
+
+    if (embedded) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag("sheet_explorer_${block.blockId}"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            sheetBody()
+        }
+    } else {
+        Surface(
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag("sheet_explorer_${block.blockId}"),
+            shape = VaultShapes.medium,
+            color = trust.surfaceContainerHigh,
+            border = BorderStroke(1.dp, trust.outlineSubtle),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                sheetBody()
+            }
         }
     }
 }
