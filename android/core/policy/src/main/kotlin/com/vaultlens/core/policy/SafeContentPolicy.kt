@@ -23,6 +23,7 @@ data class ClipboardTransferDecision(
     val allowed: Boolean,
     val osClipboardRetentionWarning: Boolean,
     val deniedReason: String? = null,
+    val userMessage: String? = null,
 )
 
 object SafeContentPolicy {
@@ -71,6 +72,17 @@ object SafeContentPolicy {
                 isInternalSource = false,
                 isClickable = false,
                 blockedReason = "DISALLOWED_SCHEME:$scheme",
+            )
+        }
+
+        val parsedHost = runCatching { URI(normalized).host }.getOrNull()
+        if (parsedHost.isNullOrBlank()) {
+            return SanitizedLink(
+                displayText = rawUrl,
+                resolvedHref = null,
+                isInternalSource = false,
+                isClickable = false,
+                blockedReason = "INVALID_HOST",
             )
         }
 
@@ -151,27 +163,60 @@ object SafeContentPolicy {
     ): ClipboardTransferDecision {
         if (isSecret || policy.storage == StorageTier.VAULT) {
             if (!explicitSecretRevealConfirmed || !scope.vaultUnlocked || !scope.humanConfirmed || scope.strict != StrictState.ONLINE_ALLOWED) {
+                val msg = when {
+                    scope.strict != StrictState.ONLINE_ALLOWED ->
+                        "Device Only Shield prevents copying protected items to the system clipboard."
+                    !scope.vaultUnlocked ->
+                        "Unlock the Vault before copying protected content."
+                    !explicitSecretRevealConfirmed ->
+                        "Reveal the protected item explicitly before copying to the clipboard."
+                    else ->
+                        "Confirm clipboard copy before transferring protected content."
+                }
                 return ClipboardTransferDecision(
                     allowed = false,
                     osClipboardRetentionWarning = false,
                     deniedReason = "POLICY_DENIED",
+                    userMessage = msg,
                 )
             }
             return ClipboardTransferDecision(
                 allowed = true,
                 osClipboardRetentionWarning = true,
+                userMessage = "Copied to clipboard. Other apps may read clipboard contents until cleared.",
             )
         }
         val permitted = PolicyEvaluator.permits(policy, isSecret = false, PolicyOperation.CLIPBOARD, scope)
         return if (permitted) {
-            ClipboardTransferDecision(allowed = true, osClipboardRetentionWarning = true)
+            ClipboardTransferDecision(
+                allowed = true,
+                osClipboardRetentionWarning = true,
+                userMessage = "Copied to clipboard. Other apps may read clipboard contents until cleared.",
+            )
         } else {
+            val msg = if (scope.strict != StrictState.ONLINE_ALLOWED) {
+                "Turn off Device Only Shield to allow copying to the system clipboard."
+            } else {
+                "This item's privacy policy does not allow copying to the clipboard."
+            }
             ClipboardTransferDecision(
                 allowed = false,
                 osClipboardRetentionWarning = false,
                 deniedReason = "POLICY_DENIED",
+                userMessage = msg,
             )
         }
+    }
+
+    fun explainBlockedReason(reason: String?): String? = when {
+        reason == null -> null
+        reason == "EMPTY_URL" -> "Link destination is empty."
+        reason == "MISSING_SCHEME" -> "Link is missing a valid https:// scheme."
+        reason == "INVALID_HOST" -> "Link does not specify a valid web host."
+        reason == "DEVICE_ONLY_INERT" -> "External links are disabled while Device Only Shield is active."
+        reason == "HOST_CONFIRMATION_REQUIRED" -> "Confirm opening this external site before navigating."
+        reason.startsWith("DISALLOWED_SCHEME:") -> "Blocked unsafe link scheme (${reason.substringAfter(':')})."
+        else -> "Link blocked by privacy policy."
     }
 
     fun evaluateExport(
@@ -183,13 +228,15 @@ object SafeContentPolicy {
     private fun normalizeUrlCandidate(raw: String): String {
         var current = raw.trim()
             .replace("&colon;", ":", ignoreCase = true)
+            .replace("&tab;", "\t", ignoreCase = true)
+            .replace("&newline;", "\n", ignoreCase = true)
         current = HEX_ENTITY.replace(current) {
             val code = it.groupValues[1].toIntOrNull(16) ?: return@replace ""
-            code.toChar().toString()
+            if (code in 1..0x10FFFF && Character.isValidCodePoint(code)) String(Character.toChars(code)) else ""
         }
         current = DEC_ENTITY.replace(current) {
             val code = it.groupValues[1].toIntOrNull(10) ?: return@replace ""
-            code.toChar().toString()
+            if (code in 1..0x10FFFF && Character.isValidCodePoint(code)) String(Character.toChars(code)) else ""
         }
         repeat(3) {
             val decoded = runCatching {

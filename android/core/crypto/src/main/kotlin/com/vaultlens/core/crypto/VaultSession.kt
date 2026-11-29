@@ -1,5 +1,9 @@
 package com.vaultlens.core.crypto
 
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import com.vaultlens.core.contracts.requireUuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -12,7 +16,13 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import java.security.KeyStore
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 enum class LockReason {
     MANUAL,
@@ -85,6 +95,10 @@ class VaultSession {
 
     fun currentGeneration(): Long = generationCounter.get()
 
+    suspend fun remainingLockoutMs(nowMs: Long = System.currentTimeMillis()): Long = mutex.withLock {
+        (lockoutUntilMs - nowMs).coerceAtLeast(0L)
+    }
+
     suspend fun unlock(
         profileId: String,
         password: String,
@@ -113,6 +127,89 @@ class VaultSession {
         // Clear any prior active scope cleanly before installing the new one
         clearActiveScopeLocked()
 
+        consecutiveFailures = 0
+        lockoutUntilMs = 0L
+        val generation = generationCounter.incrementAndGet()
+        val job = SupervisorJob()
+        coroutineScope = CoroutineScope(job)
+        val access = VaultAccessScope(
+            profileId = profileId,
+            namespace = envelope.namespace,
+            keyId = envelope.keyId,
+            unlockGeneration = generation,
+            policyEpoch = policyEpoch,
+            dek = dek,
+            job = job,
+        )
+        activeScope = access
+        _isUnlocked.value = true
+        _events.tryEmit(VaultSessionEvent.Unlocked(profileId, generation))
+        access
+    }
+
+    /**
+     * Seals the active unlocked Vault DEK using hardware-backed AndroidKeyStore AES-GCM
+     * (and optionally an already-authenticated [BiometricPrompt.CryptoObject] cipher) so
+     * subsequent biometric unlocks work without storing any plaintext passphrase.
+     */
+    suspend fun sealBiometricQuickUnlock(
+        access: VaultAccessScope,
+        requireUserAuth: Boolean = false,
+        alias: String = VaultBiometricKeyStore.DEFAULT_KEY_ALIAS,
+        cipherOverride: Cipher? = null,
+    ): BiometricSealedEnvelope = mutex.withLock {
+        val current = activeScope
+        if (current !== access || access.job.isCancelled || generationCounter.get() != access.unlockGeneration) {
+            throw CryptoPolicyException("STALE_OPERATION")
+        }
+        val rawDek = access.dek.key.encoded ?: throw CryptoPolicyException("POLICY_DENIED")
+        try {
+            VaultBiometricKeyStore.sealDek(
+                rawDek = rawDek,
+                namespace = access.namespace,
+                keyId = access.keyId,
+                alias = alias,
+                requireUserAuth = requireUserAuth,
+                cipherOverride = cipherOverride,
+            )
+        } finally {
+            rawDek.fill(0)
+        }
+    }
+
+    /**
+     * Unlocks the Vault session from a hardware-wrapped [BiometricSealedEnvelope], verifying
+     * the unsealed DEK against [envelope]'s canary and enforcing the same rate-limiting backoff.
+     */
+    suspend fun unlockWithBiometric(
+        profileId: String,
+        sealed: BiometricSealedEnvelope,
+        envelope: KeyEnvelope,
+        policyEpoch: Long,
+        cipherOverride: Cipher? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        readOnly: Boolean = false,
+    ): VaultAccessScope = mutex.withLock {
+        if (nowMs < lockoutUntilMs) {
+            throw CryptoPolicyException("POLICY_DENIED")
+        }
+        val dek = try {
+            val rawDek = VaultBiometricKeyStore.unsealDek(sealed, cipherOverride = cipherOverride)
+            KeyEnvelopeService.verifyCanaryAndCreateDek(
+                rawDek = rawDek,
+                envelope = envelope,
+                namespace = sealed.namespace,
+                keyId = sealed.keyId,
+                canEncrypt = !readOnly,
+            )
+        } catch (_: Exception) {
+            consecutiveFailures += 1
+            val backoffMs = minOf(MAX_BACKOFF_MS, BASE_BACKOFF_MS shl minOf(consecutiveFailures - 1, 7))
+            lockoutUntilMs = nowMs + backoffMs
+            throw CryptoPolicyException("POLICY_DENIED")
+        }
+
+        clearActiveScopeLocked()
         consecutiveFailures = 0
         lockoutUntilMs = 0L
         val generation = generationCounter.incrementAndGet()
@@ -167,4 +264,253 @@ class VaultSession {
         const val BASE_BACKOFF_MS = 500L
         const val MAX_BACKOFF_MS = 60_000L
     }
+}
+
+@Serializable
+data class BiometricSealedEnvelope(
+    val alias: String,
+    val namespace: String,
+    val keyId: String,
+    val iv: String,
+    val ciphertext: String,
+) {
+    init {
+        require(alias.isNotBlank() && alias.length <= 128) { "INVALID_INPUT" }
+        requireUuid(namespace, "namespace")
+        requireUuid(keyId, "keyId")
+        require(iv.length == 16) { "INVALID_INPUT" }
+        require(ciphertext.length in 22..2048) { "INVALID_INPUT" }
+    }
+}
+
+/**
+ * Hardware-backed AndroidKeyStore AES-256-GCM wrapping helper for biometric / quick Vault unlock.
+ * Gracefully reports [isSupported] = false on JVM / Robolectric where AndroidKeyStore is absent,
+ * and never persists plaintext passphrases or unwrapped DEKs.
+ */
+object VaultBiometricKeyStore {
+    const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    const val DEFAULT_KEY_ALIAS = "vaultlens_biometric_dek_wrap_v1"
+    private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val GCM_TAG_BITS = 128
+    private const val GCM_TAG_BYTES = 16
+    private const val IV_BYTES = 12
+    private const val PURPOSE_DEK = "biometric-dek"
+    private const val PURPOSE_PASSPHRASE = "biometric-passphrase"
+
+    fun isSupported(): Boolean = runCatching {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE)
+        ks.load(null)
+        true
+    }.getOrDefault(false)
+
+    fun hasKey(alias: String = DEFAULT_KEY_ALIAS): Boolean {
+        if (!isSupported()) return false
+        return runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            ks.containsAlias(alias)
+        }.getOrDefault(false)
+    }
+
+    fun deleteKey(alias: String = DEFAULT_KEY_ALIAS): Boolean {
+        if (!isSupported()) return false
+        return runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(alias)) {
+                ks.deleteEntry(alias)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    fun createEncryptCipher(
+        alias: String = DEFAULT_KEY_ALIAS,
+        requireUserAuth: Boolean = true,
+    ): Cipher? {
+        if (!isSupported()) return null
+        return runCatching {
+            val key = getOrCreateKey(alias, requireUserAuth)
+            Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
+                init(Cipher.ENCRYPT_MODE, key)
+            }
+        }.getOrNull()
+    }
+
+    fun createDecryptCipher(sealed: BiometricSealedEnvelope): Cipher? {
+        if (!isSupported()) return null
+        return runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val key = ks.getKey(sealed.alias, null) as? SecretKey ?: return null
+            val iv = Base64UrlCodec.decode(sealed.iv, IV_BYTES, IV_BYTES)
+            Cipher.getInstance(AES_GCM_TRANSFORMATION).apply {
+                init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            }
+        }.getOrNull()
+    }
+
+    fun sealDek(
+        rawDek: ByteArray,
+        namespace: String,
+        keyId: String,
+        alias: String = DEFAULT_KEY_ALIAS,
+        requireUserAuth: Boolean = false,
+        cipherOverride: Cipher? = null,
+    ): BiometricSealedEnvelope {
+        if (rawDek.size != 32) throw CryptoPolicyException("INVALID_INPUT")
+        return sealBytesInternal(
+            purpose = PURPOSE_DEK,
+            plaintext = rawDek,
+            namespace = namespace,
+            keyId = keyId,
+            alias = alias,
+            requireUserAuth = requireUserAuth,
+            cipherOverride = cipherOverride,
+        )
+    }
+
+    fun unsealDek(
+        sealed: BiometricSealedEnvelope,
+        cipherOverride: Cipher? = null,
+    ): ByteArray = unsealBytesInternal(
+        purpose = PURPOSE_DEK,
+        sealed = sealed,
+        minPlainBytes = 32,
+        maxPlainBytes = 32,
+        cipherOverride = cipherOverride,
+    )
+
+    fun sealPassphrase(
+        passphrase: String,
+        namespace: String,
+        keyId: String,
+        alias: String = DEFAULT_KEY_ALIAS,
+        requireUserAuth: Boolean = false,
+        cipherOverride: Cipher? = null,
+    ): BiometricSealedEnvelope {
+        val utf8 = passphrase.toByteArray(Charsets.UTF_8)
+        if (utf8.isEmpty() || utf8.size > KdfSpec.MAX_PASSWORD_UTF8_BYTES) {
+            utf8.fill(0)
+            throw CryptoPolicyException("INVALID_INPUT")
+        }
+        return try {
+            sealBytesInternal(
+                purpose = PURPOSE_PASSPHRASE,
+                plaintext = utf8,
+                namespace = namespace,
+                keyId = keyId,
+                alias = alias,
+                requireUserAuth = requireUserAuth,
+                cipherOverride = cipherOverride,
+            )
+        } finally {
+            utf8.fill(0)
+        }
+    }
+
+    fun unsealPassphrase(
+        sealed: BiometricSealedEnvelope,
+        cipherOverride: Cipher? = null,
+    ): ByteArray = unsealBytesInternal(
+        purpose = PURPOSE_PASSPHRASE,
+        sealed = sealed,
+        minPlainBytes = 1,
+        maxPlainBytes = KdfSpec.MAX_PASSWORD_UTF8_BYTES,
+        cipherOverride = cipherOverride,
+    )
+
+    private fun sealBytesInternal(
+        purpose: String,
+        plaintext: ByteArray,
+        namespace: String,
+        keyId: String,
+        alias: String,
+        requireUserAuth: Boolean,
+        cipherOverride: Cipher?,
+    ): BiometricSealedEnvelope {
+        requireUuid(namespace, "namespace")
+        requireUuid(keyId, "keyId")
+        val cipher = cipherOverride ?: createEncryptCipher(alias = alias, requireUserAuth = requireUserAuth)
+            ?: throw CryptoPolicyException("POLICY_DENIED")
+        return try {
+            val iv = cipher.iv ?: throw CryptoPolicyException("POLICY_DENIED")
+            if (iv.size != IV_BYTES) throw CryptoPolicyException("POLICY_DENIED")
+            cipher.updateAAD(aadFor(purpose, namespace, keyId, alias))
+            val encrypted = cipher.doFinal(plaintext)
+            BiometricSealedEnvelope(
+                alias = alias,
+                namespace = namespace,
+                keyId = keyId,
+                iv = Base64UrlCodec.encode(iv),
+                ciphertext = Base64UrlCodec.encode(encrypted),
+            )
+        } catch (e: CryptoPolicyException) {
+            throw e
+        } catch (_: Exception) {
+            throw CryptoPolicyException("POLICY_DENIED")
+        }
+    }
+
+    private fun unsealBytesInternal(
+        purpose: String,
+        sealed: BiometricSealedEnvelope,
+        minPlainBytes: Int,
+        maxPlainBytes: Int,
+        cipherOverride: Cipher?,
+    ): ByteArray {
+        val cipher = cipherOverride ?: createDecryptCipher(sealed)
+            ?: throw CryptoPolicyException("POLICY_DENIED")
+        var ciphertext: ByteArray? = null
+        return try {
+            val decoded = Base64UrlCodec.decode(
+                sealed.ciphertext,
+                minPlainBytes + GCM_TAG_BYTES,
+                maxPlainBytes + GCM_TAG_BYTES,
+            ).also { ciphertext = it }
+            cipher.updateAAD(aadFor(purpose, sealed.namespace, sealed.keyId, sealed.alias))
+            val plain = cipher.doFinal(decoded)
+            if (plain.size !in minPlainBytes..maxPlainBytes) {
+                plain.fill(0)
+                throw CryptoPolicyException("POLICY_DENIED")
+            }
+            plain
+        } catch (e: CryptoPolicyException) {
+            throw e
+        } catch (_: Exception) {
+            throw CryptoPolicyException("POLICY_DENIED")
+        } finally {
+            ciphertext?.fill(0)
+        }
+    }
+
+    private fun getOrCreateKey(alias: String, requireUserAuth: Boolean): SecretKey {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
+
+        val builder = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .setInvalidatedByBiometricEnrollment(true)
+
+        if (requireUserAuth) {
+            builder.setUserAuthenticationRequired(true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+            } else {
+                @Suppress("DEPRECATION")
+                builder.setUserAuthenticationValidityDurationSeconds(-1)
+            }
+        }
+
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        generator.init(builder.build())
+        return generator.generateKey()
+    }
+
+    internal fun aadFor(purpose: String, namespace: String, keyId: String, alias: String): ByteArray =
+        """[1,"$purpose","$namespace","$keyId","$alias"]""".toByteArray(Charsets.UTF_8)
 }

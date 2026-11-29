@@ -57,11 +57,18 @@ class VaultCipher(
             }
             val iv = ByteArray(IV_BYTES)
             random.nextBytes(iv)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, dek.key, GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.updateAAD(EnvelopeAad.authenticatedData(expected))
-            val encrypted = cipher.doFinal(dataCopy)
+            val encrypted = try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, dek.key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                cipher.updateAAD(EnvelopeAad.authenticatedData(expected))
+                cipher.doFinal(dataCopy)
+            } catch (_: Exception) {
+                iv.fill(0)
+                throw CryptoPolicyException(if (ctx.isCancelled()) "STALE_OPERATION" else "POLICY_DENIED")
+            }
             if (ctx.isCancelled()) {
+                iv.fill(0)
+                encrypted.fill(0)
                 throw CryptoPolicyException("STALE_OPERATION")
             }
             return CiphertextEnvelope(
@@ -96,17 +103,19 @@ class VaultCipher(
             if (!expectedAad.contentEquals(claimedAad)) {
                 throw CryptoPolicyException("POLICY_DENIED")
             }
+            var iv: ByteArray? = null
+            var ciphertext: ByteArray? = null
             return try {
-                val iv = Base64UrlCodec.decode(envelope.iv, IV_BYTES, IV_BYTES)
-                val ciphertext = Base64UrlCodec.decode(
+                val decodedIv = Base64UrlCodec.decode(envelope.iv, IV_BYTES, IV_BYTES).also { iv = it }
+                val decodedCiphertext = Base64UrlCodec.decode(
                     envelope.ciphertext,
                     16,
                     CiphertextEnvelope.MAX_ENVELOPE_BYTES + 16,
-                )
+                ).also { ciphertext = it }
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, dek.key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                cipher.init(Cipher.DECRYPT_MODE, dek.key, GCMParameterSpec(GCM_TAG_BITS, decodedIv))
                 cipher.updateAAD(expectedAad)
-                val result = cipher.doFinal(ciphertext)
+                val result = cipher.doFinal(decodedCiphertext)
                 if (isCancelled()) {
                     result.fill(0)
                     throw CryptoPolicyException("POLICY_DENIED")
@@ -114,6 +123,9 @@ class VaultCipher(
                 result
             } catch (_: Exception) {
                 throw CryptoPolicyException("POLICY_DENIED")
+            } finally {
+                iv?.fill(0)
+                ciphertext?.fill(0)
             }
         }
     }
