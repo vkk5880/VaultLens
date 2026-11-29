@@ -31,8 +31,8 @@ export class DeviceHost{
   this.#preparing=true;const generation=this.#generation;
   try{
    const {openDeviceAI,DeviceAdapter,deviceConstraints}=await import('./adapters/device');
-   if(signal.aborted||generation!==this.#generation||!allowed()||this.release.config.state!=='configured')throw new Error('POLICY_DENIED');
-   const {ai,dispose}=openDeviceAI(this.release.config.config);
+   if(signal.aborted||generation!==this.#generation||!allowed())throw new Error('POLICY_DENIED');
+   const {ai,dispose}=openDeviceAI(this.release.config.state==='configured'?this.release.config.config:undefined);
    this.#dispose=dispose;
    const authority={current:this.current,verified:()=>this.enabled,prepareAllowed:allowed};
    const device=new DeviceAdapter(ai,authority);
