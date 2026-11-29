@@ -264,10 +264,52 @@ describe('UI-02.04 dialogs and drawers', () => {
       const css = readFileSync(OVERLAY_CSS_PATH, 'utf8');
       expect(css).toContain('.vl-overlay-scrim');
       expect(css).toContain('.vl-drawer');
+      expect(css).toContain('var(--vl-drawer-width, 340px)');
+      expect(css).toContain('@media (prefers-reduced-motion: reduce)');
       expect(css).toContain('.vl-split-pane');
       expect(css).toContain('.vl-split-pane__handle');
     } finally {
       view.unmount();
+    }
+  });
+
+  it('ref-counts background inert lock across overlapping modals without permanently locking background siblings', () => {
+    const sibling = document.createElement('div');
+    document.body.appendChild(sibling);
+    const view = renderIntoBody(
+      createElement(
+        'div',
+        null,
+        createElement(UiDrawer, { open: true, mode: 'overlay', onClose: () => {}, title: 'Drawer A' }, 'A'),
+        createElement(UiDialog, { open: true, onClose: () => {}, title: 'Dialog B' }, 'B'),
+      ),
+    );
+    try {
+      expect(sibling.hasAttribute('inert')).toBe(true);
+      // Close Drawer A first while Dialog B stays open
+      view.rerender(
+        createElement(
+          'div',
+          null,
+          createElement(UiDrawer, { open: false, mode: 'overlay', onClose: () => {}, title: 'Drawer A' }, 'A'),
+          createElement(UiDialog, { open: true, onClose: () => {}, title: 'Dialog B' }, 'B'),
+        ),
+      );
+      expect(sibling.hasAttribute('inert')).toBe(true);
+      // Now close Dialog B -> background must unlock cleanly
+      view.rerender(
+        createElement(
+          'div',
+          null,
+          createElement(UiDrawer, { open: false, mode: 'overlay', onClose: () => {}, title: 'Drawer A' }, 'A'),
+          createElement(UiDialog, { open: false, onClose: () => {}, title: 'Dialog B' }, 'B'),
+        ),
+      );
+      expect(sibling.hasAttribute('inert')).toBe(false);
+      expect(sibling.getAttribute('aria-hidden')).toBeNull();
+    } finally {
+      view.unmount();
+      sibling.remove();
     }
   });
 });

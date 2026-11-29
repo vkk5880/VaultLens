@@ -240,6 +240,7 @@ describe('UI-02.05 menus, notifications and empty states', () => {
       const reducedBlock = css.slice(css.lastIndexOf('@media (prefers-reduced-motion: reduce)'));
       expect(reducedBlock).toContain('.vl-skeleton__line');
       expect(reducedBlock).toContain('animation: none');
+      expect(css).not.toMatch(/\.vl-toast-status--empty\s*\{\s*display:\s*none/);
     } finally {
       view.unmount();
     }

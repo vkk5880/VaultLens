@@ -671,6 +671,13 @@
   font-weight: var(--font-weight-nav);
 }
 
+.vl-chip-group .vl-chip {
+  border: 0;
+  background-color: transparent;
+  padding: 2px 6px 2px 2px;
+  min-height: 24px;
+}
+
 .vl-chip__index {
   font-family: var(--font-mono);
   font-weight: 600;
@@ -749,6 +756,14 @@
 @media (max-width: 767px), (pointer: coarse) {
   .vl-tab,
   .vl-chip {
+    min-width: var(--touch-target-min);
+    min-height: var(--touch-target-min);
+  }
+
+  .vl-chip-group__remove {
+    width: var(--touch-target-min);
+    min-width: var(--touch-target-min);
+    height: var(--touch-target-min);
     min-height: var(--touch-target-min);
   }
 }
@@ -925,7 +940,17 @@
 }
 
 .vl-toast-status--empty {
-  display: none;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  margin: -1px;
+  border: 0;
+  box-shadow: none;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
 }
 
 .vl-toast-status--privacy {

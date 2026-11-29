@@ -97,7 +97,7 @@
 }
 
 .vl-drawer {
-  width: min(100%, 340px);
+  width: min(100%, var(--vl-drawer-width, 340px));
   height: 100dvh;
   max-height: 100dvh;
   display: flex;
@@ -233,5 +233,16 @@
     min-width: 0;
     max-width: 100%;
     border-top: 1px solid var(--color-border);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-overlay-dialog,
+  .vl-drawer--overlay {
+    animation: none;
+  }
+
+  .vl-split-pane__grip {
+    transition: none;
   }
 }

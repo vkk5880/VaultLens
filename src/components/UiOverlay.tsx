@@ -1,5 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react';
+import type {
+  CSSProperties,
+  KeyboardEvent as ReactKeyboardEvent,
+  ReactNode,
+  RefObject,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { UiButton } from './UiButton';
 import './ui-overlay.css';
@@ -13,16 +18,93 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
+function isHiddenOrInertWithin(el: HTMLElement, boundary: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur && cur !== boundary) {
+    if (
+      cur.hasAttribute('hidden') ||
+      cur.getAttribute('aria-hidden') === 'true' ||
+      cur.hasAttribute('inert') ||
+      Boolean(cur.inert)
+    ) {
+      return true;
+    }
+    if (cur instanceof HTMLFieldSetElement && cur.disabled) {
+      return true;
+    }
+    const parent: HTMLElement | null = cur.parentElement;
+    if (
+      parent instanceof HTMLDetailsElement &&
+      !parent.open &&
+      cur.tagName !== 'SUMMARY'
+    ) {
+      return true;
+    }
+    cur = parent;
+  }
+  return false;
+}
+
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    el => !el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true',
+    el => !isHiddenOrInertWithin(el, container),
   );
 }
 
-interface BackgroundSnapshot {
-  element: HTMLElement;
+interface BackgroundLockEntry {
+  count: number;
   hadInert: boolean;
   prevAriaHidden: string | null;
+}
+
+const backgroundLockMap = new Map<HTMLElement, BackgroundLockEntry>();
+
+function acquireBackgroundLocks(portalNode: HTMLDivElement | null): HTMLElement[] {
+  const locked: HTMLElement[] = [];
+  for (const child of Array.from(document.body.children)) {
+    if (!(child instanceof HTMLElement)) continue;
+    if (portalNode && (child === portalNode || child.contains(portalNode))) continue;
+    if (child.classList.contains('vl-overlay-portal')) continue;
+
+    const existing = backgroundLockMap.get(child);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      backgroundLockMap.set(child, {
+        count: 1,
+        hadInert: child.hasAttribute('inert') || Boolean(child.inert),
+        prevAriaHidden: child.getAttribute('aria-hidden'),
+      });
+      child.inert = true;
+      child.setAttribute('inert', '');
+      child.setAttribute('aria-hidden', 'true');
+    }
+    locked.push(child);
+  }
+  return locked;
+}
+
+function releaseBackgroundLocks(locked: readonly HTMLElement[]) {
+  for (const element of locked) {
+    const entry = backgroundLockMap.get(element);
+    if (!entry) continue;
+    entry.count -= 1;
+    if (entry.count <= 0) {
+      backgroundLockMap.delete(element);
+      if (entry.hadInert) {
+        element.inert = true;
+        element.setAttribute('inert', '');
+      } else {
+        element.inert = false;
+        element.removeAttribute('inert');
+      }
+      if (entry.prevAriaHidden === null) {
+        element.removeAttribute('aria-hidden');
+      } else {
+        element.setAttribute('aria-hidden', entry.prevAriaHidden);
+      }
+    }
+  }
 }
 
 function useModalLayer({
@@ -44,6 +126,8 @@ function useModalLayer({
   onCloseRef.current = onClose;
   const closeDisabledRef = useRef(closeDisabled);
   closeDisabledRef.current = closeDisabled;
+  const initialFocusPropRef = useRef(initialFocusRef);
+  initialFocusPropRef.current = initialFocusRef;
   const triggerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -52,53 +136,27 @@ function useModalLayer({
     triggerRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-    const snapshots: BackgroundSnapshot[] = [];
-    const portalNode = portalRef.current;
-
-    for (const child of Array.from(document.body.children)) {
-      if (!(child instanceof HTMLElement)) continue;
-      if (portalNode && (child === portalNode || child.contains(portalNode))) continue;
-      snapshots.push({
-        element: child,
-        hadInert: child.hasAttribute('inert') || Boolean(child.inert),
-        prevAriaHidden: child.getAttribute('aria-hidden'),
-      });
-      child.inert = true;
-      child.setAttribute('inert', '');
-      child.setAttribute('aria-hidden', 'true');
-    }
+    const lockedElements = acquireBackgroundLocks(portalRef.current);
 
     const panel = panelRef.current;
     if (panel) {
+      const preferred = initialFocusPropRef.current?.current;
       const target =
-        initialFocusRef?.current && panel.contains(initialFocusRef.current)
-          ? initialFocusRef.current
+        preferred && panel.contains(preferred)
+          ? preferred
           : getFocusableElements(panel)[0] ?? panel;
       target.focus();
     }
 
     return () => {
-      for (const snap of snapshots) {
-        if (snap.hadInert) {
-          snap.element.inert = true;
-          snap.element.setAttribute('inert', '');
-        } else {
-          snap.element.inert = false;
-          snap.element.removeAttribute('inert');
-        }
-        if (snap.prevAriaHidden === null) {
-          snap.element.removeAttribute('aria-hidden');
-        } else {
-          snap.element.setAttribute('aria-hidden', snap.prevAriaHidden);
-        }
-      }
+      releaseBackgroundLocks(lockedElements);
 
       if (triggerRef.current && triggerRef.current.isConnected) {
         triggerRef.current.focus();
       }
       triggerRef.current = null;
     };
-  }, [open, portalRef, panelRef, initialFocusRef]);
+  }, [open, portalRef, panelRef]);
 
   function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.key === 'Escape') {
@@ -335,12 +393,14 @@ export function UiDrawer({
     </>
   );
 
+  const drawerStyle = { '--vl-drawer-width': `${width}px` } as CSSProperties;
+
   if (mode === 'docked') {
     return (
       <aside
         aria-labelledby={titleId}
         aria-describedby={description ? descId : undefined}
-        style={{ width: `min(100%, ${width}px)` }}
+        style={drawerStyle}
         className={drawerClass}
         onKeyDown={event => {
           if (event.key === 'Escape' && !event.repeat && !closeDisabled) {
@@ -375,7 +435,7 @@ export function UiDrawer({
           aria-labelledby={titleId}
           aria-describedby={description ? descId : undefined}
           tabIndex={-1}
-          style={{ width: `min(100%, ${width}px)` }}
+          style={drawerStyle}
           className={drawerClass}
           onKeyDown={handleKeyDown}
         >
@@ -422,7 +482,13 @@ export function UiSplitPane({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [uncontrolledWidth, setUncontrolledWidth] = useState(safeDefault);
-  const activeDragRef = useRef(false);
+  const stopActiveDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      stopActiveDragRef.current?.();
+    };
+  }, []);
 
   const currentWidth = clampWidth(
     controlledWidth ?? uncontrolledWidth,
@@ -446,9 +512,8 @@ export function UiSplitPane({
     onWidthChange?.(clamped);
   }
 
-  function startDrag(startX: number) {
-    if (activeDragRef.current) return;
-    activeDragRef.current = true;
+  function startDrag(startX: number, kind: 'mouse' | 'pointer') {
+    if (stopActiveDragRef.current) return;
     const startWidth = currentWidth;
 
     function handleMove(clientX: number) {
@@ -465,19 +530,26 @@ export function UiSplitPane({
     }
 
     function stopDrag() {
-      activeDragRef.current = false;
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', stopDrag);
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', stopDrag);
-      window.removeEventListener('pointercancel', stopDrag);
+      stopActiveDragRef.current = null;
+      if (kind === 'pointer') {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', stopDrag);
+        window.removeEventListener('pointercancel', stopDrag);
+      } else {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', stopDrag);
+      }
     }
 
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', stopDrag);
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', stopDrag);
-    window.addEventListener('pointercancel', stopDrag);
+    stopActiveDragRef.current = stopDrag;
+    if (kind === 'pointer') {
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', stopDrag);
+      window.addEventListener('pointercancel', stopDrag);
+    } else {
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', stopDrag);
+    }
   }
 
   function handleSeparatorKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
@@ -519,11 +591,11 @@ export function UiSplitPane({
         className="vl-split-pane__handle"
         onMouseDown={event => {
           event.preventDefault();
-          startDrag(event.clientX);
+          startDrag(event.clientX, 'mouse');
         }}
         onPointerDown={event => {
           event.preventDefault();
-          startDrag(event.clientX);
+          startDrag(event.clientX, 'pointer');
         }}
         onDoubleClick={() => commitWidth(safeDefault)}
         onKeyDown={handleSeparatorKeyDown}

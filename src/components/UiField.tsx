@@ -154,19 +154,27 @@ export function UiPasswordInput({
   className,
   disabled = false,
   value,
+  defaultValue,
+  onChange,
   'aria-describedby': ariaDescribedBy,
   ref,
   ...rest
 }: UiPasswordInputProps) {
   const [revealed, setRevealed] = useState(false);
+  const [uncontrolledNonEmpty, setUncontrolledNonEmpty] = useState(
+    defaultValue !== undefined && String(defaultValue).length > 0,
+  );
+
+  const hasValue =
+    value !== undefined ? String(value).length > 0 : uncontrolledNonEmpty;
 
   useEffect(() => {
-    if (disabled || value === '') {
+    if (disabled || !hasValue) {
       setRevealed(false);
     }
-  }, [disabled, value]);
+  }, [disabled, hasValue]);
 
-  const effectiveRevealed = revealed && !disabled && value !== '';
+  const effectiveRevealed = revealed && !disabled && hasValue;
   const controlClass = [
     'vl-field__control',
     'vl-field__control--with-trailing',
@@ -174,6 +182,17 @@ export function UiPasswordInput({
   ]
     .filter(Boolean)
     .join(' ');
+
+  function handlePasswordChange(event: ChangeEvent<HTMLInputElement>) {
+    if (value === undefined) {
+      const nextNonEmpty = event.target.value.length > 0;
+      setUncontrolledNonEmpty(nextNonEmpty);
+      if (!nextNonEmpty) {
+        setRevealed(false);
+      }
+    }
+    onChange?.(event);
+  }
 
   return (
     <UiFieldShell
@@ -192,7 +211,8 @@ export function UiPasswordInput({
             ref={ref}
             type={effectiveRevealed ? 'text' : 'password'}
             disabled={disabled}
-            {...(value !== undefined ? { value } : {})}
+            {...(value !== undefined ? { value } : { defaultValue })}
+            onChange={handlePasswordChange}
             className={controlClass}
           />
           <span className="vl-field__trailing">
@@ -202,9 +222,13 @@ export function UiPasswordInput({
               iconSize={18}
               aria-label={effectiveRevealed ? 'Hide password' : 'Show password'}
               aria-pressed={effectiveRevealed}
-              disabled={disabled}
+              disabled={disabled || !hasValue}
               className="vl-field__action-btn"
-              onClick={() => setRevealed(prev => !prev)}
+              onClick={() => {
+                if (!disabled && hasValue) {
+                  setRevealed(prev => !prev);
+                }
+              }}
             />
           </span>
         </div>
@@ -258,15 +282,21 @@ export function UiSearchInput({
   }
 
   function handleClear() {
-    if (value === undefined) {
-      setUncontrolledValue('');
-      if (internalRef.current) {
-        internalRef.current.value = '';
-      }
-    }
     if (onClear) {
+      if (value === undefined) {
+        setUncontrolledValue('');
+        if (internalRef.current) {
+          internalRef.current.value = '';
+        }
+      }
       onClear();
     } else if (onValueChange) {
+      if (value === undefined) {
+        setUncontrolledValue('');
+        if (internalRef.current) {
+          internalRef.current.value = '';
+        }
+      }
       onValueChange('');
     } else if (onChange && internalRef.current) {
       const setter = Object.getOwnPropertyDescriptor(
@@ -275,6 +305,14 @@ export function UiSearchInput({
       )?.set;
       setter?.call(internalRef.current, '');
       internalRef.current.dispatchEvent(new Event('input', { bubbles: true }));
+      if (value === undefined) {
+        setUncontrolledValue('');
+      }
+    } else if (value === undefined) {
+      setUncontrolledValue('');
+      if (internalRef.current) {
+        internalRef.current.value = '';
+      }
     }
     internalRef.current?.focus();
   }

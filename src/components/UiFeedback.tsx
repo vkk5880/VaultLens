@@ -37,21 +37,28 @@ export function UiMenu({
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [open, setOpen] = useState(false);
   const focusTargetRef = useRef<'first' | 'last'>('first');
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
 
   useEffect(() => {
     if (!open) return;
 
+    const currentItems = itemsRef.current;
     const indices =
       focusTargetRef.current === 'last'
-        ? Array.from({ length: items.length }, (_, i) => items.length - 1 - i)
-        : Array.from({ length: items.length }, (_, i) => i);
+        ? Array.from({ length: currentItems.length }, (_, i) => currentItems.length - 1 - i)
+        : Array.from({ length: currentItems.length }, (_, i) => i);
 
     for (const index of indices) {
-      if (!items[index]?.disabled) {
+      if (!currentItems[index]?.disabled) {
         itemRefs.current[index]?.focus();
         break;
       }
     }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
 
     function handleOutside(event: MouseEvent | PointerEvent) {
       const target = event.target;
@@ -67,7 +74,7 @@ export function UiMenu({
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('pointerdown', handleOutside);
     };
-  }, [open, items]);
+  }, [open]);
 
   function openMenu(target: 'first' | 'last') {
     focusTargetRef.current = target;
@@ -217,6 +224,7 @@ export function UiMenu({
                 }}
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 aria-disabled={item.disabled ? 'true' : undefined}
                 className={itemClass}
                 onClick={() => {
@@ -357,7 +365,18 @@ export function UiProgress({
   const percent = isDeterminate ? Math.round(value * 100) : null;
 
   return (
-    <div className={className ? `vl-progress ${className}` : 'vl-progress'}>
+    <div
+      className={className ? `vl-progress ${className}` : 'vl-progress'}
+      {...(variant === 'spinner'
+        ? {
+            role: 'progressbar',
+            'aria-label': label,
+            ...(percent !== null
+              ? { 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': percent }
+              : {}),
+          }
+        : {})}
+    >
       <div className="vl-progress__header">
         <span className="vl-progress__label">
           {variant === 'spinner' ? (

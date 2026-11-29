@@ -119,7 +119,12 @@ export function UiTabs({
   variant = 'segmented',
   className,
 }: UiTabsProps) {
+  const instanceId = useId();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const hasEnabledActive = tabs.some(
+    tab => tab.id === activeId && !tab.disabled,
+  );
+  const fallbackTabIndex = tabs.findIndex(tab => !tab.disabled);
 
   function moveFocus(startIndex: number, step: 1 | -1) {
     const count = tabs.length;
@@ -178,6 +183,9 @@ export function UiTabs({
     <div role="tablist" aria-label={label} className={classes}>
       {tabs.map((tab, index) => {
         const isActive = tab.id === activeId;
+        const isTabStop = hasEnabledActive
+          ? isActive
+          : index === fallbackTabIndex;
         const tabClass = isActive ? 'vl-tab vl-selected' : 'vl-tab';
         return (
           <button
@@ -187,11 +195,11 @@ export function UiTabs({
             }}
             type="button"
             role="tab"
-            id={`tab-${tab.id}`}
+            id={`${instanceId}-tab-${tab.id}`}
             aria-selected={isActive}
             aria-controls={tab.panelId}
             disabled={tab.disabled}
-            tabIndex={isActive ? 0 : -1}
+            tabIndex={isTabStop ? 0 : -1}
             className={tabClass}
             onClick={() => {
               if (!tab.disabled) {
@@ -253,6 +261,7 @@ export function UiChip({
           <button
             type="button"
             className={selected ? 'vl-chip vl-selected' : 'vl-chip'}
+            aria-pressed={selected ? true : undefined}
             disabled={disabled}
             onClick={onClick}
           >
@@ -328,7 +337,7 @@ export function UiStatusPill({
   className,
 }: UiStatusPillProps) {
   const effectiveTone: UiStatusTone =
-    pending && tone === 'privacy' ? 'warning' : pending ? tone : tone;
+    pending && tone !== 'neutral' ? 'warning' : tone;
   const effectiveIcon =
     icon ?? (pending ? 'refresh' : DEFAULT_STATUS_ICONS[effectiveTone]);
   const classes = ['vl-pill', `vl-pill--${effectiveTone}`, className ?? '']

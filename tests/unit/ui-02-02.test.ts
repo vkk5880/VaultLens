@@ -243,4 +243,35 @@ describe('UI-02.02 text fields, selects and validation', () => {
       view.unmount();
     }
   });
+
+  it('guards empty password toggle from pre-revealing next keystroke and propagates uncontrolled UiSearchInput clear onChange', () => {
+    const onSearchChange = vi.fn();
+    function PwHarness({ value }: { value: string }) {
+      return createElement(
+        'div',
+        null,
+        createElement(UiPasswordInput, { label: 'Vault passphrase', value, onChange: () => {} }),
+        createElement(UiSearchInput, { label: 'Quick find', defaultValue: 'alpha', onChange: e => onSearchChange(e.target.value) }),
+      );
+    }
+    const view = renderIntoBody(createElement(PwHarness, { value: '' }));
+    try {
+      const toggle = view.host.querySelector('button[aria-label="Show password"]') as HTMLButtonElement;
+      expect(toggle.disabled).toBe(true);
+      act(() => {
+        toggle.click();
+      });
+      view.rerender(createElement(PwHarness, { value: 's' }));
+      const pwInput = view.host.querySelector('input') as HTMLInputElement;
+      expect(pwInput.type).toBe('password');
+
+      const clearBtn = view.host.querySelector('button[aria-label="Clear search"]') as HTMLButtonElement;
+      act(() => {
+        clearBtn.click();
+      });
+      expect(onSearchChange).toHaveBeenCalledWith('');
+    } finally {
+      view.unmount();
+    }
+  });
 });
