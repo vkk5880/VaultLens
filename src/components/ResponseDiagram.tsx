@@ -394,9 +394,17 @@ function sanitizeSvgElement(
   }
 
   if (tag === 'svg' && zoom !== undefined) {
+    const viewBoxWidth = element
+      .getAttribute('viewBox')
+      ?.trim()
+      .split(/\s+/)[2];
+    const naturalWidth = viewBoxWidth ? Number(viewBoxWidth) : 0;
     props['className'] = 'vl-diagram__svg';
     props['style'] = {
-      width: `${zoom}%`,
+      width:
+        Number.isFinite(naturalWidth) && naturalWidth > 0
+          ? `${Math.round((naturalWidth * zoom) / 100)}px`
+          : `${zoom}%`,
       height: 'auto',
       maxWidth: 'none',
     };
@@ -629,6 +637,7 @@ export function ResponseDiagram({
   function handlePointerDown(event: PointerEvent<HTMLDivElement>) {
     const el = viewportRef.current;
     if (!el || event.button !== 0) return;
+    el.setPointerCapture?.(event.pointerId);
     panOriginRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -646,7 +655,11 @@ export function ResponseDiagram({
     el.scrollTop = origin.scrollTop - (event.clientY - origin.startY);
   }
 
-  function handlePointerEnd() {
+  function handlePointerEnd(event: PointerEvent<HTMLDivElement>) {
+    const el = viewportRef.current;
+    if (el?.hasPointerCapture?.(event.pointerId)) {
+      el.releasePointerCapture?.(event.pointerId);
+    }
     panOriginRef.current = null;
   }
 

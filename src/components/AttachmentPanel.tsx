@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { ChangeEvent, DragEvent } from 'react';
+import type { ChangeEvent, DragEvent, MouseEvent } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { IMAGE_LIMITS } from '../core/knowledge/attachment-policy';
@@ -291,6 +291,7 @@ export function AttachmentPanel({
     setPdf(null);
     setAnswer('');
     setSelectedFile(null);
+    setValidationError(null);
     setStage('cancelled');
     setStatus('Cancelled.');
     if (fileInputRef.current) {
@@ -390,12 +391,19 @@ export function AttachmentPanel({
   function handleDragOver(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = busy ? 'none' : 'copy';
+    }
     if (!busy) setDragOver(true);
   }
 
   function handleDragLeave(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     event.stopPropagation();
+    const related = event.relatedTarget;
+    if (related instanceof Node && event.currentTarget.contains(related)) {
+      return;
+    }
     setDragOver(false);
   }
 
@@ -405,6 +413,13 @@ export function AttachmentPanel({
     setDragOver(false);
     if (busy) return;
     processCandidate(event.dataTransfer?.files?.[0]);
+  }
+
+  function handleDropzoneClick(event: MouseEvent<HTMLDivElement>) {
+    if (busy) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('label, input, button, a')) return;
+    fileInputRef.current?.click();
   }
 
   return (
@@ -460,6 +475,7 @@ export function AttachmentPanel({
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
+            onClick={handleDropzoneClick}
           >
             <div className="vl-attach-dropzone__header">
               <span className="vl-attach-dropzone__icon" aria-hidden="true">
@@ -834,6 +850,7 @@ export function AttachmentPanel({
 
           <UiTextInput
             label="Local image question"
+            helperText="Ask a question about this image on device (or leave blank for a general summary)."
             value={prompt}
             maxLength={4000}
             disabled={busy}
@@ -881,6 +898,20 @@ export function AttachmentPanel({
             </div>
           ) : null}
         </div>
+      )}
+
+      {(mime === DOCX || mime === XLSX) && !officeAvailable && (
+        <UiBanner
+          tone="warning"
+          message="Local Office document and worksheet inspection is unavailable until local Office runtime readiness is verified."
+        />
+      )}
+
+      {mime === 'video/mp4' && !videoAvailable && (
+        <UiBanner
+          tone="warning"
+          message="Local MP4 video keyframe extraction is unavailable until local video runtime readiness is verified."
+        />
       )}
 
       {mime && (

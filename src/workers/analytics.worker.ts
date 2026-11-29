@@ -27,7 +27,13 @@ serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
    const compiled=compileAnalytics(query,manifest);
    const execute=async(sql:string)=>{
     check();const stmt=await connection.prepare(sql);
-    try{const result=await stmt.query(...compiled.params);check();return result.toArray() as unknown as Record<string,unknown>[];}
+    try{
+     const result=await stmt.query(...compiled.params);check();
+     return result.toArray().map(row=>{
+      const maybeJson=(row as {toJSON?:()=>Record<string,unknown>}).toJSON;
+      return typeof maybeJson==='function'?maybeJson.call(row):{...(row as Record<string,unknown>)};
+     });
+    }
     finally{await stmt.close();}
    };
    const count=(await execute(compiled.countSql))[0]?.row_count;

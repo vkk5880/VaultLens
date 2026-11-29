@@ -15,6 +15,7 @@ export interface CsvAnalysisProps {
   onExport?:
     | ((result: AnalyticsResult, signal: AbortSignal) => Promise<AnalyticsExportOutcome>)
     | undefined;
+  exportDeniedHint?: string | undefined;
 }
 
 type OperationKind = 'countRows' | 'countNonNull' | 'sum' | 'avg' | 'min' | 'max';
@@ -55,6 +56,7 @@ export function CsvAnalysis({
   busy,
   onQuery,
   onExport,
+  exportDeniedHint,
 }: CsvAnalysisProps) {
   const baseId = useId();
   const [column, setColumn] = useState(manifest.columns[0]?.id ?? '');
@@ -256,6 +258,7 @@ export function CsvAnalysis({
           result={current}
           kind={kind}
           {...(onExport ? { onExport } : {})}
+          {...(exportDeniedHint ? { exportDeniedHint } : {})}
         />
       )}
     </section>

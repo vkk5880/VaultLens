@@ -43,6 +43,7 @@ export interface AnalyticsChartProps {
   onExport?:
     | ((result: AnalyticsResult, signal: AbortSignal) => Promise<AnalyticsExportOutcome>)
     | undefined;
+  exportDeniedHint?: string | undefined;
 }
 
 function safePlot(value: string | null): number | null {
@@ -264,6 +265,7 @@ export function AnalyticsChart({
   aggregate,
   compact = false,
   onExport,
+  exportDeniedHint,
 }: AnalyticsChartProps) {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [liveReadout, setLiveReadout] = useState('');
@@ -284,11 +286,14 @@ export function AnalyticsChart({
   const seriesList = normalized.series;
   const pointCount = seriesList[0]?.points.length ?? 0;
 
+  const seriesSignature = seriesList
+    .map(s => `${s.label}:${s.points.length}`)
+    .join('|');
   const chartIdentity =
     block?.blockId ??
     (result
-      ? `${result.manifest.source.id}:${result.manifest.source.revision}:${requestedKind}:${aggregate ?? 'all'}:${seriesList.length}`
-      : `${requestedKind}:${seriesList.map(s => s.label).join('|')}`);
+      ? `${result.manifest.source.id}:${result.manifest.source.revision}:${requestedKind}:${aggregate ?? 'all'}:${result.filteredRows}:${seriesSignature}`
+      : `${requestedKind}:${seriesSignature}`);
 
   useEffect(() => {
     setActiveIndex(null);
@@ -1323,7 +1328,11 @@ export function AnalyticsChart({
                   } else if (outcome === 'cancelled') {
                     setExportStatus('CSV export cancelled — no file was created.');
                   } else if (outcome === 'denied') {
-                    setExportStatus('CSV export denied by privacy policy or stale source.');
+                    setExportStatus(
+                      exportDeniedHint
+                        ? `CSV export denied by privacy policy or stale source. ${exportDeniedHint}`
+                        : 'CSV export denied by privacy policy or stale source.',
+                    );
                   } else {
                     setExportStatus('CSV export unavailable or failed.');
                   }

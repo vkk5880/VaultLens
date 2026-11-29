@@ -364,6 +364,26 @@ export function analyticsAgentDelegate(
   });
 }
 
+function normalizeColToken(value: string): string {
+  return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+
+function resolveManifestColumn(
+  manifest: DatasetManifest,
+  token: string,
+): DatasetManifest['columns'][number] | null {
+  const byId = manifest.columns.find(col => col.id === token);
+  if (byId) return byId;
+  const exactLabel = manifest.columns.filter(col => col.label === token);
+  if (exactLabel.length === 1) return exactLabel[0]!;
+  const normalized = normalizeColToken(token);
+  if (!normalized) return null;
+  const normalizedMatches = manifest.columns.filter(
+    col => normalizeColToken(col.label) === normalized,
+  );
+  return normalizedMatches.length === 1 ? normalizedMatches[0]! : null;
+}
+
 /** Default `LocalWorkspace` analytics delegate capturing validated `AnalyticsResult` into `handoff`. */
 export function createWorkspaceAnalyticsDelegate(
   host: WorkspaceAnalyticsHost,
@@ -397,15 +417,37 @@ export function createWorkspaceAnalyticsDelegate(
         handoff.clearOperation(ctx.operationId);
         throw new Error('STALE_OPERATION');
       }
+      const resolvedGroup = args.groupBy ? resolveManifestColumn(manifest, args.groupBy) : null;
+      if (args.groupBy && !resolvedGroup) {
+        throw new Error('INVALID_INPUT');
+      }
+      const resolvedCol = resolveManifestColumn(manifest, args.column);
+      const isRowCountAlias =
+        args.operation === 'count' &&
+        !resolvedCol &&
+        ['rows', 'row_count', 'countrows', 'all'].includes(args.column.toLowerCase());
+      if (!resolvedCol && !isRowCountAlias) {
+        throw new Error('INVALID_INPUT');
+      }
+      if (
+        (args.operation === 'sum' || args.operation === 'avg') &&
+        (!resolvedCol || (resolvedCol.type !== 'integer' && resolvedCol.type !== 'decimal'))
+      ) {
+        throw new Error('INVALID_INPUT');
+      }
+      const aggregateSpec =
+        args.operation === 'count'
+          ? resolvedCol
+            ? { op: 'countNonNull' as const, column: resolvedCol.id }
+            : { op: 'countRows' as const }
+          : { op: args.operation, column: resolvedCol!.id };
       const rawAnswer = await host.queryDataset(ctx, manifest, {
         version: 1,
         datasetId: source.id,
         revision: source.revision,
         filters: [],
-        groups: args.groupBy ? [args.groupBy] : [],
-        aggregates: [
-          args.operation === 'count' ? { op: 'countRows' } : { op: args.operation, column: args.column },
-        ],
+        groups: resolvedGroup ? [resolvedGroup.id] : [],
+        aggregates: [aggregateSpec],
         order: [],
         limit: 50,
       });
