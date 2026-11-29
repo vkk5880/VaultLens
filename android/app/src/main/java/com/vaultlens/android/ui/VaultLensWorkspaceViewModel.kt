@@ -44,11 +44,13 @@ import com.vaultlens.core.sync.DurableSyncOutbox
 import com.vaultlens.core.sync.RecoveryTransferCodec
 import com.vaultlens.core.tools.AggregateOp
 import com.vaultlens.core.tools.AnalyticsQueryPlan
+import com.vaultlens.core.tools.ChartDataset
 import com.vaultlens.core.tools.CsvColumnType
 import com.vaultlens.core.tools.CsvDatasetParser
 import com.vaultlens.core.tools.DeterministicAnalyticsEngine
 import com.vaultlens.core.tools.EvidenceTable
 import com.vaultlens.core.ui.analytics.ChartSeriesBarUi
+import com.vaultlens.core.ui.analytics.DeterministicChartKind
 import com.vaultlens.core.ui.analytics.DeterministicChartUiState
 import com.vaultlens.core.ui.artifact.ArtifactSelectionKey
 import com.vaultlens.core.ui.artifact.ArtifactWorkspaceTabKind
@@ -861,24 +863,53 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 parsedTable = table,
                 queryPlan = plan,
             )
-            val maxVal = dataset.series.maxOfOrNull { it.value.abs() }?.takeIf { it > BigDecimal.ZERO } ?: BigDecimal.ONE
-            val bars = dataset.series.take(10).map { point ->
-                val prop = point.value.abs().divide(maxVal, 4, RoundingMode.HALF_EVEN).toFloat()
-                ChartSeriesBarUi(
-                    label = point.label,
-                    formattedValue = point.value.stripTrailingZeros().toPlainString(),
-                    proportion = prop,
-                )
-            }
-            DeterministicChartUiState(
+            mapDatasetToChartUiState(
                 chartId = recordId,
                 title = "$title — ${dataset.title}",
-                summaryStatement = "Rows: ${dataset.rowCount}, Total: ${dataset.totalValue?.toPlainString() ?: "0"}",
-                metricLabel = dataset.currency ?: "",
-                bars = bars,
-                isZeroVarianceOrEmpty = bars.isEmpty(),
+                dataset = dataset,
+                chartKind = DeterministicChartKind.HORIZONTAL_BAR,
             )
         }.getOrNull()
+    }
+
+    internal fun mapDatasetToChartUiState(
+        chartId: String,
+        title: String,
+        dataset: ChartDataset,
+        chartKind: DeterministicChartKind = DeterministicChartKind.HORIZONTAL_BAR,
+    ): DeterministicChartUiState {
+        val boundedSeries = dataset.series.take(50)
+        val maxAbs = boundedSeries.maxOfOrNull { it.value.abs() }?.takeIf { it > BigDecimal.ZERO } ?: BigDecimal.ONE
+        val bars = boundedSeries.map { point ->
+            val isZero = point.value.compareTo(BigDecimal.ZERO) == 0
+            val signedRatio = if (isZero) {
+                0f
+            } else {
+                point.value.divide(maxAbs, 6, RoundingMode.HALF_EVEN).toFloat().coerceIn(-1f, 1f)
+            }
+            ChartSeriesBarUi(
+                label = point.label,
+                formattedValue = point.value.toPlainString(),
+                proportion = kotlin.math.abs(signedRatio),
+                signedRatio = signedRatio,
+                isZero = isZero,
+                count = point.count,
+            )
+        }
+        return DeterministicChartUiState(
+            chartId = chartId,
+            title = title,
+            summaryStatement = "Rows: ${dataset.rowCount}, Total: ${dataset.totalValue?.toPlainString() ?: "0"}",
+            metricLabel = dataset.currency ?: "",
+            bars = bars,
+            isZeroVarianceOrEmpty = bars.isEmpty(),
+            chartKind = chartKind,
+            nullCount = dataset.nullCount,
+            zeroCount = dataset.zeroCount,
+            rowCount = dataset.rowCount,
+            datasetRevision = dataset.datasetRevision,
+            truncated = dataset.truncated,
+        )
     }
 
     fun onKnowledgeQueryChange(query: String) {
