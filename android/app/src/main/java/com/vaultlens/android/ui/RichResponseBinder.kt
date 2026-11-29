@@ -280,8 +280,12 @@ class RichResponseBinder(
                 buildDefaultKpiTiles(chart)
             } else {
                 block.tiles.take(RichProposalCaps.MAX_KPI_TILES).map { tileProposal ->
-                    val exact = resolveMetricBigDecimal(chart, tileProposal.metricKey, tileProposal.label)
-                        ?: return null
+                    val exact = resolveMetricBigDecimal(
+                        binding = resolvedDataset.first,
+                        chart = chart,
+                        metricKey = tileProposal.metricKey,
+                        label = tileProposal.label,
+                    ) ?: return null
                     val unit = tileProposal.unitOrCurrency ?: chart.currency
                     KpiTileUi(
                         label = tileProposal.label,
@@ -800,15 +804,12 @@ class RichResponseBinder(
         datasetBindings: Map<String, DeterministicDatasetBinding>,
         vaultAccess: VaultAccessScope?,
     ): RichArtifactBlockUi.ComparisonCalloutBlockUi? {
+        if (block.groundingMode == ProposalGroundingMode.EXACT_BIG_DECIMAL) {
+            return null
+        }
         val verifiedSource = block.evidenceHandle?.let { handle ->
             resolveAndVerifyEvidenceHandle(handle, key.profileId, currentEpoch, evidenceTable, citationLookup, vaultAccess)
                 ?: return null
-        }
-        if (block.groundingMode == ProposalGroundingMode.EXACT_BIG_DECIMAL) {
-            val handle = block.evidenceHandle ?: return null
-            if (resolveVerifiedDatasetBinding(handle, key.profileId, currentEpoch, datasetBindings, vaultAccess) == null) {
-                return null
-            }
         }
         val rowsUi = block.rows.take(RichProposalCaps.MAX_COMPARISON_ROWS).map { row ->
             ComparisonRowUi(
@@ -817,14 +818,9 @@ class RichResponseBinder(
                 rightValue = row.rightValue,
             )
         }
-        val grounding = if (block.groundingMode == ProposalGroundingMode.EXACT_BIG_DECIMAL) {
-            ArtifactGroundingKind.EXACT_BIG_DECIMAL
-        } else {
-            ArtifactGroundingKind.ILLUSTRATIVE_NON_COMPUTED
-        }
         val provenance = buildSourceOrIllustrativeProvenance(
             observedSource = observedSource,
-            groundingKind = grounding,
+            groundingKind = ArtifactGroundingKind.ILLUSTRATIVE_NON_COMPUTED,
             source = verifiedSource,
             policyEpoch = currentEpoch,
         )
@@ -1000,34 +996,21 @@ class RichResponseBinder(
                 if (env.revision != expectedRevision) return null
                 val opened = runCatching {
                     VaultPackageCodec.openPackage(vaultAccess, env.id, env.revision, env.ciphertext)
-                }.getOrNull()
-                if (opened != null) {
-                    if (opened.value.metadata.kind == RecordKind.SECRET ||
-                        opened.value.metadata.state != com.vaultlens.core.contracts.RecordState.ACTIVE
-                    ) {
-                        return null
-                    }
-                    VerifiedCanonicalSource(
-                        recordId = env.id,
-                        title = opened.value.title,
-                        kind = opened.value.metadata.kind.name.lowercase(),
-                        revision = env.revision,
-                        storageTier = StorageTier.VAULT,
-                        egressPolicyLabel = "VAULT",
-                        fullText = opened.value.text,
-                    )
-                } else {
-                    if (fallbackTitle.isBlank()) return null
-                    VerifiedCanonicalSource(
-                        recordId = env.id,
-                        title = fallbackTitle,
-                        kind = "document",
-                        revision = env.revision,
-                        storageTier = StorageTier.VAULT,
-                        egressPolicyLabel = "VAULT",
-                        fullText = fallbackSnippet,
-                    )
+                }.getOrNull() ?: return null
+                if (opened.value.metadata.kind == RecordKind.SECRET ||
+                    opened.value.metadata.state != com.vaultlens.core.contracts.RecordState.ACTIVE
+                ) {
+                    return null
                 }
+                VerifiedCanonicalSource(
+                    recordId = env.id,
+                    title = opened.value.title,
+                    kind = opened.value.metadata.kind.name.lowercase(),
+                    revision = env.revision,
+                    storageTier = StorageTier.VAULT,
+                    egressPolicyLabel = "VAULT",
+                    fullText = opened.value.text,
+                )
             }
         }
     }
@@ -1062,13 +1045,47 @@ class RichResponseBinder(
     }
 
     private fun resolveMetricBigDecimal(
+        binding: DeterministicDatasetBinding,
         chart: ChartDataset,
         metricKey: String?,
         label: String,
     ): BigDecimal? {
         val key = metricKey?.lowercase()
+        val requestedOp = when (key) {
+            "sum" -> com.vaultlens.core.tools.AggregateOp.SUM
+            "avg" -> com.vaultlens.core.tools.AggregateOp.AVG
+            "min" -> com.vaultlens.core.tools.AggregateOp.MIN
+            "max" -> com.vaultlens.core.tools.AggregateOp.MAX
+            else -> null
+        }
+        if (requestedOp != null) {
+            val plan = binding.queryPlan
+            if (plan != null && plan.operation == requestedOp) {
+                return chart.totalValue
+            }
+            if (plan == null && requestedOp == com.vaultlens.core.tools.AggregateOp.SUM) {
+                return chart.totalValue
+            }
+            val table = binding.parsedTable ?: return null
+            val metricColumn = plan?.metricColumn
+                ?: table.columns.firstOrNull {
+                    it.type in setOf(CsvColumnType.MONEY, CsvColumnType.DECIMAL, CsvColumnType.INTEGER)
+                }?.name
+                ?: return null
+            return runCatching {
+                DeterministicAnalyticsEngine.evaluate(
+                    table,
+                    AnalyticsQueryPlan(
+                        datasetRevision = binding.sourceRevision,
+                        metricColumn = metricColumn,
+                        operation = requestedOp,
+                        filters = plan?.filters.orEmpty(),
+                    ),
+                ).totalValue
+            }.getOrNull()
+        }
         return when (key) {
-            "total", "totalvalue", "sum", "value", "avg", "min", "max" -> chart.totalValue
+            "total", "totalvalue", "value" -> chart.totalValue
             "rowcount", "rows", "count" -> BigDecimal(chart.rowCount)
             "nullcount", "nulls" -> BigDecimal(chart.nullCount)
             "zerocount", "zeros" -> BigDecimal(chart.zeroCount)

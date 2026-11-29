@@ -60,7 +60,7 @@ enum class KnowledgeFilterUi(val label: String) {
     ALL("All"),
     NORMAL("Normal"),
     VAULT("Vault"),
-    NEVER("Never Egress"),
+    NEVER("Local Only"),
 }
 
 @Immutable
@@ -139,7 +139,9 @@ fun KnowledgeBrowserScreen(
             0.dp
         },
     )
-    val navigator = rememberListDetailPaneScaffoldNavigator<String>()
+    val navigator = rememberListDetailPaneScaffoldNavigator<String>(
+        scaffoldDirective = directive,
+    )
     var pendingDeleteSource by remember { mutableStateOf<KnowledgeSourceUi?>(null) }
 
     ListDetailPaneScaffold(
@@ -287,8 +289,7 @@ fun KnowledgeBrowserScreen(
                         }
                     } else if (state.sources.isEmpty()) {
                         val hasFilters = state.query.isNotBlank() ||
-                            state.activeFilter != KnowledgeFilterUi.ALL ||
-                            state.hasAnyCorpus
+                            state.activeFilter != KnowledgeFilterUi.ALL
                         Card(
                             shape = MaterialTheme.shapes.medium,
                             border = BorderStroke(1.dp, trust.outlineSubtle),

@@ -181,6 +181,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private val parsedChartsByRecordId = mutableMapOf<String, DeterministicChartUiState>()
     private val datasetBindingsByHandle = mutableMapOf<String, DeterministicDatasetBinding>()
     private val stagedProposalsByTurnId = mutableMapOf<String, RichResponseEnvelopeProposal>()
+    private val completedAttemptIdByTurnId = mutableMapOf<String, String>()
 
     init {
         viewModelScope.launch {
@@ -973,7 +974,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             selection = ArtifactSelectionKey(
                 chatId = cur.chat.activeChatId,
                 turnId = turnId,
-                attemptId = "",
+                attemptId = completedAttemptIdByTurnId[turnId].orEmpty(),
                 blockId = target.blockId,
                 policyEpoch = target.provenance.policyEpoch,
                 activeTab = resolvedTab,
@@ -1066,6 +1067,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             parsedChartsByRecordId.clear()
             datasetBindingsByHandle.clear()
             stagedProposalsByTurnId.clear()
+            completedAttemptIdByTurnId.clear()
             activeChatRunKey = null
             refreshAllStates()
             _state.value = _state.value.copy(
@@ -1323,9 +1325,17 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     return
                 }
                 activeChatRunKey = event.key
+                completedAttemptIdByTurnId.remove(event.key.turnId)
                 val cleanPreview = RichResponseBinder.stripRichProposalFence(event.previewText)
                 val cur = _state.value
                 val nextBlocks = cur.richBlocksByTurnId - event.key.turnId
+                val nextWs = if (cur.artifactWorkspace.selection?.turnId == event.key.turnId) {
+                    ArtifactWorkspaceUiState()
+                } else {
+                    cur.artifactWorkspace
+                }
+                val secureNow = container.vaultLockCoordinator.requireSecureWindow.value ||
+                    hasVaultRichArtifacts(nextBlocks, nextWs)
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         turns = upsertAssistantTurn(
@@ -1340,16 +1350,16 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         isGenerating = true,
                     ),
                     richBlocksByTurnId = nextBlocks,
+                    artifactWorkspace = nextWs,
+                    requireSecureWindow = secureNow,
                 )
             }
             is ChatRunEvent.Completed -> {
-                if (activeChatRunKey != null &&
-                    activeChatRunKey?.turnId == event.key.turnId &&
-                    activeChatRunKey != event.key
-                ) {
+                if (activeChatRunKey != null && activeChatRunKey != event.key) {
                     return
                 }
-                val expectedKey = activeChatRunKey ?: event.key
+                val preBindActiveKey = activeChatRunKey
+                val expectedKey = preBindActiveKey ?: event.key
                 val stagedProposal = stagedProposalsByTurnId.remove(event.key.turnId)
                 val vaultAccess = container.vaultSession.currentAccess(activeEpoch)
                 val snapshotBindings = datasetBindingsByHandle.toMap()
@@ -1371,11 +1381,18 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 if (container.epochStore.epoch.value != event.key.policyEpoch) {
                     return
                 }
+                if (preBindActiveKey != null && activeChatRunKey != event.key) {
+                    return
+                }
+                if (preBindActiveKey == null && activeChatRunKey != null && activeChatRunKey != event.key) {
+                    return
+                }
                 val latest = _state.value
                 if (latest.chat.activeChatId.isNotBlank() && latest.chat.activeChatId != event.key.chatId) {
                     return
                 }
                 activeChatRunKey = null
+                completedAttemptIdByTurnId[event.key.turnId] = event.key.attemptId
 
                 val citations = event.citations.map {
                     CitationChipUi(it.recordId, it.evidence.title, isStaleOrRestricted = false)
@@ -1501,12 +1518,14 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private fun pruneRichArtifactsForEpoch(activeEpoch: Long) {
         datasetBindingsByHandle.entries.removeIf { it.value.policyEpoch != activeEpoch }
         if (activeChatRunKey != null && activeChatRunKey?.policyEpoch != activeEpoch) {
+            stagedProposalsByTurnId.clear()
             activeChatRunKey = null
         }
         val cur = _state.value
         val prunedBlocks = cur.richBlocksByTurnId.mapValues { (_, blocks) ->
             blocks.filter { it.provenance.policyEpoch == activeEpoch }
         }.filterValues { it.isNotEmpty() }
+        completedAttemptIdByTurnId.keys.retainAll(prunedBlocks.keys)
         val wsSelection = cur.artifactWorkspace.selection
         val nextWs = if (wsSelection != null && wsSelection.policyEpoch != activeEpoch) {
             ArtifactWorkspaceUiState()
