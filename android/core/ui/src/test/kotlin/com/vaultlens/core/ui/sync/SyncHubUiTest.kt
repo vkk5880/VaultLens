@@ -4,10 +4,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import com.vaultlens.core.ui.theme.VaultLensTheme
 import org.junit.Assert.assertEquals
@@ -85,10 +89,86 @@ class SyncHubUiTest {
 
         composeRule.onNodeWithTag("sync_open_recovery_btn").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("recovery_envelope_input").performTextReplacement("""{"v":1}""")
-        composeRule.onNodeWithTag("recovery_secret_input").performTextReplacement("shared-secret")
+        composeRule.onNodeWithTag("recovery_envelope_input").performScrollTo().performTextReplacement("""{"v":1}""")
+        composeRule.onNodeWithTag("recovery_secret_input").performScrollTo().performTextReplacement("shared-secret")
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("recovery_import_btn").performClick()
+        composeRule.onNodeWithTag("recovery_import_btn").performScrollTo().performClick()
         assertTrue(importedRecovery)
+
+        listOf("A09.03", "(P1)").forEach { jargon ->
+            assertEquals(0, composeRule.onAllNodesWithText(jargon, substring = true).fetchSemanticsNodes().size)
+        }
+    }
+
+    @Test
+    fun `SyncHub supports back navigation, Sync Now, recovery key generation and copy, and revoke confirmation`() {
+        var backPressed = false
+        var syncNowPressed = false
+        var generatedKey = false
+        var copiedEnvelope: String? = null
+        var revoked = false
+        var exportedJson by mutableStateOf<String?>(null)
+
+        composeRule.setContent {
+            VaultLensTheme {
+                SyncHubScreen(
+                    state = SyncHubUiState(
+                        signedInAccountEmail = "user@example.com",
+                        syncGateReady = true,
+                        isSyncEnabled = true,
+                        isDeviceOnly = false,
+                        pendingCount = 3,
+                        uncertainCount = 0,
+                        conflictCount = 0,
+                        quarantinedCount = 0,
+                        recoverySheet = RecoveryTransferUiState(
+                            isOpen = true,
+                            exportedEnvelopeJson = exportedJson,
+                            importedEnvelopeInput = "",
+                            secretInput = "",
+                        ),
+                    ),
+                    onSignInGoogle = {},
+                    onSignOutGoogle = {},
+                    onToggleSync = {},
+                    onReconcilePending = { syncNowPressed = true },
+                    onOpenRecoveryTransfer = {},
+                    onRevokeSync = { revoked = true },
+                    onResolveConflict = {},
+                    onUpdateRecoveryEnvelopeInput = {},
+                    onUpdateRecoverySecretInput = {},
+                    onImportRecoveryKey = {},
+                    onDismissRecoverySheet = {},
+                    onBack = { backPressed = true },
+                    onGenerateRecoveryKey = {
+                        generatedKey = true
+                        exportedJson = """{"v":1,"keyId":"k1"}"""
+                    },
+                    onCopyExportedEnvelope = { copiedEnvelope = it },
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("sync_hub_back_btn").performClick()
+        assertTrue(backPressed)
+
+        composeRule.onNodeWithText("Sync Now").assertIsDisplayed()
+        composeRule.onNodeWithTag("sync_reconcile_btn").assertIsEnabled().performClick()
+        assertTrue(syncNowPressed)
+
+        composeRule.onNodeWithTag("recovery_generate_btn").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertTrue(generatedKey)
+        composeRule.onNodeWithTag("recovery_exported_envelope").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("recovery_copy_btn").performScrollTo().performClick()
+        assertEquals("""{"v":1,"keyId":"k1"}""", copiedEnvelope)
+
+        composeRule.onNodeWithTag("sync_revoke_btn").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("sync_revoke_confirm_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("sync_confirm_revoke_btn").performClick()
+        composeRule.waitForIdle()
+        assertTrue(revoked)
     }
 }

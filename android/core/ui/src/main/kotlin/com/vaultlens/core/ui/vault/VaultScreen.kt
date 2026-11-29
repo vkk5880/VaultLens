@@ -17,7 +17,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -88,14 +90,15 @@ data class VaultUiState(
     val packages: List<VaultPackageSummaryUi> = emptyList(),
     val migrationProgressLabel: String? = null,
     val biometricAvailable: Boolean = false,
-    val biometricGateReason: String = "Biometric unlock disabled until hardware enrollment is verified in A09.02.",
+    val biometricGateReason: String = "Biometric unlock disabled until device biometrics are enrolled.",
     val activeTransitionStep: VaultTransitionStepUi? = null,
     val secrets: List<VaultSecretItemUi> = emptyList(),
+    val isVaultInitialized: Boolean = true,
 )
 
 /**
  * Sealed Vault management screen: zero-leakage gate when sealed and FLAG_SECURE + panic lock +
- * 4-stage transition stepper + timed Secret reveal when unlocked.
+ * 4-stage transition stepper + timed Secret reveal + Secret/Note creation when unlocked.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -109,28 +112,167 @@ fun VaultScreen(
     modifier: Modifier = Modifier,
     onRevealSecret: (String) -> Unit = {},
     onHideSecret: (String) -> Unit = {},
+    onCreateSecret: ((label: String, secretValue: String) -> Unit)? = null,
+    onCreateVaultNote: (() -> Unit)? = null,
+    onOpenVaultPackage: ((String) -> Unit)? = null,
+    onDeleteVaultItem: ((String) -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
     val haptics = LocalHapticFeedback.current
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var passphrase by remember { mutableStateOf("") }
+    var confirmPassphrase by remember { mutableStateOf("") }
     var showPassphrase by remember { mutableStateOf(false) }
+    var showCreateSecretDialog by remember { mutableStateOf(false) }
+    var newSecretLabel by remember { mutableStateOf("") }
+    var newSecretValue by remember { mutableStateOf("") }
+    var showNewSecretValue by remember { mutableStateOf(false) }
+    var pendingDeleteItem by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    fun clearSensitiveDrafts() {
+        passphrase = ""
+        confirmPassphrase = ""
+        showPassphrase = false
+        showCreateSecretDialog = false
+        newSecretLabel = ""
+        newSecretValue = ""
+        showNewSecretValue = false
+        pendingDeleteItem = null
+    }
 
     LaunchedEffect(state.isUnlocked) {
-        passphrase = ""
-        showPassphrase = false
+        clearSensitiveDrafts()
     }
 
     androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
-                passphrase = ""
-                showPassphrase = false
+                clearSensitiveDrafts()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    if (showCreateSecretDialog && state.isUnlocked && onCreateSecret != null) {
+        AlertDialog(
+            onDismissRequest = {
+                showCreateSecretDialog = false
+                newSecretLabel = ""
+                newSecretValue = ""
+                showNewSecretValue = false
+            },
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Add Protected Secret") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Stored inside your AES-GCM Sealed Vault with timed reveal.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = trust.mutedMetadata,
+                    )
+                    OutlinedTextField(
+                        value = newSecretLabel,
+                        onValueChange = { newSecretLabel = it },
+                        label = { Text("Secret Label") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("vault_secret_label_input"),
+                    )
+                    OutlinedTextField(
+                        value = newSecretValue,
+                        onValueChange = { newSecretValue = it },
+                        label = { Text("Secret Value") },
+                        singleLine = true,
+                        visualTransformation = if (showNewSecretValue) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false,
+                        ),
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showNewSecretValue = !showNewSecretValue },
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("vault_secret_value_visibility_toggle"),
+                            ) {
+                                Icon(
+                                    imageVector = if (showNewSecretValue) VaultIcons.EyeOff else VaultIcons.Eye,
+                                    contentDescription = if (showNewSecretValue) "Hide secret value" else "Show secret value",
+                                    tint = trust.mutedMetadata,
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("vault_secret_value_input"),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val labelToSave = newSecretLabel.trim()
+                        val valueToSave = newSecretValue
+                        showCreateSecretDialog = false
+                        newSecretLabel = ""
+                        newSecretValue = ""
+                        showNewSecretValue = false
+                        if (labelToSave.isNotEmpty() && valueToSave.isNotEmpty()) {
+                            onCreateSecret(labelToSave, valueToSave)
+                        }
+                    },
+                    enabled = newSecretLabel.isNotBlank() && newSecretValue.isNotBlank(),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("vault_save_secret_btn"),
+                ) { Text("Save Secret") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showCreateSecretDialog = false
+                        newSecretLabel = ""
+                        newSecretValue = ""
+                        showNewSecretValue = false
+                    },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) { Text("Cancel") }
+            },
+            modifier = Modifier.testTag("vault_create_secret_dialog"),
+        )
+    }
+
+    pendingDeleteItem?.let { (itemId, itemLabel) ->
+        if (state.isUnlocked && onDeleteVaultItem != null) {
+            AlertDialog(
+                onDismissRequest = { pendingDeleteItem = null },
+                shape = MaterialTheme.shapes.large,
+                title = { Text("Delete \"$itemLabel\"?") },
+                text = { Text("This permanently deletes this sealed item from your Vault.") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            pendingDeleteItem = null
+                            onDeleteVaultItem(itemId)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = trust.blockedCrimson),
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("vault_confirm_delete_btn"),
+                    ) { Text("Delete") }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { pendingDeleteItem = null },
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) { Text("Cancel") }
+                },
+                modifier = Modifier.testTag("vault_delete_confirm_dialog"),
+            )
         }
     }
 
@@ -180,14 +322,22 @@ fun VaultScreen(
                                 }
                             }
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("Vault is sealed", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                                Text(
+                                    text = if (state.isVaultInitialized) "Vault is sealed" else "Set Up Vault Passphrase",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = trust.primaryInk,
+                                )
                                 Surface(
                                     shape = CircleShape,
                                     color = trust.vaultContainer,
                                     border = BorderStroke(1.dp, trust.vaultBorder),
                                 ) {
                                     Text(
-                                        text = state.lockReason ?: "Sealed by default",
+                                        text = if (state.isVaultInitialized) {
+                                            state.lockReason ?: "Sealed by default"
+                                        } else {
+                                            "First-time Vault setup"
+                                        },
                                         style = MaterialTheme.typography.labelMedium,
                                         color = trust.vaultIndigo,
                                         modifier = Modifier
@@ -198,10 +348,21 @@ fun VaultScreen(
                             }
                         }
 
+                        if (!state.isVaultInitialized) {
+                            Text(
+                                text = "Create a strong passphrase to protect your Sealed Vault. It cannot be recovered if forgotten.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = trust.mutedMetadata,
+                                modifier = Modifier.testTag("vault_setup_hint"),
+                            )
+                        }
+
                         OutlinedTextField(
                             value = passphrase,
                             onValueChange = { passphrase = it },
-                            label = { Text("Vault Passphrase") },
+                            label = {
+                                Text(if (state.isVaultInitialized) "Vault Passphrase" else "Create Vault Passphrase")
+                            },
                             singleLine = true,
                             shape = MaterialTheme.shapes.small,
                             visualTransformation = if (showPassphrase) VisualTransformation.None else PasswordVisualTransformation(),
@@ -228,6 +389,36 @@ fun VaultScreen(
                                 .testTag("vault_passphrase_input"),
                         )
 
+                        val hasMismatch = !state.isVaultInitialized &&
+                            confirmPassphrase.isNotEmpty() &&
+                            passphrase != confirmPassphrase
+                        if (!state.isVaultInitialized) {
+                            OutlinedTextField(
+                                value = confirmPassphrase,
+                                onValueChange = { confirmPassphrase = it },
+                                label = { Text("Confirm Vault Passphrase") },
+                                singleLine = true,
+                                isError = hasMismatch,
+                                shape = MaterialTheme.shapes.small,
+                                visualTransformation = if (showPassphrase) VisualTransformation.None else PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password,
+                                    autoCorrectEnabled = false,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("vault_confirm_passphrase_input"),
+                            )
+                            if (hasMismatch) {
+                                Text(
+                                    text = "Passphrases do not match",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = trust.blockedCrimson,
+                                    modifier = Modifier.testTag("vault_passphrase_mismatch_error"),
+                                )
+                            }
+                        }
+
                         state.errorMessage?.let { errorMsg ->
                             Text(
                                 text = errorMsg,
@@ -239,11 +430,19 @@ fun VaultScreen(
                             )
                         }
 
-                        Text(
-                            text = "Attempts remaining: ${state.unlockAttemptsRemaining}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = trust.mutedMetadata,
-                        )
+                        if (state.isVaultInitialized) {
+                            Text(
+                                text = "Attempts remaining: ${state.unlockAttemptsRemaining}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = trust.mutedMetadata,
+                            )
+                        }
+
+                        val canSubmitPassphrase = if (state.isVaultInitialized) {
+                            passphrase.isNotBlank()
+                        } else {
+                            passphrase.isNotBlank() && passphrase == confirmPassphrase
+                        }
 
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -253,11 +452,12 @@ fun VaultScreen(
                                 onClick = {
                                     val entered = passphrase
                                     passphrase = ""
+                                    confirmPassphrase = ""
                                     showPassphrase = false
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onUnlockWithPassphrase(entered)
                                 },
-                                enabled = !state.isBusy && passphrase.isNotBlank(),
+                                enabled = !state.isBusy && canSubmitPassphrase,
                                 modifier = Modifier
                                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                     .testTag("vault_unlock_btn"),
@@ -273,20 +473,22 @@ fun VaultScreen(
                                             color = trust.canvasBackground,
                                         )
                                     }
-                                    Text("Unlock Vault")
+                                    Text(if (state.isVaultInitialized) "Unlock Vault" else "Create & Unlock Vault")
                                 }
                             }
 
-                            OutlinedButton(
-                                onClick = onUnlockWithBiometric,
-                                enabled = !state.isBusy && state.biometricAvailable,
-                                modifier = Modifier
-                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                    .testTag("vault_biometric_btn"),
-                            ) { Text("Biometric") }
+                            if (state.isVaultInitialized) {
+                                OutlinedButton(
+                                    onClick = onUnlockWithBiometric,
+                                    enabled = !state.isBusy && state.biometricAvailable,
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("vault_biometric_btn"),
+                                ) { Text("Biometric") }
+                            }
                         }
 
-                        if (!state.biometricAvailable) {
+                        if (state.isVaultInitialized && !state.biometricAvailable) {
                             Text(
                                 text = state.biometricGateReason,
                                 style = MaterialTheme.typography.labelMedium,
@@ -350,6 +552,38 @@ fun VaultScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (onCreateSecret != null) {
+                    Button(
+                        onClick = { showCreateSecretDialog = true },
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("vault_add_secret_btn"),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(imageVector = VaultIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text("Add Secret")
+                        }
+                    }
+                }
+                if (onCreateVaultNote != null) {
+                    OutlinedButton(
+                        onClick = onCreateVaultNote,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("vault_new_note_btn"),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(imageVector = VaultIcons.Note, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text("New Vault Note")
+                        }
+                    }
+                }
                 OutlinedButton(
                     onClick = onExportPackage,
                     modifier = Modifier
@@ -365,9 +599,31 @@ fun VaultScreen(
             }
 
             LazyColumn(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (state.secrets.isEmpty() && state.packages.isEmpty()) {
+                    item(key = "vault_empty") {
+                        Card(
+                            shape = MaterialTheme.shapes.medium,
+                            colors = CardDefaults.cardColors(containerColor = trust.surfaceContainer),
+                            border = BorderStroke(1.dp, trust.outlineSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("vault_empty_state"),
+                        ) {
+                            Text(
+                                text = "Your Sealed Vault is empty. Add a protected secret, create a private Vault note, or import an encrypted package.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = trust.mutedMetadata,
+                                modifier = Modifier.padding(14.dp),
+                            )
+                        }
+                    }
+                }
+
                 if (state.secrets.isNotEmpty()) {
                     item(key = "secrets_header") {
                         Text("Protected Secrets", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
@@ -388,13 +644,32 @@ fun VaultScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(secret.label, style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                                    Text(
+                                        text = secret.label,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = trust.primaryInk,
+                                        modifier = Modifier.weight(1f),
+                                    )
                                     if (secret.revealedValue != null) {
                                         Text(
                                             text = "Auto-hides in ${secret.revealSecondsRemaining}s",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = trust.deviceOnlyAmber,
                                         )
+                                    }
+                                    if (onDeleteVaultItem != null) {
+                                        IconButton(
+                                            onClick = { pendingDeleteItem = secret.secretId to secret.label },
+                                            modifier = Modifier
+                                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                .testTag("vault_delete_secret_${secret.secretId}"),
+                                        ) {
+                                            Icon(
+                                                imageVector = VaultIcons.Delete,
+                                                contentDescription = "Delete ${secret.label}",
+                                                tint = trust.blockedCrimson,
+                                            )
+                                        }
                                     }
                                 }
                                 Text(
@@ -423,20 +698,63 @@ fun VaultScreen(
                     }
                 }
 
-                items(state.packages, key = { it.packageId }) { pkg ->
-                    Card(
-                        shape = MaterialTheme.shapes.medium,
-                        colors = CardDefaults.cardColors(containerColor = trust.responseSurface),
-                        border = BorderStroke(1.dp, trust.outlineSubtle),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text(pkg.label, style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
-                            Text(
-                                text = "${pkg.tierLabel} · ${pkg.sourceCount} sources · ${pkg.turnCount} turns",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = trust.mutedMetadata,
-                            )
+                if (state.packages.isNotEmpty()) {
+                    item(key = "packages_header") {
+                        Text("Vault Notes & Packages", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                    }
+                    items(state.packages, key = { it.packageId }) { pkg ->
+                        Card(
+                            shape = MaterialTheme.shapes.medium,
+                            colors = CardDefaults.cardColors(containerColor = trust.responseSurface),
+                            border = BorderStroke(1.dp, trust.outlineSubtle),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(pkg.label, style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                                    Text(
+                                        text = "${pkg.tierLabel} · ${pkg.sourceCount} sources · ${pkg.turnCount} turns",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = trust.mutedMetadata,
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    if (onOpenVaultPackage != null) {
+                                        TextButton(
+                                            onClick = { onOpenVaultPackage(pkg.packageId) },
+                                            modifier = Modifier
+                                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                .testTag("vault_open_package_${pkg.packageId}"),
+                                        ) { Text("Open") }
+                                    }
+                                    if (onDeleteVaultItem != null) {
+                                        IconButton(
+                                            onClick = { pendingDeleteItem = pkg.packageId to pkg.label },
+                                            modifier = Modifier
+                                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                .testTag("vault_delete_package_${pkg.packageId}"),
+                                        ) {
+                                            Icon(
+                                                imageVector = VaultIcons.Delete,
+                                                contentDescription = "Delete ${pkg.label}",
+                                                tint = trust.blockedCrimson,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

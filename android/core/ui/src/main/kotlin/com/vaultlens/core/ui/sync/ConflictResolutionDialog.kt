@@ -1,5 +1,6 @@
 package com.vaultlens.core.ui.sync
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -12,6 +13,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -59,14 +61,35 @@ fun ConflictResolutionDialog(
             .fillMaxWidth()
             .testTag("conflict_resolution_dialog"),
         colors = CardDefaults.cardColors(containerColor = trust.responseSurface),
+        border = BorderStroke(1.dp, trust.deviceOnlyBorder),
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text("Sync Conflict: ${conflict.title}", style = MaterialTheme.typography.titleMedium, color = trust.deviceOnlyAmber)
-            Text("Local (${conflict.localUpdatedLabel}): ${conflict.localSnippet}", style = MaterialTheme.typography.bodyMedium)
-            Text("Remote (${conflict.remoteUpdatedLabel}): ${conflict.remoteSnippet}", style = MaterialTheme.typography.bodyMedium)
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = trust.surfaceContainer,
+                border = BorderStroke(1.dp, trust.outlineSubtle),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("This Device (${conflict.localUpdatedLabel})", style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
+                    Text(conflict.localSnippet, style = MaterialTheme.typography.bodyMedium, color = trust.primaryInk)
+                }
+            }
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = trust.surfaceContainer,
+                border = BorderStroke(1.dp, trust.outlineSubtle),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Other Device (${conflict.remoteUpdatedLabel})", style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
+                    Text(conflict.remoteSnippet, style = MaterialTheme.typography.bodyMedium, color = trust.primaryInk)
+                }
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -80,12 +103,16 @@ fun ConflictResolutionDialog(
 
                 OutlinedButton(
                     onClick = { onChoose(ConflictResolutionChoice(conflict.conflictId, ConflictAction.KEEP_LOCAL)) },
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("conflict_keep_local_btn"),
                 ) { Text("Keep Local") }
 
                 OutlinedButton(
                     onClick = { onChoose(ConflictResolutionChoice(conflict.conflictId, ConflictAction.ACCEPT_REMOTE)) },
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("conflict_accept_remote_btn"),
                 ) { Text("Accept Remote") }
             }
         }
