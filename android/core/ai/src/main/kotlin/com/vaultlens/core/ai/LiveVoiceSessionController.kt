@@ -1,5 +1,15 @@
+@file:OptIn(PublicPreviewAPI::class)
+
 package com.vaultlens.core.ai
 
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.FunctionResponsePart
+import com.google.firebase.ai.type.GenerativeBackend
+import com.google.firebase.ai.type.LiveSession
+import com.google.firebase.ai.type.PublicPreviewAPI
+import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.liveGenerationConfig
 import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.RecordPolicy
 import com.vaultlens.core.contracts.StorageTier
@@ -11,7 +21,15 @@ import com.vaultlens.core.policy.ScopedEffect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 enum class LiveSessionState {
     IDLE,
@@ -29,6 +47,77 @@ interface LiveTransportHandle {
 }
 
 /**
+ * Production Firebase AI Logic Live API transport adapter using Gemini 3+ models
+ * and limited-use App Check tokens.
+ */
+class FirebaseLiveTransportHandle(
+    private val modelId: String = DEFAULT_LIVE_MODEL_ID,
+) : LiveTransportHandle {
+    private val mutex = Mutex()
+    private var activeSession: LiveSession? = null
+
+    override suspend fun connect(publicOnlyDisclosureAccepted: Boolean) {
+        if (!publicOnlyDisclosureAccepted) {
+            throw PolicyDeniedException("POLICY_DENIED")
+        }
+        val ai = Firebase.ai(
+            backend = GenerativeBackend.googleAI(),
+            useLimitedUseAppCheckTokens = true,
+        )
+        val liveModel = ai.liveModel(
+            modelName = modelId,
+            generationConfig = liveGenerationConfig {
+                responseModality = ResponseModality.AUDIO
+            },
+        )
+        val session = liveModel.connect()
+        val previous = mutex.withLock {
+            val old = activeSession
+            activeSession = session
+            old
+        }
+        if (previous != null) {
+            runCatching { previous.stopAudioConversation() }
+            runCatching { previous.close() }
+        }
+    }
+
+    override suspend fun sendToolResult(callId: String, payload: String) {
+        val session = mutex.withLock { activeSession }
+            ?: throw PolicyDeniedException("POLICY_DENIED")
+        val jsonPayload = parseJsonObjectOrWrap(payload)
+        session.sendFunctionResponse(
+            listOf(
+                FunctionResponsePart(
+                    name = callId,
+                    response = jsonPayload,
+                    id = callId,
+                )
+            )
+        )
+    }
+
+    override suspend fun closeMicAndSocket() {
+        val session = mutex.withLock {
+            val current = activeSession
+            activeSession = null
+            current
+        } ?: return
+        runCatching { session.stopAudioConversation() }
+        runCatching { session.close() }
+    }
+
+    private fun parseJsonObjectOrWrap(payload: String): JsonObject {
+        val parsed = runCatching { Json.parseToJsonElement(payload) as? JsonObject }.getOrNull()
+        return parsed ?: buildJsonObject { put("result", payload) }
+    }
+
+    companion object {
+        const val DEFAULT_LIVE_MODEL_ID = "gemini-3-flash-preview"
+    }
+}
+
+/**
  * P1 Live Voice API controller (`liveGateEnabled = false` by default).
  * Explicit state machine `IDLE -> CONSENT -> CONNECTING -> ACTIVE -> STOPPING -> CLOSED`.
  * Capped at 5 minutes and <= 8 read-only public tool calls; cancels and discards late
@@ -36,7 +125,7 @@ interface LiveTransportHandle {
  */
 class LiveVoiceSessionController(
     private val broker: NetworkAdmissionBroker,
-    private val transport: LiveTransportHandle,
+    private val transport: LiveTransportHandle = FirebaseLiveTransportHandle(),
     val liveGateEnabled: Boolean = false,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : OnlineAdapterHandle {
@@ -44,9 +133,12 @@ class LiveVoiceSessionController(
     private val _state = MutableStateFlow(LiveSessionState.IDLE)
     val state: StateFlow<LiveSessionState> = _state.asStateFlow()
 
+    private val lifecycleMutex = Mutex()
+    private val sessionGeneration = AtomicLong(0L)
+    @Volatile
     private var sessionStartMs: Long = 0L
     private val toolCallsUsed = AtomicInteger(0)
-    private val cancelledCallIds = mutableSetOf<String>()
+    private val cancelledCallIds = ConcurrentHashMap.newKeySet<String>()
 
     init {
         broker.registerAdapter(this)
@@ -54,6 +146,10 @@ class LiveVoiceSessionController(
 
     fun requestConsent() {
         if (!liveGateEnabled) throw PolicyDeniedException("CAPABILITY_UNAVAILABLE")
+        val current = _state.value
+        if (current == LiveSessionState.CONNECTING || current == LiveSessionState.ACTIVE || current == LiveSessionState.STOPPING) {
+            throw PolicyDeniedException("POLICY_DENIED")
+        }
         _state.value = LiveSessionState.CONSENT
     }
 
@@ -66,14 +162,34 @@ class LiveVoiceSessionController(
         if (!publicOnlyConsentConfirmed || vaultActive || _state.value != LiveSessionState.CONSENT) {
             throw PolicyDeniedException("POLICY_DENIED")
         }
-        _state.value = LiveSessionState.CONNECTING
-        broker.executeEffect(grant, ScopedEffect.CloudAi("gemini-live", "live-voice-session")) {
-            transport.connect(publicOnlyDisclosureAccepted = true)
+        val gen = lifecycleMutex.withLock {
+            if (_state.value != LiveSessionState.CONSENT) {
+                throw PolicyDeniedException("POLICY_DENIED")
+            }
+            _state.value = LiveSessionState.CONNECTING
+            sessionGeneration.incrementAndGet()
         }
-        sessionStartMs = nowMs()
-        toolCallsUsed.set(0)
-        cancelledCallIds.clear()
-        _state.value = LiveSessionState.ACTIVE
+        try {
+            broker.executeEffect(grant, ScopedEffect.CloudAi("gemini-live", "live-voice-session")) {
+                transport.connect(publicOnlyDisclosureAccepted = true)
+            }
+            lifecycleMutex.withLock {
+                if (_state.value != LiveSessionState.CONNECTING || sessionGeneration.get() != gen) {
+                    runCatching { transport.closeMicAndSocket() }
+                    throw PolicyDeniedException("STALE_OPERATION")
+                }
+                sessionStartMs = nowMs()
+                toolCallsUsed.set(0)
+                cancelledCallIds.clear()
+                _state.value = LiveSessionState.ACTIVE
+            }
+        } catch (t: Throwable) {
+            runCatching { transport.closeMicAndSocket() }
+            if (_state.value == LiveSessionState.CONNECTING && sessionGeneration.get() == gen) {
+                _state.value = LiveSessionState.CLOSED
+            }
+            throw t
+        }
     }
 
     suspend fun dispatchPublicToolCall(
@@ -82,6 +198,7 @@ class LiveVoiceSessionController(
         isSecret: Boolean,
         resultPayload: String,
     ): Boolean {
+        if (callId.isBlank()) return false
         if (_state.value != LiveSessionState.ACTIVE) return false
         if (callId in cancelledCallIds) return false
         if (nowMs() - sessionStartMs > MAX_SESSION_DURATION_MS) {
@@ -90,6 +207,9 @@ class LiveVoiceSessionController(
         }
         if (isSecret || recordPolicy.storage == StorageTier.VAULT || recordPolicy.egress != EgressPolicy.APPROVED_CLOUD) {
             throw PolicyDeniedException("POLICY_DENIED")
+        }
+        if (resultPayload.toByteArray(Charsets.UTF_8).size > MAX_TOOL_PAYLOAD_BYTES) {
+            throw PolicyDeniedException("QUOTA")
         }
         if (toolCallsUsed.incrementAndGet() > MAX_TOOL_CALLS_PER_SESSION) {
             throw PolicyDeniedException("QUOTA")
@@ -102,14 +222,20 @@ class LiveVoiceSessionController(
     }
 
     fun cancelPendingTool(callId: String) {
-        cancelledCallIds.add(callId)
+        if (callId.isNotBlank()) {
+            cancelledCallIds.add(callId)
+        }
     }
 
     suspend fun stop() {
-        if (_state.value == LiveSessionState.CLOSED || _state.value == LiveSessionState.IDLE) return
-        _state.value = LiveSessionState.STOPPING
-        runCatching { transport.closeMicAndSocket() }
-        _state.value = LiveSessionState.CLOSED
+        lifecycleMutex.withLock {
+            val current = _state.value
+            if (current == LiveSessionState.CLOSED || current == LiveSessionState.IDLE) return
+            sessionGeneration.incrementAndGet()
+            _state.value = LiveSessionState.STOPPING
+            runCatching { transport.closeMicAndSocket() }
+            _state.value = LiveSessionState.CLOSED
+        }
     }
 
     override suspend fun closeAndDrain() {
@@ -119,5 +245,6 @@ class LiveVoiceSessionController(
     companion object {
         const val MAX_SESSION_DURATION_MS = 5L * 60_000L
         const val MAX_TOOL_CALLS_PER_SESSION = 8
+        const val MAX_TOOL_PAYLOAD_BYTES = 16 * 1024
     }
 }

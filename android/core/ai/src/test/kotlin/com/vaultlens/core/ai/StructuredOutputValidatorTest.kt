@@ -52,4 +52,49 @@ class StructuredOutputValidatorTest {
         )
         assertTrue(repaired is StructuredValidationResult.Valid && repaired.repaired)
     }
+
+    @Test
+    fun `tolerates valid markdown JSON fences while rejecting unsafe fences, blank fields, and stale repairs`() = runTest {
+        val fencedJson = """
+            ```json
+            {"kind":"finish","answer":"Tax filing deadline is April 15.","citations":["ev-1"]}
+            ```
+        """.trimIndent()
+        val fencedResult = StructuredOutputValidator.parseStrict(fencedJson) as StructuredValidationResult.Valid
+        val finish = fencedResult.proposal as StructuredProposal.Finish
+        assertEquals("Tax filing deadline is April 15.", finish.answer)
+        assertEquals(listOf("ev-1"), finish.citationHandles)
+
+        val bareFence = "```\n{\"kind\":\"clarify\",\"question\":\"Which year?\"}\n```"
+        val bareResult = StructuredOutputValidator.parseStrict(bareFence) as StructuredValidationResult.Valid
+        assertEquals("Which year?", (bareResult.proposal as StructuredProposal.Clarify).question)
+
+        val singleLineFence = """```json {"kind":"tool_call","tool":"update_memory","arguments":{"id":"1"}}```"""
+        val singleResult = StructuredOutputValidator.parseStrict(singleLineFence) as StructuredValidationResult.Valid
+        assertEquals("propose_update", (singleResult.proposal as StructuredProposal.ToolCall).tool)
+
+        // Non-JSON fence or unclosed fence or trailing prose must fail closed
+        assertTrue(StructuredOutputValidator.parseStrict("```python\n{\"kind\":\"clarify\",\"question\":\"x\"}\n```") is StructuredValidationResult.Rejected)
+        assertTrue(StructuredOutputValidator.parseStrict("```json\n{\"kind\":\"clarify\",\"question\":\"x\"}") is StructuredValidationResult.Rejected)
+        assertTrue(StructuredOutputValidator.parseStrict("Here is JSON:\n```json\n{\"kind\":\"clarify\",\"question\":\"x\"}\n```") is StructuredValidationResult.Rejected)
+
+        // Blank tool / clarify question rejected
+        assertTrue(StructuredOutputValidator.parseStrict("""{"kind":"tool_call","tool":"   ","arguments":{}}""") is StructuredValidationResult.Rejected)
+        assertTrue(StructuredOutputValidator.parseStrict("""{"kind":"clarify","question":"  "}""") is StructuredValidationResult.Rejected)
+
+        // Epoch advancing mid-repair rejects as STALE_OPERATION
+        var currentEpoch = 1L
+        val ctx = OperationContext("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", 1L, 1L, 1L, OperationPurpose.INFER)
+        val staleResult = StructuredOutputValidator.parseWithSingleRepair(
+            rawJson = "bad",
+            ctx = ctx,
+            activeEpoch = { currentEpoch },
+            nowElapsedMs = { 0L },
+            repairCall = {
+                currentEpoch = 2L
+                """{"kind":"clarify","question":"Recovered?"}""" to ObservedInferenceSource.ON_DEVICE
+            },
+        )
+        assertEquals(StructuredValidationResult.Rejected("STALE_OPERATION"), staleResult)
+    }
 }
