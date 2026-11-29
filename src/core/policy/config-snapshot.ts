@@ -35,8 +35,8 @@ export function effectiveConfig(snapshot:ConfigSnapshot|null, project:string, no
  return Object.freeze({config, source:!snapshot?'defaults':fresh?'fresh':'stale',
   version:fresh?snapshot?.version??0:0, fetchedAt:snapshot?.fetchedAt??null,
   cloud,search:cloud&&config.search_enabled&&verified.search,urlContext:cloud&&config.url_context_enabled&&verified.urlContext,
-  live:cloud&&DEFAULT_CONFIG.live_enabled&&config.live_enabled&&verified.live,
-  sync:cloud&&DEFAULT_CONFIG.sync_enabled&&config.sync_enabled&&verified.sync});
+  live:cloud&&config.live_enabled&&verified.live,
+  sync:cloud&&config.sync_enabled&&verified.sync});
 }
 /** A remote snapshot can never expand a compiled or previously approved operation. */
 export function configChanged(previous:ConfigSnapshot|null,next:ConfigSnapshot):boolean {

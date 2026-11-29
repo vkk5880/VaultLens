@@ -41,7 +41,21 @@ export function LiveConsent({ spec, disabled, onConfirm, onCancel }: LiveConsent
         </div>
         <div className="vl-settings__fact-row">
           <dt>Microphone default</dt>
-          <dd>General microphone capture is not enabled</dd>
+          <dd>
+            {spec.microphone
+              ? 'Starts off · separate microphone enablement available once active'
+              : 'General microphone capture is not enabled'}
+          </dd>
+        </div>
+        <div className="vl-settings__fact-row">
+          <dt>Session data cap</dt>
+          <dd className="vl-tabular">
+            {(spec.maxBytes / (1024 * 1024)).toFixed(1)} MiB · {spec.maxFrames} frames
+          </dd>
+        </div>
+        <div className="vl-settings__fact-row">
+          <dt>Tools</dt>
+          <dd>{spec.tools.length ? spec.tools.join(', ') : 'None (audio only)'}</dd>
         </div>
       </dl>
 
