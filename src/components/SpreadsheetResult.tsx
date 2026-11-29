@@ -378,8 +378,17 @@ export function SpreadsheetResult({
   const [selection, setSelection] = useState<CellRange | null>(null);
   const [loading, setLoading] = useState(false);
   const [unavailableError, setUnavailableError] = useState<string | null>(null);
-  const [datasetPage, setDatasetPage] = useState<DatasetPage | null>(null);
-  const [workbookPage, setWorkbookPage] = useState<WorkbookSheetPage | null>(null);
+  const scopeKey = `${datasetId ?? ''}:${datasetRevision ?? ''}:${lockEpoch}`;
+  const [datasetPageEntry, setDatasetPageEntry] = useState<{
+    scopeKey: string;
+    value: DatasetPage;
+  } | null>(null);
+  const [workbookPageEntry, setWorkbookPageEntry] = useState<{
+    scopeKey: string;
+    value: WorkbookSheetPage;
+  } | null>(null);
+  const datasetPage = datasetPageEntry?.scopeKey === scopeKey ? datasetPageEntry.value : null;
+  const workbookPage = workbookPageEntry?.scopeKey === scopeKey ? workbookPageEntry.value : null;
 
   const draggingRef = useRef(false);
   const cellMapRef = useRef<Map<string, HTMLTableCellElement>>(new Map());
@@ -390,8 +399,8 @@ export function SpreadsheetResult({
     setRequestedSheet(preferredSheetName);
     setFilterQuery('');
     setSelection(null);
-    setDatasetPage(null);
-    setWorkbookPage(null);
+    setDatasetPageEntry(null);
+    setWorkbookPageEntry(null);
     setUnavailableError(null);
   }, [workspace, datasetId, datasetRevision, preferredSheetName, lockEpoch]);
 
@@ -450,8 +459,8 @@ export function SpreadsheetResult({
             controller.signal,
           );
           if (controller.signal.aborted) return;
-          setWorkbookPage(wbPage);
-          setDatasetPage(null);
+          setWorkbookPageEntry({ scopeKey, value: wbPage });
+          setDatasetPageEntry(null);
           setLoading(false);
           return;
         }
@@ -466,8 +475,8 @@ export function SpreadsheetResult({
           );
           if (controller.signal.aborted) return;
           if (dsPage) {
-            setDatasetPage(dsPage);
-            setWorkbookPage(null);
+            setDatasetPageEntry({ scopeKey, value: dsPage });
+            setWorkbookPageEntry(null);
             setLoading(false);
             return;
           }
@@ -483,28 +492,28 @@ export function SpreadsheetResult({
             controller.signal,
           );
           if (controller.signal.aborted) return;
-          setWorkbookPage(wbPage);
-          setDatasetPage(null);
+          setWorkbookPageEntry({ scopeKey, value: wbPage });
+          setDatasetPageEntry(null);
           setLoading(false);
           return;
         }
 
         if (!controller.signal.aborted) {
-          setDatasetPage(null);
-          setWorkbookPage(null);
+          setDatasetPageEntry(null);
+          setWorkbookPageEntry(null);
           setLoading(false);
         }
       } catch (err) {
         if (controller.signal.aborted) return;
         const message = err instanceof Error ? err.message : '';
         if (message === 'STALE_OPERATION' || message === 'POLICY_DENIED') {
-          setDatasetPage(null);
-          setWorkbookPage(null);
+          setDatasetPageEntry(null);
+          setWorkbookPageEntry(null);
           setUnavailableError('Dataset unavailable or revision changed.');
         } else {
           // MODEL_UNAVAILABLE or unsupported attachment falls back cleanly to result/block grid
-          setDatasetPage(null);
-          setWorkbookPage(null);
+          setDatasetPageEntry(null);
+          setWorkbookPageEntry(null);
         }
         setLoading(false);
       }
@@ -528,6 +537,7 @@ export function SpreadsheetResult({
     page,
     pageSize,
     lockEpoch,
+    scopeKey,
   ]);
 
   const gridModel = useMemo<SheetGridModel | null>(() => {

@@ -250,6 +250,9 @@ export function LocalKnowledge({
         if (!disposed) {
           searchGeneration.current++;
           setSearchView(null);
+          setArtifactTarget(null);
+          setFollowUpContext(null);
+          artifactTriggerRef.current = null;
           recordsRef.current = [];
           setRecords([]);
           applySelection(null);
@@ -533,6 +536,9 @@ export function LocalKnowledge({
             }
             moveLease.current = true;
             setMoving(true);
+            setArtifactTarget(null);
+            setFollowUpContext(null);
+            artifactTriggerRef.current = null;
             try {
               const result = await workspace.moveToVault(
                 activeRecord.metadata.id,
@@ -557,6 +563,9 @@ export function LocalKnowledge({
           }}
           onDelete={async () => {
             if (moveLease.current) return;
+            setArtifactTarget(null);
+            setFollowUpContext(null);
+            artifactTriggerRef.current = null;
             try {
               const result = await workspace.delete(
                 activeRecord.metadata.id,
@@ -584,7 +593,12 @@ export function LocalKnowledge({
             lockEpoch={vaultLockEpoch}
             followUpContext={followUpContext}
             onClearFollowUp={() => setFollowUpContext(null)}
+            onBranchSwitch={() => {
+              setArtifactTarget(null);
+              setFollowUpContext(null);
+            }}
             onOpenWorkspace={(turnId, blockId, triggerEl) => {
+              if (activeRecord.metadata.policy.storage !== 'NORMAL') return;
               artifactTriggerRef.current = triggerEl;
               setInspectorOpen(false);
               setArtifactTarget({
@@ -648,12 +662,33 @@ export function LocalKnowledge({
     artifactTriggerRef.current = null;
   }, [vaultLockEpoch]);
 
+  useEffect(() => {
+    if (typeof BroadcastChannel !== 'function') return;
+    const invalidate = () => {
+      setArtifactTarget(null);
+      setFollowUpContext(null);
+      setInspectorOpen(false);
+      artifactTriggerRef.current = null;
+    };
+    const knowledgeChannel = new BroadcastChannel('vaultlens:knowledge-changed');
+    const policyChannel = new BroadcastChannel('vaultlens:policy-invalidated');
+    knowledgeChannel.onmessage = invalidate;
+    policyChannel.onmessage = invalidate;
+    return () => {
+      knowledgeChannel.onmessage = null;
+      policyChannel.onmessage = null;
+      knowledgeChannel.close();
+      policyChannel.close();
+    };
+  }, []);
+
   const activeStudioTurn = useMemo(() => {
     if (
       !workspace ||
       section !== 'chats' ||
       !activeItem ||
       activeItem.metadata.kind !== 'chat' ||
+      activeItem.metadata.policy.storage !== 'NORMAL' ||
       !artifactTarget ||
       artifactTarget.threadId !== activeItem.metadata.id ||
       artifactTarget.revision !== activeItem.metadata.revision
@@ -729,6 +764,7 @@ export function LocalKnowledge({
       rightSlot={
         workspace && activeItem && activeStudioTurn && artifactTarget ? (
           <ArtifactWorkspace
+            key={`${activeItem.metadata.id}:${activeItem.metadata.revision}:${activeStudioTurn.id}:${vaultLockEpoch}`}
             workspace={workspace}
             threadId={activeItem.metadata.id}
             revision={activeItem.metadata.revision}

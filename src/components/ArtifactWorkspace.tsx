@@ -487,7 +487,7 @@ export function ArtifactWorkspace({
       });
   }, [canDelegateExport, delegatedExportHandler, boundAnalyticsResult, exportBusy]);
 
-  if (!activeBlock) {
+  if (!activeBlock || storagePolicy !== 'NORMAL' || turn.role !== 'assistant' || turn.status !== 'complete') {
     return null;
   }
 

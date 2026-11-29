@@ -68,6 +68,7 @@ export function LocalChat({
   onOpenWorkspace,
   followUpContext,
   onClearFollowUp,
+  onBranchSwitch,
 }: {
   record: NormalRecord;
   workspace: LocalWorkspace;
@@ -76,6 +77,7 @@ export function LocalChat({
   onOpenWorkspace?: RichResponseOpenHandler | undefined;
   followUpContext?: ArtifactFollowUpContext | null | undefined;
   onClearFollowUp?: (() => void) | undefined;
+  onBranchSwitch?: (() => void) | undefined;
 }) {
   const { turns } = threadSchema.parse(record.payload.fields);
   const [draft, setDraft] = useState('');
@@ -432,6 +434,7 @@ export function LocalChat({
                 setBranchTip(prev.id === last?.id ? null : prev.id);
                 setFork(null);
                 onClearFollowUpRef.current?.();
+                onBranchSwitch?.();
               }}
             >
               Previous
@@ -447,6 +450,7 @@ export function LocalChat({
                   setBranchTip(e.target.value === last?.id ? null : e.target.value);
                   setFork(null);
                   onClearFollowUpRef.current?.();
+                  onBranchSwitch?.();
                 }}
               >
                 {tips.map((turn, i) => (
@@ -465,6 +469,7 @@ export function LocalChat({
                 setBranchTip(next.id === last?.id ? null : next.id);
                 setFork(null);
                 onClearFollowUpRef.current?.();
+                onBranchSwitch?.();
               }}
             >
               Next
@@ -527,15 +532,19 @@ export function LocalChat({
                   {meta.uncitedInference && <UiStatusPill tone="neutral" label="Uncited inference" />}
                 </div>
                 <div className="vl-chat-assistant-body vl-text-chat">
-                  <RichResponse
-                    turn={turn}
-                    displayText={meta.body}
-                    workspace={workspace}
-                    threadId={id}
-                    revision={revision}
-                    lockEpoch={lockEpoch}
-                    onOpenWorkspace={onOpenWorkspace}
-                  />
+                  {record.metadata.policy.storage === 'NORMAL' ? (
+                    <RichResponse
+                      turn={turn}
+                      displayText={meta.body}
+                      workspace={workspace}
+                      threadId={id}
+                      revision={revision}
+                      lockEpoch={lockEpoch}
+                      onOpenWorkspace={onOpenWorkspace}
+                    />
+                  ) : (
+                    <SafeMarkdown text={meta.body} enhanced={turn.status === 'complete'} />
+                  )}
                 </div>
                 {turn.evidence.length > 0 && (
                   <div className="vl-chat-citations" aria-label="Citations">
