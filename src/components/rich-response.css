@@ -415,3 +415,126 @@
   gap: var(--space-2);
   min-width: 0;
 }
+
+/* UI-19.13 Safe interactive diagram viewer */
+
+.vl-diagram {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-diagram__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-diagram__meta,
+.vl-diagram__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-diagram__zoom-readout {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 52px;
+  padding: 4px var(--space-2);
+  border-radius: 9999px;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+}
+
+.vl-diagram__viewport {
+  max-width: 100%;
+  max-height: 280px;
+  overflow: auto;
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  cursor: grab;
+  min-width: 0;
+}
+
+.vl-diagram[data-mode="workspace"] .vl-diagram__viewport {
+  max-height: none;
+  min-height: 320px;
+}
+
+.vl-diagram__viewport:active {
+  cursor: grabbing;
+}
+
+.vl-diagram__viewport:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.vl-diagram__svg {
+  display: block;
+  max-width: none;
+}
+
+.vl-diagram__outline {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-diagram__outline-group {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.vl-diagram__outline-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: var(--space-1);
+}
+
+.vl-diagram__outline-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  font-size: var(--font-size-body);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-diagram__outline-item:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.vl-diagram__outline-id {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-primary);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-diagram__controls button {
+    min-height: var(--touch-target-min);
+    min-width: var(--touch-target-min);
+  }
+}

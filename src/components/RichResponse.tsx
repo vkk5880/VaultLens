@@ -10,6 +10,7 @@ import {
 import type { Source } from '../core/contracts/domain';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { Turn } from '../core/storage/schema';
+import { ResponseDiagram } from './ResponseDiagram';
 import { ResponseFacts } from './ResponseFacts';
 import { ResponseTable } from './ResponseTable';
 import { SafeMarkdown } from './SafeMarkdown';
@@ -294,11 +295,7 @@ function renderDefaultBlockBody(
         </p>
       );
     case 'diagram':
-      return (
-        <pre className="vl-rich-card__pre">
-          <code>{block.source}</code>
-        </pre>
-      );
+      return <ResponseDiagram block={block} mode="inline" />;
     case 'callout':
       return (
         <ResponseFacts
