@@ -11,6 +11,8 @@ import type {EgressBroker,PersistResult} from '../policy/dispatch';
 import type {ModelResult} from './adapters/hybrid';
 import {parseResponsePresentation} from './response-presentation';
 import {bindResponseBlocks} from './response-evidence';
+import type {HostCapturedToolResult,HostRecordEvidence} from './response-evidence';
+import type {ResponseBlockProposal} from '../contracts/response-blocks';
 
 const finalSchema=z.object({text:z.string().max(CHAT_RESPONSE_BYTES).refine(text=>new TextEncoder().encode(text).length<=CHAT_RESPONSE_BYTES),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.string().max(64),blocked:z.boolean(),elapsedMs:z.number().int().nonnegative()}).strict();
@@ -23,16 +25,49 @@ export interface ChatAuthority{
  /** Canonical local persistence with lineage/revision checks; no unguarded cloud writes. */
  saveLocal(text:string,evidence:readonly Source[],blocks?:readonly BoundResponseBlock[]):Promise<void>;
 }
+export interface OrdinaryBlockBindOptions{
+ readonly allowedSources?:readonly Source[];
+ readonly records?:ReadonlyMap<string,HostRecordEvidence>|Readonly<Record<string,HostRecordEvidence>>;
+ readonly citations?:ReadonlyMap<string,Source>|Readonly<Record<string,Source>>;
+ readonly toolResults?:ReadonlyMap<string,HostCapturedToolResult>|Readonly<Record<string,HostCapturedToolResult>>;
+}
 
-/** Parse and bind inert illustrative response blocks for ordinary chat inference only. */
+/** Parse and bind inert illustrative or grounded response blocks for ordinary chat inference. */
 export function bindOrdinaryResponseBlocks(
  context:OperationContext,
  text:string,
  observed:ModelResult['observed'],
+ options?:OrdinaryBlockBindOptions,
 ):readonly BoundResponseBlock[]|undefined{
  const presentation=parseResponsePresentation({text,role:'assistant',status:'complete',streaming:false,grounded:false,channel:'chat'});
- if(presentation.proposals.length===0)return undefined;
- const bound=bindResponseBlocks({proposals:presentation.proposals,context,observed,allowedSources:[]});
+ let proposals:readonly ResponseBlockProposal[]=presentation.proposals;
+ let citations=options?.citations;
+ if(proposals.length===0&&options?.allowedSources?.length&&options.records){
+  const autoCitations=new Map<string,Source>();
+  const autoProposals:ResponseBlockProposal[]=[];
+  options.allowedSources.forEach((src,index)=>{
+   if(autoProposals.length>=4)return;
+   const rec=options.records instanceof Map?options.records.get(src.id):(options.records as Readonly<Record<string,HostRecordEvidence>>)[src.id];
+   if(!rec||rec.metadata.kind==='secret'||!rec.normalizedText?.trim())return;
+   const handle=`cite-${index+1}`;
+   autoCitations.set(handle,src);
+   autoProposals.push({version:1,kind:'reference-preview',citationHandle:handle,title:rec.title.slice(0,256)||'Workspace Source'});
+  });
+  if(autoProposals.length>0){
+   proposals=autoProposals;
+   citations=autoCitations;
+  }
+ }
+ if(proposals.length===0)return undefined;
+ const bound=bindResponseBlocks({
+  proposals,
+  context,
+  observed,
+  allowedSources:options?.allowedSources??[],
+  ...(options?.records?{records:options.records}:{}),
+  ...(citations?{citations}:{}),
+  ...(options?.toolResults?{toolResults:options.toolResults}:{}),
+ });
  return bound.blocks.length>0?bound.blocks:undefined;
 }
 export class ChatRun{

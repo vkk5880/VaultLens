@@ -25,10 +25,15 @@ function stable(value:unknown):unknown{
  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>[k,stable(v)]));
  return value;
 }
+function stripOuterCodeFence(raw:string):string{
+ const trimmed=raw.trim();
+ const match=/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
+ return match?match[1]!.trim():trimmed;
+}
 function parsePlan(response:ModelResult):AgentPlan|null{
  if(response.observed!=='ON_DEVICE'||response.blocked||response.finish!=='STOP')return null;
  try{
-  const raw=parseBoundedJson(response.text);
+  const raw=parseBoundedJson(stripOuterCodeFence(response.text));
   if(raw&&typeof raw==='object'&&!Array.isArray(raw)){
    const value=raw as Record<string,unknown>;
    if(value.action==='tool'&&typeof value.tool==='string'){
@@ -38,6 +43,21 @@ function parsePlan(response:ModelResult):AgentPlan|null{
   }
   const parsed=planSchema.safeParse(raw);return parsed.success?parsed.data:null;
  }catch{return null;}
+}
+function collectEvidenceHandles(evidence:readonly ToolResult[]):string[]{
+ const handles:string[]=[];
+ const seen=new Set<string>();
+ const add=(handle:string)=>{if(!seen.has(handle)&&handles.length<20){seen.add(handle);handles.push(handle);}};
+ for(const item of evidence){
+  if(item.status!=='ok')continue;
+  if('handle' in item.value&&typeof item.value.handle==='string')add(item.value.handle);
+  if('rows' in item.value&&Array.isArray(item.value.rows)){
+   for(const row of item.value.rows){
+    if(row&&typeof row==='object'&&'handle' in row&&typeof row.handle==='string')add(row.handle);
+   }
+  }
+ }
+ return handles;
 }
 /** Host-owned bounded local agent; model never receives operation IDs or confirmation tokens. */
 export class BoundedAgent{
@@ -88,8 +108,16 @@ export class BoundedAgent{
    }
    this.lifecycle.move('SYNTHESIZE');await this.check();
    if(!candidate&&evidence.length){
-    const final=parsePlan(await this.model(JSON.stringify({instruction:'Return only finish JSON with answer and citations from the scoped evidence, or clarify JSON. Mark incomplete data; do not invent totals.',question,evidence,partial:true}),true));
+    const synthResponse=await this.model(JSON.stringify({instruction:'Return only finish JSON with answer and citations from the scoped evidence, or clarify JSON. Mark incomplete data; do not invent totals.',question,evidence,partial:true}),true);
+    const final=parsePlan(synthResponse);
     if(final?.action==='finish')candidate=final;
+    else if(final?.action==='clarify'){
+     this.lifecycle.move('COMPLETE');return {status:'clarify',question:final.question};
+    }else if(synthResponse.observed==='ON_DEVICE'&&!synthResponse.blocked&&synthResponse.finish==='STOP'&&synthResponse.text.trim()&&!synthResponse.text.trim().startsWith('{')){
+     const citations=await tools.citations(collectEvidenceHandles(evidence));await this.check();
+     this.lifecycle.move('COMPLETE');
+     return {status:'partial',text:synthResponse.text.trim().slice(0,4096),citations,inference:citations.length===0};
+    }
    }
    if(!candidate){
     this.lifecycle.move('COMPLETE');return {status:'clarify',question:'Insufficient verified evidence. Please narrow the question.'};
