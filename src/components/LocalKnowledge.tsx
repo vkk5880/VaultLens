@@ -27,8 +27,10 @@ import type { LocalSearchView, LocalSearchHit } from './LocalSearchResults';
 import { UiButton } from './UiButton';
 import { UiBanner, UiEmptyState } from './UiFeedback';
 import { UiDialog } from './UiOverlay';
+import { UiStatusPill } from './UiStatus';
 import { WorkspaceFrame, type WorkspaceSection } from './WorkspaceFrame';
 import { WorkspaceWelcome } from './WorkspaceWelcome';
+import './analytics.css';
 
 type VaultSnapshot = ReturnType<VaultWorkspace['snapshot']>;
 
@@ -847,12 +849,38 @@ export function LocalKnowledge({
                 aria-label="Analytics workspace"
                 className="vl-section"
               >
-                <h2>Analytics</h2>
+                <div className="vl-analytics-header">
+                  <h2>Analytics</h2>
+                  <UiStatusPill
+                    tone={workspace.attachmentAvailable('analytics') ? 'privacy' : 'warning'}
+                    icon={workspace.attachmentAvailable('analytics') ? 'shield' : 'warning'}
+                    label={
+                      workspace.attachmentAvailable('analytics')
+                        ? 'Local analytics ready'
+                        : 'Analytics engine unverified'
+                    }
+                  />
+                </div>
+                {listPartial ? (
+                  <UiBanner
+                    tone="info"
+                    message="Showing a bounded subset of saved records on this device."
+                  />
+                ) : null}
                 {analyticsRecords.length === 0 ? (
                   <UiEmptyState
                     icon="chart"
                     title="No spreadsheets or datasets available yet."
                     description="Import a CSV or Excel workbook in Knowledge to analyze it deterministically."
+                    primaryAction={
+                      <UiButton
+                        variant="primary"
+                        icon="plus"
+                        onClick={() => switchSection('knowledge')}
+                      >
+                        Import CSV or workbook
+                      </UiButton>
+                    }
                   />
                 ) : (
                   renderRecordList(analyticsRecords, 'Analytics datasets', 'Untitled dataset')
