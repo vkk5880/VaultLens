@@ -10,6 +10,7 @@ import { CloudDrafts } from './CloudDrafts';
 import { CloudComposer } from './CloudComposer';
 import type { ComposerMode } from '../core/ai/route-policy';
 import { ChatControls, preferLocal } from './ChatControls';
+import type { ArtifactFollowUpContext } from './ArtifactWorkspace';
 import { RichResponse, type RichResponseOpenHandler } from './RichResponse';
 import { SafeMarkdown } from './SafeMarkdown';
 import { SourceViewer } from './SourceViewer';
@@ -20,7 +21,7 @@ import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { UiButton, UiIcon } from './UiButton';
 import { UiTextarea } from './UiField';
 import { UiMenu, UiToastStatus } from './UiFeedback';
-import { UiStatusPill } from './UiStatus';
+import { UiChip, UiStatusPill } from './UiStatus';
 import './chat.css';
 
 const SCROLL_ANCHOR_THRESHOLD_PX = 80;
@@ -65,12 +66,18 @@ export function LocalChat({
   onChanged,
   lockEpoch = 0,
   onOpenWorkspace,
+  followUpContext,
+  onClearFollowUp,
+  onBranchSwitch,
 }: {
   record: NormalRecord;
   workspace: LocalWorkspace;
   onChanged: () => Promise<void>;
   lockEpoch?: number;
   onOpenWorkspace?: RichResponseOpenHandler | undefined;
+  followUpContext?: ArtifactFollowUpContext | null | undefined;
+  onClearFollowUp?: (() => void) | undefined;
+  onBranchSwitch?: (() => void) | undefined;
 }) {
   const { turns } = threadSchema.parse(record.payload.fields);
   const [draft, setDraft] = useState('');
@@ -87,6 +94,9 @@ export function LocalChat({
   const localWrite = useRef(false);
   const cloudLease = useRef(false);
   const transcriptRef = useRef<HTMLDivElement | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const onClearFollowUpRef = useRef(onClearFollowUp);
+  onClearFollowUpRef.current = onClearFollowUp;
   const isPinnedToBottom = useRef(true);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
@@ -156,6 +166,10 @@ export function LocalChat({
     setShowJumpToLatest(false);
   }, [id]);
 
+  useEffect(() => {
+    onClearFollowUpRef.current?.();
+  }, [id, revision, lockEpoch, record.metadata.policy.storage]);
+
   const last = turns[turns.length - 1];
   const tips = threadBranchTips(turns);
   const activeBranchTipId = branchTip ?? last?.id ?? '';
@@ -170,6 +184,21 @@ export function LocalChat({
     visible.unshift(cursor);
     cursor = turns.find(turn => turn.id === cursor?.parentId);
   }
+
+  const activeFollowUp =
+    followUpContext &&
+    record.metadata.policy.storage === 'NORMAL' &&
+    followUpContext.threadId === id &&
+    followUpContext.revision === revision &&
+    visible.some(turn => turn.id === followUpContext.turnId)
+      ? followUpContext
+      : null;
+
+  useEffect(() => {
+    if (activeFollowUp) {
+      composerTextareaRef.current?.focus();
+    }
+  }, [activeFollowUp]);
 
   useEffect(() => {
     const el = transcriptRef.current;
@@ -261,6 +290,7 @@ export function LocalChat({
         setDraft('');
         setFork(null);
         setBranchTip(null);
+        onClearFollowUpRef.current?.();
         setStatus('Local response saved.');
         await onChanged();
       }
@@ -319,6 +349,7 @@ export function LocalChat({
         setDraft('');
         setFork(null);
         setBranchTip(null);
+        onClearFollowUpRef.current?.();
         await onChanged();
       } catch {
         setStatus('Message not saved.');
@@ -402,6 +433,8 @@ export function LocalChat({
                 if (!prev) return;
                 setBranchTip(prev.id === last?.id ? null : prev.id);
                 setFork(null);
+                onClearFollowUpRef.current?.();
+                onBranchSwitch?.();
               }}
             >
               Previous
@@ -416,6 +449,8 @@ export function LocalChat({
                 onChange={e => {
                   setBranchTip(e.target.value === last?.id ? null : e.target.value);
                   setFork(null);
+                  onClearFollowUpRef.current?.();
+                  onBranchSwitch?.();
                 }}
               >
                 {tips.map((turn, i) => (
@@ -433,6 +468,8 @@ export function LocalChat({
                 if (!next) return;
                 setBranchTip(next.id === last?.id ? null : next.id);
                 setFork(null);
+                onClearFollowUpRef.current?.();
+                onBranchSwitch?.();
               }}
             >
               Next
@@ -495,15 +532,19 @@ export function LocalChat({
                   {meta.uncitedInference && <UiStatusPill tone="neutral" label="Uncited inference" />}
                 </div>
                 <div className="vl-chat-assistant-body vl-text-chat">
-                  <RichResponse
-                    turn={turn}
-                    displayText={meta.body}
-                    workspace={workspace}
-                    threadId={id}
-                    revision={revision}
-                    lockEpoch={lockEpoch}
-                    onOpenWorkspace={onOpenWorkspace}
-                  />
+                  {record.metadata.policy.storage === 'NORMAL' ? (
+                    <RichResponse
+                      turn={turn}
+                      displayText={meta.body}
+                      workspace={workspace}
+                      threadId={id}
+                      revision={revision}
+                      lockEpoch={lockEpoch}
+                      onOpenWorkspace={onOpenWorkspace}
+                    />
+                  ) : (
+                    <SafeMarkdown text={meta.body} enhanced={turn.status === 'complete'} />
+                  )}
                 </div>
                 {turn.evidence.length > 0 && (
                   <div className="vl-chat-citations" aria-label="Citations">
@@ -607,6 +648,24 @@ export function LocalChat({
 
       <div className="vl-container vl-composer-dock">
         <div className="vl-composer">
+          {activeFollowUp && (
+            <div className="vl-composer__context">
+              <UiChip
+                icon="chat"
+                selected
+                label={`Ask about: ${activeFollowUp.title}`}
+                locator={`rev ${activeFollowUp.revision}${
+                  activeFollowUp.selectionRange
+                    ? ` · ${activeFollowUp.selectionCount ?? 1} selected cells (${activeFollowUp.selectionRange})`
+                    : ''
+                }`}
+                disabled={blocked}
+                removeLabel="Remove artifact context"
+                onRemove={() => onClearFollowUpRef.current?.()}
+              />
+            </div>
+          )}
+
           {fork && (
             <div className="vl-composer__context">
               <span>
@@ -627,6 +686,7 @@ export function LocalChat({
           )}
 
           <UiTextarea
+            ref={composerTextareaRef}
             label="Draft"
             value={draft}
             onChange={e => updateDraft(e.target.value)}

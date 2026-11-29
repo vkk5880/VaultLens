@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { NormalRecord } from '../core/storage/schema';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { threadSchema, type NormalRecord } from '../core/storage/schema';
 import type { WorkspaceRelease } from '../core/knowledge/local-workspace';
 import { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { VaultWorkspace } from '../core/knowledge/vault-workspace';
+import {
+  ArtifactWorkspace,
+  type ArtifactFollowUpContext,
+} from './ArtifactWorkspace';
 import { RecordActions } from './RecordActions';
 import { VaultPanel } from './VaultPanel';
 import { Settings } from './Settings';
@@ -35,6 +39,13 @@ type PendingNavigation =
   | { kind: 'section'; section: WorkspaceSection }
   | { kind: 'record'; id: string; record?: NormalRecord | undefined }
   | { kind: 'new-chat' };
+
+interface ArtifactStudioTarget {
+  threadId: string;
+  revision: number;
+  turnId: string;
+  blockId: string;
+}
 
 function isSpreadsheetMime(mime: string | null): boolean {
   return mime === 'text/csv' || (mime?.endsWith('spreadsheetml.sheet') ?? false);
@@ -91,6 +102,10 @@ export function LocalKnowledge({
   const [recoveryAttention, setRecoveryAttention] = useState(false);
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
   const [cancellingNav, setCancellingNav] = useState(false);
+  const [artifactTarget, setArtifactTarget] = useState<ArtifactStudioTarget | null>(null);
+  const [followUpContext, setFollowUpContext] = useState<ArtifactFollowUpContext | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const artifactTriggerRef = useRef<HTMLElement | null>(null);
 
   const lastLockStateRef = useRef<string | null>(null);
   const onVaultLock = useCallback(() => setVaultLockEpoch(n => n + 1), []);
@@ -108,6 +123,9 @@ export function LocalKnowledge({
   const applySelection = useCallback((id: string | null, explicitRecord?: NormalRecord) => {
     selectedRef.current = id;
     setSelected(id);
+    setArtifactTarget(null);
+    setFollowUpContext(null);
+    artifactTriggerRef.current = null;
     if (!id) return;
     const target = explicitRecord ?? recordsRef.current.find(r => r.metadata.id === id);
     if (target) {
@@ -139,6 +157,9 @@ export function LocalKnowledge({
       searchGeneration.current++;
       setSearchView(null);
       setNoteCaptureOpen(false);
+      setArtifactTarget(null);
+      setFollowUpContext(null);
+      artifactTriggerRef.current = null;
       if (nextSection !== 'settings') {
         applySelection(null);
       }
@@ -229,6 +250,9 @@ export function LocalKnowledge({
         if (!disposed) {
           searchGeneration.current++;
           setSearchView(null);
+          setArtifactTarget(null);
+          setFollowUpContext(null);
+          artifactTriggerRef.current = null;
           recordsRef.current = [];
           setRecords([]);
           applySelection(null);
@@ -512,6 +536,9 @@ export function LocalKnowledge({
             }
             moveLease.current = true;
             setMoving(true);
+            setArtifactTarget(null);
+            setFollowUpContext(null);
+            artifactTriggerRef.current = null;
             try {
               const result = await workspace.moveToVault(
                 activeRecord.metadata.id,
@@ -536,6 +563,9 @@ export function LocalKnowledge({
           }}
           onDelete={async () => {
             if (moveLease.current) return;
+            setArtifactTarget(null);
+            setFollowUpContext(null);
+            artifactTriggerRef.current = null;
             try {
               const result = await workspace.delete(
                 activeRecord.metadata.id,
@@ -561,6 +591,23 @@ export function LocalKnowledge({
             record={activeRecord}
             onChanged={refresh}
             lockEpoch={vaultLockEpoch}
+            followUpContext={followUpContext}
+            onClearFollowUp={() => setFollowUpContext(null)}
+            onBranchSwitch={() => {
+              setArtifactTarget(null);
+              setFollowUpContext(null);
+            }}
+            onOpenWorkspace={(turnId, blockId, triggerEl) => {
+              if (activeRecord.metadata.policy.storage !== 'NORMAL') return;
+              artifactTriggerRef.current = triggerEl;
+              setInspectorOpen(false);
+              setArtifactTarget({
+                threadId: activeRecord.metadata.id,
+                revision: activeRecord.metadata.revision,
+                turnId,
+                blockId,
+              });
+            }}
           />
         ) : (
           <LocalRecordEditor
@@ -609,6 +656,70 @@ export function LocalKnowledge({
         }
       : null;
 
+  useEffect(() => {
+    setArtifactTarget(null);
+    setFollowUpContext(null);
+    artifactTriggerRef.current = null;
+  }, [vaultLockEpoch]);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel !== 'function') return;
+    const invalidate = () => {
+      setArtifactTarget(null);
+      setFollowUpContext(null);
+      setInspectorOpen(false);
+      artifactTriggerRef.current = null;
+    };
+    const knowledgeChannel = new BroadcastChannel('vaultlens:knowledge-changed');
+    const policyChannel = new BroadcastChannel('vaultlens:policy-invalidated');
+    knowledgeChannel.onmessage = invalidate;
+    policyChannel.onmessage = invalidate;
+    return () => {
+      knowledgeChannel.onmessage = null;
+      policyChannel.onmessage = null;
+      knowledgeChannel.close();
+      policyChannel.close();
+    };
+  }, []);
+
+  const activeStudioTurn = useMemo(() => {
+    if (
+      !workspace ||
+      section !== 'chats' ||
+      !activeItem ||
+      activeItem.metadata.kind !== 'chat' ||
+      activeItem.metadata.policy.storage !== 'NORMAL' ||
+      !artifactTarget ||
+      artifactTarget.threadId !== activeItem.metadata.id ||
+      artifactTarget.revision !== activeItem.metadata.revision
+    ) {
+      return null;
+    }
+    const parsed = threadSchema.safeParse(activeItem.payload.fields);
+    if (!parsed.success) return null;
+    const turn = parsed.data.turns.find(
+      item =>
+        item.id === artifactTarget.turnId &&
+        item.role === 'assistant' &&
+        item.status === 'complete',
+    );
+    if (!turn?.blocks?.some(block => block.blockId === artifactTarget.blockId)) {
+      return null;
+    }
+    return turn;
+  }, [workspace, section, activeItem, artifactTarget]);
+
+  const closeArtifactStudio = useCallback(() => {
+    setArtifactTarget(null);
+  }, []);
+
+  const handleInspectorOpenChange = useCallback((nextOpen: boolean) => {
+    if (nextOpen) {
+      setArtifactTarget(null);
+    }
+    setInspectorOpen(nextOpen);
+  }, []);
+
   const renderRecordList = (
     items: readonly NormalRecord[],
     listLabel: string,
@@ -645,6 +756,32 @@ export function LocalKnowledge({
       vaultUnlocked={vaultUnlocked}
       onLockVault={vault ? () => vault.lock() : undefined}
       inspectorTarget={inspectorTarget}
+      inspectorOpen={inspectorOpen}
+      onInspectorOpenChange={handleInspectorOpenChange}
+      rightSlotResizable={Boolean(activeStudioTurn && artifactTarget)}
+      rightSlotLabel={activeStudioTurn && artifactTarget ? 'Artifact workspace' : undefined}
+      onCloseRightSlot={closeArtifactStudio}
+      rightSlot={
+        workspace && activeItem && activeStudioTurn && artifactTarget ? (
+          <ArtifactWorkspace
+            key={`${activeItem.metadata.id}:${activeItem.metadata.revision}:${activeStudioTurn.id}:${vaultLockEpoch}`}
+            workspace={workspace}
+            threadId={activeItem.metadata.id}
+            revision={activeItem.metadata.revision}
+            turn={activeStudioTurn}
+            activeBlockId={artifactTarget.blockId}
+            onSelectBlock={blockId =>
+              setArtifactTarget(prev => (prev ? { ...prev, blockId } : null))
+            }
+            onClose={closeArtifactStudio}
+            onChanged={refresh}
+            lockEpoch={vaultLockEpoch}
+            storagePolicy={activeItem.metadata.policy.storage}
+            returnFocusRef={artifactTriggerRef}
+            onAskFollowUp={setFollowUpContext}
+          />
+        ) : undefined
+      }
       sidebarBody={
         <ChatSidebar
           records={records}

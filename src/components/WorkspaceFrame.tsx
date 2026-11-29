@@ -12,7 +12,7 @@ import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { ExecutionInspector } from './ExecutionInspector';
 import { InferenceStatus, type VaultHudTarget } from './InferenceStatus';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
-import { UiDrawer } from './UiOverlay';
+import { UiDrawer, UiSplitPane } from './UiOverlay';
 import './workspace-frame.css';
 
 export type WorkspaceSection =
@@ -63,6 +63,8 @@ export interface WorkspaceFrameConfig {
   onInspectorOpenChange?: ((open: boolean) => void) | undefined;
   rightSlot?: ReactNode | undefined;
   rightSlotLabel?: string | undefined;
+  rightSlotResizable?: boolean | undefined;
+  onCloseRightSlot?: (() => void) | undefined;
   sidebarCollapsed?: boolean | undefined;
   onSidebarCollapsedChange?: ((collapsed: boolean) => void) | undefined;
   mobileNavOpen?: boolean | undefined;
@@ -84,13 +86,33 @@ function sectionTitle(section?: WorkspaceSection): string {
   return match?.label ?? 'VaultLens';
 }
 
+type StudioViewportMode = 'desktop' | 'tablet' | 'mobile';
+
+function readStudioViewportMode(): StudioViewportMode {
+  if (typeof window === 'undefined') return 'desktop';
+  if (window.innerWidth < 768) return 'mobile';
+  if (window.innerWidth < 1024) return 'tablet';
+  return 'desktop';
+}
+
 export function WorkspaceFrame(props: WorkspaceFrameProps) {
   const host = useContext(WorkspaceFrameHostContext);
   const [overrideConfig, setOverrideConfig] = useState<WorkspaceFrameConfig | null>(null);
   const [internalMobileOpen, setInternalMobileOpen] = useState(false);
   const [internalCollapsed, setInternalCollapsed] = useState(false);
   const [internalInspectorOpen, setInternalInspectorOpen] = useState(false);
+  const [studioViewportMode, setStudioViewportMode] = useState<StudioViewportMode>(() =>
+    readStudioViewportMode(),
+  );
   const inspectorTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (host || typeof window === 'undefined') return;
+    const onResize = () => setStudioViewportMode(readStudioViewportMode());
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [host]);
 
   const {
     workspace,
@@ -111,6 +133,8 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     onInspectorOpenChange,
     rightSlot,
     rightSlotLabel,
+    rightSlotResizable,
+    onCloseRightSlot,
     sidebarCollapsed,
     onSidebarCollapsedChange,
     mobileNavOpen,
@@ -139,6 +163,8 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
       onInspectorOpenChange,
       rightSlot,
       rightSlotLabel,
+      rightSlotResizable,
+      onCloseRightSlot,
       sidebarCollapsed,
       onSidebarCollapsedChange,
       mobileNavOpen,
@@ -164,6 +190,8 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     onInspectorOpenChange,
     rightSlot,
     rightSlotLabel,
+    rightSlotResizable,
+    onCloseRightSlot,
     sidebarCollapsed,
     onSidebarCollapsedChange,
     mobileNavOpen,
@@ -229,6 +257,13 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
   const showInspectorStudio =
     !activeRightSlot && canInspect && resolvedInspectorOpen;
   const hasStudio = Boolean(activeRightSlot) || showInspectorStudio;
+  const useSplitStudio = Boolean(
+    activeRightSlot && active.rightSlotResizable && studioViewportMode === 'desktop',
+  );
+  const useOverlayStudio = Boolean(
+    activeRightSlot && active.rightSlotResizable && studioViewportMode !== 'desktop',
+  );
+  const useAsideStudio = Boolean(activeRightSlot && !active.rightSlotResizable) || showInspectorStudio;
   const settingsActive = active.activeSection === 'settings';
   const vaultSnap = active.vault ? active.vault.snapshot() : null;
   const effectiveVaultUnlocked = vaultSnap
@@ -419,6 +454,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
       <div
         className="vl-shell"
         data-has-studio={hasStudio ? 'true' : 'false'}
+        data-studio-layout={useSplitStudio ? 'split' : useOverlayStudio ? 'overlay' : undefined}
         data-sidebar-collapsed={collapsed ? 'true' : 'false'}
         data-mobile-nav-open={resolvedMobileOpen ? 'true' : 'false'}
       >
@@ -490,14 +526,35 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
             ) : null}
           </header>
 
-          <div className="vl-shell__scroll">
-            <main id="workspace-main" tabIndex={-1} aria-label="VaultLens workspace">
-              {children}
-            </main>
-          </div>
+          <UiSplitPane
+            open={useSplitStudio}
+            defaultWidth={440}
+            minWidth={320}
+            maxWidth={560}
+            minMainWidth={440}
+            separatorLabel="Resize artifact workspace"
+            className="vl-shell__split-pane"
+            main={
+              <div className="vl-shell__scroll">
+                <main id="workspace-main" tabIndex={-1} aria-label="VaultLens workspace">
+                  {children}
+                </main>
+              </div>
+            }
+            side={
+              useSplitStudio ? (
+                <aside
+                  className="vl-shell__studio vl-shell__studio--split"
+                  aria-label={active.rightSlotLabel ?? 'Detail panel'}
+                >
+                  {activeRightSlot}
+                </aside>
+              ) : null
+            }
+          />
         </div>
 
-        {hasStudio ? (
+        {useAsideStudio ? (
           <aside
             className="vl-shell__studio"
             data-inspector-studio={showInspectorStudio ? 'true' : undefined}
@@ -522,6 +579,25 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
               />
             ) : null}
           </aside>
+        ) : null}
+
+        {useOverlayStudio ? (
+          <UiDrawer
+            open
+            onClose={() => active.onCloseRightSlot?.()}
+            title={active.rightSlotLabel ?? 'Artifact workspace'}
+            mode="overlay"
+            width={440}
+            closeLabel="Close artifact workspace"
+            className="vl-studio-drawer"
+          >
+            <aside
+              className="vl-shell__studio vl-shell__studio--drawer"
+              aria-label={active.rightSlotLabel ?? 'Artifact workspace'}
+            >
+              {activeRightSlot}
+            </aside>
+          </UiDrawer>
         ) : null}
       </div>
     </WorkspaceFrameHostContext.Provider>

@@ -450,6 +450,7 @@ export function UiDrawer({
 export interface UiSplitPaneProps {
   main: ReactNode;
   side: ReactNode;
+  open?: boolean | undefined;
   width?: number | undefined;
   defaultWidth?: number | undefined;
   minWidth?: number | undefined;
@@ -467,6 +468,7 @@ function clampWidth(value: number, min: number, max: number): number {
 export function UiSplitPane({
   main,
   side,
+  open = true,
   width: controlledWidth,
   defaultWidth = 440,
   minWidth = 320,
@@ -580,34 +582,38 @@ export function UiSplitPane({
       className={className ? `vl-split-pane ${className}` : 'vl-split-pane'}
     >
       <div className="vl-split-pane__main">{main}</div>
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label={separatorLabel}
-        aria-valuemin={safeMin}
-        aria-valuemax={safeMax}
-        aria-valuenow={currentWidth}
-        tabIndex={0}
-        className="vl-split-pane__handle"
-        onMouseDown={event => {
-          event.preventDefault();
-          startDrag(event.clientX, 'mouse');
-        }}
-        onPointerDown={event => {
-          event.preventDefault();
-          startDrag(event.clientX, 'pointer');
-        }}
-        onDoubleClick={() => commitWidth(safeDefault)}
-        onKeyDown={handleSeparatorKeyDown}
-      >
-        <span className="vl-split-pane__grip" aria-hidden="true" />
-      </div>
-      <div
-        className="vl-split-pane__side"
-        style={{ width: `${currentWidth}px` }}
-      >
-        {side}
-      </div>
+      {open ? (
+        <>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={separatorLabel}
+            aria-valuemin={safeMin}
+            aria-valuemax={safeMax}
+            aria-valuenow={currentWidth}
+            tabIndex={0}
+            className="vl-split-pane__handle"
+            onMouseDown={event => {
+              event.preventDefault();
+              startDrag(event.clientX, 'mouse');
+            }}
+            onPointerDown={event => {
+              event.preventDefault();
+              startDrag(event.clientX, 'pointer');
+            }}
+            onDoubleClick={() => commitWidth(safeDefault)}
+            onKeyDown={handleSeparatorKeyDown}
+          >
+            <span className="vl-split-pane__grip" aria-hidden="true" />
+          </div>
+          <div
+            className="vl-split-pane__side"
+            style={{ width: `${currentWidth}px` }}
+          >
+            {side}
+          </div>
+        </>
+      ) : null}
     </div>
   );
 }
