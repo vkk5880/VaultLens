@@ -38,6 +38,7 @@ import com.vaultlens.core.policy.StrictState
 import com.vaultlens.core.storage.NormalRecordEntity
 import com.vaultlens.core.storage.RetrievalScope
 import com.vaultlens.core.storage.SettingEntity
+import com.vaultlens.core.storage.TransitionStage
 import com.vaultlens.core.storage.VaultEnvelopeEntity
 import com.vaultlens.core.sync.DurableSyncOutbox
 import com.vaultlens.core.sync.RecoveryTransferCodec
@@ -77,6 +78,8 @@ import com.vaultlens.core.ui.sync.RecoveryTransferUiState
 import com.vaultlens.core.ui.sync.SyncHubUiState
 import com.vaultlens.core.ui.theme.AppearanceMode
 import com.vaultlens.core.ui.vault.VaultPackageSummaryUi
+import com.vaultlens.core.ui.vault.VaultSecretItemUi
+import com.vaultlens.core.ui.vault.VaultTransitionStepUi
 import com.vaultlens.core.ui.vault.VaultUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -195,6 +198,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private val completedAttemptIdByTurnId = mutableMapOf<String, String>()
 
     private var vaultTimeoutJob: Job? = null
+    private var secretRevealJob: Job? = null
+    private val decryptedVaultSecretsById = mutableMapOf<String, String>()
 
     init {
         viewModelScope.launch {
@@ -265,7 +270,15 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             container.vaultSession.isUnlocked.collect { unlocked ->
                 if (!unlocked) {
+                    container.vaultLockCoordinator.setSecretRevealed(false)
+                    secretRevealJob?.cancel()
+                    secretRevealJob = null
+                    decryptedVaultSecretsById.clear()
                     datasetBindingsByHandle.entries.removeIf { it.value.storageTier == StorageTier.VAULT }
+                    if (pendingImageInput?.isPrivateOrVault == true) {
+                        pendingImageInput = null
+                    }
+                    allKnowledgeSources = allKnowledgeSources.filterNot { it.isVault }
                 }
                 val cur = _state.value
                 val prunedBlocks = if (unlocked) {
@@ -283,11 +296,44 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 } else {
                     cur.artifactWorkspace
                 }
+                val nextSelectedSource = if (!unlocked && cur.knowledge.selectedSource?.isVault == true) {
+                    null
+                } else {
+                    cur.knowledge.selectedSource
+                }
+                val nextNoteEditor = if (!unlocked && cur.noteEditor?.isVaultTier == true) {
+                    null
+                } else {
+                    cur.noteEditor
+                }
+                val nextPendingAttachments = if (!unlocked) {
+                    cur.chat.pendingAttachments.filterNot { it.tierLabel == "VAULT" }
+                } else {
+                    cur.chat.pendingAttachments
+                }
+                val nextDraft = if (!unlocked && cur.currentDestination == TopLevelDestination.VAULT) {
+                    ""
+                } else {
+                    cur.chat.draftText
+                }
+                val nextScoped = if (!unlocked && cur.currentDestination == TopLevelDestination.VAULT) {
+                    null
+                } else {
+                    cur.chat.scopedContext
+                }
+                val nextKnowledgeSources = if (!unlocked) {
+                    cur.knowledge.sources.filterNot { it.isVault }
+                } else {
+                    cur.knowledge.sources
+                }
                 val secureNow = container.vaultLockCoordinator.requireSecureWindow.value ||
                     hasVaultRichArtifacts(prunedBlocks, nextWorkspace)
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         isVaultUnlocked = unlocked,
+                        draftText = nextDraft,
+                        pendingAttachments = nextPendingAttachments,
+                        scopedContext = nextScoped,
                         composerModes = buildComposerModes(cur.chat.isDeviceOnly, unlocked),
                         selectedModeId = buildComposerModes(cur.chat.isDeviceOnly, unlocked)
                             .firstOrNull { it.id == cur.chat.selectedModeId && !it.isLocked }?.id
@@ -296,9 +342,18 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     vault = cur.vault.copy(
                         isUnlocked = unlocked,
                         lockReason = if (unlocked) null else (cur.vault.lockReason ?: "Vault sealed"),
+                        packages = if (unlocked) cur.vault.packages else emptyList(),
+                        secrets = if (unlocked) cur.vault.secrets else emptyList(),
+                        activeTransitionStep = if (unlocked) cur.vault.activeTransitionStep else null,
+                        migrationProgressLabel = if (unlocked) cur.vault.migrationProgressLabel else null,
                     ),
-                    knowledge = cur.knowledge.copy(isVaultUnlocked = unlocked),
-                    noteEditor = cur.noteEditor?.copy(isLocked = cur.noteEditor.isVaultTier && !unlocked),
+                    knowledge = cur.knowledge.copy(
+                        isVaultUnlocked = unlocked,
+                        selectedSource = nextSelectedSource,
+                        sources = nextKnowledgeSources,
+                    ),
+                    noteEditor = nextNoteEditor,
+                    pendingImageName = if (!unlocked && pendingImageInput == null) null else cur.pendingImageName,
                     richBlocksByTurnId = prunedBlocks,
                     artifactWorkspace = nextWorkspace,
                     requireSecureWindow = secureNow,
@@ -899,6 +954,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     }
 
     fun onMoveToVault(recordId: String) {
+        recordUserActivity()
         viewModelScope.launch {
             val access = container.vaultSession.currentAccess(container.epochStore.epoch.value)
             if (access == null) {
@@ -919,11 +975,68 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     cipher = container.vaultCipher,
                     wasPreviouslySynced = false,
                     onEpochBump = { container.epochStore.bump(container.profileId) },
+                    onStagePersisted = { stage ->
+                        val stepUi = when (stage) {
+                            TransitionStage.FENCED -> VaultTransitionStepUi.FENCED
+                            TransitionStage.STAGED -> VaultTransitionStepUi.STAGED
+                            TransitionStage.COMMITTED -> VaultTransitionStepUi.COMMITTED
+                            TransitionStage.CLEANED -> VaultTransitionStepUi.CLEANED
+                        }
+                        _state.value = _state.value.copy(
+                            vault = _state.value.vault.copy(
+                                activeTransitionStep = stepUi,
+                                migrationProgressLabel = "Step ${stepUi.stageIndex}/4: ${stepUi.label}",
+                            )
+                        )
+                    },
                 )
             }
             purgeRichArtifactsForRecord(recordId)
             refreshKnowledgeAndVault()
         }
+    }
+
+    fun onRevealVaultSecret(secretId: String) {
+        recordUserActivity()
+        if (!_state.value.vault.isUnlocked) return
+        val plaintext = decryptedVaultSecretsById[secretId] ?: return
+        secretRevealJob?.cancel()
+        container.vaultLockCoordinator.setSecretRevealed(true)
+        secretRevealJob = viewModelScope.launch {
+            for (remaining in 15 downTo 1) {
+                if (!_state.value.vault.isUnlocked) break
+                _state.value = _state.value.copy(
+                    vault = _state.value.vault.copy(
+                        secrets = _state.value.vault.secrets.map { sec ->
+                            if (sec.secretId == secretId) {
+                                sec.copy(revealedValue = plaintext, revealSecondsRemaining = remaining)
+                            } else {
+                                sec.copy(revealedValue = null, revealSecondsRemaining = 0)
+                            }
+                        }
+                    )
+                )
+                delay(1_000L)
+            }
+            onHideVaultSecret(secretId)
+        }
+    }
+
+    fun onHideVaultSecret(secretId: String) {
+        secretRevealJob?.cancel()
+        secretRevealJob = null
+        container.vaultLockCoordinator.setSecretRevealed(false)
+        _state.value = _state.value.copy(
+            vault = _state.value.vault.copy(
+                secrets = _state.value.vault.secrets.map { sec ->
+                    if (sec.secretId == secretId) {
+                        sec.copy(revealedValue = null, revealSecondsRemaining = 0)
+                    } else {
+                        sec
+                    }
+                }
+            )
+        )
     }
 
     fun onDeleteNormalSource(recordId: String) {
@@ -1628,12 +1741,25 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
         val vaultSummaries = mutableListOf<VaultPackageSummaryUi>()
         val vaultSources = mutableListOf<KnowledgeSourceUi>()
-        for (env in vaultRows) {
-            if (access != null) {
+        val vaultSecrets = mutableListOf<VaultSecretItemUi>()
+        if (access != null) {
+            decryptedVaultSecretsById.clear()
+            for (env in vaultRows) {
                 val opened = runCatching {
                     VaultPackageCodec.openPackage(access, env.id, env.revision, env.ciphertext)
                 }.getOrNull()
                 if (opened != null) {
+                    if (opened.value.metadata.kind == RecordKind.SECRET) {
+                        decryptedVaultSecretsById[env.id] = opened.value.text
+                        val existing = _state.value.vault.secrets.firstOrNull { it.secretId == env.id }
+                        vaultSecrets += VaultSecretItemUi(
+                            secretId = env.id,
+                            label = opened.value.title,
+                            maskedValuePreview = "••••••••",
+                            revealedValue = existing?.revealedValue,
+                            revealSecondsRemaining = existing?.revealSecondsRemaining ?: 0,
+                        )
+                    }
                     vaultSummaries += VaultPackageSummaryUi(
                         packageId = env.id,
                         label = opened.value.title,
@@ -1653,33 +1779,23 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         isLocked = false,
                         canDelete = false,
                         canMoveToVault = false,
-                        rawContentPreview = opened.value.text,
+                        rawContentPreview = if (opened.value.metadata.kind == RecordKind.SECRET) "••••••••" else opened.value.text,
                         metadataRows = listOf("Tier" to "VAULT", "Revision" to env.revision.toString()),
                     )
                 }
-            } else {
-                vaultSources += KnowledgeSourceUi(
-                    sourceId = env.id,
-                    title = "Sealed Vault Source",
-                    sourceKind = "VAULT",
-                    tierLabel = "VAULT",
-                    sensitivity = "VAULT",
-                    sizeLabel = "Sealed",
-                    updatedLabel = "Locked",
-                    isVault = true,
-                    isLocked = true,
-                    canDelete = false,
-                    canMoveToVault = false,
-                    rawContentPreview = "",
-                    metadataRows = emptyList(),
-                )
             }
+        } else {
+            decryptedVaultSecretsById.clear()
         }
 
         allKnowledgeSources = normalSources + vaultSources
         val cur = _state.value
         _state.value = cur.copy(
-            vault = cur.vault.copy(packages = if (access != null) vaultSummaries else emptyList())
+            knowledge = cur.knowledge.copy(hasAnyCorpus = allKnowledgeSources.isNotEmpty()),
+            vault = cur.vault.copy(
+                packages = if (access != null) vaultSummaries else emptyList(),
+                secrets = if (access != null) vaultSecrets else emptyList(),
+            ),
         )
         applyKnowledgeFilter()
     }
@@ -2088,6 +2204,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     override fun onCleared() {
         vaultTimeoutJob?.cancel()
+        secretRevealJob?.cancel()
+        decryptedVaultSecretsById.clear()
         super.onCleared()
     }
 
