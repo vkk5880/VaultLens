@@ -303,7 +303,7 @@ describe('FIX-03 host-bound analytics export receipts', () => {
         id,
         manifest.source.revision,
         manifest.source.policyVersion,
-        { storage: 'NORMAL', egress: 'APPROVED_CLOUD', sync: 'NEVER' },
+        { egress: 'APPROVED_CLOUD', sync: 'NEVER' },
         { confirmed: true, independentPublic: true, ciphertextOptIn: false },
       );
       expect(await workspace.resolveAnalyticsExportReceipt(result)).toBeNull();
@@ -323,7 +323,7 @@ describe('FIX-03 host-bound analytics export receipts', () => {
     await KnowledgeDb.delete('vaultlens-knowledge');
     const ws2 = await openTestWorkspace();
     try {
-      const { id, manifest, result } = await setupConfirmedCsvDataset(ws2);
+      const { result } = await setupConfirmedCsvDataset(ws2);
       expect(await ws2.resolveAnalyticsExportReceipt(result)).not.toBeNull();
 
       // 2. Durable policy epoch advance invalidates receipt

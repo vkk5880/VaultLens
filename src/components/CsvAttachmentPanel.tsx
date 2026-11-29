@@ -6,9 +6,11 @@ import type { AnalyticsQuery } from '../core/tools/analytics-query';
 import type { AnalyticsResult } from '../core/tools/analytics-result';
 import type { CsvHeader } from '../core/knowledge/attachment-workspace';
 import { CsvAnalysis } from './CsvAnalysis';
+import type { AnalyticsExportOutcome } from './AnalyticsChart';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiSelect, UiTextInput } from './UiField';
+import { UiDialog } from './UiOverlay';
 import { UiStatusPill } from './UiStatus';
 import './analytics.css';
 
@@ -70,10 +72,21 @@ export function CsvAttachmentPanel({
   const [planned, setPlanned] = useState<AnalyticsQuery | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
+  const [exportReview, setExportReview] = useState<{
+    filename: string;
+    csv: string;
+    bytes: number;
+    revision: number;
+    resolve: (accepted: boolean) => void;
+  } | null>(null);
   const active = useRef<AbortController | null>(null);
+  const exportReviewRef = useRef<((accepted: boolean) => void) | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
+    exportReviewRef.current?.(false);
+    exportReviewRef.current = null;
+    setExportReview(null);
     setHeader(null);
     setColumns([]);
     setPreview(null);
@@ -94,6 +107,8 @@ export function CsvAttachmentPanel({
       controller.abort();
       active.current?.abort();
       active.current = null;
+      exportReviewRef.current?.(false);
+      exportReviewRef.current = null;
     };
   }, [workspace, id, revision]);
 
@@ -596,7 +611,81 @@ export function CsvAttachmentPanel({
               if (!signal.aborted) setResult(answer);
             })
           }
+          onExport={
+            typeof workspace.exportAttachmentCsv === 'function'
+              ? async (targetResult, exportSignal): Promise<AnalyticsExportOutcome> => {
+                  const outcome = await workspace.exportAttachmentCsv(
+                    targetResult,
+                    review =>
+                      new Promise<boolean>(resolve => {
+                        if (exportSignal.aborted) {
+                          resolve(false);
+                          return;
+                        }
+                        const onAbort = () => {
+                          if (exportReviewRef.current === finish) {
+                            exportReviewRef.current = null;
+                          }
+                          setExportReview(prev =>
+                            prev?.resolve === finish ? null : prev,
+                          );
+                          resolve(false);
+                        };
+                        const finish = (accepted: boolean) => {
+                          exportSignal.removeEventListener('abort', onAbort);
+                          if (exportReviewRef.current === finish) {
+                            exportReviewRef.current = null;
+                          }
+                          setExportReview(null);
+                          resolve(accepted);
+                        };
+                        exportSignal.addEventListener('abort', onAbort, {
+                          once: true,
+                        });
+                        exportReviewRef.current = finish;
+                        setExportReview({
+                          filename: review.filename,
+                          csv: review.csv,
+                          bytes: review.bytes,
+                          revision: review.source.revision,
+                          resolve: finish,
+                        });
+                      }),
+                    exportSignal,
+                  );
+                  return outcome.status;
+                }
+              : undefined
+          }
         />
+      )}
+
+      {exportReview && (
+        <UiDialog
+          open
+          title="Confirm authorized CSV export"
+          description={`Review exact formula-neutral CSV (${exportReview.filename}, ${exportReview.bytes} bytes, rev ${exportReview.revision}) before local export.`}
+          onClose={() => exportReview.resolve(false)}
+          footer={
+            <>
+              <UiButton
+                variant="outline"
+                onClick={() => exportReview.resolve(false)}
+              >
+                Cancel
+              </UiButton>
+              <UiButton
+                variant="primary"
+                icon="check"
+                onClick={() => exportReview.resolve(true)}
+              >
+                Export reviewed CSV
+              </UiButton>
+            </>
+          }
+        >
+          <pre className="vl-analytics-pre">{exportReview.csv}</pre>
+        </UiDialog>
       )}
 
       {busy && (

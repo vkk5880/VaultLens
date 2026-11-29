@@ -177,4 +177,28 @@ describe('UI-11.03 deterministic chart and results', () => {
       view.unmount();
     }
   });
+
+  it('invokes authorized onExport callback once and never claims success when cancelled or denied', async () => {
+    const result = makeResult([['Ops', '10.00']]);
+    const onExport = vi.fn(async () => 'cancelled' as const);
+    const view = renderIntoBody(
+      createElement(AnalyticsChart, { result, kind: 'table', onExport }),
+    );
+
+    try {
+      const exportBtn = Array.from(view.host.querySelectorAll('button')).find(
+        b => b.textContent?.includes('Export formula-neutral CSV'),
+      ) as HTMLButtonElement;
+      expect(exportBtn.disabled).toBe(false);
+      await act(async () => {
+        exportBtn.click();
+        await Promise.resolve();
+      });
+      expect(onExport).toHaveBeenCalledTimes(1);
+      expect(view.host.textContent).not.toContain('Formula-neutral CSV exported locally.');
+      expect(view.host.textContent).toContain('CSV export cancelled');
+    } finally {
+      view.unmount();
+    }
+  });
 });

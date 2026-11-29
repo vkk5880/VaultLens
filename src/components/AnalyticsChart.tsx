@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import {
   MAX_CHART_POINTS,
   MAX_CHART_SERIES,
@@ -30,6 +30,8 @@ export const CHART_SERIES_PALETTE: readonly SeriesVisualStyle[] = [
   { color: 'var(--color-warning)', dash: '2 3', borderStyle: 'dotted', marker: 'cross' },
 ] as const;
 
+export type AnalyticsExportOutcome = 'applied' | 'denied' | 'cancelled' | 'failed';
+
 export interface AnalyticsChartProps {
   result?: AnalyticsResult | undefined;
   block?: BoundChartBlock | undefined;
@@ -38,6 +40,9 @@ export interface AnalyticsChartProps {
   kind?: ChartKind | undefined;
   aggregate?: number | undefined;
   compact?: boolean | undefined;
+  onExport?:
+    | ((result: AnalyticsResult, signal: AbortSignal) => Promise<AnalyticsExportOutcome>)
+    | undefined;
 }
 
 function safePlot(value: string | null): number | null {
@@ -258,10 +263,14 @@ export function AnalyticsChart({
   kind,
   aggregate,
   compact = false,
+  onExport,
 }: AnalyticsChartProps) {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [liveReadout, setLiveReadout] = useState('');
   const [hiddenSeries, setHiddenSeries] = useState<ReadonlySet<number>>(() => new Set());
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportStatus, setExportStatus] = useState('');
+  const exportAbortRef = useRef<AbortController | null>(null);
 
   const requestedKind: ChartKind = kind ?? block?.chartKind ?? 'bar';
 
@@ -286,6 +295,21 @@ export function AnalyticsChart({
     setLiveReadout('');
     setHiddenSeries(new Set());
   }, [chartIdentity]);
+
+  useEffect(() => {
+    exportAbortRef.current?.abort();
+    exportAbortRef.current = null;
+    setExportBusy(false);
+    setExportStatus('');
+  }, [result]);
+
+  useEffect(
+    () => () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+    },
+    [],
+  );
 
   const visibleSeriesIndices = seriesList
     .map((_, idx) => idx)
@@ -1280,11 +1304,49 @@ export function AnalyticsChart({
 
       {result && (
         <div className="vl-analytics-result__footer">
-          <button type="button" className="vl-btn vl-btn--outline" disabled>
+          <button
+            type="button"
+            className="vl-btn vl-btn--outline"
+            disabled={!onExport || exportBusy}
+            aria-busy={exportBusy ? 'true' : undefined}
+            onClick={() => {
+              if (!onExport || exportBusy || exportAbortRef.current) return;
+              const controller = new AbortController();
+              exportAbortRef.current = controller;
+              setExportBusy(true);
+              setExportStatus('Authorizing local CSV export…');
+              void onExport(result, controller.signal)
+                .then(outcome => {
+                  if (controller.signal.aborted) return;
+                  if (outcome === 'applied') {
+                    setExportStatus('Formula-neutral CSV exported locally.');
+                  } else if (outcome === 'cancelled') {
+                    setExportStatus('CSV export cancelled — no file was created.');
+                  } else if (outcome === 'denied') {
+                    setExportStatus('CSV export denied by privacy policy or stale source.');
+                  } else {
+                    setExportStatus('CSV export unavailable or failed.');
+                  }
+                })
+                .catch(() => {
+                  if (!controller.signal.aborted) {
+                    setExportStatus('CSV export denied or unavailable.');
+                  }
+                })
+                .finally(() => {
+                  if (exportAbortRef.current === controller) {
+                    exportAbortRef.current = null;
+                    if (!controller.signal.aborted) setExportBusy(false);
+                  }
+                });
+            }}
+          >
             Export formula-neutral CSV
           </button>
           <p role="status" aria-live="polite" className="vl-analytics-status">
-            CSV export unavailable — requires host transfer authorization.
+            {onExport
+              ? exportStatus
+              : 'CSV export unavailable — requires host transfer authorization.'}
           </p>
         </div>
       )}

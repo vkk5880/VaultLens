@@ -279,7 +279,7 @@ describe('FIX-04 exact derived analytics CSV transfer authorization', () => {
       const candidate = freezeEffect(effect, 262144);
 
       let activeCtx: ReturnType<typeof createOperation> | null = null;
-      let sessionId = crypto.randomUUID();
+      const sessionId = crypto.randomUUID();
       let fence = {
         profileId: PROFILE_ID,
         accountGeneration: 0,
