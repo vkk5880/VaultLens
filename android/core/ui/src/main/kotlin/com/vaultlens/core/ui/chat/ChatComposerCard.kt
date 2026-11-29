@@ -206,12 +206,17 @@ fun ChatComposerCard(
                     }
 
                     scopedContext?.let { scoped ->
+                        val chipText = if (scoped.label.startsWith("Scoped:")) {
+                            scoped.label
+                        } else {
+                            "Scoped: ${scoped.label}"
+                        }
                         InputChip(
                             selected = true,
                             onClick = onRemoveScopedContext,
                             label = {
                                 Text(
-                                    text = "Scoped: ${scoped.label}",
+                                    text = chipText,
                                     style = MaterialTheme.typography.labelMedium,
                                 )
                             },

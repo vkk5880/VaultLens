@@ -208,6 +208,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private var scopedContextSourceRecordId: String? = null
     private var scopedContextEpoch: Long? = null
     private var scopedContextIsVault: Boolean = false
+    private var scopedContextForbidsPublicEgress: Boolean = false
     private var lastObservedAccountGeneration: Long = container.accountScopeManager.state.value.accountGeneration
 
     init {
@@ -314,6 +315,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         pendingImageInput = null
                     }
                     allKnowledgeSources = allKnowledgeSources.filterNot { it.isVault }
+                    clearScopedMetadata()
                 }
                 val cur = _state.value
                 val prunedBlocks = if (unlocked) {
@@ -593,16 +595,23 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val chatId = currentChat.activeChatId.ifBlank { UUID.randomUUID().toString() }
         val vaultAccessFuture = _state.value.vault.isUnlocked
         val scopedPrefix = currentChat.scopedContext?.let { listOf("[Scoped Artifact Context] ${it.label}") }.orEmpty()
+        val capturedScopedSourceId = scopedContextSourceRecordId
+        val capturedScopedIsVault = scopedContextIsVault
+        val capturedScopedForbidsPublic = scopedContextForbidsPublicEgress
+        val historyLimit = if (scopedPrefix.isNotEmpty()) 5 else 6
+        val recentTurnsHistory = currentChat.turns.takeLast(historyLimit).map {
+            "${if (it.isUser) "User" else "Assistant"}: ${it.markdownBody}"
+        }
         val req = ChatTurnRequest(
             profileId = container.profileId,
             chatId = chatId,
             prompt = prompt,
-            hostConversationHistory = scopedPrefix + currentChat.turns.takeLast(6).map { "${if (it.isUser) "User" else "Assistant"}: ${it.markdownBody}" },
+            hostConversationHistory = recentTurnsHistory + scopedPrefix,
             mode = mode,
             strictDeviceOnly = currentChat.isDeviceOnly,
             chatLocalOnly = currentChat.isDeviceOnly,
-            vaultActive = vaultAccessFuture && _state.value.currentDestination == TopLevelDestination.VAULT,
-            publicEligible = !currentChat.isDeviceOnly && !vaultAccessFuture,
+            vaultActive = (vaultAccessFuture && _state.value.currentDestination == TopLevelDestination.VAULT) || capturedScopedIsVault,
+            publicEligible = !currentChat.isDeviceOnly && !vaultAccessFuture && !capturedScopedIsVault && !capturedScopedForbidsPublic,
             exactApproval = false,
             fallbackVerified = false,
             cloudReady = !currentChat.isDeviceOnly,
@@ -630,7 +639,27 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
         viewModelScope.launch {
             val access = container.vaultSession.currentAccess(container.epochStore.epoch.value)
-            val resolvedReq = req.copy(vaultAccess = access)
+            val (dbScopedVault, dbScopedForbidsPublic) = if (capturedScopedSourceId != null) {
+                withContext(Dispatchers.IO) {
+                    val normalRow = container.db.normalRecordDao().getById(container.profileId, capturedScopedSourceId)
+                    val vaultEnv = container.db.vaultEnvelopeDao().getById(container.profileId, capturedScopedSourceId)
+                    val isVaultRow = vaultEnv != null || normalRow?.storageTier == "VAULT"
+                    val forbidsPublic = isVaultRow ||
+                        (normalRow != null && (
+                            normalRow.egressPolicy != EgressPolicy.APPROVED_CLOUD.name ||
+                                normalRow.kind.equals("secret", ignoreCase = true)
+                            ))
+                    isVaultRow to forbidsPublic
+                }
+            } else {
+                false to false
+            }
+            val resolvedReq = req.copy(
+                vaultAccess = access,
+                vaultActive = req.vaultActive || dbScopedVault,
+                publicEligible = req.publicEligible && !dbScopedForbidsPublic,
+            )
+            lastTurnRequest = resolvedReq
             val event = withContext(Dispatchers.IO) {
                 container.orchestrator.runTurn(resolvedReq)
             }
@@ -1085,6 +1114,71 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
     }
 
+    fun onOpenNoteInEditor(noteId: String) {
+        recordUserActivity()
+        viewModelScope.launch {
+            val epoch = container.epochStore.epoch.value
+            val access = container.vaultSession.currentAccess(epoch)
+            val loadedEditor = withContext(Dispatchers.IO) {
+                val normal = container.db.normalRecordDao().getById(container.profileId, noteId)
+                if (normal != null && !normal.kind.equals("secret", ignoreCase = true)) {
+                    val words = normal.recordJson.trim().split(Regex("""\s+""")).count { it.isNotBlank() }
+                    NoteEditorUiState(
+                        noteId = normal.id,
+                        title = normal.title,
+                        bodyMarkdown = normal.recordJson,
+                        isVaultTier = false,
+                        previewMode = false,
+                        dirty = false,
+                        wordCount = words,
+                    )
+                } else if (access != null && container.vaultSession.isCurrent(access, epoch)) {
+                    val vaultEnv = container.db.vaultEnvelopeDao().getById(container.profileId, noteId)
+                    val opened = vaultEnv?.let {
+                        runCatching {
+                            VaultPackageCodec.openPackage(access, it.id, it.revision, it.ciphertext)
+                        }.getOrNull()
+                    }
+                    if (opened != null && opened.value.metadata.kind != RecordKind.SECRET) {
+                        val words = opened.value.text.trim().split(Regex("""\s+""")).count { it.isNotBlank() }
+                        NoteEditorUiState(
+                            noteId = vaultEnv.id,
+                            title = opened.value.title,
+                            bodyMarkdown = opened.value.text,
+                            isVaultTier = true,
+                            previewMode = false,
+                            dirty = false,
+                            wordCount = words,
+                        )
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            } ?: return@launch
+
+            val cur = _state.value
+            val ws = cur.artifactWorkspace
+            val activeWsBlock = ws.activeBlock
+            val switchWorkspaceToNote = ws.isOpen &&
+                activeWsBlock?.provenance?.sourceRecordId == noteId &&
+                ArtifactWorkspaceTabKind.NOTE in activeWsBlock.availableTabs
+            val nextWs = if (switchWorkspaceToNote) {
+                ws.copy(
+                    selection = ws.selection?.copy(activeTab = ArtifactWorkspaceTabKind.NOTE),
+                    activeTab = ArtifactWorkspaceTabKind.NOTE,
+                )
+            } else {
+                ws
+            }
+            _state.value = cur.copy(
+                noteEditor = loadedEditor,
+                artifactWorkspace = nextWs,
+            )
+        }
+    }
+
     fun onEditorTitleChange(title: String) {
         val ed = _state.value.noteEditor ?: return
         _state.value = _state.value.copy(noteEditor = ed.copy(title = title, dirty = true))
@@ -1109,17 +1203,93 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onSaveNoteFromEditor() {
         val ed = _state.value.noteEditor ?: return
         viewModelScope.launch {
-            saveNormalNote(
-                noteId = ed.noteId,
-                title = ed.title.ifBlank { "Untitled Note" },
-                body = ed.bodyMarkdown,
+            val inlineInWorkspace = _state.value.artifactWorkspace.isOpen &&
+                _state.value.artifactWorkspace.activeTab == ArtifactWorkspaceTabKind.NOTE
+            if (ed.isVaultTier) {
+                val epoch = container.epochStore.epoch.value
+                val access = container.vaultSession.currentAccess(epoch)
+                if (access == null || !container.vaultSession.isCurrent(access, epoch)) {
+                    _state.value = _state.value.copy(noteEditor = null)
+                    return@launch
+                }
+                val now = Instant.now().toString()
+                withContext(Dispatchers.IO) {
+                    val existing = container.db.vaultEnvelopeDao().getById(container.profileId, ed.noteId)
+                    val nextRevision = (existing?.revision ?: 0L) + 1L
+                    val existingOpened = existing?.let {
+                        runCatching { VaultPackageCodec.openPackage(access, it.id, it.revision, it.ciphertext) }.getOrNull()
+                    }
+                    val policy = existingOpened?.value?.metadata?.policy
+                        ?: RecordPolicy(StorageTier.VAULT, EgressPolicy.NEVER, SyncPolicy.NEVER, 1L)
+                    val pkg = VaultPackage(
+                        value = VaultPackageEntry(
+                            metadata = RecordMetadata(
+                                id = ed.noteId,
+                                profileId = container.profileId,
+                                revision = nextRevision,
+                                kind = RecordKind.NOTE,
+                                origin = existingOpened?.value?.metadata?.origin ?: RecordOrigin.CAPTURED,
+                                state = RecordState.ACTIVE,
+                                policy = policy,
+                                lineage = existingOpened?.value?.metadata?.lineage.orEmpty(),
+                                createdAt = existingOpened?.value?.metadata?.createdAt ?: now,
+                                updatedAt = now,
+                            ),
+                            title = ed.title.ifBlank { "Untitled Vault Note" },
+                            capturedAt = now,
+                            text = ed.bodyMarkdown,
+                        )
+                    )
+                    val sealed = VaultPackageCodec.sealPackage(container.vaultCipher, access, pkg)
+                    container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                        container.db.vaultEnvelopeDao().upsert(
+                            VaultEnvelopeEntity(
+                                profileId = container.profileId,
+                                id = ed.noteId,
+                                revision = nextRevision,
+                                envelopeVersion = 1,
+                                ciphertext = sealed,
+                            )
+                        )
+                    }
+                }
+                refreshKnowledgeAndVault()
+            } else {
+                val existing = withContext(Dispatchers.IO) {
+                    container.db.normalRecordDao().getById(container.profileId, ed.noteId)
+                }
+                saveNormalNote(
+                    noteId = ed.noteId,
+                    title = ed.title.ifBlank { "Untitled Note" },
+                    body = ed.bodyMarkdown,
+                    egressPolicy = existing?.egressPolicy ?: "NEVER",
+                    syncPolicy = existing?.syncPolicy ?: "NEVER",
+                )
+            }
+            _state.value = _state.value.copy(
+                noteEditor = if (inlineInWorkspace) ed.copy(dirty = false) else null,
             )
-            _state.value = _state.value.copy(noteEditor = null)
         }
     }
 
     fun onCloseNoteEditor() {
-        _state.value = _state.value.copy(noteEditor = null)
+        val cur = _state.value
+        val ws = cur.artifactWorkspace
+        val nextWs = if (ws.isOpen &&
+            ws.activeTab == ArtifactWorkspaceTabKind.NOTE &&
+            ArtifactWorkspaceTabKind.SOURCE in ws.activeBlock?.availableTabs.orEmpty()
+        ) {
+            ws.copy(
+                selection = ws.selection?.copy(activeTab = ArtifactWorkspaceTabKind.SOURCE),
+                activeTab = ArtifactWorkspaceTabKind.SOURCE,
+            )
+        } else {
+            ws
+        }
+        _state.value = cur.copy(
+            noteEditor = null,
+            artifactWorkspace = nextWs,
+        )
     }
 
     fun onMoveToVault(recordId: String) {
@@ -1713,6 +1883,9 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             artifactWorkspace = nextWorkspace,
             requireSecureWindow = secure,
         )
+        if (resolvedTab == ArtifactWorkspaceTabKind.NOTE) {
+            target.provenance.sourceRecordId?.let { onOpenNoteInEditor(it) }
+        }
     }
 
     fun onSelectArtifactInWorkspace(blockId: String) {
@@ -1731,6 +1904,9 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
             hasVaultRichArtifacts(cur.richBlocksByTurnId, nextWs)
         _state.value = cur.copy(artifactWorkspace = nextWs, requireSecureWindow = secure)
+        if (nextTab == ArtifactWorkspaceTabKind.NOTE) {
+            nextBlock.provenance.sourceRecordId?.let { onOpenNoteInEditor(it) }
+        }
     }
 
     fun onSelectArtifactWorkspaceTab(tab: ArtifactWorkspaceTabKind) {
@@ -1744,6 +1920,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 activeTab = tab,
             )
         )
+        if (tab == ArtifactWorkspaceTabKind.NOTE) {
+            val srcId = active.provenance.sourceRecordId
+            if (srcId != null && _state.value.noteEditor?.noteId != srcId) {
+                onOpenNoteInEditor(srcId)
+            }
+        }
     }
 
     fun onToggleArtifactWorkspaceFullscreen(fullscreen: Boolean) {
@@ -1777,7 +1959,16 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val label = richResponseBinder.buildScopedFollowUpLabel(block, activeTab, selectedDetailLabel)
         scopedContextSourceRecordId = block.provenance.sourceRecordId
         scopedContextEpoch = block.provenance.policyEpoch
-        scopedContextIsVault = block.requiresSecureWindow
+        scopedContextIsVault = block.requiresSecureWindow || block.provenance.storageTier == StorageTier.VAULT
+        val knownSource = block.provenance.sourceRecordId?.let { id ->
+            allKnowledgeSources.firstOrNull { it.sourceId == id }
+        }
+        val previewNonPublic = (block as? RichArtifactBlockUi.SourcePreviewBlockUi)?.let {
+            !it.egressPolicyLabel.equals(EgressPolicy.APPROVED_CLOUD.name, ignoreCase = true)
+        } ?: false
+        scopedContextForbidsPublicEgress = scopedContextIsVault ||
+            previewNonPublic ||
+            (knownSource != null && knownSource.sensitivity != EgressPolicy.APPROVED_CLOUD.name)
         _state.value = cur.copy(
             chat = cur.chat.copy(
                 scopedContext = ScopedContextChipUi(
@@ -2642,6 +2833,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         scopedContextSourceRecordId = null
         scopedContextEpoch = null
         scopedContextIsVault = false
+        scopedContextForbidsPublicEgress = false
     }
 
     private fun syncTurnRichBlocks(

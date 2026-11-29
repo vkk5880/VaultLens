@@ -190,6 +190,36 @@ class ChatComposerAndModeSheetTest {
     }
 
     @Test
+    fun `already prefixed Scoped context label does not double prefix`() {
+        composeRule.setContent {
+            VaultLensTheme {
+                ChatComposerCard(
+                    draftText = "Check variance",
+                    isDeviceOnly = true,
+                    isVaultUnlocked = false,
+                    isGenerating = false,
+                    selectedModeId = "AUTO",
+                    composerModes = listOf(ComposerModeOptionUi("AUTO", "Auto", false, false, null)),
+                    scopedContext = ScopedContextChipUi(
+                        scopeId = "turn-1:tbl-1",
+                        label = "Scoped: Q3 Table · Table (Travel 55.00)",
+                    ),
+                    onDraftChange = {},
+                    onSelectMode = {},
+                    onSend = {},
+                    onStop = {},
+                    onPickPhoto = {},
+                    onPickDocument = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Scoped: Q3 Table · Table (Travel 55.00)").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithText("Scoped: Scoped:", substring = true).fetchSemanticsNodes().size)
+    }
+
+    @Test
     fun `near cap counter appears at 3500 chars and controls stay accessible at 2_0x fontScale`() {
         val longDraft = "a".repeat(3520)
         composeRule.setContent {

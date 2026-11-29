@@ -1,5 +1,9 @@
 package com.vaultlens.android
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -25,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,7 +43,9 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.vaultlens.android.ui.AttachmentIngressStage
 import com.vaultlens.android.ui.AttachmentIngressStatus
 import com.vaultlens.android.ui.BoundedAttachmentReader
@@ -47,6 +54,7 @@ import com.vaultlens.android.ui.ContentResolverAttachmentStreamOpener
 import com.vaultlens.android.ui.VaultLensWorkspaceViewModel
 import com.vaultlens.android.ui.WorkspaceUiState
 import com.vaultlens.core.ui.analytics.DeterministicChartCard
+import com.vaultlens.core.ui.artifact.ArtifactWorkspaceTabKind
 import com.vaultlens.core.ui.chat.HybridChatScreen
 import com.vaultlens.core.ui.consent.NanoSetupCard
 import com.vaultlens.core.ui.consent.SanitizeConsentSheet
@@ -61,6 +69,7 @@ import com.vaultlens.core.ui.sync.SyncHubScreen
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultLensTheme
 import com.vaultlens.core.ui.vault.VaultScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -74,6 +83,8 @@ class MainActivity : ComponentActivity() {
         VaultLensWorkspaceViewModel.factory(app.container)
     }
 
+    private var screenOffReceiver: BroadcastReceiver? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -81,10 +92,35 @@ class MainActivity : ComponentActivity() {
         val app = application as VaultLensApplication
         lifecycle.addObserver(app.container.vaultLockCoordinator)
 
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                    lifecycleScope.launch {
+                        app.container.vaultLockCoordinator.onScreenOff()
+                    }
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        screenOffReceiver = receiver
+
         setContent {
             val state by viewModel.state.collectAsStateWithLifecycle()
             VaultLensRootContent(state = state, viewModel = viewModel)
         }
+    }
+
+    override fun onDestroy() {
+        screenOffReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+            screenOffReceiver = null
+        }
+        super.onDestroy()
     }
 }
 
@@ -102,10 +138,34 @@ private fun VaultLensRootContent(
     }
     val ingressStatus by attachmentReader.ingressStatus.collectAsStateWithLifecycle()
     var activeImportJob by remember { mutableStateOf<Job?>(null) }
+    var pendingCsvExportPayload by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(state.vault.isUnlocked, state.chat.isDeviceOnly) {
+        if (!state.vault.isUnlocked) {
+            pendingCsvExportPayload = null
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
             activeImportJob?.cancel()
+            pendingCsvExportPayload = null
+        }
+    }
+
+    val createCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv"),
+    ) { uri ->
+        val payload = pendingCsvExportPayload
+        pendingCsvExportPayload = null
+        if (uri != null && payload != null) {
+            coroutineScope.launch(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(payload.toByteArray(Charsets.UTF_8))
+                    }
+                }
+            }
         }
     }
 
@@ -216,7 +276,10 @@ private fun VaultLensRootContent(
                         )
                     }
                 }
-                state.noteEditor != null -> {
+                state.noteEditor != null &&
+                    !(state.currentDestination == TopLevelDestination.CHATS &&
+                        state.artifactWorkspace.isOpen &&
+                        state.artifactWorkspace.activeTab == ArtifactWorkspaceTabKind.NOTE) -> {
                     MarkdownNoteEditorScreen(
                         state = state.noteEditor,
                         onTitleChange = viewModel::onEditorTitleChange,
@@ -243,7 +306,15 @@ private fun VaultLensRootContent(
                             onToggleFullscreen = viewModel::onToggleArtifactWorkspaceFullscreen,
                             onCloseWorkspace = viewModel::onCloseArtifactWorkspace,
                             associatedSource = associatedSource,
+                            noteEditorState = state.noteEditor,
+                            onNoteTitleChange = viewModel::onEditorTitleChange,
+                            onNoteBodyChange = viewModel::onEditorBodyChange,
+                            onNoteTogglePreview = viewModel::onEditorTogglePreview,
+                            onNoteInsertSnippet = viewModel::onEditorInsertSnippet,
+                            onNoteSave = viewModel::onSaveNoteFromEditor,
+                            onNoteBack = viewModel::onCloseNoteEditor,
                             onInspectSource = viewModel::onCitationClick,
+                            onOpenNote = viewModel::onOpenNoteInEditor,
                             onMoveSourceToVault = viewModel::onMoveToVault,
                             onDeleteSource = viewModel::onDeleteNormalSource,
                             onAskAboutView = { block, tab ->
@@ -261,7 +332,19 @@ private fun VaultLensRootContent(
                                 }
                             },
                             onExportCsv = { block ->
-                                viewModel.onExportArtifactCsv(block)
+                                viewModel.onExportArtifactCsv(block) { outcome ->
+                                    if (outcome.allowed && outcome.payload != null) {
+                                        pendingCsvExportPayload = outcome.payload
+                                        val safeName = block.title
+                                            .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+                                            .trim('_')
+                                            .take(48)
+                                            .ifBlank { "vaultlens_export" }
+                                        createCsvLauncher.launch("${safeName}.csv")
+                                    } else {
+                                        pendingCsvExportPayload = null
+                                    }
+                                }
                             },
                             inspectorContent = {
                                 ExecutionInspectorSheet(
@@ -334,6 +417,9 @@ private fun VaultLensRootContent(
                                                 initialTab = key.activeTab,
                                             )
                                         },
+                                        onOpenNote = viewModel::onOpenNoteInEditor,
+                                        isArtifactWorkspaceOpen = state.artifactWorkspace.isOpen,
+                                        activeArtifactBlockId = state.artifactWorkspace.activeBlock?.blockId,
                                     )
                                 }
                             },

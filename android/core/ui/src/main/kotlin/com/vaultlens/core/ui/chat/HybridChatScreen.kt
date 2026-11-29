@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -48,8 +49,10 @@ import androidx.compose.material3.adaptive.layout.ListDetailPaneScaffoldRole
 import androidx.compose.material3.adaptive.layout.ThreePaneScaffoldDestinationItem
 import androidx.compose.material3.adaptive.navigation.rememberListDetailPaneScaffoldNavigator
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -59,6 +62,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -138,6 +142,13 @@ data class ChatUiState(
     val speechDisabledReason: String = "Offline dictation disabled pending A08.01 device verification.",
 )
 
+internal data class ArtifactWorkspaceFocusBridge(
+    val isOpen: Boolean = false,
+    val activeBlockId: String? = null,
+)
+
+internal val LocalArtifactWorkspaceFocusBridge = compositionLocalOf { ArtifactWorkspaceFocusBridge() }
+
 @OptIn(ExperimentalMaterial3AdaptiveApi::class, ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun HybridChatScreen(
@@ -168,10 +179,34 @@ fun HybridChatScreen(
     onRemoveScopedContext: () -> Unit = {},
     onStartDictation: () -> Unit = {},
     onOpenArtifactWorkspace: (ArtifactSelectionKey) -> Unit = {},
+    onOpenNote: ((String) -> Unit)? = null,
+    transcriptListState: LazyListState = rememberLazyListState(),
+    isArtifactWorkspaceOpen: Boolean = false,
+    activeArtifactBlockId: String? = null,
 ) {
     val trust = LocalTrustColors.current
     val density = LocalDensity.current
     val reducedMotion = LocalReducedMotion.current
+    val workspaceFocusBridge = LocalArtifactWorkspaceFocusBridge.current
+    val effectiveWorkspaceOpen = isArtifactWorkspaceOpen || workspaceFocusBridge.isOpen
+    val effectiveActiveBlockId = activeArtifactBlockId ?: workspaceFocusBridge.activeBlockId
+    val artifactFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    var lastOpenedArtifactBlockId by remember { mutableStateOf<String?>(null) }
+    var wasArtifactWorkspaceOpen by remember { mutableStateOf(effectiveWorkspaceOpen) }
+
+    LaunchedEffect(effectiveWorkspaceOpen, effectiveActiveBlockId) {
+        if (effectiveWorkspaceOpen && effectiveActiveBlockId != null) {
+            lastOpenedArtifactBlockId = effectiveActiveBlockId
+        } else if (wasArtifactWorkspaceOpen && !effectiveWorkspaceOpen) {
+            val targetId = lastOpenedArtifactBlockId
+            if (targetId != null) {
+                runCatching {
+                    artifactFocusRequesters[targetId]?.requestFocus()
+                }
+            }
+        }
+        wasArtifactWorkspaceOpen = effectiveWorkspaceOpen
+    }
     val navigator = rememberListDetailPaneScaffoldNavigator<String>(
         initialDestinationHistory = if (state.activeChatId.isNotBlank()) {
             listOf(
@@ -377,7 +412,7 @@ fun HybridChatScreen(
         },
         detailPane = {
             AnimatedPane {
-                val listState = rememberLazyListState()
+                val listState = transcriptListState
                 val bottomThresholdPx = with(density) { 72.dp.roundToPx() }
                 val isNearBottom by remember(listState, bottomThresholdPx) {
                     derivedStateOf {
@@ -505,7 +540,12 @@ fun HybridChatScreen(
                                             onCopyCodeOrTurn = onCopyTurnOrCode,
                                             evaluateUrlPolicy = evaluateUrlPolicy,
                                             evaluateClipboardPolicy = evaluateClipboardPolicy,
-                                            onOpenArtifactWorkspace = onOpenArtifactWorkspace,
+                                            onOpenArtifactWorkspace = { key ->
+                                                lastOpenedArtifactBlockId = key.blockId
+                                                onOpenArtifactWorkspace(key)
+                                            },
+                                            onOpenNote = onOpenNote,
+                                            artifactFocusRequesters = artifactFocusRequesters,
                                         )
                                     }
                                 }
@@ -781,6 +821,8 @@ private fun AssistantEditorialTurn(
     evaluateUrlPolicy: ((String, Boolean) -> SafeLinkPolicyDecision)?,
     evaluateClipboardPolicy: (() -> SafeClipboardPolicyDecision)?,
     onOpenArtifactWorkspace: (ArtifactSelectionKey) -> Unit,
+    onOpenNote: ((String) -> Unit)? = null,
+    artifactFocusRequesters: MutableMap<String, FocusRequester>? = null,
 ) {
     val trust = LocalTrustColors.current
     val (sourceContent, sourceContainer, sourceBorder) = when (turn.observedSource) {
@@ -862,6 +904,15 @@ private fun AssistantEditorialTurn(
             ) {
                 boundedBlocks.forEach { block ->
                     key("${turn.turnId}_${block.blockId}") {
+                        val focusRequester = remember(block.blockId) { FocusRequester() }
+                        DisposableEffect(block.blockId, focusRequester, artifactFocusRequesters) {
+                            artifactFocusRequesters?.put(block.blockId, focusRequester)
+                            onDispose {
+                                if (artifactFocusRequesters?.get(block.blockId) === focusRequester) {
+                                    artifactFocusRequesters.remove(block.blockId)
+                                }
+                            }
+                        }
                         RichResponseCard(
                             block = block,
                             onOpenWorkspace = { selected ->
@@ -877,6 +928,8 @@ private fun AssistantEditorialTurn(
                                 )
                             },
                             onInspectSource = onCitationClick,
+                            onOpenNote = onOpenNote,
+                            openWorkspaceFocusRequester = focusRequester,
                         )
                     }
                 }

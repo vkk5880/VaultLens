@@ -2,6 +2,8 @@ package com.vaultlens.core.ui.shell
 
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -11,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -351,6 +354,138 @@ class ArtifactWorkspaceTest {
         assertEquals(0, composeRule.onAllNodesWithTag("artifact_workspace_panel").fetchSemanticsNodes().size)
         composeRule.onNodeWithTag("execution_inspector_sheet").assertIsDisplayed()
         composeRule.onNodeWithText("Execution Inspector").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h1000dp")
+    fun `opening and closing ArtifactWorkspace preserves chat scroll offset and restores focus to trigger`() {
+        val kpiBlock = RichArtifactBlockUi.KpiMetricsBlockUi(
+            blockId = "b-scroll-target",
+            title = "Mid Thread KPI",
+            tiles = listOf(
+                com.vaultlens.core.ui.artifact.KpiTileUi(
+                    label = "Total",
+                    formattedValue = "55.00",
+                    exactValue = BigDecimal("55.00"),
+                    unitOrCurrency = "USD",
+                )
+            ),
+            provenance = ArtifactProvenanceFooterUi(
+                observedSource = ObservedInferenceSource.ON_DEVICE,
+                groundingKind = ArtifactGroundingKind.EXACT_BIG_DECIMAL,
+                storageTier = StorageTier.NORMAL,
+                sourceLineageSummary = "Budget_Q3.csv · rev 2",
+                policyEpoch = 1L,
+            ),
+            availableTabs = listOf(
+                ArtifactWorkspaceTabKind.METRICS,
+                ArtifactWorkspaceTabKind.TABLE,
+                ArtifactWorkspaceTabKind.SOURCE,
+            ),
+        )
+        val turns = (1..8).map { idx ->
+            ChatTurnUi(
+                turnId = "turn-$idx",
+                isUser = idx % 2 == 1,
+                markdownBody = if (idx == 4) {
+                    "Turn message #4"
+                } else {
+                    "Turn message #$idx\n" + "Line detail for scroll depth.\n".repeat(8)
+                },
+                isStreaming = false,
+                observedSource = ObservedInferenceSource.ON_DEVICE,
+                durationLabel = "90 ms",
+                citations = emptyList(),
+                richBlocks = if (idx == 4) listOf(kpiBlock) else emptyList(),
+            )
+        }
+        var workspaceState by mutableStateOf(ArtifactWorkspaceUiState())
+        lateinit var capturedListState: LazyListState
+
+        composeRule.setContent {
+            val listState = rememberLazyListState()
+            capturedListState = listState
+            VaultLensTheme(reducedMotion = true) {
+                CompositionLocalProvider(
+                    LocalAdaptiveShellPosture provides AdaptiveShellPosture(
+                        widthDp = 360,
+                        suiteType = NavigationSuiteType.NavigationBar,
+                    )
+                ) {
+                    ArtifactWorkspaceAdaptiveLayout(
+                        workspaceState = workspaceState,
+                        showInspector = false,
+                        isVaultUnlocked = false,
+                        onSelectArtifact = {},
+                        onSelectTab = { tab -> workspaceState = workspaceState.copy(activeTab = tab) },
+                        onToggleFullscreen = {},
+                        onCloseWorkspace = { workspaceState = ArtifactWorkspaceUiState() },
+                        inspectorContent = {},
+                        chatContent = {
+                            HybridChatScreen(
+                                state = ChatUiState(
+                                    activeChatId = "c1",
+                                    threads = listOf(ChatThreadSummaryUi("c1", "Field Chat", false, "Now")),
+                                    turns = turns,
+                                    draftText = "",
+                                ),
+                                onSelectThread = {},
+                                onDraftChange = {},
+                                onSelectMode = {},
+                                onToggleDeviceOnly = {},
+                                onSend = {},
+                                onStop = {},
+                                onRegenerate = {},
+                                onEditAndResend = {},
+                                onSaveAsNote = {},
+                                onCitationClick = {},
+                                onPickPhoto = {},
+                                onPickDocument = {},
+                                onDismissModeExplanation = {},
+                                onOpenArtifactWorkspace = { key ->
+                                    workspaceState = ArtifactWorkspaceUiState(
+                                        isOpen = true,
+                                        selection = key,
+                                        turnBlocks = listOf(kpiBlock),
+                                        activeBlock = kpiBlock,
+                                        activeTab = ArtifactWorkspaceTabKind.METRICS,
+                                    )
+                                },
+                                transcriptListState = listState,
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.runOnIdle {
+            kotlinx.coroutines.runBlocking {
+                capturedListState.scrollToItem(index = 3, scrollOffset = 24)
+            }
+        }
+        composeRule.waitForIdle()
+        val expectedIndex = capturedListState.firstVisibleItemIndex
+        val expectedOffset = capturedListState.firstVisibleItemScrollOffset
+        assertEquals(3, expectedIndex)
+
+        // Tap Open Workspace on turn-4's inline card
+        composeRule.onNodeWithTag("artifact_open_workspace_b-scroll-target").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("artifact_workspace_fullscreen_modal").assertIsDisplayed()
+
+        // Dismiss via Predictive Back -> exact scroll offset preserved & focus restored to trigger
+        composeRule.runOnUiThread {
+            composeRule.activity.onBackPressedDispatcher.onBackPressed()
+        }
+        composeRule.waitForIdle()
+
+        assertFalse(workspaceState.isOpen)
+        assertEquals(expectedIndex, capturedListState.firstVisibleItemIndex)
+        assertEquals(expectedOffset, capturedListState.firstVisibleItemScrollOffset)
+        composeRule.onNodeWithTag("artifact_open_workspace_b-scroll-target").assertIsFocused()
     }
 
     private fun sampleChartBlock(blockId: String, title: String) = RichArtifactBlockUi.ChartBlockUi(

@@ -19,6 +19,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -69,6 +71,7 @@ fun RichResponseCard(
     onOpenNote: ((String) -> Unit)? = null,
     isSourceStaleOrRestricted: Boolean = false,
     sourceUnavailableReason: String? = null,
+    openWorkspaceFocusRequester: FocusRequester? = null,
 ) {
     val trust = LocalTrustColors.current
     val sanitizedTitle = sanitizeCardText(block.title, RichProposalCaps.MAX_TITLE_LABEL_CHARS)
@@ -202,6 +205,7 @@ fun RichResponseCard(
                 provenance = block.provenance,
                 openWorkspaceEnabled = !(block is RichArtifactBlockUi.SourcePreviewBlockUi && isSourceStaleOrRestricted),
                 onOpenWorkspace = { onOpenWorkspace(block) },
+                openWorkspaceFocusRequester = openWorkspaceFocusRequester,
             )
         }
     }
@@ -214,6 +218,7 @@ private fun RichProvenanceFooter(
     provenance: ArtifactProvenanceFooterUi,
     openWorkspaceEnabled: Boolean,
     onOpenWorkspace: () -> Unit,
+    openWorkspaceFocusRequester: FocusRequester? = null,
 ) {
     val trust = LocalTrustColors.current
     val (sourceFg, sourceBg, sourceBorder) = when (provenance.observedSource) {
@@ -281,6 +286,13 @@ private fun RichProvenanceFooter(
             enabled = openWorkspaceEnabled,
             modifier = Modifier
                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                .let { base ->
+                    if (openWorkspaceFocusRequester != null) {
+                        base.focusRequester(openWorkspaceFocusRequester)
+                    } else {
+                        base
+                    }
+                }
                 .testTag("artifact_open_workspace_$blockId"),
         ) {
             Icon(

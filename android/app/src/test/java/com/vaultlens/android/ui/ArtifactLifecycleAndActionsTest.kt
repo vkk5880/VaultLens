@@ -140,6 +140,78 @@ class ArtifactLifecycleAndActionsTest {
     }
 
     @Test
+    fun `scoped follow-up retains prefix past 6 turns and enforces VAULT and NEVER policy flags`() = runBlocking {
+        val neverRecId = "88888888-8888-4888-8888-888888888899"
+        seedNormalRecord(neverRecId, title = "Never Ledger", egress = "NEVER")
+        container.deviceOnlyStore.setDeviceOnlyEnabled(false, container.epochStore, container.profileId)
+        drainMainAndIo()
+
+        vm.onSelectChatThread(chatId)
+        // Populate 7 turns so thread has >= 6 prior turns
+        repeat(7) { idx ->
+            val tKey = ChatRunKey(container.profileId, chatId, "hist-$idx", "att-$idx", container.epochStore.epoch.value)
+            vm.processChatEvent(
+                ChatRunEvent.Completed(
+                    key = tKey,
+                    finalText = "Prior answer $idx",
+                    citations = emptyList(),
+                    trace = sampleTrace(tKey, ObservedInferenceSource.ON_DEVICE),
+                )
+            )
+        }
+        drainMainAndIo()
+        assertEquals(7, vm.state.value.chat.turns.size)
+
+        val neverBlock = sampleTableBlock(
+            blockId = "tbl-never-follow",
+            sourceRecordId = neverRecId,
+            tier = StorageTier.NORMAL,
+            policyEpoch = container.epochStore.epoch.value,
+        )
+        vm.onAskAboutArtifactView(neverBlock, ArtifactWorkspaceTabKind.TABLE, "Travel 55.00")
+        vm.onChatDraftChanged("Explain Travel row")
+        vm.onSendChat()
+        delay(80)
+        drainMainAndIo()
+
+        val lastReqField = VaultLensWorkspaceViewModel::class.java.getDeclaredField("lastTurnRequest").apply {
+            isAccessible = true
+        }
+        val capturedReq = lastReqField.get(vm) as com.vaultlens.core.ai.ChatTurnRequest
+        assertEquals(6, capturedReq.hostConversationHistory.size)
+        assertTrue(capturedReq.hostConversationHistory.last().startsWith("[Scoped Artifact Context] Scoped:"))
+        assertFalse("NEVER-egress scoped context must forbid publicEligible", capturedReq.publicEligible)
+
+        // Ensure first run is idle before dispatching second turn
+        vm.onStopGeneration()
+        vm.onCancelSanitizeConsent()
+        delay(80)
+        drainMainAndIo()
+
+        // Also verify VAULT-scoped follow-up sets vaultActive = true even when currentDestination == CHATS
+        val pass = "vault-follow-pass"
+        val env = KeyEnvelopeService.createKeyEnvelope(pass, container.namespace)
+        container.vaultSession.unlock(container.profileId, pass, env, container.epochStore.epoch.value)
+        delay(80)
+        drainMainAndIo()
+        val vaultBlock = sampleTableBlock(
+            blockId = "tbl-vault-follow",
+            sourceRecordId = "eeee5555-5555-4555-8555-555555555555",
+            tier = StorageTier.VAULT,
+            policyEpoch = container.epochStore.epoch.value,
+        )
+        vm.onAskAboutArtifactView(vaultBlock, ArtifactWorkspaceTabKind.TABLE)
+        vm.onChatDraftChanged("Check sealed variance")
+        vm.onSendChat()
+        delay(120)
+        drainMainAndIo()
+
+        val vaultReq = lastReqField.get(vm) as com.vaultlens.core.ai.ChatTurnRequest
+        assertTrue("VAULT-scoped follow-up must set vaultActive=true", vaultReq.vaultActive)
+        assertFalse("VAULT-scoped follow-up must set publicEligible=false", vaultReq.publicEligible)
+    }
+
+    @Test
     fun `policy-gated copy and CSV export reject secret and never-egress and escape formulas when permitted`() = runBlocking {
         val secretRecId = "99999999-9999-4999-8999-999999999991"
         val neverRecId = "99999999-9999-4999-8999-999999999992"

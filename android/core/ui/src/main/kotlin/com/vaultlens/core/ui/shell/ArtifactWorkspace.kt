@@ -4,10 +4,9 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.OnBackPressedDispatcherOwner
-import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +40,7 @@ import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -79,6 +79,8 @@ import com.vaultlens.core.ui.artifact.KpiMetricStripCard
 import com.vaultlens.core.ui.artifact.ResponseDiagramCard
 import com.vaultlens.core.ui.artifact.RichArtifactBlockUi
 import com.vaultlens.core.ui.artifact.SourcePreviewCard
+import com.vaultlens.core.ui.chat.ArtifactWorkspaceFocusBridge
+import com.vaultlens.core.ui.chat.LocalArtifactWorkspaceFocusBridge
 import com.vaultlens.core.ui.chat.toDeterministicChartUiState
 import com.vaultlens.core.ui.editor.MarkdownNoteEditorScreen
 import com.vaultlens.core.ui.editor.NoteEditorUiState
@@ -198,21 +200,52 @@ fun ArtifactWorkspaceAdaptiveLayout(
         )
     }
 
-    AnimatedContent(
-        targetState = when {
-            showFullscreenModal -> 2
-            showSidePane -> 1
-            else -> 0
-        },
-        transitionSpec = {
-            fadeIn(animationSpec = motion.spatialSpec()) togetherWith
-                fadeOut(animationSpec = motion.spatialSpec())
-        },
-        label = "artifact_workspace_layout",
-        modifier = modifier.fillMaxSize(),
-    ) { mode ->
-        when (mode) {
-            2 -> {
+    CompositionLocalProvider(
+        LocalArtifactWorkspaceFocusBridge provides ArtifactWorkspaceFocusBridge(
+            isOpen = isWorkspaceOpen,
+            activeBlockId = workspaceState.activeBlock?.blockId,
+        )
+    ) {
+        Box(modifier = modifier.fillMaxSize()) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                ) {
+                    chatContent()
+                }
+                AnimatedVisibility(
+                    visible = showSidePane,
+                    enter = fadeIn(animationSpec = motion.spatialSpec()),
+                    exit = fadeOut(animationSpec = motion.spatialSpec()),
+                    label = "artifact_workspace_side_pane_visibility",
+                ) {
+                    Row(modifier = Modifier.fillMaxHeight()) {
+                        if (posture.hasVerticalHinge && posture.hingeGutterDp > 0.dp) {
+                            Spacer(modifier = Modifier.width(posture.hingeGutterDp))
+                        } else {
+                            VerticalDivider(color = trust.outlineSubtle)
+                        }
+                        Surface(
+                            color = trust.surfaceContainerLow,
+                            modifier = Modifier
+                                .width(sidePaneWidthDp.dp)
+                                .fillMaxHeight()
+                                .testTag("artifact_workspace_side_pane"),
+                        ) {
+                            workspacePanel(Modifier.fillMaxSize())
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = showFullscreenModal,
+                enter = fadeIn(animationSpec = motion.spatialSpec()),
+                exit = fadeOut(animationSpec = motion.spatialSpec()),
+                label = "artifact_workspace_fullscreen_visibility",
+            ) {
                 Surface(
                     color = trust.canvasBackground,
                     modifier = Modifier
@@ -220,36 +253,6 @@ fun ArtifactWorkspaceAdaptiveLayout(
                         .testTag("artifact_workspace_fullscreen_modal"),
                 ) {
                     workspacePanel(Modifier.fillMaxSize())
-                }
-            }
-            1 -> {
-                Row(modifier = Modifier.fillMaxSize()) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight(),
-                    ) {
-                        chatContent()
-                    }
-                    if (posture.hasVerticalHinge && posture.hingeGutterDp > 0.dp) {
-                        Spacer(modifier = Modifier.width(posture.hingeGutterDp))
-                    } else {
-                        VerticalDivider(color = trust.outlineSubtle)
-                    }
-                    Surface(
-                        color = trust.surfaceContainerLow,
-                        modifier = Modifier
-                            .width(sidePaneWidthDp.dp)
-                            .fillMaxHeight()
-                            .testTag("artifact_workspace_side_pane"),
-                    ) {
-                        workspacePanel(Modifier.fillMaxSize())
-                    }
-                }
-            }
-            else -> {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    chatContent()
                 }
             }
         }
