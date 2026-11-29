@@ -78,7 +78,7 @@ afterEach(() => {
 
 describe('rw-02 hybrid error mapping and safe text helpers', () => {
   it('extracts HTTP status from Firebase AIError.customErrorData and maps quota/policy/input errors', () => {
-    expect(DEFAULT_CLOUD_MODEL).toBe('gemini-2.5-flash');
+    expect(DEFAULT_CLOUD_MODEL).toBe('gemini-3-flash-preview');
     const err429 = new AIError(AIErrorCode.FETCH_ERROR, 'Too many requests', { status: 429 });
     const err403 = new AIError(AIErrorCode.API_NOT_ENABLED, 'Disabled');
     const err400 = new AIError(AIErrorCode.INVALID_CONTENT, 'Bad request');
@@ -114,7 +114,7 @@ describe('rw-02 hybrid error mapping and safe text helpers', () => {
 });
 
 describe('rw-02 real cloud, grounding, media, and aggregate adapters', () => {
-  it('defaults cloudTextAdapter model to gemini-2.5-flash, supports structured schema and streaming, and maps 429 AIError', async () => {
+  it('defaults cloudTextAdapter model to gemini-3-flash-preview, supports structured schema and streaming, and maps 429 AIError', async () => {
     const registry = { signal: new AbortController().signal, add: vi.fn() } as unknown as ServiceRegistry;
     const fakeAi = {
       app: { options: { apiKey: 'k', projectId: PROJECT, appId: 'a' } } as unknown as FirebaseApp,
@@ -132,7 +132,7 @@ describe('rw-02 real cloud, grounding, media, and aggregate adapters', () => {
       verified: () => true,
       fallbackVerified: () => false,
     });
-    expect(adapter.model).toBe('gemini-2.5-flash');
+    expect(adapter.model).toBe('gemini-3-flash-preview');
 
     const stream = (async function* () {
       yield { inferenceSource: InferenceSource.IN_CLOUD, candidates: [{ content: { parts: [{ text: 'Hello ' }] } }], text: () => 'Hello ' };
@@ -157,7 +157,7 @@ describe('rw-02 real cloud, grounding, media, and aggregate adapters', () => {
       destination: 'https://firebasevertexai.googleapis.com/v1beta/projects/' + PROJECT,
       backend: 'google-ai',
       project: PROJECT,
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3-flash-preview',
       system: '',
       query: 'Explain TLS',
       history: [],
@@ -256,7 +256,7 @@ describe('rw-02 real cloud, grounding, media, and aggregate adapters', () => {
         destination: 'https://firebasevertexai.googleapis.com/v1beta/projects/' + PROJECT,
         backend: 'google-ai',
         project: PROJECT,
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3-flash-preview',
         system: '',
         query: 'Inspect PNG',
         history: [],
@@ -316,7 +316,7 @@ describe('rw-02 real cloud, grounding, media, and aggregate adapters', () => {
         destination: 'https://firebasevertexai.googleapis.com/v1beta/projects/' + PROJECT,
         backend: 'google-ai',
         project: PROJECT,
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3-flash-preview',
         system: '',
         query: 'Total spend?',
         history: [],

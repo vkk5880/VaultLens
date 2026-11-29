@@ -7,7 +7,7 @@ import type {observedSource,requestedMode} from '../../contracts/runtime';
 import type {TransportEvent} from '../../policy/stream';
 import {abortable} from '../../policy/stream';
 
-export const DEFAULT_CLOUD_MODEL='gemini-2.5-flash';
+export const DEFAULT_CLOUD_MODEL='gemini-3-flash-preview';
 
 export type Model=ReturnType<typeof getGenerativeModel>;
 export type Mode=z.infer<typeof requestedMode>;
