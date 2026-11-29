@@ -35,7 +35,23 @@ export function chooseConflictRevision(local:RecordValue,current:RecordValue,oth
   v.metadata.lineage.length||!['note','chat'].includes(v.metadata.kind)||
   v.metadata.policy.egress!=='CIPHERTEXT_ONLY'||v.metadata.policy.sync!=='CIPHERTEXT_OPT_IN'||
   v.payload.mime!==null||v.payload.hash!==null)throw new Error('CONFLICT');
- const payload=choice.kind==='current'?current.payload:choice.kind==='other'?other.payload:choice.kind==='manual'?choice.payload:null;
+ let payload:unknown=null;
+ if(choice.kind==='current')payload=current.payload;
+ else if(choice.kind==='other')payload=other.payload;
+ else if(choice.kind==='manual'){
+  if(typeof choice.payload==='object'&&choice.payload!==null&&!Array.isArray(choice.payload)&&
+   'title' in choice.payload&&'fields' in choice.payload){
+   payload={
+    capturedAt:local.payload.capturedAt,
+    tags:local.payload.tags,
+    mime:null,
+    hash:null,
+    ...(choice.payload as Record<string,unknown>),
+   };
+  }else{
+   payload=choice.payload;
+  }
+ }
  return (tier==='NORMAL'?normalRecord:vaultRecord).parse({...local,payload:structuredClone(payload),metadata:{...m,
   revision:revision.parse(m.revision+1),updatedAt:new Date().toISOString(),
   policy:{...m.policy,version:tier==='VAULT'?revision.parse(m.policy.version+1):m.policy.version}}});

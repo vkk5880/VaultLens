@@ -8,6 +8,7 @@ export interface SyncAccountProps {
   selected: boolean;
   pending: boolean;
   outcome: 'selected' | 'cancelled' | 'collision' | 'unavailable' | null;
+  accountLabel?: string | null | undefined;
   onSelect(): Promise<void>;
   onDisconnect(): Promise<void>;
 }
@@ -17,6 +18,7 @@ export function SyncAccount({
   selected,
   pending,
   outcome,
+  accountLabel,
   onSelect,
   onDisconnect,
 }: SyncAccountProps) {
@@ -37,6 +39,14 @@ export function SyncAccount({
         Local use never requires an account. Signing in with Google scopes an isolated
         account session only and never opts in to record upload.
       </p>
+
+      {selected ? (
+        <p className="vl-sync-account-identity">
+          {accountLabel
+            ? `Signed in as ${accountLabel}. Select sync tiers below to stage or sync ciphertext.`
+            : 'Google account session active. Enable Normal or Vault sync below when ready.'}
+        </p>
+      ) : null}
 
       <div className="vl-sync-card__actions">
         {!selected ? (

@@ -61,16 +61,22 @@ export interface SyncRelease {
  firestoreDestination:string;
  backupCurrent?():boolean;
 }
+export interface ConnectedSyncAccount {
+ readonly uid:string;
+ readonly email:string|null;
+ readonly displayName:string|null;
+}
 /** Trusted host composition. UI sees only outcomes, not Firebase handles, grants or keys.
  * All actual SDK initialization and network methods run inside an admitted effect.
  */
 export class SyncSessionHost{
  readonly adapters=new Map<string,EffectAdapter>();
- readonly accounts=new AccountScope(()=>{this.#selection=null;this.#proof=null;});
+ readonly accounts=new AccountScope(()=>{this.#selection=null;this.#account=null;this.#proof=null;});
  readonly keys:NormalKeyStore;
  readonly backups:BackupExports;
  #listeners=new Set<()=>void>();
  #selection:AccountSelection|null=null;
+ #account:ConnectedSyncAccount|null=null;
  #proof:VaultQueueProof|null=null;
  #intent:Approved|null=null;
  #derivedAnalytics:DerivedAnalyticsIntent|null=null;
@@ -88,6 +94,7 @@ export class SyncSessionHost{
  subscribe=(listener:()=>void)=>{this.#listeners.add(listener);return ()=>{this.#listeners.delete(listener);};};
  private changed(){for(const listener of this.#listeners)try{listener();}catch{/* UI cannot authorize an effect */}}
  get selection(){return this.#selection;}
+ get account():ConnectedSyncAccount|null{return this.#selection&&this.selected(this.#selection)?this.#account:null;}
  get enabled(){return this.release.current();}
  private get runtime(){if(!this.#runtime)throw new Error('POLICY_DENIED');return this.#runtime;}
  private selected(s:AccountSelection){return this.release.current()&&this.accounts.current(s)&&selectedGoogleIdentity(this.#auth?.currentUser??null)?.uid===s.uid;}
@@ -136,7 +143,8 @@ export class SyncSessionHost{
  };
  invalidate(){
   this.#intent=null;this.#derivedAnalytics=null;this.#proof=null;this.backups.clear();this.adapters.clear();this.#auth=null;this.#firestore=null;
-  if(this.#selection)this.accounts.clear();this.#selection=null;this.changed();
+  this.#controller?.close();
+  if(this.#selection)this.accounts.clear();this.#selection=null;this.#account=null;this.changed();
  }
  async exportDerivedAnalytics(
   receipt:DerivedAnalyticsExportProof,
@@ -247,10 +255,12 @@ export class SyncSessionHost{
     await this.invoke({purpose:'account-select',destination:this.release.authDestination,provider:'google.com'},'sync:account',binding,ctx,check);
     const result=selected as SelectionOutcome|undefined;
     if(result?.status!=='selected'){await this.disconnect(signal);return result?.status??'unavailable';}
-    const user=selectedGoogleIdentity(this.#auth?.currentUser??null);
+    const currentUser=this.#auth?.currentUser??null;
+    const user=selectedGoogleIdentity(currentUser);
     if(!user||user.uid!==result.identity.uid||await readEpoch(this.db)!==ctx.policyEpoch||!check())throw new Error('STALE_OPERATION');
     this.#selection=this.accounts.select(this.profileId,user,ctx.policyEpoch,true);
     if(this.#selection.generation!==binding.fence.accountGeneration)throw new Error('STALE_OPERATION');
+    this.#account=Object.freeze({uid:user.uid,email:currentUser?.email??null,displayName:currentUser?.displayName??null});
     this.changed();return 'selected';
    }finally{this.adapters.delete('sync:account');this.runtime.finish(ctx);}
   }catch{await this.disconnect(signal).catch(()=>{});throw new Error('POLICY_DENIED');}
@@ -325,11 +335,19 @@ export class SyncSessionHost{
   try{await this.invoke(effect,'sync:inspect',binding,ctx,check);if(!state||!check())throw new Error('STALE_OPERATION');return state;}
   finally{this.adapters.delete('sync:inspect');this.runtime.finish(ctx);}
  }
+ async hasNormalKey():Promise<boolean>{
+  const s=this.#selection;if(!s||!this.selected(s))return false;
+  return this.keys.has(s);
+ }
  async setupNormal(confirmed:boolean,retain:(material:{secret:string;namespace:string;keyId:string;envelope:KeyEnvelope})=>Promise<boolean>){
   const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
+  if(await this.keys.has(s))throw new Error('ALREADY_CONFIGURED');
   const remote=await this.inspect('NORMAL',true,s.signal);
   if(remote.key)throw new Error('RECOVERY_REQUIRED');
-  return this.keys.setup(s,true,retain);
+  const material=await this.keys.setup(s,true,retain);
+  const access=await this.unlockNormal(material.secret);
+  await this.enrollWriter('NORMAL',access,true);
+  return material;
  }
  async unlockNormal(secret:string){
   const s=this.#selection;if(!s||!this.selected(s))throw new Error('POLICY_DENIED');

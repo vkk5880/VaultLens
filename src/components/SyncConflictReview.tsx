@@ -12,6 +12,35 @@ export interface SyncConflictReviewProps {
   onChoose(choice: ConflictChoice | null): void;
 }
 
+interface PayloadSummary {
+  readonly title: string | null;
+  readonly snippet: string | null;
+}
+
+function summarizeConflictPayload(raw: string): PayloadSummary {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return { title: null, snippet: null };
+    }
+    const obj = parsed as Record<string, unknown>;
+    const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : null;
+    const fields =
+      typeof obj.fields === 'object' && obj.fields !== null && !Array.isArray(obj.fields)
+        ? (obj.fields as Record<string, unknown>)
+        : null;
+    const rawText = fields && typeof fields.text === 'string' ? fields.text.trim() : '';
+    const snippet = rawText
+      ? rawText.length > 180
+        ? `${rawText.slice(0, 180)}…`
+        : rawText
+      : null;
+    return { title, snippet };
+  } catch {
+    return { title: null, snippet: null };
+  }
+}
+
 export function SyncConflictReview({
   preview,
   onChoose,
@@ -33,6 +62,9 @@ export function SyncConflictReview({
     setManualDraft('');
     setError(false);
   }
+
+  const currentSummary = summarizeConflictPayload(preview.current);
+  const otherSummary = summarizeConflictPayload(preview.other);
 
   function handleCancel() {
     setManual(false);
@@ -81,6 +113,20 @@ export function SyncConflictReview({
           <label htmlFor={currentId} className="vl-field__label">
             Current server payload
           </label>
+          {currentSummary.title || currentSummary.snippet ? (
+            <div className="vl-sync-conflict-summary">
+              {currentSummary.title ? (
+                <strong className="vl-sync-conflict-summary__title">
+                  {currentSummary.title}
+                </strong>
+              ) : null}
+              {currentSummary.snippet ? (
+                <span className="vl-sync-conflict-summary__snippet">
+                  {currentSummary.snippet}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
           <textarea
             id={currentId}
             readOnly
@@ -94,6 +140,20 @@ export function SyncConflictReview({
           <label htmlFor={otherId} className="vl-field__label">
             Conflicting payload
           </label>
+          {otherSummary.title || otherSummary.snippet ? (
+            <div className="vl-sync-conflict-summary">
+              {otherSummary.title ? (
+                <strong className="vl-sync-conflict-summary__title">
+                  {otherSummary.title}
+                </strong>
+              ) : null}
+              {otherSummary.snippet ? (
+                <span className="vl-sync-conflict-summary__snippet">
+                  {otherSummary.snippet}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
           <textarea
             id={otherId}
             readOnly
@@ -158,6 +218,29 @@ export function SyncConflictReview({
             }
           }}
         >
+          <div className="vl-sync-conflict-actions">
+            <UiButton
+              type="button"
+              variant="ghost"
+              onClick={() => {
+                setManualDraft(preview.current);
+                setError(false);
+              }}
+            >
+              Load server payload
+            </UiButton>
+            <UiButton
+              type="button"
+              variant="ghost"
+              onClick={() => {
+                setManualDraft(preview.other);
+                setError(false);
+              }}
+            >
+              Load conflicting payload
+            </UiButton>
+          </div>
+
           <div className="vl-field">
             <label htmlFor={manualId} className="vl-field__label">
               Merged record payload (JSON)

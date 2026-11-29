@@ -12,6 +12,14 @@ export class NormalKeyStore{
  readonly keys:VaultKeys;
  constructor(private readonly db:KnowledgeDb,private readonly accounts:AccountScope){this.keys=new VaultKeys(db);}
  private setting(s:AccountSelection){return 'profile:'+identity.parse(s.profileId)+':normalSyncNamespace:'+s.uid;}
+ async has(s:AccountSelection):Promise<boolean>{
+  if(!this.accounts.current(s)||s.signal.aborted)return false;
+  const row=await this.db.settings.get(this.setting(s));
+  if(!row||typeof row.value!=='string')return false;
+  const parsed=identity.safeParse(row.value);
+  if(!parsed.success)return false;
+  return !!(await this.db.keyEnvelopes.get([s.profileId,parsed.data]));
+ }
  private async namespace(s:AccountSelection){
   return withWriter(s.profileId,s.signal,()=>this.db.transaction('rw',this.db.settings,async()=>{
    if(!this.accounts.current(s)||s.signal.aborted||await readEpoch(this.db)!==s.policyEpoch||
@@ -24,6 +32,7 @@ export class NormalKeyStore{
  /** New key creation requires confirmed recovery-secret retention by the caller. No remote key upload. */
  async setup(s:AccountSelection,confirmed:boolean,retain?:(material:{secret:string;namespace:string;keyId:string;envelope:KeyEnvelope})=>Promise<boolean>){
   if(!confirmed||!retain||!this.accounts.enabled(s,'NORMAL'))throw new Error('POLICY_DENIED');
+  if(await this.has(s))throw new Error('ALREADY_CONFIGURED');
   const namespace=webCrypto().randomUUID(),bytes=webCrypto().getRandomValues(new Uint8Array(32));
   try{
    const secret=encodeBytes(bytes);
