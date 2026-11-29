@@ -19,6 +19,13 @@ import './sync.css';
 type Queue = Awaited<ReturnType<LocalWorkspace['syncQueue']>>;
 type QueueRow = Queue[number];
 
+interface VaultRecordCandidate {
+  readonly id: string;
+  readonly revision: number;
+  readonly kind: string;
+  readonly title: string;
+}
+
 export interface WorkspaceSyncProps {
   workspace: LocalWorkspace;
   selected: NormalRecord | null;
@@ -39,6 +46,33 @@ function stateTone(state: QueueRow['state']): UiStatusTone {
     case 'pending':
     default:
       return 'cloud';
+  }
+}
+
+function describeSyncError(err: unknown, cancelledMessage: string): string {
+  if (err instanceof SyntaxError) {
+    return 'Invalid wrapped key JSON. Paste the exact local wrapped key JSON saved during setup.';
+  }
+  const code = err instanceof Error ? err.message : '';
+  switch (code) {
+    case 'CANCELLED':
+      return cancelledMessage;
+    case 'ALREADY_CONFIGURED':
+      return 'A local Normal recovery key is already configured for this Google account. Use your existing secret to stage and sync records.';
+    case 'RECOVERY_REQUIRED':
+      return 'This Google account already has a provisioned sync key from another setup. Use Read-only remote recovery below instead of overwriting remote key identity.';
+    case 'CLEANUP_PENDING':
+      return 'Complete pending remote revocation or cleanup below before re-enabling sync for this tier.';
+    case 'CONFLICT':
+      return 'Record revision or remote sync state changed concurrently. Refresh the queue or review the latest revision. Local records were preserved.';
+    case 'STALE_OPERATION':
+      return 'Session state changed before completion. Reconnect and review the latest revision. Local records were preserved.';
+    case 'QUOTA':
+      return 'Sync size or outbox capacity limit reached. Local records were preserved.';
+    case 'ATTESTATION_DENIED':
+      return 'App Check attestation could not be verified. Local records were preserved.';
+    default:
+      return 'Sync refused or unavailable. Verify your recovery secret or Vault unlock state. Local records were preserved.';
   }
 }
 
@@ -164,6 +198,7 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
     'selected' | 'cancelled' | 'collision' | 'unavailable' | null
   >(null);
   const [status, setStatus] = useState('');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [actions, setActions] = useState<
     Awaited<ReturnType<LocalWorkspace['pendingSyncActions']>>
   >([]);
@@ -179,9 +214,27 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
   const [recoveryEnvelope, setRecoveryEnvelope] = useState('');
   const [recoveryPassword, setRecoveryPassword] = useState('');
 
+  // Sync Now batch secret prompt state
+  const [syncNowDialogOpen, setSyncNowDialogOpen] = useState(false);
+  const [syncNowSecret, setSyncNowSecret] = useState('');
+
+  // Optional in-place Normal & Vault record staging helpers
+  const [localCandidates, setLocalCandidates] = useState<NormalRecord[]>([]);
+  const [pickedNormalId, setPickedNormalId] = useState('');
+  const [vaultUnlocked, setVaultUnlocked] = useState<boolean | null>(null);
+  const [vaultConfigured, setVaultConfigured] = useState(true);
+  const [vaultUnlockPassword, setVaultUnlockPassword] = useState('');
+  const [vaultCandidates, setVaultCandidates] = useState<VaultRecordCandidate[]>([]);
+  const [pickedVaultId, setPickedVaultId] = useState('');
+
   const conflictChoice = useRef<((value: ConflictChoice | null) => void) | null>(null);
   const retain = useRef<((value: boolean) => void) | null>(null);
   const [, refresh] = useState(0);
+
+  const canListNormal = typeof (workspace as Partial<LocalWorkspace>).list === 'function';
+  const canOpenVault =
+    typeof (workspace as Partial<LocalWorkspace>).openVault === 'function' &&
+    typeof (workspace as Partial<LocalWorkspace>).stageVaultSync === 'function';
 
   const reviewConflict: ReviewConflict = (preview, signal) =>
     new Promise(resolve => {
@@ -201,6 +254,18 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
       setConflict(preview);
     });
 
+  function clearTransientSecretsAndState() {
+    setStageSecret('');
+    setCleanupId('');
+    setRecoveryEnvelope('');
+    setRecoveryPassword('');
+    setSyncNowDialogOpen(false);
+    setSyncNowSecret('');
+    setVaultUnlockPassword('');
+    setVaultCandidates([]);
+    setPickedVaultId('');
+  }
+
   function finishRetention(retained: boolean) {
     const resolver = retain.current;
     retain.current = null;
@@ -219,14 +284,24 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
       prevLockEpoch.current = lockEpoch;
       conflictChoice.current?.(null);
       finishRetention(false);
-      setStageSecret('');
-      setCleanupId('');
-      setRecoveryEnvelope('');
-      setRecoveryPassword('');
+      setVaultUnlocked(false);
+      clearTransientSecretsAndState();
     }
   }, [lockEpoch]);
 
   useEffect(() => {
+    let active = true;
+    if (workspace.syncSelected && canListNormal) {
+      void Promise.all([workspace.syncQueue(), workspace.pendingSyncActions()])
+        .then(([nextQueue, nextActions]) => {
+          if (active && workspace.syncSelected) {
+            setQueue(nextQueue);
+            setActions(nextActions);
+          }
+        })
+        .catch(() => {});
+    }
+
     const unsubscribe = workspace.syncSubscribe(() => {
       if (!workspace.syncSelected) {
         conflictChoice.current?.(null);
@@ -235,20 +310,21 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
         setRetention(null);
         setQueue([]);
         setActions([]);
-        setStageSecret('');
-        setCleanupId('');
-        setRecoveryEnvelope('');
-        setRecoveryPassword('');
+        setLocalCandidates([]);
+        setPickedNormalId('');
+        setVaultUnlocked(null);
+        clearTransientSecretsAndState();
       }
       refresh(n => n + 1);
     });
     return () => {
+      active = false;
       unsubscribe();
       conflictChoice.current?.(null);
       retain.current?.(false);
       retain.current = null;
     };
-  }, [workspace]);
+  }, [workspace, canListNormal]);
 
   const run = async (
     action: () => Promise<void>,
@@ -259,21 +335,108 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
     try {
       await action();
     } catch (err) {
-      setStatus(
-        err instanceof Error && err.message === 'CANCELLED'
-          ? cancelledMessage
-          : 'Sync refused or unavailable. Local records were preserved.',
-      );
+      setStatus(describeSyncError(err, cancelledMessage));
     } finally {
       setBusy(false);
     }
   };
 
   const tiers = workspace.syncTiers;
+  const pickedNormalRecord =
+    localCandidates.find(item => item.metadata.id === pickedNormalId) ?? null;
   const stageableSelected =
     selected && (selected.metadata.kind === 'note' || selected.metadata.kind === 'chat')
       ? selected
-      : null;
+      : pickedNormalRecord;
+
+  const pendingCount = queue.filter(r => r.state === 'pending').length;
+  const confirmedCount = queue.filter(r => r.state === 'confirmed').length;
+  const conflictCount = queue.filter(r => r.state === 'conflict').length;
+  const uncertainCount = queue.filter(r => r.state === 'uncertain').length;
+
+  function eligibleSyncNowItems(rows: Queue): QueueRow[] {
+    const now = Date.now();
+    return rows.filter(row => {
+      const tierActive = row.tier === 'NORMAL' ? tiers.normal : tiers.vault;
+      if (!tierActive) return false;
+      if (row.state === 'uncertain') return true;
+      if (row.state === 'pending') {
+        return row.attempts < 5 && now >= row.retryAt;
+      }
+      return false;
+    });
+  }
+
+  async function executeSyncNow(normalSecretForBatch: string) {
+    const latestQueue = await workspace.syncQueue();
+    const latestActions = await workspace.pendingSyncActions();
+    setQueue(latestQueue);
+    setActions(latestActions);
+
+    const eligible = eligibleSyncNowItems(latestQueue);
+    const activeConflicts = latestQueue.filter(
+      row =>
+        row.state === 'conflict' && (row.tier === 'NORMAL' ? tiers.normal : tiers.vault),
+    ).length;
+
+    if (eligible.length === 0) {
+      const stamp = new Date().toLocaleTimeString();
+      setLastSyncedAt(stamp);
+      if (activeConflicts > 0) {
+        setStatus(
+          `Sync checked (${stamp}): ${activeConflicts} conflict${activeConflicts === 1 ? '' : 's'} require review below before upload.`,
+        );
+      } else {
+        setStatus(
+          `Up to date (${stamp}) — no pending encrypted operations for active tiers.`,
+        );
+      }
+      return;
+    }
+
+    let confirmed = 0;
+    let conflicts = 0;
+    let uncertain = 0;
+    for (const item of eligible) {
+      const outcomeState = await workspace.dispatchSync(
+        item.id,
+        true,
+        item.tier === 'NORMAL' ? normalSecretForBatch : '',
+      );
+      if (outcomeState === 'confirmed') confirmed++;
+      else if (outcomeState === 'conflict') conflicts++;
+      else if (outcomeState === 'uncertain') uncertain++;
+    }
+
+    const updatedQueue = await workspace.syncQueue();
+    const updatedActions = await workspace.pendingSyncActions();
+    setQueue(updatedQueue);
+    setActions(updatedActions);
+    const stamp = new Date().toLocaleTimeString();
+    setLastSyncedAt(stamp);
+
+    const parts = [`${confirmed} confirmed`];
+    if (conflicts > 0) parts.push(`${conflicts} conflict${conflicts === 1 ? '' : 's'}`);
+    if (uncertain > 0) parts.push(`${uncertain} uncertain`);
+    setStatus(`Sync complete (${stamp}): ${parts.join(', ')}.`);
+  }
+
+  function handleSyncNowClick() {
+    void run(async () => {
+      const latestQueue = await workspace.syncQueue();
+      const latestActions = await workspace.pendingSyncActions();
+      setQueue(latestQueue);
+      setActions(latestActions);
+
+      const eligible = eligibleSyncNowItems(latestQueue);
+      if (eligible.some(item => item.tier === 'NORMAL')) {
+        setSyncNowSecret('');
+        setSyncNowDialogOpen(true);
+        return;
+      }
+      await executeSyncNow('');
+    });
+  }
 
   return (
     <div className="vl-sync-stack">
@@ -284,29 +447,42 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
         outcome={outcome}
         onSelect={() =>
           run(async () => {
-            setOutcome(await workspace.connectSync(true));
-            setQueue(await workspace.syncQueue());
-            setActions(await workspace.pendingSyncActions());
+            const nextOutcome = await workspace.connectSync(true);
+            setOutcome(nextOutcome);
+            if (nextOutcome === 'selected') {
+              const [nextQueue, nextActions] = await Promise.all([
+                workspace.syncQueue(),
+                workspace.pendingSyncActions(),
+              ]);
+              setQueue(nextQueue);
+              setActions(nextActions);
+              setStatus(
+                'Google account connected. Enable Normal or Vault sync tiers below to stage or sync encrypted records.',
+              );
+            }
           })
         }
         onDisconnect={() =>
           run(async () => {
             finishRetention(false);
             conflictChoice.current?.(null);
-            setStageSecret('');
-            setCleanupId('');
-            setRecoveryEnvelope('');
-            setRecoveryPassword('');
+            clearTransientSecretsAndState();
+            setLocalCandidates([]);
+            setPickedNormalId('');
+            setVaultUnlocked(null);
             await workspace.disconnectSync();
             setQueue([]);
             setActions([]);
             setOutcome(null);
+            setLastSyncedAt(null);
+            setStatus('Google account disconnected and Device Only restored.');
           })
         }
       />
 
       <SyncSettings
-        releaseVerified={workspace.syncEnabled && workspace.syncSelected}
+        releaseVerified={workspace.syncEnabled}
+        accountConnected={workspace.syncSelected}
         normal={tiers.normal}
         vault={tiers.vault}
         busy={busy}
@@ -322,14 +498,134 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
               return;
             }
             await workspace.optInSync(tier, enabled, true);
-            setQueue(await workspace.syncQueue());
-            setActions(await workspace.pendingSyncActions());
+            if (workspace.syncSelected) {
+              setQueue(await workspace.syncQueue());
+              setActions(await workspace.pendingSyncActions());
+              setStatus(
+                `${tier === 'NORMAL' ? 'Normal' : 'Vault'} tier encrypted sync enabled for this session.`,
+              );
+            } else {
+              setQueue([]);
+              setActions([]);
+              setStatus(
+                `${tier === 'NORMAL' ? 'Normal' : 'Vault'} tier revoked locally; session returned to Device Only.`,
+              );
+            }
           })
         }
       />
 
       {workspace.syncSelected ? (
         <section aria-label="Sync operations" className="vl-sync-ops">
+          {/* Live Sync Status & Manual Sync Now Trigger */}
+          <div className="vl-card vl-sync-card vl-sync-summary">
+            <div className="vl-sync-card__header">
+              <div>
+                <h3 className="vl-heading-card">Live sync status</h3>
+                <p className="vl-sync-card__lead">
+                  {lastSyncedAt
+                    ? `Last synced at ${lastSyncedAt}. Uploads run only when you trigger Sync now or dispatch a queued revision.`
+                    : 'Manual foreground sync only—no background uploads run automatically.'}
+                </p>
+              </div>
+              <UiButton
+                variant="primary"
+                icon="refresh"
+                busy={busy}
+                disabled={busy || (!tiers.normal && !tiers.vault)}
+                onClick={handleSyncNowClick}
+              >
+                Sync now
+              </UiButton>
+            </div>
+
+            <div className="vl-sync-summary__pills">
+              <UiStatusPill
+                label={tiers.normal ? 'Normal: active' : 'Normal: off'}
+                tone={tiers.normal ? 'cloud' : 'neutral'}
+              />
+              <UiStatusPill
+                label={tiers.vault ? 'Vault: active' : 'Vault: off'}
+                tone={tiers.vault ? 'vault' : 'neutral'}
+              />
+              <UiStatusPill
+                label={`${pendingCount} pending`}
+                tone={pendingCount > 0 ? 'cloud' : 'neutral'}
+              />
+              <UiStatusPill
+                label={`${confirmedCount} synced`}
+                tone={confirmedCount > 0 ? 'privacy' : 'neutral'}
+              />
+              {conflictCount > 0 ? (
+                <UiStatusPill
+                  label={`${conflictCount} conflict${conflictCount === 1 ? '' : 's'}`}
+                  tone="danger"
+                />
+              ) : null}
+              {uncertainCount > 0 ? (
+                <UiStatusPill
+                  label={`${uncertainCount} uncertain`}
+                  tone="warning"
+                />
+              ) : null}
+              {actions.length > 0 ? (
+                <UiStatusPill
+                  label={`${actions.length} remote action${actions.length === 1 ? '' : 's'}`}
+                  tone="warning"
+                />
+              ) : null}
+            </div>
+          </div>
+
+          <UiDialog
+            open={syncNowDialogOpen}
+            onClose={() => {
+              setSyncNowDialogOpen(false);
+              setSyncNowSecret('');
+            }}
+            title="Authorize Normal encrypted sync"
+            description="Enter your Normal recovery secret to verify and dispatch queued Normal encrypted revisions to Cloud Firestore."
+            footer={
+              <UiButton
+                variant="outline"
+                onClick={() => {
+                  setSyncNowDialogOpen(false);
+                  setSyncNowSecret('');
+                }}
+              >
+                Cancel
+              </UiButton>
+            }
+          >
+            <form
+              className="vl-sync-form"
+              onSubmit={event => {
+                event.preventDefault();
+                const secret = syncNowSecret;
+                setSyncNowSecret('');
+                setSyncNowDialogOpen(false);
+                void run(async () => {
+                  await executeSyncNow(secret);
+                });
+              }}
+            >
+              <UiPasswordInput
+                label="Normal recovery secret"
+                name="syncNowSecret"
+                autoComplete="off"
+                required
+                disabled={busy}
+                value={syncNowSecret}
+                onChange={event => setSyncNowSecret(event.currentTarget.value)}
+              />
+              <div className="vl-sync-card__actions">
+                <UiButton type="submit" variant="primary" disabled={busy}>
+                  Verify and sync now
+                </UiButton>
+              </div>
+            </form>
+          </UiDialog>
+
           {/* Panel 1: Normal Key Setup & Record Staging */}
           <div className="vl-card vl-sync-panel">
             <div className="vl-sync-panel__header">
@@ -356,7 +652,7 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                     );
                     setStatus(
                       retained
-                        ? 'Recovery material retained and local key initialized.'
+                        ? 'Recovery material retained, local key initialized, and writer provisioned.'
                         : 'Recovery key creation cancelled.',
                     );
                   }, 'Recovery key creation cancelled.')
@@ -402,6 +698,51 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
               ) : null}
             </UiDialog>
 
+            {!selected && canListNormal && tiers.normal ? (
+              <div className="vl-sync-picker">
+                <div className="vl-sync-card__actions">
+                  <UiButton
+                    variant="outline"
+                    icon="note"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        const listed = await workspace.list();
+                        const eligible = listed.records.filter(
+                          r =>
+                            (r.metadata.kind === 'note' || r.metadata.kind === 'chat') &&
+                            r.metadata.lineage.length === 0,
+                        );
+                        setLocalCandidates(eligible);
+                        setPickedNormalId(eligible[0]?.metadata.id ?? '');
+                        setStatus(
+                          eligible.length > 0
+                            ? `Loaded ${eligible.length} eligible local Normal record${eligible.length === 1 ? '' : 's'}.`
+                            : 'No eligible local Normal notes or chats found yet.',
+                        );
+                      })
+                    }
+                  >
+                    Load local Normal records
+                  </UiButton>
+                </div>
+
+                {localCandidates.length > 0 ? (
+                  <UiSelect
+                    label="Local Normal record to stage"
+                    name="normalRecordPicker"
+                    value={pickedNormalId}
+                    disabled={busy}
+                    options={localCandidates.map(item => ({
+                      value: item.metadata.id,
+                      label: `${item.payload.title || 'Untitled'} (${item.metadata.kind} · rev ${item.metadata.revision})`,
+                    }))}
+                    onChange={event => setPickedNormalId(event.currentTarget.value)}
+                  />
+                ) : null}
+              </div>
+            ) : null}
+
             {stageableSelected ? (
               <form
                 className="vl-sync-form"
@@ -427,11 +768,18 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                     setStatus(
                       'Encrypted revision staged. Reconnect and opt in before dispatch.',
                     );
-                    setQueue(await workspace.syncQueue());
-                    setActions(await workspace.pendingSyncActions());
+                    if (workspace.syncSelected) {
+                      setQueue(await workspace.syncQueue());
+                      setActions(await workspace.pendingSyncActions());
+                    }
                   });
                 }}
               >
+                <p className="vl-sync-card__lead">
+                  Selected Normal {stageableSelected.metadata.kind}:{' '}
+                  <strong>{stageableSelected.payload.title || 'Untitled'}</strong> (revision{' '}
+                  <span className="vl-tabular">{stageableSelected.metadata.revision}</span>)
+                </p>
                 <UiPasswordInput
                   label="Normal recovery secret"
                   name="secret"
@@ -456,6 +804,134 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                 Select a local Normal chat or note to stage an encrypted revision.
               </p>
             )}
+
+            {tiers.vault && canOpenVault ? (
+              <div className="vl-sync-vault-stage">
+                <div className="vl-sync-panel__header">
+                  <h4 className="vl-heading-card">Vault tier staging</h4>
+                  <UiButton
+                    variant="outline"
+                    icon={vaultUnlocked ? 'unlock' : 'lock'}
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        const vault = await workspace.openVault();
+                        const snap = vault.snapshot();
+                        setVaultConfigured(snap.configured);
+                        setVaultUnlocked(snap.unlocked);
+                        if (snap.unlocked) {
+                          const list = await vault.list();
+                          const eligible = list.filter(
+                            item => item.kind === 'note' || item.kind === 'chat',
+                          );
+                          setVaultCandidates(eligible);
+                          setPickedVaultId(eligible[0]?.id ?? '');
+                          setStatus(
+                            eligible.length > 0
+                              ? `Vault unlocked — ${eligible.length} Vault record${eligible.length === 1 ? '' : 's'} ready to stage.`
+                              : 'Vault unlocked — no Vault notes or chats to stage yet.',
+                          );
+                        } else {
+                          setStatus(
+                            snap.configured
+                              ? 'Vault is locked. Enter your Vault password below to stage or sync Vault records.'
+                              : 'Create a Vault in the Vault section before staging protected Vault records.',
+                          );
+                        }
+                      })
+                    }
+                  >
+                    Check Vault sync readiness
+                  </UiButton>
+                </div>
+
+                {vaultUnlocked === false && vaultConfigured ? (
+                  <form
+                    className="vl-sync-form"
+                    onSubmit={event => {
+                      event.preventDefault();
+                      const password = vaultUnlockPassword;
+                      setVaultUnlockPassword('');
+                      void run(async () => {
+                        const vault = await workspace.openVault();
+                        await vault.unlock(password, false);
+                        setVaultUnlocked(true);
+                        const list = await vault.list();
+                        const eligible = list.filter(
+                          item => item.kind === 'note' || item.kind === 'chat',
+                        );
+                        setVaultCandidates(eligible);
+                        setPickedVaultId(eligible[0]?.id ?? '');
+                        setStatus('Vault unlocked for encrypted Vault sync operations.');
+                      });
+                    }}
+                  >
+                    <UiPasswordInput
+                      label="Vault password"
+                      name="vaultUnlockPassword"
+                      autoComplete="off"
+                      required
+                      disabled={busy}
+                      value={vaultUnlockPassword}
+                      onChange={event => setVaultUnlockPassword(event.currentTarget.value)}
+                    />
+                    <div className="vl-sync-card__actions">
+                      <UiButton type="submit" variant="secondary" disabled={busy}>
+                        Unlock Vault for sync
+                      </UiButton>
+                    </div>
+                  </form>
+                ) : null}
+
+                {vaultUnlocked && vaultCandidates.length > 0 ? (
+                  <form
+                    className="vl-sync-form"
+                    onSubmit={event => {
+                      event.preventDefault();
+                      const target = vaultCandidates.find(item => item.id === pickedVaultId);
+                      if (!target) return;
+                      if (
+                        !window.confirm(
+                          'Stage this exact Vault revision for encrypted sync? Vault secrets never leave encrypted protection.',
+                        )
+                      ) {
+                        return;
+                      }
+                      void run(async () => {
+                        await workspace.stageVaultSync(target.id, target.revision, true);
+                        await onChanged?.();
+                        setVaultCandidates([]);
+                        setPickedVaultId('');
+                        setStatus(
+                          'Encrypted Vault revision staged. Reconnect and opt in before dispatch.',
+                        );
+                        if (workspace.syncSelected) {
+                          setQueue(await workspace.syncQueue());
+                          setActions(await workspace.pendingSyncActions());
+                        }
+                      });
+                    }}
+                  >
+                    <UiSelect
+                      label="Vault record to stage"
+                      name="vaultRecordPicker"
+                      value={pickedVaultId}
+                      disabled={busy}
+                      options={vaultCandidates.map(item => ({
+                        value: item.id,
+                        label: `${item.title || 'Untitled'} (${item.kind} · rev ${item.revision})`,
+                      }))}
+                      onChange={event => setPickedVaultId(event.currentTarget.value)}
+                    />
+                    <div className="vl-sync-card__actions">
+                      <UiButton type="submit" variant="secondary" disabled={busy}>
+                        Stage selected Vault record
+                      </UiButton>
+                    </div>
+                  </form>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
           {/* Panel 2: Encrypted Outbox Queue */}
@@ -510,7 +986,9 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                         setStatus(
                           'Conflict resolution staged. Reconnect and review before dispatch.',
                         );
-                        setQueue(await workspace.syncQueue());
+                        if (workspace.syncSelected) {
+                          setQueue(await workspace.syncQueue());
+                        }
                       }, 'Conflict review cancelled. Local records were preserved.');
                     }}
                     onDispatch={(targetRow, secret) => {
@@ -529,6 +1007,8 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                           true,
                           secret,
                         );
+                        const stamp = new Date().toLocaleTimeString();
+                        setLastSyncedAt(stamp);
                         setStatus(
                           result === 'uncertain'
                             ? 'Delivery remains uncertain. No automatic replay.'
@@ -629,6 +1109,7 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                       ? 'Remote deletion acknowledged.'
                       : 'Remote cleanup remains pending.',
                   );
+                  setActions(await workspace.pendingSyncActions());
                 });
               }}
             >
@@ -668,6 +1149,7 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                 setRecoveryEnvelope('');
                 setRecoveryPassword('');
                 void run(async () => {
+                  const parsedEnvelope: unknown = JSON.parse(wrapper);
                   if (
                     !window.confirm(
                       'Read and verify the entire bounded remote snapshot? Nothing is uploaded.',
@@ -677,7 +1159,7 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
                   }
                   const result = await workspace.recoverRemoteSync(
                     tier,
-                    JSON.parse(wrapper),
+                    parsedEnvelope,
                     password,
                     null,
                     true,

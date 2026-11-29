@@ -6,6 +6,7 @@ import './sync.css';
 
 export interface SyncSettingsProps {
   releaseVerified: boolean;
+  accountConnected?: boolean | undefined;
   normal: boolean;
   vault: boolean;
   busy: boolean;
@@ -83,18 +84,32 @@ function TierSwitchRow({
 
 export function SyncSettings({
   releaseVerified,
+  accountConnected,
   normal,
   vault,
   busy,
   onChange,
 }: SyncSettingsProps) {
-  const isDisabled = !releaseVerified || busy;
+  const requiresSignIn = releaseVerified && accountConnected === false;
+  const isDisabled = !releaseVerified || requiresSignIn || busy;
 
   const pillProps = !releaseVerified
     ? { tone: 'warning' as const, icon: 'lock' as const, label: 'Verification required' }
-    : normal || vault
-      ? { tone: 'vault' as const, icon: 'lock' as const, label: 'Ciphertext opt-in', pending: busy }
-      : { tone: 'neutral' as const, icon: 'shield' as const, label: 'All tiers off' };
+    : requiresSignIn
+      ? { tone: 'neutral' as const, icon: 'cloud' as const, label: 'Sign in required' }
+      : normal || vault
+        ? { tone: 'vault' as const, icon: 'lock' as const, label: 'Ciphertext opt-in', pending: busy }
+        : { tone: 'neutral' as const, icon: 'shield' as const, label: 'All tiers off' };
+
+  const activeTiersLabel = [normal ? 'Normal' : null, vault ? 'Vault' : null]
+    .filter((item): item is string => item !== null)
+    .join(' + ');
+
+  const statusClassName = !releaseVerified
+    ? 'vl-sync-status vl-sync-status--warning'
+    : requiresSignIn || activeTiersLabel
+      ? 'vl-sync-status vl-sync-status--info'
+      : 'vl-sync-status vl-sync-status--empty';
 
   return (
     <section aria-label="Encrypted sync" className="vl-card vl-sync-card">
@@ -109,19 +124,24 @@ export function SyncSettings({
         cannot decrypt data. Local storage remains available when sync is off.
       </p>
 
-      <div
-        role="status"
-        aria-live="polite"
-        className={
-          !releaseVerified
-            ? 'vl-sync-status vl-sync-status--warning'
-            : 'vl-sync-status vl-sync-status--empty'
-        }
-      >
+      <div role="status" aria-live="polite" className={statusClassName}>
         {!releaseVerified ? (
           <>
             <UiIcon name="warning" size={18} />
             <span>Sync unavailable until recovery and security verification passes.</span>
+          </>
+        ) : requiresSignIn ? (
+          <>
+            <UiIcon name="cloud" size={18} />
+            <span>
+              Connect your Google account above to configure Normal and Vault encrypted sync
+              tiers.
+            </span>
+          </>
+        ) : activeTiersLabel ? (
+          <>
+            <UiIcon name="lock" size={18} />
+            <span>Active encrypted sync tiers: {activeTiersLabel}.</span>
           </>
         ) : null}
       </div>
