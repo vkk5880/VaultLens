@@ -38,6 +38,7 @@ import com.vaultlens.core.storage.RetrievalScope
 import com.vaultlens.core.storage.SettingEntity
 import com.vaultlens.core.storage.VaultEnvelopeEntity
 import com.vaultlens.core.sync.DurableSyncOutbox
+import com.vaultlens.core.sync.RecoveryTransferCodec
 import com.vaultlens.core.tools.AggregateOp
 import com.vaultlens.core.tools.AnalyticsQueryPlan
 import com.vaultlens.core.tools.CsvColumnType
@@ -54,6 +55,7 @@ import com.vaultlens.core.ui.chat.ChatThreadSummaryUi
 import com.vaultlens.core.ui.chat.ChatTurnUi
 import com.vaultlens.core.ui.chat.ChatUiState
 import com.vaultlens.core.ui.chat.CitationChipUi
+import com.vaultlens.core.ui.chat.ComposerModeOptionUi
 import com.vaultlens.core.ui.consent.NanoSetupUiState
 import com.vaultlens.core.ui.consent.NanoUiStatus
 import com.vaultlens.core.ui.consent.RedactionTokenUi
@@ -69,9 +71,12 @@ import com.vaultlens.core.ui.shell.TrustHeaderSummary
 import com.vaultlens.core.ui.sync.ConflictResolutionChoice
 import com.vaultlens.core.ui.sync.RecoveryTransferUiState
 import com.vaultlens.core.ui.sync.SyncHubUiState
+import com.vaultlens.core.ui.theme.AppearanceMode
 import com.vaultlens.core.ui.vault.VaultPackageSummaryUi
 import com.vaultlens.core.ui.vault.VaultUiState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -90,7 +95,9 @@ data class WorkspaceUiState(
     val showSyncHub: Boolean = false,
     val showInspector: Boolean = false,
     val showNanoCard: Boolean = false,
-    val chat: ChatUiState = ChatViewModel.buildInitialState(isDeviceOnly = true, policyEpoch = 0L),
+    val chat: ChatUiState = ChatViewModel.buildInitialState(isDeviceOnly = true, policyEpoch = 0L).let {
+        it.copy(composerModes = VaultLensWorkspaceViewModel.buildComposerModes(isDeviceOnly = true, isVaultUnlocked = false))
+    },
     val pendingConsent: SanitizeConsentUiState = SanitizeConsentUiState(
         isOpen = false,
         originalQuestion = "",
@@ -183,15 +190,57 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private val stagedProposalsByTurnId = mutableMapOf<String, RichResponseEnvelopeProposal>()
     private val completedAttemptIdByTurnId = mutableMapOf<String, String>()
 
+    private var vaultTimeoutJob: Job? = null
+
     init {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            val loadedPrefs = withContext(Dispatchers.IO) {
                 container.deviceOnlyStore.load()
                 container.epochStore.load()
                 container.ftsIndex.ensureTables()
                 container.nanoReadinessManager.refreshStatus()
+                val settingsDao = container.db.settingDao()
+                val appearance = settingsDao.get(APPEARANCE_MODE_KEY)?.stringValue
+                    ?.let { raw -> AppearanceMode.entries.firstOrNull { it.name == raw } }
+                    ?: AppearanceMode.SYSTEM
+                val reducedMotion = settingsDao.get(REDUCED_MOTION_KEY)?.booleanValue ?: false
+                val timeoutMinutes = settingsDao.get(VAULT_TIMEOUT_MINUTES_KEY)?.longValue?.toInt()
+                    ?.takeIf { it in VALID_VAULT_TIMEOUTS }
+                    ?: 5
+                Triple(appearance, reducedMotion, timeoutMinutes)
             }
+            val cur = _state.value
+            _state.value = cur.copy(
+                vault = cur.vault.copy(timeoutLabel = "Auto-lock in ${loadedPrefs.third}m"),
+                settings = cur.settings.copy(
+                    appearanceMode = loadedPrefs.first,
+                    reducedMotion = loadedPrefs.second,
+                    vaultTimeoutMinutes = loadedPrefs.third,
+                ),
+            )
             refreshAllStates()
+        }
+
+        viewModelScope.launch {
+            container.deviceOnlyStore.state.collect { strictState ->
+                val cur = _state.value
+                val strict = strictState != StrictState.ONLINE_ALLOWED
+                val isPending = strictState == StrictState.STRICT_PENDING
+                val nextModes = buildComposerModes(strict, cur.vault.isUnlocked)
+                val selectedStillValid = nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false
+                _state.value = cur.copy(
+                    chat = cur.chat.copy(
+                        isDeviceOnly = strict,
+                        composerModes = nextModes,
+                        selectedModeId = if (selectedStillValid) cur.chat.selectedModeId else ComposerMode.AUTO.name,
+                    ),
+                    syncHub = cur.syncHub.copy(isDeviceOnly = strict),
+                    settings = cur.settings.copy(
+                        isDeviceOnly = strict,
+                        isStrictPending = isPending,
+                    ),
+                )
+            }
         }
 
         viewModelScope.launch {
@@ -235,7 +284,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 _state.value = cur.copy(
                     chat = cur.chat.copy(
                         isVaultUnlocked = unlocked,
-                        composerModes = ChatViewModel.buildComposerModes(cur.chat.isDeviceOnly, unlocked),
+                        composerModes = buildComposerModes(cur.chat.isDeviceOnly, unlocked),
+                        selectedModeId = buildComposerModes(cur.chat.isDeviceOnly, unlocked)
+                            .firstOrNull { it.id == cur.chat.selectedModeId && !it.isLocked }?.id
+                            ?: ComposerMode.AUTO.name,
                     ),
                     vault = cur.vault.copy(
                         isUnlocked = unlocked,
@@ -248,6 +300,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     requireSecureWindow = secureNow,
                 )
                 refreshKnowledgeAndVault()
+                if (unlocked) {
+                    rescheduleVaultIdleTimeout()
+                } else {
+                    vaultTimeoutJob?.cancel()
+                    vaultTimeoutJob = null
+                }
             }
         }
 
@@ -265,7 +323,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     }
 
     fun selectDestination(dest: TopLevelDestination) {
-        container.vaultLockCoordinator.onUserActivity()
+        recordUserActivity()
         _state.value = _state.value.copy(
             currentDestination = dest,
             showSyncHub = false,
@@ -276,7 +334,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     }
 
     fun onChatDraftChanged(text: String) {
-        container.vaultLockCoordinator.onUserActivity()
+        recordUserActivity()
         _state.value = _state.value.copy(chat = _state.value.chat.copy(draftText = text))
     }
 
@@ -343,7 +401,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     }
 
     fun onSendChat() {
-        container.vaultLockCoordinator.onUserActivity()
+        recordUserActivity()
         val currentChat = _state.value.chat
         val prompt = currentChat.draftText.trim()
         if (prompt.isEmpty() || currentChat.isGenerating) return
@@ -841,48 +899,333 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         }
     }
 
+    fun onUnlockWithBiometric() {
+        val cur = _state.value
+        _state.value = cur.copy(
+            vault = cur.vault.copy(
+                errorMessage = "Biometric unlock is disabled until hardware enrollment is verified in A09.02 — use your Vault passphrase.",
+            )
+        )
+    }
+
     fun onLockVaultNow() {
         viewModelScope.launch {
             container.vaultLockCoordinator.lockAndBump(LockReason.MANUAL)
         }
     }
 
+    fun onSelectAppearanceMode(mode: AppearanceMode) {
+        recordUserActivity()
+        val cur = _state.value
+        _state.value = cur.copy(
+            settings = cur.settings.copy(
+                appearanceMode = mode,
+                recentActionStatus = "Appearance set to ${mode.name.lowercase().replaceFirstChar { it.uppercase() }}.",
+            )
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                container.db.settingDao().upsert(
+                    SettingEntity(
+                        key = APPEARANCE_MODE_KEY,
+                        valueType = "string",
+                        stringValue = mode.name,
+                    )
+                )
+            }
+        }
+    }
+
+    fun onToggleReducedMotion(enabled: Boolean) {
+        recordUserActivity()
+        val cur = _state.value
+        _state.value = cur.copy(
+            settings = cur.settings.copy(
+                reducedMotion = enabled,
+                recentActionStatus = if (enabled) "Reduced motion enabled." else "Reduced motion follows OS animator scale.",
+            )
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                container.db.settingDao().upsert(
+                    SettingEntity(
+                        key = REDUCED_MOTION_KEY,
+                        valueType = "boolean",
+                        booleanValue = enabled,
+                    )
+                )
+            }
+        }
+    }
+
+    fun onSelectVaultTimeout(minutes: Int) {
+        if (minutes !in VALID_VAULT_TIMEOUTS) return
+        recordUserActivity()
+        val cur = _state.value
+        _state.value = cur.copy(
+            vault = cur.vault.copy(timeoutLabel = "Auto-lock in ${minutes}m"),
+            settings = cur.settings.copy(
+                vaultTimeoutMinutes = minutes,
+                recentActionStatus = "Vault auto-lock timeout set to ${minutes}m.",
+            ),
+        )
+        rescheduleVaultIdleTimeout()
+        viewModelScope.launch(Dispatchers.IO) {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                container.db.settingDao().upsert(
+                    SettingEntity(
+                        key = VAULT_TIMEOUT_MINUTES_KEY,
+                        valueType = "long",
+                        longValue = minutes.toLong(),
+                    )
+                )
+            }
+        }
+    }
+
+    fun onExportLocalBackup() {
+        recordUserActivity()
+        viewModelScope.launch {
+            val access = container.vaultSession.currentAccess(container.epochStore.epoch.value)
+            if (access == null) {
+                _state.value = _state.value.copy(
+                    settings = _state.value.settings.copy(
+                        recentActionStatus = "Vault is sealed — unlock Vault first to export an encrypted local backup package.",
+                    )
+                )
+                return@launch
+            }
+            val pkg = createLocalVaultBackupPackage()
+            withContext(Dispatchers.IO) {
+                sealAndStoreVaultPackage(access, pkg)
+            }
+            refreshKnowledgeAndVault()
+            _state.value = _state.value.copy(
+                settings = _state.value.settings.copy(
+                    recentActionStatus = "Encrypted local backup package saved (0 cloud egress).",
+                )
+            )
+        }
+    }
+
+    fun onToggleSyncSetting(enabled: Boolean) {
+        val cur = _state.value
+        if (!cur.settings.isSyncAvailable) {
+            _state.value = cur.copy(
+                settings = cur.settings.copy(
+                    isSyncEnabled = false,
+                    recentActionStatus = cur.settings.syncGateReason,
+                )
+            )
+            return
+        }
+        if (cur.settings.isDeviceOnly && enabled) {
+            _state.value = cur.copy(
+                settings = cur.settings.copy(
+                    isSyncEnabled = false,
+                    recentActionStatus = "Turn off Device Only Shield to configure encrypted sync.",
+                )
+            )
+            return
+        }
+        onToggleShowSyncHub(true)
+    }
+
+    fun onSyncSignInGoogle() {
+        val cur = _state.value
+        val reason = when {
+            cur.syncHub.isDeviceOnly -> "Turn off Device Only Shield to sign in for P1 sync."
+            !cur.syncHub.syncGateReady -> "Google Sign-In for Cloud Sync is disabled until A09.03 rules & cross-device proof pass."
+            else -> "Use activity credential flow after A09.03 verification."
+        }
+        _state.value = cur.copy(syncHub = cur.syncHub.copy(lastStatusMessage = reason))
+    }
+
+    fun onSyncSignOutGoogle() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.accountScopeManager.signOutOrSwitchAccount()
+            }
+            refreshAllStates()
+            _state.value = _state.value.copy(
+                syncHub = _state.value.syncHub.copy(lastStatusMessage = "Signed out of sync account; local data preserved.")
+            )
+        }
+    }
+
+    fun onToggleSyncHubOptIn(enabled: Boolean) {
+        val cur = _state.value
+        val message = when {
+            !cur.syncHub.syncGateReady -> "Encrypted Cloud Sync is disabled until A09.03 rules & cross-device proof pass."
+            cur.syncHub.isDeviceOnly -> "Paused while Device Only Shield is active."
+            cur.syncHub.signedInAccountEmail == null -> "Sign in with a verified Google account first."
+            else -> null
+        }
+        if (message != null) {
+            _state.value = cur.copy(
+                syncHub = cur.syncHub.copy(isSyncEnabled = false, lastStatusMessage = message)
+            )
+            return
+        }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                container.accountScopeManager.setNormalSyncOptIn(enabled)
+            }
+            refreshSyncState()
+        }
+    }
+
+    fun onReconcileSyncPending() {
+        val cur = _state.value
+        if (!cur.syncHub.syncGateReady || cur.syncHub.isDeviceOnly) {
+            _state.value = cur.copy(
+                syncHub = cur.syncHub.copy(
+                    lastStatusMessage = "Reconciliation disabled until A09.03 passes and Device Only Shield is off."
+                )
+            )
+            return
+        }
+        viewModelScope.launch {
+            val outboxRows = withContext(Dispatchers.IO) {
+                container.syncOutbox.list(container.profileId)
+                    .filter {
+                        it.state == DurableSyncOutbox.STATE_PENDING ||
+                            it.state == DurableSyncOutbox.STATE_UNCERTAIN
+                    }
+            }
+            val grant = EffectRequest.mint(
+                operationId = UUID.randomUUID().toString(),
+                profileId = container.profileId,
+                policyEpoch = container.epochStore.epoch.value,
+                accountGeneration = container.accountScopeManager.currentGeneration(),
+                unlockGeneration = container.vaultSession.currentGeneration(),
+                effectKind = EffectKind.SYNC_INSPECT,
+                humanConfirmed = true,
+            )
+            withContext(Dispatchers.IO) {
+                outboxRows.firstOrNull()?.let { row ->
+                    container.syncEngine.dispatchNext(container.profileId, row.operationId, grant)
+                }
+            }
+            refreshSyncState()
+        }
+    }
+
+    fun onOpenRecoveryTransfer() {
+        val cur = _state.value
+        val sheet = cur.syncHub.recoverySheet ?: RecoveryTransferUiState(
+            isOpen = true,
+            exportedEnvelopeJson = null,
+            importedEnvelopeInput = "",
+            secretInput = "",
+        )
+        _state.value = cur.copy(
+            syncHub = cur.syncHub.copy(recoverySheet = sheet.copy(isOpen = true, statusMessage = null))
+        )
+    }
+
+    fun onUpdateRecoveryEnvelopeInput(value: String) {
+        val cur = _state.value
+        val sheet = cur.syncHub.recoverySheet ?: return
+        _state.value = cur.copy(
+            syncHub = cur.syncHub.copy(recoverySheet = sheet.copy(importedEnvelopeInput = value))
+        )
+    }
+
+    fun onUpdateRecoverySecretInput(value: String) {
+        val cur = _state.value
+        val sheet = cur.syncHub.recoverySheet ?: return
+        _state.value = cur.copy(
+            syncHub = cur.syncHub.copy(recoverySheet = sheet.copy(secretInput = value))
+        )
+    }
+
+    fun onImportRecoveryKey() {
+        val cur = _state.value
+        val sheet = cur.syncHub.recoverySheet ?: return
+        if (!cur.syncHub.syncGateReady) {
+            _state.value = cur.copy(
+                syncHub = cur.syncHub.copy(
+                    recoverySheet = sheet.copy(
+                        statusMessage = "Recovery transfer is disabled until A09.03 rules & cross-device proof pass."
+                    )
+                )
+            )
+            return
+        }
+        val parsed = runCatching {
+            RecoveryTransferCodec.parseTransfer(sheet.importedEnvelopeInput)
+        }.getOrNull()
+        if (parsed == null || sheet.secretInput.isBlank()) {
+            _state.value = cur.copy(
+                syncHub = cur.syncHub.copy(
+                    recoverySheet = sheet.copy(
+                        statusMessage = "Provide a valid recovery envelope JSON and recovery secret."
+                    )
+                )
+            )
+            return
+        }
+        _state.value = cur.copy(
+            syncHub = cur.syncHub.copy(
+                recoverySheet = sheet.copy(statusMessage = "Recovery payload validated; awaiting online key verification.")
+            )
+        )
+    }
+
+    fun onDismissRecoverySheet() {
+        val cur = _state.value
+        val sheet = cur.syncHub.recoverySheet ?: return
+        _state.value = cur.copy(
+            syncHub = cur.syncHub.copy(recoverySheet = sheet.copy(isOpen = false, secretInput = ""))
+        )
+    }
+
     fun onExportVaultPackage() {
         viewModelScope.launch {
             val access = container.vaultSession.currentAccess(container.epochStore.epoch.value) ?: return@launch
-            val pkg = VaultPackage(
-                value = VaultPackageEntry(
-                    metadata = RecordMetadata(
-                        id = UUID.randomUUID().toString(),
-                        profileId = container.profileId,
-                        revision = 1L,
-                        kind = RecordKind.NOTE,
-                        origin = RecordOrigin.CAPTURED,
-                        state = RecordState.ACTIVE,
-                        policy = RecordPolicy(StorageTier.VAULT, EgressPolicy.NEVER, SyncPolicy.NEVER, 1L),
-                        createdAt = Instant.now().toString(),
-                        updatedAt = Instant.now().toString(),
-                    ),
-                    title = "Vault Package Snapshot",
-                    capturedAt = Instant.now().toString(),
-                    text = "Local sealed backup snapshot created at ${Instant.now()}",
-                )
-            )
+            val pkg = createLocalVaultBackupPackage()
             withContext(Dispatchers.IO) {
-                val sealed = VaultPackageCodec.sealPackage(container.vaultCipher, access, pkg)
-                container.writerLock.withProfileTransaction(container.db, container.profileId) {
-                    container.db.vaultEnvelopeDao().upsert(
-                        VaultEnvelopeEntity(
-                            profileId = container.profileId,
-                            id = pkg.value.metadata.id,
-                            revision = 1L,
-                            envelopeVersion = 1,
-                            ciphertext = sealed,
-                        )
-                    )
-                }
+                sealAndStoreVaultPackage(access, pkg)
             }
             refreshKnowledgeAndVault()
+        }
+    }
+
+    private fun createLocalVaultBackupPackage(): VaultPackage = VaultPackage(
+        value = VaultPackageEntry(
+            metadata = RecordMetadata(
+                id = UUID.randomUUID().toString(),
+                profileId = container.profileId,
+                revision = 1L,
+                kind = RecordKind.NOTE,
+                origin = RecordOrigin.CAPTURED,
+                state = RecordState.ACTIVE,
+                policy = RecordPolicy(StorageTier.VAULT, EgressPolicy.NEVER, SyncPolicy.NEVER, 1L),
+                createdAt = Instant.now().toString(),
+                updatedAt = Instant.now().toString(),
+            ),
+            title = "Vault Package Snapshot",
+            capturedAt = Instant.now().toString(),
+            text = "Local sealed backup snapshot created at ${Instant.now()}",
+        )
+    )
+
+    private suspend fun sealAndStoreVaultPackage(
+        access: com.vaultlens.core.crypto.VaultAccessScope,
+        pkg: VaultPackage,
+    ) {
+        val sealed = VaultPackageCodec.sealPackage(container.vaultCipher, access, pkg)
+        container.writerLock.withProfileTransaction(container.db, container.profileId) {
+            container.db.vaultEnvelopeDao().upsert(
+                VaultEnvelopeEntity(
+                    profileId = container.profileId,
+                    id = pkg.value.metadata.id,
+                    revision = 1L,
+                    envelopeVersion = 1,
+                    ciphertext = sealed,
+                )
+            )
         }
     }
 
@@ -961,7 +1304,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         blockId: String,
         initialTab: ArtifactWorkspaceTabKind? = null,
     ) {
-        container.vaultLockCoordinator.onUserActivity()
+        recordUserActivity()
         val cur = _state.value
         if (!cur.richResponsesEnabled) return
         val blocks = cur.richBlocksByTurnId[turnId].orEmpty()
@@ -1057,6 +1400,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     }
 
     fun onDeleteAllLocalData() {
+        if (_state.value.settings.isBusy) return
+        _state.value = _state.value.copy(
+            settings = _state.value.settings.copy(isBusy = true)
+        )
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 container.vaultLockCoordinator.lockAndBump(LockReason.MANUAL)
@@ -1073,7 +1420,14 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             _state.value = _state.value.copy(
                 richBlocksByTurnId = emptyMap(),
                 artifactWorkspace = ArtifactWorkspaceUiState(),
-                settings = _state.value.settings.copy(recentActionStatus = "All local data wiped and Device Only restored.")
+                vault = _state.value.vault.copy(timeoutLabel = "Auto-lock in 5m"),
+                settings = _state.value.settings.copy(
+                    isBusy = false,
+                    appearanceMode = AppearanceMode.SYSTEM,
+                    reducedMotion = false,
+                    vaultTimeoutMinutes = 5,
+                    recentActionStatus = "All local data wiped and Device Only restored.",
+                ),
             )
         }
     }
@@ -1120,20 +1474,25 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     }
 
     private fun refreshPrivacyHeaders(status: String? = null) {
-        val strict = container.deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED
+        val strictState = container.deviceOnlyStore.state.value
+        val strict = strictState != StrictState.ONLINE_ALLOWED
+        val isPending = strictState == StrictState.STRICT_PENDING
         val epoch = container.epochStore.epoch.value
         val cur = _state.value
+        val nextModes = buildComposerModes(strict, cur.vault.isUnlocked)
+        val selectedStillValid = nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false
         _state.value = cur.copy(
             chat = cur.chat.copy(
                 isDeviceOnly = strict,
                 policyEpoch = epoch,
-                composerModes = ChatViewModel.buildComposerModes(strict, cur.vault.isUnlocked),
-                selectedModeId = if (strict) ComposerMode.AUTO.name else cur.chat.selectedModeId,
+                composerModes = nextModes,
+                selectedModeId = if (selectedStillValid) cur.chat.selectedModeId else ComposerMode.AUTO.name,
                 statusAnnouncement = status ?: cur.chat.statusAnnouncement,
             ),
             syncHub = cur.syncHub.copy(isDeviceOnly = strict),
             settings = cur.settings.copy(
                 isDeviceOnly = strict,
+                isStrictPending = isPending,
                 privacyAuditSummary = if (strict) {
                     "STRICT_READY (epoch $epoch) — Zero cloud egress"
                 } else {
@@ -1609,8 +1968,49 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         status = status.name,
     )
 
+    private fun recordUserActivity() {
+        container.vaultLockCoordinator.onUserActivity()
+        if (_state.value.vault.isUnlocked) {
+            rescheduleVaultIdleTimeout()
+        }
+    }
+
+    private fun rescheduleVaultIdleTimeout() {
+        vaultTimeoutJob?.cancel()
+        if (!_state.value.vault.isUnlocked) return
+        val timeoutMs = _state.value.settings.vaultTimeoutMinutes.coerceIn(1, 15) * 60_000L
+        vaultTimeoutJob = viewModelScope.launch {
+            delay(timeoutMs)
+            container.vaultLockCoordinator.lockAndBump(LockReason.IDLE_TIMEOUT)
+        }
+    }
+
+    override fun onCleared() {
+        vaultTimeoutJob?.cancel()
+        super.onCleared()
+    }
+
     companion object {
         private const val VAULT_ENVELOPE_KEY = "vault:key_envelope"
+        private const val APPEARANCE_MODE_KEY = "ui:appearance_mode"
+        private const val REDUCED_MOTION_KEY = "ui:reduced_motion"
+        private const val VAULT_TIMEOUT_MINUTES_KEY = "vault:timeout_minutes"
+        private val VALID_VAULT_TIMEOUTS = setOf(1, 5, 15)
+
+        fun buildComposerModes(isDeviceOnly: Boolean, isVaultUnlocked: Boolean): List<ComposerModeOptionUi> {
+            val cloudLockedReason = when {
+                isDeviceOnly -> "Locked while Device Only shield is active."
+                isVaultUnlocked -> "Cloud modes are disabled inside Vault views."
+                else -> null
+            }
+            return listOf(
+                ComposerModeOptionUi("AUTO", "Auto", isCloudCapable = false, isLocked = false, lockReason = null),
+                ComposerModeOptionUi("PREFER_DEVICE", "Prefer Device", isCloudCapable = false, isLocked = false, lockReason = null),
+                ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Cloud", isCloudCapable = true, isLocked = cloudLockedReason != null, lockReason = cloudLockedReason),
+                ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", isCloudCapable = true, isLocked = cloudLockedReason != null, lockReason = cloudLockedReason),
+                ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", isCloudCapable = true, isLocked = cloudLockedReason != null, lockReason = cloudLockedReason),
+            )
+        }
 
         fun factory(container: VaultLensAppContainer): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {

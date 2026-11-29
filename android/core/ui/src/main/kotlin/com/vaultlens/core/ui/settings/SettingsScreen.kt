@@ -1,10 +1,14 @@
 package com.vaultlens.core.ui.settings
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -13,9 +17,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -28,7 +36,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.vaultlens.core.ui.theme.AppearanceMode
 import com.vaultlens.core.ui.theme.LocalTrustColors
 
 @Immutable
@@ -43,11 +55,22 @@ data class SettingsUiState(
     val liveGateEnabled: Boolean,
     val privacyAuditSummary: String,
     val recentActionStatus: String? = null,
+    val appearanceMode: AppearanceMode = AppearanceMode.SYSTEM,
+    val reducedMotion: Boolean = false,
+    val isStrictPending: Boolean = false,
+    val isBusy: Boolean = false,
+    val biometricAvailable: Boolean = false,
+    val biometricGateReason: String = "Biometric unlock disabled until hardware enrollment is verified in A09.02.",
+    val speechGateReason: String = "Offline dictation disabled pending A08.01 device verification.",
+    val groundingGateReason: String = "Grounded search disabled pending A08.02 / A09.02 verification.",
+    val liveGateReason: String = "Live voice session disabled pending A08.02 / A09.02 verification.",
+    val syncGateReason: String = "Disabled until A09.03 rules & cross-device proof pass.",
 )
 
 /**
- * Privacy, Vault timeout, Sync, P1 capability disclosures, and destructive wipe controls.
+ * Privacy, AI capability disclosures, appearance & motion, Vault timeout, backup, and P1 Sync controls.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     state: SettingsUiState,
@@ -58,6 +81,9 @@ fun SettingsScreen(
     onExportBackup: () -> Unit,
     onConfirmDeleteAll: () -> Unit,
     modifier: Modifier = Modifier,
+    onSelectAppearanceMode: (AppearanceMode) -> Unit = {},
+    onToggleReducedMotion: (Boolean) -> Unit = {},
+    onOpenSyncHub: (() -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -65,6 +91,7 @@ fun SettingsScreen(
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
+            shape = MaterialTheme.shapes.large,
             title = { Text("Delete all local data?") },
             text = { Text("This clears local profiles, Vault packages, FTS indexes, and pending sync queues.") },
             confirmButton = {
@@ -73,11 +100,16 @@ fun SettingsScreen(
                         showDeleteConfirm = false
                         onConfirmDeleteAll()
                     },
-                    modifier = Modifier.testTag("settings_confirm_delete_btn"),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("settings_confirm_delete_btn"),
                 ) { Text("Delete Everything", color = trust.blockedCrimson) }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+                TextButton(
+                    onClick = { showDeleteConfirm = false },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                ) { Text("Cancel") }
             },
         )
     }
@@ -86,96 +118,217 @@ fun SettingsScreen(
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(14.dp)
+            .padding(16.dp)
             .testTag("settings_screen"),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Settings & Privacy Controls", style = MaterialTheme.typography.headlineMedium, color = trust.primaryInk)
 
-        Card(colors = CardDefaults.cardColors(containerColor = trust.surfaceContainer)) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // 1. Privacy & Security
+        SettingsSectionCard(title = "Privacy & Security") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Device Only Shield", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                    Text(state.privacyAuditSummary, style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
+                }
+                Switch(
+                    checked = state.isDeviceOnly,
+                    enabled = !state.isStrictPending && !state.isBusy,
+                    onCheckedChange = onToggleDeviceOnly,
+                    modifier = Modifier.testTag("settings_device_only_switch"),
+                )
+            }
+            if (state.isStrictPending) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Device Only Shield", style = MaterialTheme.typography.titleMedium)
-                        Text(state.privacyAuditSummary, style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
-                    }
-                    Switch(
-                        checked = state.isDeviceOnly,
-                        onCheckedChange = onToggleDeviceOnly,
-                        modifier = Modifier.testTag("settings_device_only_switch"),
-                    )
-                }
-
-                Text("Gemini Nano: ${state.nanoStatusLabel}", style = MaterialTheme.typography.labelMedium, color = trust.onDeviceTeal)
-                Text(
-                    text = "P1 Gates: speech=${state.speechGateEnabled}, grounding=${state.groundingGateEnabled}, live=${state.liveGateEnabled}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = trust.mutedMetadata,
-                )
-            }
-        }
-
-        Card(colors = CardDefaults.cardColors(containerColor = trust.surfaceContainer)) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Vault Inactivity Auto-Lock", style = MaterialTheme.typography.titleMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(1, 5, 15).forEach { minutes ->
-                        FilterChip(
-                            selected = state.vaultTimeoutMinutes == minutes,
-                            onClick = { onSelectVaultTimeout(minutes) },
-                            label = { Text("${minutes}m") },
-                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                        )
-                    }
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = trust.deviceOnlyAmber)
+                    Text("Verifying privacy...", style = MaterialTheme.typography.labelMedium, color = trust.deviceOnlyAmber)
                 }
             }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Encrypted Cloud Sync (P1)", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    text = if (state.isSyncAvailable) "Available after device verification" else "Disabled until A09.03 rules & cross-device proof pass",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = trust.mutedMetadata,
-                )
-            }
-            Switch(
-                checked = state.isSyncEnabled,
-                enabled = state.isSyncAvailable,
-                onCheckedChange = onToggleSync,
-                modifier = Modifier.testTag("settings_sync_switch"),
-            )
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(
                 onClick = onOpenInspector,
                 modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
             ) { Text("Execution Inspector") }
-            OutlinedButton(
-                onClick = onExportBackup,
-                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-            ) { Text("Export Package") }
         }
 
-        Button(
-            onClick = { showDeleteConfirm = true },
-            colors = ButtonDefaults.buttonColors(containerColor = trust.blockedCrimson),
-            modifier = Modifier
-                .fillMaxWidth()
-                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                .testTag("settings_delete_all_btn"),
-        ) {
-            Text("Delete All Local Data")
+        // 2. On-Device AI & Capabilities
+        SettingsSectionCard(title = "On-Device AI & Capabilities") {
+            Text("Gemini Nano: ${state.nanoStatusLabel}", style = MaterialTheme.typography.labelMedium, color = trust.onDeviceTeal)
+            GatedCapabilityRow(
+                title = "Offline Dictation (P1)",
+                checked = state.speechGateEnabled,
+                enabled = false,
+                reason = state.speechGateReason,
+                testTag = "settings_speech_switch",
+            )
+            GatedCapabilityRow(
+                title = "Grounded Search (P1)",
+                checked = state.groundingGateEnabled,
+                enabled = false,
+                reason = state.groundingGateReason,
+                testTag = "settings_grounding_switch",
+            )
+            GatedCapabilityRow(
+                title = "Live Voice Session (P1)",
+                checked = state.liveGateEnabled,
+                enabled = false,
+                reason = state.liveGateReason,
+                testTag = "settings_live_switch",
+            )
+        }
+
+        // 3. Appearance & Motion
+        SettingsSectionCard(title = "Appearance & Motion") {
+            val modes = listOf(
+                Triple(AppearanceMode.SYSTEM, "System", "settings_appearance_system"),
+                Triple(AppearanceMode.LIGHT, "Light", "settings_appearance_light"),
+                Triple(AppearanceMode.DARK, "Dark", "settings_appearance_dark"),
+            )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                modes.forEachIndexed { index, (mode, label, tag) ->
+                    SegmentedButton(
+                        selected = state.appearanceMode == mode,
+                        onClick = { onSelectAppearanceMode(mode) },
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = index,
+                            count = modes.size,
+                            baseShape = MaterialTheme.shapes.small,
+                        ),
+                        modifier = Modifier
+                            .sizeIn(minHeight = 48.dp)
+                            .testTag(tag),
+                        label = { Text(label) },
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Reduced Motion", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                    Text(
+                        text = "Disables spring animations (also honors OS animator scale).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = trust.mutedMetadata,
+                    )
+                }
+                Switch(
+                    checked = state.reducedMotion,
+                    onCheckedChange = onToggleReducedMotion,
+                    modifier = Modifier.testTag("settings_reduced_motion_switch"),
+                )
+            }
+        }
+
+        // 4. Vault Auto-Lock
+        SettingsSectionCard(title = "Vault Auto-Lock") {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(1, 5, 15).forEach { minutes ->
+                    FilterChip(
+                        selected = state.vaultTimeoutMinutes == minutes,
+                        onClick = { onSelectVaultTimeout(minutes) },
+                        label = { Text("${minutes}m") },
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("settings_timeout_${minutes}m"),
+                    )
+                }
+            }
+            GatedCapabilityRow(
+                title = "Biometric Vault Unlock",
+                checked = false,
+                enabled = state.biometricAvailable,
+                reason = state.biometricGateReason,
+                testTag = "settings_biometric_switch",
+            )
+        }
+
+        // 5. Storage & Local Backup
+        SettingsSectionCard(title = "Storage & Local Backup") {
+            Text(
+                text = "Exports an encrypted local Vault package without touching cloud sync.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = trust.mutedMetadata,
+            )
+            OutlinedButton(
+                onClick = onExportBackup,
+                enabled = !state.isBusy,
+                modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("settings_export_backup_btn"),
+            ) { Text("Export Package") }
+
+            Button(
+                onClick = { showDeleteConfirm = true },
+                enabled = !state.isBusy,
+                colors = ButtonDefaults.buttonColors(containerColor = trust.blockedCrimson),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("settings_delete_all_btn"),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (state.isBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = trust.responseSurface,
+                        )
+                    }
+                    Text("Delete All Local Data")
+                }
+            }
+        }
+
+        // 6. Encrypted Cloud Sync (P1)
+        SettingsSectionCard(title = "Encrypted Cloud Sync (P1)") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Enable Ciphertext Sync", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
+                    Text(
+                        text = when {
+                            !state.isSyncAvailable -> state.syncGateReason
+                            state.isDeviceOnly -> "Paused while Device Only Shield is active."
+                            else -> "Available after device verification"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = trust.mutedMetadata,
+                    )
+                }
+                Switch(
+                    checked = state.isSyncEnabled,
+                    enabled = state.isSyncAvailable && !state.isDeviceOnly && !state.isStrictPending && !state.isBusy,
+                    onCheckedChange = onToggleSync,
+                    modifier = Modifier.testTag("settings_sync_switch"),
+                )
+            }
+            if (onOpenSyncHub != null) {
+                OutlinedButton(
+                    onClick = onOpenSyncHub,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("settings_open_sync_hub_btn"),
+                ) { Text("Open Sync Hub (P1)") }
+            }
         }
 
         state.recentActionStatus?.takeIf { it.isNotBlank() }?.let { status ->
@@ -183,8 +336,59 @@ fun SettingsScreen(
                 text = status,
                 style = MaterialTheme.typography.labelMedium,
                 color = trust.onDeviceTeal,
-                modifier = Modifier.testTag("settings_action_status"),
+                modifier = Modifier
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+                    .testTag("settings_action_status"),
             )
         }
+    }
+}
+
+@Composable
+private fun SettingsSectionCard(
+    title: String,
+    content: @Composable () -> Unit,
+) {
+    val trust = LocalTrustColors.current
+    Card(
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = trust.surfaceContainer),
+        border = BorderStroke(1.dp, trust.outlineSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(title, style = MaterialTheme.typography.titleLarge, color = trust.primaryInk)
+            content()
+        }
+    }
+}
+
+@Composable
+private fun GatedCapabilityRow(
+    title: String,
+    checked: Boolean,
+    enabled: Boolean,
+    reason: String,
+    testTag: String,
+) {
+    val trust = LocalTrustColors.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = trust.primaryInk)
+            Text(reason, style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
+        }
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = {},
+            modifier = Modifier.testTag(testTag),
+        )
     }
 }
