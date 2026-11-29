@@ -580,22 +580,27 @@ export class LocalWorkspace {
   const inference=this.inference;
   if(!inference)throw new Error('MODEL_UNAVAILABLE');
   return this.withLocalAILease(signal,async combined=>{
-  if(regenerateUserId!==undefined){
-    const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
-    const user=row?.metadata.kind==='chat'&&row.metadata.revision===expected?threadSchema.parse(row.payload.fields).turns.find(t=>t.id===regenerateUserId):undefined;
-    if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId)throw new Error('STALE_OPERATION');
+   try{
+    if(regenerateUserId!==undefined){
+     const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
+     const user=row?.metadata.kind==='chat'&&row.metadata.revision===expected?threadSchema.parse(row.payload.fields).turns.find(t=>t.id===regenerateUserId):undefined;
+     if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId)throw new Error('STALE_OPERATION');
+    }
+    const answer=await inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
+    if(combined.aborted||await readEpoch(this.db)!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
+    // A pending mutation remains inert; saving the conversation would advance its epoch.
+    if(answer.proposal){this.analyticsHandoff.clearAll();return answer;}
+    const receipt=await this.run('mutate',async ctx=>{
+     if(ctx.policyEpoch!==answer.epoch||combined.aborted||await readEpoch(this.db)!==answer.epoch)throw new Error('STALE_OPERATION');
+     return appendExchange(this.repo,ctx,thread,expected,text,answer,undefined,parentId,regenerateUserId);
+    },combined);
+    this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
+    this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
+    return answer;
+   }catch(error){
+    this.analyticsHandoff.clearAll();
+    throw error;
    }
-   const answer=await inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
-  if(combined.aborted||await readEpoch(this.db)!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
-  // A pending mutation remains inert; saving the conversation would advance its epoch.
-  if(answer.proposal)return answer;
-  const receipt=await this.run('mutate',async ctx=>{
-   if(ctx.policyEpoch!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
-   return appendExchange(this.repo,ctx,thread,expected,text,answer,undefined,parentId,regenerateUserId);
-  },combined);
-  this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
-  this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
-  return answer;
   });
  }
  async confirmAI(id:string,digest:string){
