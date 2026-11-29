@@ -1,0 +1,179 @@
+/* Scoped Encrypted Vault Gate & Workspace styles (UI-08.01 - UI-08.04) */
+
+.vl-vault-root {
+  display: grid;
+  gap: var(--space-4);
+  width: 100%;
+  min-width: 0;
+}
+
+.vl-vault-opening {
+  padding: var(--space-4);
+  max-width: 27.5rem;
+  width: 100%;
+  margin-inline: auto;
+}
+
+.vl-vault-gate {
+  display: grid;
+  gap: var(--space-4);
+  width: 100%;
+  max-width: 27.5rem; /* 440px */
+  margin-inline: auto;
+  padding: var(--space-6);
+  border-top: 3px solid var(--color-vault);
+  min-width: 0;
+}
+
+.vl-vault-gate__header {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: var(--space-2);
+}
+
+.vl-vault-gate__halo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  border-radius: 9999px;
+  background-color: var(--color-vault-surface);
+  border: 1px solid var(--color-vault);
+  color: var(--color-vault-text);
+}
+
+.vl-vault-gate__title {
+  margin: 0;
+  font-size: var(--font-size-section);
+  font-weight: var(--font-weight-section);
+  line-height: var(--line-height-heading);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-vault-gate__lead {
+  margin: 0;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  color: var(--color-muted);
+}
+
+.vl-vault-gate__notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  background-color: var(--color-vault-surface);
+  border: 1px solid var(--color-vault);
+  color: var(--color-vault-text);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-nav);
+  line-height: var(--line-height-heading);
+}
+
+.vl-vault-gate__notice-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.vl-vault-gate__form {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-vault-gate__warning {
+  margin: 0;
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+  color: var(--color-muted);
+}
+
+.vl-vault-gate__actions {
+  display: grid;
+  padding-top: var(--space-1);
+}
+
+.vl-vault-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-card);
+  background-color: var(--color-vault-surface);
+  border: 1px solid var(--color-vault);
+  color: var(--color-vault-text);
+  min-width: 0;
+}
+
+.vl-vault-header__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-vault-header__copy {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-nav);
+  line-height: var(--line-height-heading);
+  color: var(--color-vault-text);
+}
+
+.vl-vault-unlocked {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.vl-vault-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+.vl-vault-status--empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  margin: -1px;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .vl-vault-gate {
+    padding: var(--space-4);
+  }
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-vault-gate button,
+  .vl-vault-header button {
+    min-height: var(--touch-target-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-vault-gate,
+  .vl-vault-header {
+    transition: none;
+  }
+}

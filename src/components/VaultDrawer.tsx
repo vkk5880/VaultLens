@@ -1,35 +1,218 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
+import { UiButton, UiIcon } from './UiButton';
+import { UiBanner } from './UiFeedback';
+import { UiPasswordInput } from './UiField';
+import { UiStatusPill } from './UiStatus';
+import './vault.css';
 
-interface VaultDrawerProps {
-  configured:boolean; unlocked:boolean; pending:boolean;
-  onUnlock(password:string,setup:boolean):Promise<void>;
-  onLock():Promise<void>;
-  children?:ReactNode;
+export interface VaultDrawerProps {
+  configured: boolean;
+  unlocked: boolean;
+  pending: boolean;
+  onUnlock(password: string, setup: boolean): Promise<void>;
+  onLock(): Promise<void>;
+  storageReady?: boolean | undefined;
+  children?: ReactNode | undefined;
 }
-export function VaultDrawer({configured,unlocked,pending,onUnlock,onLock,children}:VaultDrawerProps){
-  const [password,setPassword]=useState('');
-  const [confirm,setConfirm]=useState('');
-  const [busy,setBusy]=useState(false);
-  const [error,setError]=useState(false);
-  const submit=async(event:FormEvent<HTMLFormElement>)=>{
-    event.preventDefault();setError(false);
-    if(!configured&&password!==confirm){setError(true);return;}
-    const value=password;setPassword('');setConfirm('');setBusy(true);
-    try{await onUnlock(value,!configured);}catch{setError(true);}finally{setBusy(false);}
-  };
-  return <section aria-label="Vault">
-    <h2>Vault</h2>
-    {unlocked&&!pending?<><button type="button" onClick={()=>{void onLock().catch(()=>setError(true));}}>Lock Vault</button>{children}</>:
-    <form onSubmit={event=>{void submit(event);}}>
-      <p>{configured?'Vault locked.':'Create a password-protected Vault.'}</p>
-      <label>Password<input type="password" autoComplete={configured?'current-password':'new-password'} value={password}
-        onChange={e=>setPassword(e.target.value)} required disabled={busy||pending}/></label>
-      {!configured&&<label>Confirm password<input type="password" autoComplete="new-password" value={confirm}
-        onChange={e=>setConfirm(e.target.value)} required disabled={busy||pending}/></label>}
-      <p>Use a long passphrase. A forgotten password cannot be recovered without valid recovery material.</p>
-      <button disabled={busy||pending} type="submit">{configured?'Unlock':'Create Vault'}</button>
-    </form>}
-    {error&&<p role="alert">Vault operation could not be completed.</p>}
-  </section>;
+
+function VaultLockShieldIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={32}
+      height={32}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      focusable="false"
+      aria-hidden="true"
+    >
+      <path d="M12 2.75l7.5 3.1v5.4c0 4.85-3.2 8.85-7.5 10.95-4.3-2.1-7.5-6.1-7.5-10.95v-5.4L12 2.75z" />
+      <rect x="9" y="11.5" width="6" height="5" rx="1.25" />
+      <path d="M10.25 11.5v-1.5a1.75 1.75 0 0 1 3.5 0v1.5" />
+    </svg>
+  );
+}
+
+export function VaultDrawer({
+  configured,
+  unlocked,
+  pending,
+  onUnlock,
+  onLock,
+  storageReady = true,
+  children,
+}: VaultDrawerProps) {
+  const [password, setPassword] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [locking, setLocking] = useState(false);
+  const [mismatchError, setMismatchError] = useState('');
+  const [errorMessage, setErrorMessage] = useState('');
+
+  useEffect(() => {
+    setPassword('');
+    setConfirm('');
+    setMismatchError('');
+    if (unlocked && !pending) {
+      setErrorMessage('');
+    }
+  }, [configured, unlocked, pending]);
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || pending) return;
+    setErrorMessage('');
+    setMismatchError('');
+
+    const value = password;
+    const confirmation = confirm;
+    setPassword('');
+    setConfirm('');
+
+    if (!value) {
+      setErrorMessage('Enter your Vault passphrase.');
+      return;
+    }
+
+    if (!configured && value !== confirmation) {
+      setMismatchError('Passwords do not match.');
+      setErrorMessage('Passwords do not match. Enter matching passphrases to create your Vault.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      await onUnlock(value, !configured);
+    } catch {
+      setErrorMessage('Vault operation could not be completed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLock() {
+    if (locking) return;
+    setErrorMessage('');
+    setPassword('');
+    setConfirm('');
+    setLocking(true);
+    try {
+      await onLock();
+    } catch {
+      setErrorMessage('Vault operation could not be completed.');
+    } finally {
+      setLocking(false);
+    }
+  }
+
+  const showUnlockedSession = unlocked && !pending;
+
+  return (
+    <section aria-label="Vault" className="vl-vault-root">
+      <h2 className="vl-heading-page">Vault</h2>
+
+      {showUnlockedSession ? (
+        <>
+          <div className="vl-vault-header">
+            <div className="vl-vault-header__meta">
+              <UiStatusPill tone="vault" icon="unlock" label="Vault unlocked" />
+              <span className="vl-vault-header__copy">
+                Protected session active in this tab
+              </span>
+            </div>
+            <UiButton
+              variant="outline"
+              icon="lock"
+              busy={locking}
+              disabled={locking}
+              onClick={() => void handleLock()}
+            >
+              Lock Vault
+            </UiButton>
+          </div>
+          <div className="vl-vault-unlocked">{children}</div>
+        </>
+      ) : (
+        <div className="vl-card vl-vault-gate">
+          <div className="vl-vault-gate__header">
+            <span className="vl-vault-gate__halo">
+              <VaultLockShieldIcon />
+            </span>
+            <h3 className="vl-vault-gate__title">
+              {configured ? 'Vault locked' : 'Create a password-protected Vault'}
+            </h3>
+            <p className="vl-vault-gate__lead">
+              {pending
+                ? 'Vault locked. Updating session state…'
+                : configured
+                  ? 'Vault locked. Enter your passphrase to unlock protected records.'
+                  : 'Create an independent passphrase to seal protected records locally.'}
+            </p>
+          </div>
+
+          {storageReady ? (
+            <div className="vl-vault-gate__notice">
+              <UiIcon name="shield" size={16} className="vl-vault-gate__notice-icon" />
+              <span>Protected records are encrypted at rest on this device.</span>
+            </div>
+          ) : null}
+
+          <form className="vl-vault-gate__form" onSubmit={event => void handleSubmit(event)}>
+            <UiPasswordInput
+              label="Password"
+              autoComplete={configured ? 'current-password' : 'new-password'}
+              value={password}
+              required
+              disabled={busy || pending}
+              onChange={event => {
+                setPassword(event.target.value);
+                if (mismatchError) setMismatchError('');
+                if (errorMessage) setErrorMessage('');
+              }}
+            />
+
+            {!configured ? (
+              <UiPasswordInput
+                label="Confirm password"
+                autoComplete="new-password"
+                value={confirm}
+                error={mismatchError || undefined}
+                required
+                disabled={busy || pending}
+                onChange={event => {
+                  setConfirm(event.target.value);
+                  if (mismatchError) setMismatchError('');
+                  if (errorMessage) setErrorMessage('');
+                }}
+              />
+            ) : null}
+
+            <p className="vl-vault-gate__warning">
+              Use a long passphrase. A forgotten password cannot be recovered without valid
+              recovery material.
+            </p>
+
+            <div className="vl-vault-gate__actions">
+              <UiButton
+                type="submit"
+                variant="primary"
+                block
+                icon={configured ? 'unlock' : 'lock'}
+                busy={busy}
+                disabled={busy || pending}
+              >
+                {configured ? 'Unlock' : 'Create Vault'}
+              </UiButton>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {errorMessage ? <UiBanner tone="danger" message={errorMessage} /> : null}
+    </section>
+  );
 }
