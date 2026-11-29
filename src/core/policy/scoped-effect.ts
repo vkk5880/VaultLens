@@ -27,6 +27,9 @@ const schema=z.union([
   bucket:z.enum(['one','short','medium','long','error'])}).strict(),
  z.object({purpose:z.literal('user-transfer'),operation:z.enum(['clipboard','share','file-export']),
   encoding:z.enum(['text','ciphertext']),content:z.string().min(1).max(180000)}).strict(),
+ z.object({purpose:z.literal('user-transfer'),operation:z.literal('file-export'),
+  encoding:z.literal('derived-analytics-csv'),receiptId:identity,resultDigest:z.string().regex(/^[a-f0-9]{64}$/),
+  content:z.string().min(1).max(180000)}).strict(),
  z.object({purpose:z.literal('user-transfer'),operation:z.literal('external-navigation'),destination}).strict(),
 ]);
 export type ScopedEffect=z.infer<typeof schema>;
@@ -76,6 +79,8 @@ export class EffectConsent {
    (approval.encryptionVerified!==true||approval.separateOptIn!==true))throw new Error('POLICY_DENIED');
   if((effect.purpose==='sync-inspect'||effect.purpose==='sync-read'||effect.purpose==='backup-export'||effect.purpose==='telemetry'||effect.purpose==='account-select'||effect.purpose==='sync-control')&&scope.sources.length)throw new Error('POLICY_DENIED');
   if(effect.purpose==='user-transfer'&&'content' in effect&&!scope.sources.length)throw new Error('POLICY_DENIED');
+  if(effect.purpose==='user-transfer'&&'encoding' in effect&&effect.encoding==='derived-analytics-csv'&&scope.sources.length!==1)
+   throw new Error('POLICY_DENIED');
   if(effect.purpose==='sync'&&!scope.sources.length)throw new Error('POLICY_DENIED');
   for(const [id,entry] of this.#entries)if(performance.now()>=entry.expires)this.#entries.delete(id);
   if(this.#entries.size>=64)throw new Error('POLICY_DENIED');
@@ -102,6 +107,7 @@ export class EffectConsent {
 export interface EffectAdapter {
  readonly purpose:ScopedEffect['purpose'];
  readonly operation?:'clipboard'|'share'|'file-export'|'external-navigation';
+ readonly encoding?:'text'|'ciphertext'|'derived-analytics-csv';
  readonly destination?:string;
  readonly maxBytes:number;
  begin(effect:ScopedEffect,signal:AbortSignal):Promise<unknown>;
@@ -109,7 +115,8 @@ export interface EffectAdapter {
 export function effectMatches(adapter:EffectAdapter,effect:ScopedEffect,bytes:number):boolean{
  return adapter.purpose===effect.purpose&&Number.isSafeInteger(adapter.maxBytes)&&adapter.maxBytes>=bytes&&
   ('destination' in effect?adapter.destination===effect.destination:adapter.destination===undefined)&&
-  (effect.purpose==='user-transfer'?adapter.operation===effect.operation:adapter.operation===undefined);
+  (effect.purpose==='user-transfer'?adapter.operation===effect.operation:adapter.operation===undefined)&&
+  (adapter.encoding!==undefined?'encoding' in effect&&adapter.encoding===effect.encoding:true);
 }
 
 const acknowledgement=z.object({status:z.enum(['complete','pending','denied']),

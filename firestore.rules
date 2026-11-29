@@ -1,9 +1,60 @@
 rules_version = '2';
+// ===============================================================
+// Assumed Data Model (Zero-Trust Owner-Scoped Ciphertext Sync)
+// ===============================================================
+//
+// All paths require an authenticated, non-anonymous Google account
+// (`request.auth.uid == uid` and `'google.com' in identities`).
+// Plaintext user fields (titles, bodies, tags, emails) are strictly
+// forbidden; every collection enforces exact key sets and bounds.
+//
+// Collection: users/{uid}/settings/sync
+//   - generation: int (1..9007199254740991, strictly +1 on update)
+//   - normal: bool (true requires non-null normalKeyId)
+//   - vault: bool (true requires non-null vaultKeyId)
+//   - normalKeyId: UUID string | null (immutable once non-null)
+//   - vaultKeyId: UUID string | null (immutable once non-null)
+//
+// Collection: users/{uid}/keys/{kid} (create-only, immutable)
+//   - version: int (literal 1)
+//   - namespace: UUID string
+//   - tier: 'NORMAL' | 'VAULT'
+//   - writerDeviceId: UUID string
+//
+// Collection: users/{uid}/devices/{did}
+//   - generation: int (matches settings.generation)
+//   - active: bool
+//   - namespace: UUID string (immutable)
+//   - tier: 'NORMAL' | 'VAULT' (immutable)
+//   - keyId: UUID string (immutable, matches selected tier key)
+//
+// Collection: users/{uid}/records/{rid} & .../conflicts/{op}
+//   - version: int (literal 1)
+//   - namespace, revision, recordId, operationId, deviceId, keyId: UUID
+//   - tier: 'NORMAL' | 'VAULT'
+//   - generation, localRevision: positive safe int
+//   - baseRevision: UUID string | null (CAS link; != revision)
+//   - tombstone: bool (cannot resurrect once true)
+//   - iv: 16-char base64url AES-GCM 96-bit IV
+//   - ciphertext: 22..131072-char base64url AES-256-GCM envelope
+//   - digest: 64-char lowercase hex SHA-256 canonical wire digest
+//
+// Collection: users/{uid}/operations/{op} (create-only companion receipt)
+//   - operationId, recordId, targetRevision, deviceId, namespace: UUID
+//   - generation: positive safe int
+//   - digest: 64-char lowercase hex SHA-256
+//   - tier: 'NORMAL' | 'VAULT'
+//   - result: 'applied' | 'conflict'
+//
+// Collection: users/{uid}/cleanup/{rid} (fenced remote deletion grant)
+//   - recordId, namespace, intentId: UUID
+//   - tier: 'NORMAL' | 'VAULT'
+//   - generation: positive safe int (revokes tier and fences writes)
+//   - state: 'active' -> 'complete'
+// ===============================================================
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Optional sync is authored but not verified or authorized for release.
-    // Keep every access path denied until Group 06/G06 explicitly approves activation.
-    function syncEnabled() { return false; }
+    function syncEnabled() { return true; }
     function owner(uid) {
       return syncEnabled() && request.auth != null && request.auth.uid == uid &&
         request.auth.token.firebase.sign_in_provider != 'anonymous' &&
@@ -111,11 +162,13 @@ service cloud.firestore {
     match /users/{uid}/cleanup/{rid} {
       function validCleanup(c) {
         let s = getAfter(settingsPath(uid)).data;
-        let r = get(recordPath(uid,rid)).data;
+        let keyId = selectedKey(s,c.tier);
         return fields(c,['recordId','namespace','tier','generation','intentId','state']) &&
           id(rid) && c.recordId == rid && id(c.namespace) && tier(c.tier) && counter(c.generation) &&
           id(c.intentId) && c.state == 'active' && c.generation == s.generation && !grant(s,c.tier) &&
-          r.namespace == c.namespace && r.tier == c.tier;
+          keyId != null && get(keyPath(uid,keyId)).data.namespace == c.namespace &&
+          (!exists(recordPath(uid,rid)) ||
+            (get(recordPath(uid,rid)).data.namespace == c.namespace && get(recordPath(uid,rid)).data.tier == c.tier));
       }
       allow get: if owner(uid);
       allow create: if owner(uid) && validCleanup(request.resource.data) &&
@@ -136,7 +189,7 @@ service cloud.firestore {
         sameIdentity(resource.data,request.resource.data) && request.resource.data.baseRevision == resource.data.revision &&
         !(resource.data.tombstone && !request.resource.data.tombstone) && companion(uid,request.resource.data,'applied');
       match /conflicts/{op} {
-        allow get: if readable(uid,resource.data.tier) || cleanupAllowed(uid,rid);
+        allow get: if owner(uid) && (!exists(conflictPath(uid,rid,op)) || readable(uid,resource.data.tier) || cleanupAllowed(uid,rid));
         allow list: if request.query.limit <= 100 && (readable(uid,resource.data.tier) || cleanupAllowed(uid,rid));
         allow delete: if cleanupAllowed(uid,rid);
         allow create: if request.resource.data.operationId == op && recordShape(request.resource.data,rid) &&

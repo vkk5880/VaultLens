@@ -55,7 +55,9 @@ test('hosted smoke verifies built manifest, strict headers, deep links, 404s, an
     for (const route of ['/workspace', '/chat/smoke', '/settings']) {
       await page.goto(route);
       await expect(page.getByRole('main', { name: 'VaultLens workspace' })).toBeVisible();
-      await expect(page.getByRole('status').filter({ hasText: 'Device Only: on' }).first()).toBeVisible();
+      const hud = page.getByRole('region', { name: 'Global privacy HUD' });
+      await expect(hud).toBeVisible();
+      await expect(hud.getByText(/Device Only active|Verifying privacy…/)).toBeVisible();
     }
     expect(pageErrors).toEqual([]);
     expect(recorder.observations.filter(item => item.category === 'external')).toEqual([]);

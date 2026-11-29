@@ -10,6 +10,40 @@ export function selectedGoogleIdentity(user:User|null):GoogleIdentity|null{
   return result.success?result.data:null;
 }
 export type SelectionOutcome={status:'selected';identity:GoogleIdentity}|{status:'cancelled'|'collision'|'unavailable'};
+
+function errorCode(error:unknown):string|null{
+  if(typeof error==='object'&&error!==null&&'code' in error&&typeof error.code==='string'){
+    return error.code;
+  }
+  return null;
+}
+
+function mapSelectionError(error:unknown):SelectionOutcome{
+  const code=errorCode(error);
+  if(code==='auth/credential-already-in-use'||code==='auth/account-exists-with-different-credential'){
+    return {status:'collision'};
+  }
+  if(code==='auth/popup-closed-by-user'||code==='auth/cancelled-popup-request'){
+    return {status:'cancelled'};
+  }
+  return {status:'unavailable'};
+}
+
+/** Subscribes to Firebase Auth state changes and reports validated Google identity or null. */
+export async function observeAuthState(
+  auth:Auth,
+  onChange:(identity:GoogleIdentity|null,user:User|null)=>void,
+):Promise<()=>void>{
+  const sdk=await import('firebase/auth');
+  return sdk.onAuthStateChanged(auth,user=>onChange(selectedGoogleIdentity(user),user));
+}
+
+/** Signs out the current Firebase Auth session. */
+export async function signOutGoogle(auth:Auth):Promise<void>{
+  const sdk=await import('firebase/auth');
+  await sdk.signOut(auth);
+}
+
 /** Adapter preparation is inert. Registration requires the Group 03 account-auth admission extension and G08 proof.
  * The host must invoke begin synchronously inside its verified account-selection handoff; never from a UI handler.
  */
@@ -17,26 +51,42 @@ export async function prepareGoogleSelection(auth:Auth,registry:ServiceRegistry)
   const sdk=await import('firebase/auth');
   const provider=new sdk.GoogleAuthProvider();
   provider.setCustomParameters({prompt:'select_account'});
+  const finalize=(result:UserCredential,initial:User|null,signal:AbortSignal):SelectionOutcome=>{
+    if(signal.aborted||registry.signal.aborted)return {status:'cancelled'};
+    if(initial&&result.user.uid!==initial.uid)return {status:'collision'};
+    const identity=selectedGoogleIdentity(result.user);
+    return identity?{status:'selected',identity}:{status:'unavailable'};
+  };
   return {
-    begin(signal:AbortSignal):Promise<SelectionOutcome>{
-      if(signal.aborted||registry.signal.aborted)return Promise.resolve({status:'cancelled'});
+    async begin(signal:AbortSignal):Promise<SelectionOutcome>{
+      if(signal.aborted||registry.signal.aborted)return {status:'cancelled'};
       const initial=auth.currentUser;
-      if(initial&&!initial.isAnonymous)return Promise.resolve({status:'unavailable'});
-      let pending:Promise<UserCredential>;
+      if(initial&&!initial.isAnonymous){
+        const existing=selectedGoogleIdentity(initial);
+        return existing?{status:'selected',identity:existing}:{status:'unavailable'};
+      }
       try{
-        pending=initial?sdk.linkWithPopup(initial,provider):sdk.signInWithPopup(auth,provider);
-      }catch{return Promise.resolve({status:'unavailable'});}
-      return pending.then(result=>{
-        if(signal.aborted||registry.signal.aborted)return {status:'cancelled'} as const;
-        if(initial&&result.user.uid!==initial.uid)return {status:'collision'} as const;
-        const identity=selectedGoogleIdentity(result.user);
-        return identity?{status:'selected' as const,identity}:{status:'unavailable' as const};
-      }).catch((error:unknown)=>{
-        const code=typeof error==='object'&&error!==null&&'code' in error?error.code:null;
-        if(code==='auth/credential-already-in-use'||code==='auth/account-exists-with-different-credential')
-          return {status:'collision'} as const;
-        return {status:code==='auth/popup-closed-by-user'||code==='auth/cancelled-popup-request'?'cancelled':'unavailable'} as const;
-      });
+        const result=await (initial?sdk.linkWithPopup(initial,provider):sdk.signInWithPopup(auth,provider));
+        return finalize(result,initial,signal);
+      }catch(error){
+        if(errorCode(error)==='auth/popup-blocked'){
+          if(signal.aborted||registry.signal.aborted)return {status:'cancelled'};
+          try{
+            await (initial?sdk.linkWithRedirect(initial,provider):sdk.signInWithRedirect(auth,provider));
+            if(signal.aborted||registry.signal.aborted)return {status:'cancelled'};
+            const redirectedUser=auth.currentUser;
+            if(redirectedUser){
+              if(initial&&redirectedUser.uid!==initial.uid)return {status:'collision'};
+              const identity=selectedGoogleIdentity(redirectedUser);
+              if(identity)return {status:'selected',identity};
+            }
+            return {status:'cancelled'};
+          }catch(redirectError){
+            return mapSelectionError(redirectError);
+          }
+        }
+        return mapSelectionError(error);
+      }
     },
   };
 }

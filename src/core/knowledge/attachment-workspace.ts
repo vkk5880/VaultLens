@@ -3,8 +3,8 @@ import type {KnowledgeRepository} from './repository';
 import type {OperationContext} from '../contracts/runtime';
 import {NormalBlobStore} from '../storage/blob-store';
 import {DatasetStore} from '../storage/dataset-store';
-import {AnalyticsClient} from './analytics-client';
-import type {DatasetOptions} from './analytics-client';
+import {AnalyticsClient,sliceWorkbookSheetPage,validateSheetPageBounds} from './analytics-client';
+import type {DatasetOptions,DatasetPage,WorkbookSheetPage} from './analytics-client';
 import type {DatasetManifest} from './dataset';
 import {attachmentSource} from './attachment-source';
 import {inspectImage} from './attachment-policy';
@@ -49,7 +49,8 @@ export class AttachmentWorkspace{
   if(!record||record.metadata.kind!=='document'||record.metadata.revision!==revision||record.payload.hash!==null)throw new Error('CONFLICT');
   const ext=file.name.split('.').at(-1)?.toLowerCase()??'',mime=types[ext];
   if(!mime||file.size<1||file.size>IMPORT_BYTES||file.name.length>256||
-   (file.type&&file.type!==mime&&!(mime==='text/csv'&&file.type==='application/vnd.ms-excel')&&!(mime==='text/markdown'&&file.type==='text/plain')))throw new Error('INVALID_INPUT');
+   (file.type&&file.type!==mime&&!(mime==='text/csv'&&file.type==='application/vnd.ms-excel')&&
+    !(mime==='text/markdown'&&(file.type==='text/plain'||file.type==='text/x-markdown'))))throw new Error('INVALID_INPUT');
   if(mime===DOCX||mime===XLSX)await this.check(ctx,'office');
   if(mime==='video/mp4')await this.check(ctx,'video');
   const bytes=new Uint8Array(await file.arrayBuffer());
@@ -124,6 +125,22 @@ export class AttachmentWorkspace{
  csvPreview(ctx:OperationContext,id:string,revision:number,options:DatasetOptions){return this.analytics.preview(ctx,id,revision,options);}
  csvConfirm(ctx:OperationContext,m:DatasetManifest,confirmed:boolean,partial:boolean){return this.analytics.confirm(ctx,m,confirmed,partial);}
  csvLoad(ctx:OperationContext,id:string,revision:number){return this.analytics.load(ctx,id,revision);}
+ async datasetPage(ctx:OperationContext,id:string,revision:number,offset:number,limit:number):Promise<DatasetPage|null>{
+  validateSheetPageBounds(offset,limit);
+  await this.check(ctx,'analytics');
+  return this.analytics.readPage(ctx,id,revision,offset,limit);
+ }
+ async workbookSheetPage(ctx:OperationContext,id:string,revision:number,sheetName:string|undefined,offset:number,limit:number):Promise<WorkbookSheetPage>{
+  validateSheetPageBounds(offset,limit);
+  await this.check(ctx,'office');
+  await this.check(ctx,'analytics');
+  const {ref,value}=await readOfficeAttachment(this.repo,this.blobs,ctx,()=>this.snapshot(ctx),()=>this.available('office')&&this.available('analytics'),id,revision,'xlsx');
+  if(value.kind!=='xlsx')throw new Error('INVALID_INPUT');
+  await this.check(ctx,'office');
+  await this.check(ctx,'analytics');
+  this.snapshot(ctx);
+  return sliceWorkbookSheetPage(value,ref.source,sheetName,offset,limit);
+ }
  csvQuery(ctx:OperationContext,m:DatasetManifest,query:unknown){return this.analytics.query(ctx,m,query);}
  close(){this.analytics.clear();}
 }

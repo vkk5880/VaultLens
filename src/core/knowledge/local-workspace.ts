@@ -6,7 +6,9 @@ import type {AttachmentFeature} from './attachment-workspace';
 import type {TextMime} from './text-import';
 import type {PdfPreview} from './pdf-import';
 import type {DatasetManifest} from './dataset';
-import type {DatasetOptions} from './analytics-client';
+import type {DatasetOptions,DatasetPage,WorkbookSheetPage,AnalyticsExportReceipt} from './analytics-client';
+import {validateSheetPageBounds} from './analytics-client';
+export type {DatasetPage,WorkbookSheetPage,WorkbookSheetPageRow,AnalyticsExportReceipt} from './analytics-client';
 import {pendingWorkspaceWrites,storageActivity} from '../storage/storage-management';
 import {LocalAudit} from '../telemetry/audit';
 import {withWriter} from '../storage/writer-lock';
@@ -21,9 +23,11 @@ import { recoverStaticSetup } from '../policy/static-recovery';
 import type {WorkspaceRelease} from '../../sw/offline-setup';
 export type {WorkspaceRelease} from '../../sw/offline-setup';
 export {createWorkspaceRelease} from './workspace-release';
-import {hasLocalLanguageModelApi} from './workspace-release';
+import {createWorkspaceRelease,hasLocalLanguageModelApi} from './workspace-release';
 import type {DeviceState} from '../ai/adapters/device';
-import {resultSchema} from '../tools/analytics-result';
+import type {AnalyticsResult} from '../tools/analytics-result';
+import {AnalyticsResultHandoff,createWorkspaceAnalyticsDelegate} from '../tools/analytics-agent-adapter';
+import type {CapturedAnalyticsEntry} from '../tools/analytics-agent-adapter';
 import type {AnalyticsDelegate} from '../tools/registry';
 import type {ReviewConflict} from '../sync/conflict-review';
 import {prepareNormalSync} from '../sync/sync-crypto';
@@ -67,13 +71,25 @@ import {indexRecord} from './indexing';
 import {recoverNormalBlob} from '../storage/recovery';
 import {repairCanonicalBudget} from '../storage/canonical-budget';
 import {authorizeResolved} from '../policy/engine';
+import {allowsTransfer} from '../policy/transfer';
+import type {DispatchOutcome} from '../policy/dispatch';
+import type {Source} from '../contracts/domain';
 import {allowsNormalPolicyChange} from '../policy/policy-change';
 import type {NormalPermission,PolicyChangeReview} from '../policy/policy-change';
+
+export interface AnalyticsCsvExportReview{
+ readonly filename:string;
+ readonly csv:string;
+ readonly bytes:number;
+ readonly source:Source;
+}
 
 /** Local capture only: no cloud, Vault content, model execution or sync. */
 export class LocalWorkspace {
  private readonly lifetime=new AbortController();
+ private readonly instanceId=crypto.randomUUID();
  private trace:{id:string;revision:number;value:ExecutionTrace}|undefined;
+ private chatAnalytics:{id:string;revision:number;results:ReadonlyMap<string,AnalyticsResult>}|undefined;
  private vault:VaultWorkspace|undefined;
  private vaultOpening:Promise<VaultWorkspace>|undefined;
  private readonly online:WorkspaceOnlineRuntime;
@@ -86,9 +102,9 @@ export class LocalWorkspace {
  private setupTask:Promise<void>|undefined;
  private readonly active=new Map<string,OperationContext>();
  private starting=0;
- private onlineOpening:{kind:'inference'|'sync'|'backup';lease:AbortController;settled:Promise<void>}|undefined;
+ private onlineOpening:{kind:'inference'|'sync'|'backup'|'live'|'export';lease:AbortController;settled:Promise<void>}|undefined;
  private get localWorkBusy(){return this.starting>0||this.active.size>0;}
- private async openOnline<T>(kind:'inference'|'sync'|'backup',signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
+ private async openOnline<T>(kind:'inference'|'sync'|'backup'|'live'|'export',signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
   if(signal.aborted||this.lifetime.signal.aborted||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline||this.vaultOpening||this.vault?.busy)throw new Error('BUSY');
   const lease=new AbortController();
    let settle!:()=>void;
@@ -105,10 +121,11 @@ export class LocalWorkspace {
  private readonly policyReviews=new Map<string,PolicyChangeReview>();
  private readonly repo:KnowledgeRepository;
  private readonly attachments:AttachmentWorkspace;
+ private readonly analyticsHandoff:AnalyticsResultHandoff;
  private readonly drafts:ChatDrafts;
  private readonly index:IndexJobs;
  private readonly ingestion:IngestionJobs;
- private readonly changes:BroadcastChannel;
+ private readonly changes:BroadcastChannel|undefined;
  private readonly isCurrent:(ctx:OperationContext)=>boolean;
  private constructor(private readonly db:KnowledgeDb,private readonly profileId:string,onChange:()=>void,
   private readonly ftsCapability:()=>Capability|undefined,private readonly transitionVerified:()=>boolean,private readonly recoveryVerified:()=>boolean,private readonly release?:WorkspaceRelease){
@@ -129,39 +146,42 @@ export class LocalWorkspace {
     return current(ctx)&&!!review&&allowsNormalPolicyChange(before,after,review);
    }});
   this.attachments=new AttachmentWorkspace(db,this.repo,current,release?.attachments);
-  const analyticsDelegate:AnalyticsDelegate|undefined=release?.inference?.analytics??(release?.attachments?.current('analytics')?{
-   verified:()=>this.attachments.available('analytics'),
-   run:async(ctx,args,source,signal)=>{
-    if(signal.aborted||!this.attachments.available('analytics'))throw new Error('MODEL_UNAVAILABLE');
-    const manifest=await this.attachments.csvLoad(ctx,source.id,source.revision);
-    if(!manifest)throw new Error('STALE_OPERATION');
-    const res=await this.attachments.csvQuery(ctx,manifest,{
-     version:1,datasetId:source.id,revision:source.revision,filters:[],groups:args.groupBy?[args.groupBy]:[],
-     aggregates:[args.operation==='count'?{op:'countRows'}:{op:args.operation,column:args.column}],order:[],limit:50,
-    });
-    return {handle:args.handle,revision:source.revision,complete:!res.truncated&&!res.manifest.partial,
-     filteredRows:res.filteredRows,rows:res.rows.map(r=>({groups:r.groups,value:r.aggregates[0]?.value??null,denominator:r.aggregates[0]?.denominator??'0'}))};
-   },
-   validate:value=>typeof value==='object'&&value!==null&&'handle' in value&&'filteredRows' in value&&'rows' in value&&Array.isArray((value as {rows:unknown}).rows)&&resultSchema!==undefined,
-  }:undefined);
+  const externalHandoff=(release?.inference?.analytics as {readonly handoff?:unknown}|undefined)?.handoff;
+  this.analyticsHandoff=externalHandoff instanceof AnalyticsResultHandoff?externalHandoff:new AnalyticsResultHandoff();
+  const runDatasetRetrieve=<T>(ctx:OperationContext,work:(c:OperationContext)=>Promise<T>):Promise<T>=>
+   current(ctx)?work(ctx):this.run('retrieve',async rCtx=>{
+    if(rCtx.policyEpoch!==ctx.policyEpoch||ctx.profileId!==profileId)throw new Error('STALE_OPERATION');
+    return work(rCtx);
+   },ctx.signal);
+  const analyticsDelegate:AnalyticsDelegate|undefined=release?.inference?.analytics??(release?.attachments?.current('analytics')?createWorkspaceAnalyticsDelegate({
+   available:()=>this.attachments.available('analytics'),
+   current:async ctx=>!this.lifetime.signal.aborted&&ctx.profileId===profileId&&!ctx.signal.aborted&&performance.now()<ctx.deadline&&(await readEpoch(this.db))===ctx.policyEpoch,
+   loadManifest:(ctx,id,revision)=>runDatasetRetrieve(ctx,rCtx=>this.attachments.csvLoad(rCtx,id,revision)),
+   queryDataset:(ctx,manifest,query)=>runDatasetRetrieve(ctx,rCtx=>this.attachments.csvQuery(rCtx,manifest,query)),
+  },this.analyticsHandoff):undefined);
   this.inference=release?.inference?new WorkspaceInference(db,this.online.inferenceRuntime(),{...release.inference,...(analyticsDelegate?{analytics:analyticsDelegate}:{})},async receipt=>this.cleanup(receipt.operationId)):undefined;
   this.drafts=new ChatDrafts(db,this.repo,current);
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);
-  this.changes=new BroadcastChannel('vaultlens:knowledge-changed');
-  this.changes.onmessage=()=>{this.trace=undefined;this.attachments.close();this.cancelAI();onChange();};
+  this.changes=typeof BroadcastChannel==='function'?new BroadcastChannel('vaultlens:knowledge-changed'):undefined;
+  if(this.changes)this.changes.onmessage=event=>{
+   const senderId=(event?.data as {senderId?:unknown}|null)?.senderId;
+   if(senderId===this.instanceId)return;
+   this.trace=undefined;this.chatAnalytics=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.cancelAI();onChange();
+  };
  }
  static async open(onChange:()=>void,onBlocked:()=>void,beforeUpgrade?:(from:number,to:number)=>Promise<boolean>,
   ftsCapability:()=>Capability|undefined=()=>undefined,transitionVerified:()=>boolean=()=>false,recoveryVerified:()=>boolean=()=>false,release?:WorkspaceRelease){
+  const resolvedRelease=release??createWorkspaceRelease(((import.meta as {env?:Readonly<Record<string,unknown>>}).env)??{});
   const db=await openKnowledgeDb(onBlocked,beforeUpgrade);
   try{await recoverStaticSetup(db,AbortSignal.timeout(10000));
-   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability,transitionVerified,recoveryVerified,release);
+   const workspace=new LocalWorkspace(db,await localProfile(db),onChange,ftsCapability,transitionVerified,recoveryVerified,resolvedRelease);
    try{await workspace.run('mutate',ctx=>repairCanonicalBudget(db,workspace.repo,ctx));return workspace;}
    catch(error){workspace.close();throw error;}
   }
   catch(error){db.close();throw error;}
  }
- close(){this.trace=undefined;this.attachments.close();this.onlineOpening?.lease.abort();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes.close();
+ close(){this.trace=undefined;this.chatAnalytics=undefined;this.analyticsHandoff.clearAll();this.attachments.close();this.onlineOpening?.lease.abort();this.localAILease?.abort();this.inference?.close();this.lifetime.abort();this.vault?.close();this.online.close();this.active.clear();this.policyReviews.clear();this.syncReviews.clear();this.changes?.close();
   if(this.setupTask)void this.setupTask.finally(()=>this.db.close()).catch(()=>{});else this.db.close();}
  async openVault(){
   if(this.lifetime.signal.aborted)throw new Error('CANCELLED');
@@ -174,8 +194,12 @@ export class LocalWorkspace {
  }
  syncSubscribe=(listener:()=>void)=>this.online.sync.subscribe(listener);
  get syncEnabled(){return this.online.sync.enabled;}
+ get syncAccountLabel(){const a=this.online.sync.account;return a?.email??a?.displayName??a?.uid??null;}
  get onlineAllowed(){return this.online.onlineAllowed;}
  routingStatus(){return this.online.routingStatus();}
+ chatAnalyticsResults(id:string,revision:number):ReadonlyMap<string,AnalyticsResult>|undefined{
+  return this.chatAnalytics?.id===id&&this.chatAnalytics.revision===revision?this.chatAnalytics.results:undefined;
+ }
  async executionTrace(id:string,revision:number){return this.run('retrieve',async ctx=>{
   const row=await this.repo.read(ctx,id);await this.repo.assertEpoch(ctx);
   return row?.metadata.revision===revision&&this.trace?.id===id&&this.trace.revision===revision?this.trace.value:null;
@@ -184,6 +208,8 @@ export class LocalWorkspace {
  async enforceDeviceOnly(){
    if(this.strictTask)return this.strictTask;
    const opening=this.onlineOpening;
+   this.analyticsHandoff.clearAll();
+   this.attachments.analytics.clearReceipts();
    opening?.lease.abort();this.localAILease?.abort();this.inference?.stop();
    // Keep new inference and online setup blocked until teardown settles.
    const task=(async()=>{await opening?.settled;return this.online.enforceDeviceOnly(this.lifetime.signal);})();
@@ -302,6 +328,7 @@ export class LocalWorkspace {
   });
  }
  get recoveryEnabled(){return this.recoveryVerified();}
+ inspectBackup(file:File){return inspectBackup(file);}
  async restoreBackup(file:File,password:string,sourcePassword:string,approve:(count:number,conflicts:number)=>Promise<boolean>){
   if(!this.recoveryVerified())throw new Error('POLICY_DENIED');
   const header=await inspectBackup(file);
@@ -313,7 +340,9 @@ export class LocalWorkspace {
    current:context=>this.isCurrent(context)&&this.recoveryVerified(),
    approve:(_context,count,conflicts)=>approve(count,conflicts)
   }));
-  this.changed();return result;
+  this.changed();
+  await this.repairIndex().catch(()=>{});
+  return result;
  }
  get vaultMovesEnabled(){return this.transitionVerified();}
  async recordPrivacyStatus(id:string,revision:number){
@@ -394,7 +423,7 @@ export class LocalWorkspace {
     return result;
   }finally{if(!registered)this.starting--;this.active.delete(operationId);}
  }
- private changed(){this.attachments.close();this.changes.postMessage({type:'invalidate'});}
+ private changed(){this.attachments.close();this.changes?.postMessage({type:'invalidate',senderId:this.instanceId});}
  private persistent(ctx:OperationContext){
   return new PersistentIndex(this.db,this.repo,()=>{
    if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
@@ -434,6 +463,28 @@ export class LocalWorkspace {
  previewAttachmentCsv(id:string,rev:number,opts:DatasetOptions,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvPreview(c,id,rev,opts),signal);}
  confirmAttachmentCsv(m:DatasetManifest,partial:boolean,signal:AbortSignal){return this.run('mutate',c=>this.attachments.csvConfirm(c,m,true,partial),signal);}
  loadAttachmentDataset(id:string,rev:number,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvLoad(c,id,rev),signal);}
+ async readAttachmentDatasetPage(id:string,revision:number,offset:number,limit:number,signal:AbortSignal):Promise<DatasetPage|null>{
+  if(signal.aborted)throw new Error('CANCELLED');
+  if(!this.attachmentAvailable('analytics'))throw new Error('MODEL_UNAVAILABLE');
+  validateSheetPageBounds(offset,limit);
+  return this.run('retrieve',async ctx=>{
+   const page=await this.attachments.datasetPage(ctx,id,revision,offset,limit);
+   if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
+   await this.repo.assertEpoch(ctx);
+   return page;
+  },signal);
+ }
+ async readAttachmentWorkbookSheetPage(id:string,revision:number,sheetName:string|undefined,offset:number,limit:number,signal:AbortSignal):Promise<WorkbookSheetPage>{
+  if(signal.aborted)throw new Error('CANCELLED');
+  if(!this.attachmentAvailable('office')||!this.attachmentAvailable('analytics'))throw new Error('MODEL_UNAVAILABLE');
+  validateSheetPageBounds(offset,limit);
+  return this.run('retrieve',async ctx=>{
+   const page=await this.attachments.workbookSheetPage(ctx,id,revision,sheetName,offset,limit);
+   if(!this.isCurrent(ctx))throw new Error('STALE_OPERATION');
+   await this.repo.assertEpoch(ctx);
+   return page;
+  },signal);
+ }
  get attachmentPlannerAvailable(){return this.attachmentAvailable('analytics')&&!this.onlineAllowed&&!this.online.busy&&!this.inferenceBusy&&!this.preparingOffline&&this.inference?.analyticsPlannerAvailable===true;}
  private async withLocalAILease<T>(signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
   if(signal.aborted||!this.chatAIIdle)throw new Error('BUSY');
@@ -447,6 +498,55 @@ export class LocalWorkspace {
   return this.withLocalAILease(signal,combined=>inference.planAnalytics(m,question,combined));
  }
  queryAttachmentCsv(m:DatasetManifest,q:unknown,signal:AbortSignal){return this.run('retrieve',c=>this.attachments.csvQuery(c,m,q),signal);}
+ async resolveAnalyticsExportReceipt(result:AnalyticsResult,signal?:AbortSignal):Promise<AnalyticsExportReceipt|null>{
+  if(this.lifetime.signal.aborted||signal?.aborted)return null;
+  try{return await this.run('retrieve',ctx=>this.attachments.analytics.resolveExportReceipt(ctx,result),signal);}
+  catch{return null;}
+ }
+ async exportAttachmentCsv(
+  result:AnalyticsResult,
+  approve:(review:AnalyticsCsvExportReview)=>Promise<boolean>|boolean,
+  signal:AbortSignal,
+ ):Promise<DispatchOutcome>{
+  if(signal.aborted||this.lifetime.signal.aborted)return {status:'cancelled',potentiallySent:false};
+  if(!this.attachmentAvailable('analytics')||!this.onlineAllowed)return {status:'denied',potentiallySent:false};
+  let resolvedResult=result;
+  let receipt=await this.resolveAnalyticsExportReceipt(resolvedResult,signal);
+  if(!receipt&&this.chatAnalytics){
+   const matchesChatResult=Array.from(this.chatAnalytics.results.values()).some(r=>r===result);
+   if(matchesChatResult){
+    try{
+     resolvedResult=await this.queryAttachmentCsv(result.manifest,result.query,signal);
+     receipt=await this.resolveAnalyticsExportReceipt(resolvedResult,signal);
+    }catch{receipt=null;}
+   }
+  }
+  if(!receipt)return {status:'denied',potentiallySent:false};
+  try{
+   const eligible=await this.run('retrieve',async ctx=>{
+    const row=await this.repo.read(ctx,receipt.source.id);
+    if(!row||row.metadata.revision!==receipt.source.revision||
+     row.metadata.policy.version!==receipt.policyVersion||row.payload.hash!==receipt.datasetHash)return false;
+    return allowsTransfer({
+     operation:'file-export',
+     policy:row.metadata.policy,
+     secret:false,
+     scope:{strict:this.strictState,vaultUnlocked:false,chatLocalOnly:true,humanConfirmed:true,
+      publicReviewed:false,capabilityVerified:true,ciphertextVerified:false,ciphertextOptIn:false},
+     encrypted:false,
+    });
+   },signal);
+   if(!eligible)return {status:'denied',potentiallySent:false};
+   return await this.online.sync.exportDerivedAnalytics(
+    receipt,
+    approve,
+    ()=>!this.lifetime.signal.aborted&&this.onlineAllowed&&this.attachmentAvailable('analytics'),
+    AbortSignal.any([signal,this.lifetime.signal]),
+   );
+  }catch{
+   return {status:'denied',potentiallySent:false};
+  }
+ }
  analyzeAttachmentImage(id:string,rev:number,mime:'image/png'|'image/jpeg',prompt:string,signal:AbortSignal){
   if(!this.attachmentAvailable('image')||!this.inference)throw new Error('MODEL_UNAVAILABLE');
   const inference=this.inference;
@@ -524,8 +624,15 @@ export class LocalWorkspace {
  }
  get cloudAggregateAvailable(){return this.online.cloudAggregateAvailable;}
  get cloudMediaAvailable(){return this.online.cloudMediaAvailable;}
+ get cloudGroundingAvailable(){return this.online.cloudAvailable&&!!this.release?.inference?.cloud?.web;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
  get configRefreshAvailable(){return this.online.configRefreshAvailable;}
+ get exportActive(){return this.online.backupActive;}
+ beginExportSession(confirmed:boolean){
+  if(!confirmed||!this.attachmentAvailable('analytics'))throw new Error('POLICY_DENIED');
+  return this.openOnline('export',this.lifetime.signal,signal=>this.online.beginBackupSession(confirmed,signal));
+ }
+ endExportSession(){return this.online.endBackupSession();}
  refreshRoutingConfig(signal:AbortSignal){return this.openOnline('inference',signal,combined=>this.online.refreshRoutingConfig(combined));}
  async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:import('../ai/public-web-tools').GroundingSelection){
   if(grounding&&(mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
@@ -566,7 +673,16 @@ export class LocalWorkspace {
   return this.online.downloadDevice(this.inference.device,AbortSignal.any([signal,this.lifetime.signal]),progress);
  }
  get aiAvailable(){return this.inference?.device.enabled===true;}
+ get localSynthesisAvailable(){return !!this.inference;}
  get aiState(){return this.inference?.device.state??'unavailable';}
+ get liveAvailable(){return this.online.liveAvailable;}
+ liveSubscribe=(listener:()=>void)=>this.online.liveSubscribe(listener);
+ liveSnapshot=()=>this.online.liveSnapshot();
+ requestLiveConsent(){if(this.inferenceBusy||this.online.busy||this.onlineAllowed||this.preparingOffline||this.vaultOpening||this.vault?.busy||this.vault?.snapshot().unlocked)throw new Error('BUSY');this.online.requestLiveConsent();}
+ cancelLiveConsent(){this.online.cancelLiveConsent();}
+ confirmLiveSession(confirmed:boolean,signal:AbortSignal){return this.openOnline('live',signal,combined=>this.online.confirmLiveSession(confirmed,combined));}
+ toggleLiveMic(enabled:boolean){return this.online.toggleLiveMic(enabled);}
+ stopLiveSession(){return this.online.stopLiveSession();}
  get deviceSupported(){return hasLocalLanguageModelApi();}
  get deviceReadiness():DeviceState|'unsupported'{return hasLocalLanguageModelApi()?this.aiState:'unsupported';}
  async prepareAI(signal:AbortSignal,progress:(n:number)=>void){
@@ -578,41 +694,59 @@ export class LocalWorkspace {
   const inference=this.inference;
   if(!inference)throw new Error('MODEL_UNAVAILABLE');
   return this.withLocalAILease(signal,async combined=>{
-  if(regenerateUserId!==undefined){
-    const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
-    const user=row?.metadata.kind==='chat'&&row.metadata.revision===expected?threadSchema.parse(row.payload.fields).turns.find(t=>t.id===regenerateUserId):undefined;
-    if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId)throw new Error('STALE_OPERATION');
+   try{
+    if(regenerateUserId!==undefined){
+     const row=await this.run('retrieve',ctx=>this.repo.read(ctx,thread),combined);
+     const user=row?.metadata.kind==='chat'&&row.metadata.revision===expected?threadSchema.parse(row.payload.fields).turns.find(t=>t.id===regenerateUserId):undefined;
+     if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId)throw new Error('STALE_OPERATION');
+    }
+    const answer=await inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
+    if(combined.aborted||await readEpoch(this.db)!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
+    // A pending mutation remains inert; saving the conversation would advance its epoch.
+    if(answer.proposal){this.analyticsHandoff.clearAll();return answer;}
+    const receipt=await this.run('mutate',async ctx=>{
+     if(ctx.policyEpoch!==answer.epoch||combined.aborted||await readEpoch(this.db)!==answer.epoch)throw new Error('STALE_OPERATION');
+     return appendExchange(this.repo,ctx,thread,expected,text,answer,undefined,parentId,regenerateUserId);
+    },combined);
+    this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
+    this.chatAnalytics=answer.analyticsResults?{id:thread,revision:receipt.revision,results:answer.analyticsResults}:undefined;
+    this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
+    return answer;
+   }catch(error){
+    this.analyticsHandoff.clearAll();
+    throw error;
    }
-   const answer=await inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
-  if(combined.aborted||await readEpoch(this.db)!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
-  // A pending mutation remains inert; saving the conversation would advance its epoch.
-  if(answer.proposal)return answer;
-  const receipt=await this.run('mutate',async ctx=>{
-   if(ctx.policyEpoch!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
-   return appendExchange(this.repo,ctx,thread,expected,text,answer,undefined,parentId,regenerateUserId);
-  },combined);
-  this.trace=answer.trace?{id:thread,revision:receipt.revision,value:answer.trace}:undefined;
-  this.changed();await this.indexSaved(thread,receipt.revision);await this.cleanup(receipt.operationId);
-  return answer;
   });
  }
  async confirmAI(id:string,digest:string){
   if(!this.inference)throw new Error('POLICY_DENIED');
   const result=await this.inference.confirm(id,digest);this.changed();return result;
  }
- cancelAI(){this.localAILease?.abort();this.inference?.stop();void this.cancelCloudAI().catch(()=>{});}
+ cancelAI(){this.analyticsHandoff.clearAll();this.localAILease?.abort();this.inference?.stop();void this.cancelCloudAI().catch(()=>{});}
+ readAnalyticsHandoff(operationId:string,handle:string,revision:number,policyEpoch?:number):AnalyticsResult|null{
+  if(this.lifetime.signal.aborted)return null;
+  return this.analyticsHandoff.read(operationId,handle,revision,{profileId:this.profileId,...(policyEpoch!==undefined?{policyEpoch}:{})});
+ }
+ consumeAnalyticsHandoff(operationId:string,policyEpoch?:number):ReadonlyMap<string,CapturedAnalyticsEntry>{
+  if(this.lifetime.signal.aborted)return new Map();
+  return this.analyticsHandoff.completeOperation(operationId,{profileId:this.profileId,...(policyEpoch!==undefined?{policyEpoch}:{})});
+ }
+ clearAnalyticsHandoff(operationId?:string):void{
+  if(operationId!==undefined)this.analyticsHandoff.clearOperation(operationId);else this.analyticsHandoff.clearAll();
+ }
  get markdownEditorNonce(){const editor=this.release?.markdownEditor;return editor?.current()===true?editor.styleNonce()||null:null;}
- get localSpeechAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localSpeech?.current()===true&&!this.vault?.snapshot().unlocked;}
- get localLanguageAvailable(){return this.strictState==='STRICT_READY'&&this.release?.localLanguage?.current()===true&&!this.vault?.snapshot().unlocked;}
+ get localSpeechAvailable(){return !this.onlineAllowed&&!this.online.busy&&this.release?.localSpeech?.current()===true&&!this.vault?.snapshot().unlocked;}
+ get localLanguageAvailable(){return !this.onlineAllowed&&!this.online.busy&&this.release?.localLanguage?.current()===true&&!this.vault?.snapshot().unlocked;}
  private async localTool<T>(id:string,revision:number,signal:AbortSignal,work:(current:()=>boolean,signal:AbortSignal,row:NormalRecord)=>Promise<T>){
   return this.withLocalAILease(signal,operationSignal=>this.run('retrieve',async ctx=>{
-   const row=await this.repo.read(ctx,id);if(!row||row.metadata.revision!==revision||row.metadata.kind!=='chat')throw new Error('STALE_OPERATION');
+   const row=await this.repo.read(ctx,id);if(!row||row.metadata.revision!==revision||!['chat','note'].includes(row.metadata.kind))throw new Error('STALE_OPERATION');
    const lease=new AbortController(),combined=AbortSignal.any([ctx.signal,operationSignal,lease.signal]);
-   const current=()=>this.isCurrent(ctx)&&!combined.aborted&&this.strictState==='STRICT_READY'&&!this.vault?.snapshot().unlocked;
-   const channel=new BroadcastChannel('vaultlens:policy-invalidated');channel.onmessage=()=>lease.abort();
+   const current=()=>this.isCurrent(ctx)&&!combined.aborted&&!this.onlineAllowed&&!this.online.busy&&!this.vault?.snapshot().unlocked;
+   const channel=typeof BroadcastChannel==='function'?new BroadcastChannel('vaultlens:policy-invalidated'):undefined;
+   if(channel)channel.onmessage=()=>lease.abort();
    const timer=setInterval(()=>{if(!current())lease.abort();else void this.repo.assertEpoch(ctx).catch(()=>lease.abort());},100);
    try{await this.repo.assertEpoch(ctx);if(!current())throw new Error('POLICY_DENIED');const result=await work(current,combined,row);await this.repo.assertEpoch(ctx);if(!current())throw new Error('STALE_OPERATION');return result;}
-   finally{clearInterval(timer);channel.close();lease.abort();}
+   finally{clearInterval(timer);channel?.close();lease.abort();}
   },operationSignal));
  }
  async dictateDraft(id:string,revision:number,locale:string,signal:AbortSignal){
@@ -624,13 +758,17 @@ export class LocalWorkspace {
  async readResponse(id:string,revision:number,turnId:string,locale:string,signal:AbortSignal){
   const authority=this.release?.localSpeech;if(!authority||!this.localSpeechAvailable)throw new Error('MODEL_UNAVAILABLE');
   return this.localTool(id,revision,signal,async(current,lease,row)=>{
+   if(row.metadata.kind!=='chat')throw new Error('STALE_OPERATION');
    const turn=threadSchema.parse(row.payload.fields).turns.find(t=>t.id===turnId&&t.role==='assistant'&&t.status==='complete');if(!turn)throw new Error('STALE_OPERATION');
    await readLocal(turn.text,locale,{current:()=>current()&&authority.current(),recognitionVerified:locale=>authority.recognitionVerified(locale),voiceVerified:voice=>authority.voiceVerified(voice)},lease);
   });
  }
  async languageDraft(id:string,revision:number,action:LanguageAction,text:string,signal:AbortSignal){
   const authority=this.release?.localLanguage;if(!authority||!this.localLanguageAvailable)throw new Error('MODEL_UNAVAILABLE');
-  return this.localTool(id,revision,signal,(current,lease)=>runLocalLanguage(action,text,{current:()=>current()&&authority.current(),verified:action=>authority.verified(action)},lease));
+  return this.localTool(id,revision,signal,(current,lease,row)=>{
+   if(row.metadata.kind!=='chat')throw new Error('STALE_OPERATION');
+   return runLocalLanguage(action,text,{current:()=>current()&&authority.current(),verified:action=>authority.verified(action)},lease);
+  });
  }
  async resolveChatSource(thread:string,revision:number,turn:string,ref:unknown,signal:AbortSignal){
   return this.run('retrieve',ctx=>resolveChatSource(this.repo,ctx,thread,revision,turn,ref),signal);

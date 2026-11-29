@@ -1,11 +1,13 @@
-/// <reference types="vite/client" />
+import './pdf-worker-shim';
+import { WorkerMessageHandler } from 'pdfjs-dist/build/pdf.worker.mjs';
 import { getDocument,GlobalWorkerOptions } from 'pdfjs-dist';
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { serveWorker } from '../core/contracts/worker-codec';
 import { localBinaryCodec,unpackLocal,encodeResult } from '../core/knowledge/local-processing';
 import { z } from 'zod';
 const selection=z.object({start:z.number().int().min(1).max(100),end:z.number().int().min(1).max(100)}).strict();
-GlobalWorkerOptions.workerSrc=workerUrl;
+(globalThis as {pdfjsWorker?:unknown}).pdfjsWorker={WorkerMessageHandler};
+GlobalWorkerOptions.workerSrc='pdfjs-fake-worker';
+GlobalWorkerOptions.workerPort=null;
 const endpoint=globalThis as unknown as Parameters<typeof serveWorker>[0];
 serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
  const {metadata,bytes}=unpackLocal(packet),{start,end}=selection.parse(metadata);
@@ -13,15 +15,17 @@ serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
  const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new Uint8Array(bytes))),b=>b.toString(16).padStart(2,'0')).join('');
  const options={data:new Uint8Array(bytes),disableAutoFetch:true,disableStream:true,disableRange:true,
   useWorkerFetch:false,useSystemFonts:false,disableFontFace:true,useWasm:false,isEvalSupported:false,
-  stopAtErrors:true,enableXfa:false,verbosity:0};
- const nested=new Worker(workerUrl,{type:'module'});
- GlobalWorkerOptions.workerPort=nested;
+  disableWorkerRendering:true,stopAtErrors:true,enableXfa:false,verbosity:0};
+ GlobalWorkerOptions.workerSrc='pdfjs-fake-worker';
+ GlobalWorkerOptions.workerPort=null;
  const loading=getDocument(options);
- const stop=()=>{void loading.destroy().catch(()=>{});nested.terminate();};
+ const stop=()=>{void loading.destroy().catch(()=>{});};
  ctx.signal.addEventListener('abort',stop,{once:true});
  const check=()=>{if(ctx.signal.aborted||performance.now()>=ctx.deadline)throw new Error('CANCELLED');};
+ const encoder=new TextEncoder();
  try{
   const doc=await loading.promise;check();
+  if(doc.numPages<1)throw new Error('INVALID_INPUT');
   if(doc.numPages>100||end>doc.numPages)throw new Error('QUOTA');
   const pages:{page:number;text:string}[]=[],missing:number[]=[];
   let chars=0,totalBytes=0;
@@ -38,7 +42,7 @@ serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
        for(const item of part.value.items){
         if(!('str' in item))continue;
         const piece=item.str+(item.hasEOL?'\n':' ');
-        chars+=piece.length;totalBytes+=new TextEncoder().encode(piece).length;
+        chars+=piece.length;totalBytes+=encoder.encode(piece).length;
         if(chars>131072||totalBytes>131072)throw new Error('QUOTA');
         text+=piece;
        }
@@ -57,6 +61,6 @@ serveWorker(endpoint,localBinaryCodec,async(packet,ctx)=>{
    status:!pages.some(p=>p.text.trim())?'no-text':partial?'partial':'text'});
  }finally{
   ctx.signal.removeEventListener('abort',stop);
-  try{await loading.destroy();}finally{GlobalWorkerOptions.workerPort=null;nested.terminate();}
+  await loading.destroy().catch(()=>{});
  }
 });

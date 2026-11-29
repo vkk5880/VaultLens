@@ -17,7 +17,10 @@ export async function prepareSessionServices() {
   auth(app: FirebaseApp, registry: ServiceRegistry) {
    if (registry.signal.aborted) throw new Error('CANCELLED');
    // No sign-in, popup, redirect, persistence or logout network operation here.
-   return authSdk.initializeAuth(app, { persistence: authSdk.inMemoryPersistence });
+   return authSdk.initializeAuth(app, {
+    persistence: authSdk.inMemoryPersistence,
+    popupRedirectResolver: authSdk.browserPopupRedirectResolver,
+   });
   },
   firestore(app: FirebaseApp, registry: ServiceRegistry, syncVerified: boolean) {
    if (registry.signal.aborted || syncVerified !== true) throw new Error('POLICY_DENIED');

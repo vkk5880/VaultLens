@@ -1,0 +1,266 @@
+/* Scoped Encrypted Sync Account & Tier Settings styles (UI-13.05) */
+
+.vl-sync-card {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.vl-sync-card__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-sync-card__lead,
+.vl-sync-card__footnote {
+  margin: 0;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  color: var(--color-muted);
+}
+
+.vl-sync-account-identity {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  background-color: var(--color-cloud-surface);
+  border: 1px solid var(--color-cloud);
+  color: var(--color-cloud-text);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+
+.vl-sync-card__footnote {
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-heading);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+}
+
+.vl-sync-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-sync-tiers {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-sync-status {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+.vl-sync-status--warning {
+  background-color: var(--color-warning-surface);
+  border-color: var(--color-warning);
+  color: var(--color-warning-text);
+}
+
+.vl-sync-status--info {
+  background-color: var(--color-cloud-surface);
+  border-color: var(--color-cloud);
+  color: var(--color-cloud-text);
+}
+
+.vl-sync-status--empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  margin: -1px;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+/* Operational Sync & Recovery Panels (UI-13.06) */
+
+.vl-sync-stack,
+.vl-sync-ops {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.vl-sync-summary__pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-sync-picker,
+.vl-sync-vault-stage {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-sync-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.vl-sync-panel__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-sync-form {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-sync-mono-field {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  overflow-wrap: anywhere;
+}
+
+.vl-sync-queue-list,
+.vl-sync-action-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-sync-queue-card,
+.vl-sync-action-row {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  min-width: 0;
+}
+
+.vl-sync-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.vl-sync-queue-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-button);
+  font-weight: var(--font-weight-nav);
+}
+
+/* Wide Side-by-Side / Stacked Conflict Review Modal (UI-13.07) */
+
+.vl-sync-conflict-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.vl-sync-conflict-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+@media (min-width: 768px) {
+  .vl-sync-conflict-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.vl-sync-conflict-summary {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+
+.vl-sync-conflict-summary__title {
+  font-weight: var(--font-weight-nav);
+}
+
+.vl-sync-conflict-summary__snippet {
+  color: var(--color-muted);
+}
+
+.vl-sync-conflict-pane {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+  background-color: var(--color-surface-muted);
+}
+
+.vl-sync-conflict-editor {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
+
+.vl-sync-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-sync-tiers .vl-switch__row {
+    min-height: var(--touch-target-min);
+  }
+
+  .vl-sync-tiers .vl-switch__input {
+    min-width: var(--touch-target-min);
+    min-height: var(--touch-target-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-sync-tiers .vl-switch__track,
+  .vl-sync-tiers .vl-switch__thumb {
+    transition: none;
+  }
+}

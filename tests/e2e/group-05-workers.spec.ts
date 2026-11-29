@@ -365,3 +365,184 @@ test('Group 05 workers run real CSV, DuckDB-Wasm analytics, PDF.js, and Office e
     recorder.dispose();
   }
 });
+
+test('FIX-06: CSV export produces zero download, ObjectURL, clipboard, or network effects under Device Only, policy tightening, cross-tab revocation, and stale source', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  if (!baseURL) throw new Error('Missing explicit target');
+  await context.addInitScript(() => {
+    const state = { csvBlobUrls: [] as string[], clipboardCalls: 0 };
+    (window as unknown as { __fix06Spy?: typeof state }).__fix06Spy = state;
+
+    const origCreateObjectURL = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = (obj: Blob | MediaSource) => {
+      if (obj instanceof Blob && obj.type.includes('csv')) {
+        state.csvBlobUrls.push(obj.type);
+      }
+      return origCreateObjectURL(obj);
+    };
+
+    const clip = navigator.clipboard;
+    if (clip && typeof clip.writeText === 'function') {
+      const origWriteText = clip.writeText.bind(clip);
+      clip.writeText = (text: string) => {
+        state.clipboardCalls += 1;
+        return origWriteText(text);
+      };
+    }
+  });
+
+  const recorder = recordRequests(context, new URL(baseURL).origin);
+  let downloads = 0;
+  const onDownload = () => {
+    downloads += 1;
+  };
+  page.on('download', onDownload);
+
+  try {
+    await page.goto('/');
+    const knowledge = page.getByRole('region', { name: 'Local knowledge' });
+    await expect(knowledge.getByText('Local storage ready.')).toBeVisible();
+
+    const nav = page.getByRole('navigation', { name: 'Workspace sections' });
+    await nav.getByRole('button', { name: 'Knowledge' }).click();
+    await expect(nav.getByRole('button', { name: 'Knowledge' })).toHaveAttribute('aria-current', 'page');
+
+    await knowledge.getByLabel('Record type').selectOption('document');
+    await knowledge.getByLabel('Title', { exact: true }).fill('FIX-06 Scoped Ledger');
+    await knowledge.getByLabel('Content', { exact: true }).fill('Scoped export lifecycle fixture');
+    await knowledge.getByRole('button', { name: 'Save document' }).click();
+    await knowledge.getByRole('button', { name: /FIX-06 Scoped Ledger/ }).click();
+
+    const attachments = knowledge.getByRole('region', { name: 'Document attachments' });
+    const csvPayload = [
+      'category,amount',
+      '"=cmd|""/C calc""!A0",12.50',
+      'Ops,87.50',
+    ].join('\n');
+    await attachments.getByLabel('Select local file').setInputFiles({
+      name: 'fix06-ledger.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from(csvPayload, 'utf8'),
+    });
+    page.once('dialog', dialog => void dialog.accept());
+    await attachments.getByRole('button', { name: 'Attach original' }).click();
+
+    const csvPanel = attachments.getByRole('region', { name: 'CSV import and analysis' });
+    const confirmLedgerDataset = async (panel: typeof csvPanel) => {
+      await panel.getByRole('button', { name: 'Inspect CSV' }).click();
+      const amountFieldset = panel.locator('fieldset.vl-analytics-col-card', { hasText: 'amount (c2)' });
+      await amountFieldset.getByLabel('Type').selectOption('decimal');
+      await amountFieldset.getByLabel('Decimal scale').fill('2');
+      await amountFieldset.getByLabel('Currency (optional ISO code)').fill('USD');
+      await panel.getByRole('button', { name: 'Validate typed rows' }).click();
+      await expect(panel.getByText('2 accepted; 0 rejected.')).toBeVisible();
+      await panel.getByRole('button', { name: 'Confirm immutable dataset' }).click();
+    };
+    await confirmLedgerDataset(csvPanel);
+
+    const analysis = csvPanel.getByRole('region', { name: 'Local CSV analysis' });
+    await analysis.getByLabel('Operation').selectOption('sum');
+    await analysis.getByLabel('Column').selectOption('c2');
+    await analysis.getByLabel('Group by').selectOption('c1');
+    await analysis.getByRole('button', { name: 'Calculate locally' }).click();
+
+    const results = analysis.getByRole('region', { name: 'Analytics results' });
+    await expect(results).toBeVisible({ timeout: 20_000 });
+    await expect(results.getByText('87.50')).toBeVisible();
+    await expect(results.getByText('12.50')).toBeVisible();
+
+    // 1. Default Device Only + NEVER egress denies CSV export with zero side effects
+    await results.getByRole('button', { name: 'Export formula-neutral CSV' }).click();
+    await expect(results.getByText('CSV export denied by privacy policy or stale source.')).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'Confirm authorized CSV export' })).toHaveCount(0);
+
+    // 2. Upgrading record policy to APPROVED_CLOUD while Device Only remains active still denies export
+    const policy = knowledge.getByRole('region', { name: 'Record privacy' });
+    await policy.getByLabel('Allowed transfer').selectOption('APPROVED_CLOUD');
+    await policy.getByRole('checkbox').check();
+    await policy.getByRole('button', { name: 'Apply reviewed permission' }).click();
+    await page.getByRole('dialog', { name: 'Confirm record privacy change' }).getByRole('button', { name: 'Confirm permission change' }).click();
+    await expect(policy.getByText('Privacy permission updated.')).toBeVisible();
+
+    await confirmLedgerDataset(csvPanel);
+    await analysis.getByLabel('Operation').selectOption('sum');
+    await analysis.getByLabel('Column').selectOption('c2');
+    await analysis.getByLabel('Group by').selectOption('c1');
+    await analysis.getByRole('button', { name: 'Calculate locally' }).click();
+    await expect(results).toBeVisible({ timeout: 20_000 });
+    await results.getByRole('button', { name: 'Export formula-neutral CSV' }).click();
+    await expect(results.getByText('CSV export denied by privacy policy or stale source.')).toBeVisible();
+
+    // 3. Cross-tab policy tightening (APPROVED_CLOUD -> NEVER) invalidates Tab 1 and denies export
+    const tab2 = await context.newPage();
+    let tab2Downloads = 0;
+    const onTab2Download = () => {
+      tab2Downloads += 1;
+    };
+    tab2.on('download', onTab2Download);
+    try {
+      await tab2.goto('/');
+      const k2 = tab2.getByRole('region', { name: 'Local knowledge' });
+      await expect(k2.getByText('Local storage ready.')).toBeVisible();
+      const nav2 = tab2.getByRole('navigation', { name: 'Workspace sections' });
+      await nav2.getByRole('button', { name: 'Knowledge' }).click();
+      await k2.getByRole('button', { name: /FIX-06 Scoped Ledger/ }).click();
+      const policy2 = k2.getByRole('region', { name: 'Record privacy' });
+      await expect(policy2.getByLabel('Allowed transfer')).toHaveValue('APPROVED_CLOUD');
+
+      await policy2.getByLabel('Allowed transfer').selectOption('NEVER');
+      await policy2.getByRole('button', { name: 'Apply reviewed permission' }).click();
+      await tab2.getByRole('dialog', { name: 'Confirm record privacy change' }).getByRole('button', { name: 'Confirm permission change' }).click();
+      await expect(policy2.getByText('Privacy permission updated.')).toBeVisible();
+
+      // BroadcastChannel closes Tab 1's stale selection
+      await expect(knowledge.getByRole('region', { name: 'Record privacy' })).toHaveCount(0);
+      expect(tab2Downloads).toBe(0);
+      const tab2Spy = await tab2.evaluate(() => (window as unknown as { __fix06Spy: { csvBlobUrls: string[]; clipboardCalls: number } }).__fix06Spy);
+      expect(tab2Spy).toEqual({ csvBlobUrls: [], clipboardCalls: 0 });
+    } finally {
+      tab2.off('download', onTab2Download);
+      await tab2.close();
+    }
+
+    // 4. Re-open tightened record, verify NEVER policy denies export with zero effects
+    await knowledge.getByRole('button', { name: /FIX-06 Scoped Ledger/ }).click();
+    await expect(policy.getByLabel('Allowed transfer')).toHaveValue('NEVER');
+    await confirmLedgerDataset(csvPanel);
+    await analysis.getByRole('button', { name: 'Calculate locally' }).click();
+    await expect(results).toBeVisible({ timeout: 20_000 });
+    await results.getByRole('button', { name: 'Export formula-neutral CSV' }).click();
+    await expect(results.getByText('CSV export denied by privacy policy or stale source.')).toBeVisible();
+
+    // 5. Switch to Analytics view while rev 2 manifest is current and confirm export stays denied
+    await nav.getByRole('button', { name: 'Analytics' }).click();
+    const analyticsSection = page.getByRole('region', { name: 'Analytics workspace' });
+    await analyticsSection.getByRole('button', { name: /FIX-06 Scoped Ledger/ }).click();
+    await analyticsSection.getByRole('button', { name: 'Calculate locally' }).click();
+    const analyticsResults = analyticsSection.getByRole('region', { name: 'Analytics results' });
+    await expect(analyticsResults).toBeVisible({ timeout: 20_000 });
+    await analyticsResults.getByRole('button', { name: 'Export formula-neutral CSV' }).click();
+    await expect(analyticsResults.getByText('CSV export denied by privacy policy or stale source.')).toBeVisible();
+
+    // 6. Bump source revision (rev 4 -> rev 5) in Knowledge and verify stale revision tears down prior export surface with zero effects
+    await nav.getByRole('button', { name: 'Knowledge' }).click();
+    await knowledge.getByRole('button', { name: /FIX-06 Scoped Ledger/ }).click();
+    await knowledge.getByRole('form', { name: 'Edit local record' }).getByLabel('Title', { exact: true }).fill('FIX-06 Scoped Ledger Revised');
+    await knowledge.getByRole('button', { name: 'Save revision' }).click();
+    await expect(knowledge.getByText(/^Revision 5\b/).first()).toBeVisible();
+    await expect(knowledge.getByRole('region', { name: 'Analytics results' })).toHaveCount(0);
+    await expect(knowledge.getByRole('button', { name: 'Export formula-neutral CSV' })).toHaveCount(0);
+
+    expect(downloads).toBe(0);
+    const spy = await page.evaluate(() => (window as unknown as { __fix06Spy: { csvBlobUrls: string[]; clipboardCalls: number } }).__fix06Spy);
+    expect(spy).toEqual({ csvBlobUrls: [], clipboardCalls: 0 });
+    expect(recorder.overflowed).toBe(false);
+    expect(recorder.observations.filter(r => r.category === 'external')).toEqual([]);
+  } finally {
+    page.off('download', onDownload);
+    recorder.dispose();
+  }
+});

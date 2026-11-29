@@ -30,7 +30,9 @@ export async function prepareCleanupAdapter(db:Firestore,destination:string,uid:
    return g;
   };
   const status=await sdk.runTransaction(db,async tx=>{
-   check();const s=remoteSettings.parse((await tx.get(settings)).data());check();
+   check();const settingsSnap=await tx.get(settings);check();
+   if(!settingsSnap.exists())return 'complete' as const;
+   const s=remoteSettings.parse(settingsSnap.data());
    const existing=await tx.get(grant);check();
    if(existing.exists()){
     const g=matching(existing.data());

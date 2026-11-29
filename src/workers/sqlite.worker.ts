@@ -7,6 +7,8 @@ const endpoint=globalThis as unknown as Parameters<typeof serveWorker>[0];
 serveWorker(endpoint,indexCodec,async(input,context)=>{
  const check=()=>{if(context.signal.aborted||performance.now()>=context.deadline)throw new Error('CANCELLED');};
  check();
+ const match=ftsQuery(input.query);
+ if(!match||input.rows.length===0)return {results:[]};
  const sqlite=await sqlite3InitModule({print:()=>{},printErr:()=>{}});
  check();
  // Disposable exact corpus, not the persistent OPFS index. No shared ranking statistics.
@@ -20,9 +22,8 @@ serveWorker(endpoint,indexCodec,async(input,context)=>{
    db.exec({sql:'INSERT INTO lexical VALUES (?,?)',bind:[row.id,row.body]});
   }
   db.exec('COMMIT');
-  const match=ftsQuery(input.query);
   const results:{id:string;score:number}[]=[];
-  if(match)db.exec({sql:'SELECT id, -bm25(lexical) AS score FROM lexical WHERE lexical MATCH ? ORDER BY score DESC,id LIMIT ?',bind:[match,input.limit],
+  db.exec({sql:'SELECT id, -bm25(lexical) AS score FROM lexical WHERE lexical MATCH ? ORDER BY score DESC,id LIMIT ?',bind:[match,input.limit],
    rowMode:'object',callback:row=>{
     check();const data=row as {id:unknown;score:unknown};
     if(typeof data.id!=='string'||typeof data.score!=='number'||!Number.isFinite(data.score))throw new Error('INVALID_RESULT');

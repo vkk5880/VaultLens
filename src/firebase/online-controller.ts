@@ -36,7 +36,7 @@ type Prepared=Readonly<{
 export class FirebaseOnlineController{
  #lifetime:AbortController|undefined;
  #ready=false;
- #handles:{app:FirebaseApp;check:AppCheck;registry:ServiceRegistry}|undefined;
+ #handles:{app:FirebaseApp;check:AppCheck|null;registry:ServiceRegistry}|undefined;
  #remote:ReturnType<Prepared['remote']>|undefined;
  constructor(private readonly db:KnowledgeDb,private readonly runtime:PrivacyRuntime,
   private readonly session:OnlineSession,private readonly adapters:Map<string,TransportAdapter>,
@@ -76,8 +76,19 @@ export class FirebaseOnlineController{
     });
     const handles=this.#handles;
     if(!handles||ticket.aborted)throw new Error('CANCELLED');
-    const result=await this.prepared.token(handles.check,false);
-    if(!result.token||ticket.aborted||handles.registry.signal.aborted||!this.target.current())throw new Error('ATTESTATION_DENIED');
+    if(handles.check!==null){
+     const tokenAbort=AbortSignal.any([ticket,AbortSignal.timeout(10000)]);
+     const result=await new Promise<Awaited<ReturnType<Prepared['token']>>>((resolve,reject)=>{
+      const onAbort=()=>reject(new Error('ATTESTATION_DENIED'));
+      tokenAbort.addEventListener('abort',onAbort,{once:true});
+      this.prepared.token(handles.check!,false).then(resolve,()=>reject(new Error('ATTESTATION_DENIED')))
+       .finally(()=>tokenAbort.removeEventListener('abort',onAbort));
+      if(tokenAbort.aborted)onAbort();
+     });
+     if(!result.token||ticket.aborted||handles.registry.signal.aborted||!this.target.current())throw new Error('ATTESTATION_DENIED');
+    }else if(ticket.aborted||handles.registry.signal.aborted||!this.target.current()){
+     throw new Error('CANCELLED');
+    }
     return true;
    });
    if(combined.aborted||this.#lifetime!==lifetime||!this.#handles||this.#handles.registry.signal.aborted||
@@ -94,7 +105,7 @@ export class FirebaseOnlineController{
    const binding=this.runtime.binding(ctx,[]);
    const snapshot=await dispatchControl(this.runtime,this.adapters,this.control('config'),ctx,binding,explicit,ticket=>{
     if(ticket.aborted||handles.registry.signal.aborted||!this.target.current())throw new Error('CANCELLED');
-    this.#remote??=this.prepared.remote(handles.app,handles.registry);
+    this.#remote??=this.prepared.remote(handles.app,handles.registry,this.target.verifiedModels[0]);
     return this.#remote.begin(ticket);
    });
    if(!snapshot)throw new Error('CONFIG_UNAVAILABLE');

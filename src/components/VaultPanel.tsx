@@ -1,29 +1,178 @@
-import {useEffect,useState,useSyncExternalStore} from 'react';
-import type {LocalWorkspace} from '../core/knowledge/local-workspace';
-import type {VaultWorkspace} from '../core/knowledge/vault-workspace';
-import {VaultDrawer} from './VaultDrawer';
-import {VaultRecords} from './VaultRecords';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import type { VaultWorkspace } from '../core/knowledge/vault-workspace';
+import { UiBanner, UiProgress } from './UiFeedback';
+import { VaultDrawer } from './VaultDrawer';
+import type { VaultLockNotice } from './VaultDrawer';
+import { VaultRecords } from './VaultRecords';
+import './vault.css';
 
-export function VaultPanel({workspace,onChanged,onLock}:{workspace:LocalWorkspace;onChanged?:()=>Promise<void>;onLock?:()=>void}){
- const [vault,setVault]=useState<VaultWorkspace|null>(null),[unavailable,setUnavailable]=useState(false);
- useEffect(()=>{
-  let active=true;
-  void workspace.openVault().then(v=>{if(active)setVault(v);}).catch(()=>{if(active)setUnavailable(true);});
-  return()=>{active=false;};
- },[workspace]);
- if(!vault)return <section aria-label="Vault"><h2>Vault</h2><p>{unavailable?'Secure Vault unavailable.':'Opening Vault…'}</p></section>;
- return <ConnectedVault vault={vault} workspace={workspace} {...(onChanged?{onChanged}:{})} {...(onLock?{onLock}:{})}/>;
+export interface VaultPanelProps {
+  workspace: LocalWorkspace;
+  onChanged?: (() => Promise<void>) | undefined;
+  onLock?: (() => void) | undefined;
 }
-function ConnectedVault({vault,workspace,onChanged,onLock}:{vault:VaultWorkspace;workspace:LocalWorkspace;onChanged?:()=>Promise<void>;onLock?:()=>void}){
- const view=useSyncExternalStore(vault.subscribe,vault.snapshot,vault.snapshot);
- const [transition,setTransition]=useState('');
- useEffect(()=>{setTransition('');if(!view.unlocked)onLock?.();},[view.generation,view.unlocked,onLock]);
- return <VaultDrawer configured={view.configured} unlocked={view.unlocked} pending={view.pending}
-  onUnlock={(password,setup)=>vault.unlock(password,setup)} onLock={()=>vault.lock()}>
-  {view.unlocked&&<VaultRecords key={view.generation} vault={vault} moveEnabled={workspace.vaultMovesEnabled} syncEnabled={workspace.syncEnabled}
-   onSync={async(id,rev)=>{await workspace.stageVaultSync(id,rev,true);}}
-   onReverse={async(id,rev)=>{const result=await workspace.moveToNormal(id,rev,true);await onChanged?.();setTransition(result.cleanup==='cleaned'?'Moved to Normal storage; cleanup complete.':'Move committed; cleanup remains pending.');}}
-   onResume={async()=>{const result=await workspace.resumeVaultMoves();await onChanged?.();setTransition(result.remaining?`${result.remaining} Vault transitions remain pending.`:'No pending Vault transitions.');}}/>}
-  {view.unlocked&&transition&&<p role="status">{transition}</p>}
- </VaultDrawer>;
+
+export function VaultPanel({ workspace, onChanged, onLock }: VaultPanelProps) {
+  const [vault, setVault] = useState<VaultWorkspace | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setVault(null);
+    setUnavailable(false);
+    void workspace
+      .openVault()
+      .then(instance => {
+        if (active) setVault(instance);
+      })
+      .catch(() => {
+        if (active) setUnavailable(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [workspace]);
+
+  if (!vault) {
+    return (
+      <section aria-label="Vault" className="vl-vault-root">
+        <h2 className="vl-heading-page">Vault</h2>
+        {unavailable ? (
+          <UiBanner
+            tone="danger"
+            title="Secure Vault unavailable."
+            message="Local encrypted Vault storage could not be opened on this device."
+          />
+        ) : (
+          <div className="vl-card vl-vault-opening">
+            <UiProgress variant="spinner" label="Opening Vault…" />
+          </div>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <ConnectedVault
+      vault={vault}
+      workspace={workspace}
+      onChanged={onChanged}
+      onLock={onLock}
+    />
+  );
+}
+
+function ConnectedVault({
+  vault,
+  workspace,
+  onChanged,
+  onLock,
+}: {
+  vault: VaultWorkspace;
+  workspace: LocalWorkspace;
+  onChanged?: (() => Promise<void>) | undefined;
+  onLock?: (() => void) | undefined;
+}) {
+  const view = useSyncExternalStore(vault.subscribe, vault.snapshot, vault.snapshot);
+  const subscribeSync =
+    typeof workspace.syncSubscribe === 'function' ? workspace.syncSubscribe : () => () => {};
+  const getVaultSyncReady = () =>
+    workspace.syncSelected === undefined && workspace.syncTiers === undefined
+      ? Boolean(workspace.syncEnabled)
+      : Boolean(workspace.syncEnabled && workspace.syncSelected && workspace.syncTiers?.vault);
+  const vaultSyncEnabled = useSyncExternalStore(
+    subscribeSync,
+    getVaultSyncReady,
+    getVaultSyncReady,
+  );
+  const [transition, setTransition] = useState('');
+  const [lockNotice, setLockNotice] = useState<VaultLockNotice | null>(null);
+  const onLockRef = useRef(onLock);
+  onLockRef.current = onLock;
+
+  useEffect(() => {
+    if (!view.unlocked || view.pending) {
+      setTransition('');
+    } else {
+      setLockNotice(null);
+    }
+    if (!view.unlocked) {
+      onLockRef.current?.();
+    }
+  }, [view.generation, view.unlocked, view.pending]);
+
+  const showUnlocked = view.unlocked && !view.pending;
+
+  return (
+    <VaultDrawer
+      configured={view.configured}
+      unlocked={view.unlocked}
+      pending={view.pending}
+      storageReady={true}
+      lockNotice={lockNotice}
+      onClearLockNotice={() => setLockNotice(null)}
+      onUnlock={(password, setup) => vault.unlock(password, setup)}
+      onLock={() => vault.lock()}
+    >
+      {showUnlocked ? (
+        <>
+          <VaultRecords
+            key={view.generation}
+            vault={vault}
+            moveEnabled={workspace.vaultMovesEnabled}
+            syncEnabled={vaultSyncEnabled}
+            onStatus={message => setTransition(message)}
+            onPasswordOutcome={outcome => {
+              if (outcome === 'success') {
+                setTransition('');
+                setLockNotice({
+                  tone: 'info',
+                  message:
+                    'Vault passphrase updated and Vault locked. Unlock with your new passphrase.',
+                });
+              } else if (!vault.snapshot().unlocked) {
+                setTransition('');
+                setLockNotice({
+                  tone: 'danger',
+                  message:
+                    'Current passphrase was incorrect. Your Vault passphrase was not changed.',
+                });
+              }
+            }}
+            onSync={async (id, rev) => {
+              await workspace.stageVaultSync(id, rev, true);
+            }}
+            onReverse={async (id, rev) => {
+              const result = await workspace.moveToNormal(id, rev, true);
+              await onChanged?.();
+              setTransition(
+                result.cleanup === 'cleaned'
+                  ? 'Moved to Normal storage; cleanup complete.'
+                  : 'Move committed; cleanup remains pending.',
+              );
+            }}
+            onResume={async () => {
+              const result = await workspace.resumeVaultMoves();
+              await onChanged?.();
+              setTransition(
+                result.remaining
+                  ? `${result.remaining} Vault transitions remain pending.`
+                  : 'No pending Vault transitions.',
+              );
+            }}
+          />
+          <div
+            role="status"
+            aria-live="polite"
+            className={
+              transition ? 'vl-vault-status' : 'vl-vault-status vl-vault-status--empty'
+            }
+          >
+            {transition}
+          </div>
+        </>
+      ) : null}
+    </VaultDrawer>
+  );
 }

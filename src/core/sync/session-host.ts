@@ -49,27 +49,37 @@ import type {SyncEncryptionAccess} from './sync-crypto';
 import type {KeyEnvelope} from '../crypto/key-envelope';
 import type {VaultSession} from '../crypto/vault-session';
 import {BackupExports} from '../storage/backup-export';
+import type {DerivedAnalyticsExportProof} from '../policy/effect-authority';
+import {createDerivedAnalyticsExportEffect} from '../tools/analytics-export';
 
 type Control=Extract<ScopedEffect,{purpose:'sync-control'}>;
 type Approved={effect:ScopedEffect;binding:GrantBinding;check:()=>boolean};
+type DerivedAnalyticsIntent={receipt:DerivedAnalyticsExportProof;effect:Extract<ScopedEffect,{purpose:'user-transfer';encoding:'derived-analytics-csv'}>;check:()=>boolean};
 export interface SyncRelease {
  current():boolean;
  authDestination:string;
  firestoreDestination:string;
  backupCurrent?():boolean;
 }
+export interface ConnectedSyncAccount {
+ readonly uid:string;
+ readonly email:string|null;
+ readonly displayName:string|null;
+}
 /** Trusted host composition. UI sees only outcomes, not Firebase handles, grants or keys.
  * All actual SDK initialization and network methods run inside an admitted effect.
  */
 export class SyncSessionHost{
  readonly adapters=new Map<string,EffectAdapter>();
- readonly accounts=new AccountScope(()=>{this.#selection=null;this.#proof=null;});
+ readonly accounts=new AccountScope(()=>{this.#selection=null;this.#account=null;this.#proof=null;});
  readonly keys:NormalKeyStore;
  readonly backups:BackupExports;
  #listeners=new Set<()=>void>();
  #selection:AccountSelection|null=null;
+ #account:ConnectedSyncAccount|null=null;
  #proof:VaultQueueProof|null=null;
  #intent:Approved|null=null;
+ #derivedAnalytics:DerivedAnalyticsIntent|null=null;
  #queueBusy=false;
  #auth:Auth|null=null;
  #firestore:Firestore|null=null;
@@ -84,12 +94,16 @@ export class SyncSessionHost{
  subscribe=(listener:()=>void)=>{this.#listeners.add(listener);return ()=>{this.#listeners.delete(listener);};};
  private changed(){for(const listener of this.#listeners)try{listener();}catch{/* UI cannot authorize an effect */}}
  get selection(){return this.#selection;}
+ get account():ConnectedSyncAccount|null{return this.#selection&&this.selected(this.#selection)?this.#account:null;}
  get enabled(){return this.release.current();}
  private get runtime(){if(!this.#runtime)throw new Error('POLICY_DENIED');return this.#runtime;}
  private selected(s:AccountSelection){return this.release.current()&&this.accounts.current(s)&&selectedGoogleIdentity(this.#auth?.currentUser??null)?.uid===s.uid;}
  private exact(effect:ScopedEffect,binding:GrantBinding){
   const intent=this.#intent;
-  return !!intent&&intent.check()&&(effect.purpose==='backup-export'?this.release.backupCurrent?.()===true:this.release.current())&&canonicalEffect(intent.effect)===canonicalEffect(effect)&&
+  const releaseOk=effect.purpose==='backup-export'?this.release.backupCurrent?.()===true:
+   effect.purpose==='user-transfer'&&'encoding' in effect&&effect.encoding==='derived-analytics-csv'?
+    this.#derivedAnalytics!==null&&this.#derivedAnalytics.check():this.release.current();
+  return !!intent&&intent.check()&&releaseOk&&canonicalEffect(intent.effect)===canonicalEffect(effect)&&
    JSON.stringify(intent.binding)===JSON.stringify(binding);
  }
  async verify(effect:ScopedEffect,binding:GrantBinding):Promise<Omit<EffectApproval,'humanConfirmed'>|null>{
@@ -114,6 +128,12 @@ export class SyncSessionHost{
   verifySyncRead:async(request:EffectRequest,effect:ScopedEffect)=>effect.purpose==='sync-read'&&this.exact(effect,request.binding)&&!!this.#selection&&
    this.selected(this.#selection)&&this.accounts.enabled(this.#selection,effect.tier)&&effect.uid===this.#selection.uid,
   verifyBackupExport:async(request:EffectRequest,effect:ScopedEffect)=>this.exact(effect,request.binding)&&await this.backups.verify(request,effect),
+  verifyDerivedAnalyticsExport:async(request:EffectRequest,effect:ScopedEffect)=>{
+   const current=this.#derivedAnalytics;
+   if(!current||!current.check()||canonicalEffect(current.effect)!==canonicalEffect(effect)||
+    request.binding.sources.length!==1||JSON.stringify(request.binding.sources[0])!==JSON.stringify(current.receipt.source))return null;
+   return current.receipt;
+  },
   verifyCiphertext:async(request:EffectRequest,effect:ScopedEffect)=>{
    const s=this.#selection;if(!s||!this.selected(s)||effect.purpose!=='sync'||!this.exact(effect,request.binding))return false;
    const op=parseBrokerEnvelope(effect.envelope);
@@ -122,8 +142,80 @@ export class SyncSessionHost{
   }
  };
  invalidate(){
-  this.#intent=null;this.#proof=null;this.backups.clear();this.adapters.clear();this.#auth=null;this.#firestore=null;
-  if(this.#selection)this.accounts.clear();this.#selection=null;this.changed();
+  this.#intent=null;this.#derivedAnalytics=null;this.#proof=null;this.backups.clear();this.adapters.clear();this.#auth=null;this.#firestore=null;
+  this.#controller?.close();
+  if(this.#selection)this.accounts.clear();this.#selection=null;this.#account=null;this.changed();
+ }
+ async exportDerivedAnalytics(
+  receipt:DerivedAnalyticsExportProof,
+  approve:(review:{filename:string;csv:string;bytes:number;source:Source})=>Promise<boolean>|boolean,
+  check:()=>boolean,
+  signal:AbortSignal,
+ ){
+  if(this.#intent||this.#derivedAnalytics||signal.aborted||!check()||this.runtime.strict.state!=='ONLINE_ALLOWED'||
+   this.adapters.has('analytics:csv-export')){
+   return {status:'denied' as const,potentiallySent:false};
+  }
+  const effect=createDerivedAnalyticsExportEffect(receipt);
+  const bytes=new TextEncoder().encode(effect.content).length;
+  const filename='analytics-rev-'+receipt.source.revision+'.csv';
+  const confirmed=await approve({filename,csv:effect.content,bytes,source:receipt.source});
+  if(confirmed!==true||signal.aborted||!check()||this.runtime.strict.state!=='ONLINE_ALLOWED'){
+   return {status:'cancelled' as const,potentiallySent:false};
+  }
+  let ctx:Parameters<PrivacyRuntime['finish']>[0]|undefined;
+  let intent:Approved|undefined;
+  let derived:DerivedAnalyticsIntent|undefined;
+  try{
+   ctx=await this.runtime.operation('export',60000,signal);
+   const binding=this.runtime.binding(ctx,[receipt.source]);
+   const activeCtx=ctx;
+   const scopeCheck=()=>check()&&this.runtime.current(activeCtx,binding)&&this.runtime.strict.state==='ONLINE_ALLOWED';
+   intent={effect,binding,check:scopeCheck};
+   derived={receipt,effect,check:scopeCheck};
+   let delivered=false;
+   this.#intent=intent;
+   this.#derivedAnalytics=derived;
+   this.adapters.set('analytics:csv-export',{
+    purpose:'user-transfer',
+    operation:'file-export',
+    encoding:'derived-analytics-csv',
+    maxBytes:262144,
+    begin:async(admittedEffect,ticket)=>{
+     if(delivered||ticket.aborted||!scopeCheck()||admittedEffect.purpose!=='user-transfer'||
+      !('encoding' in admittedEffect)||admittedEffect.encoding!=='derived-analytics-csv'||
+      canonicalEffect(admittedEffect)!==canonicalEffect(effect)){
+      throw new Error('POLICY_DENIED');
+     }
+     const blob=new Blob([admittedEffect.content],{type:'text/csv;charset=utf-8'});
+     const url=URL.createObjectURL(blob);
+     try{
+      const anchor=document.createElement('a');
+      anchor.href=url;anchor.download=filename;anchor.rel='noopener';
+      anchor.style.display='none';
+      if(ticket.aborted)throw new Error('CANCELLED');
+      delivered=true;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      return {status:'complete' as const,receipt:admittedEffect.receiptId};
+     }finally{
+      const revokeDelay=(import.meta as {env?:{MODE?:string}}).env?.MODE==='test'?0:10000;
+      setTimeout(()=>{if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url);},revokeDelay);
+     }
+    },
+   });
+   const grant=await this.runtime.approveEffect(ctx,binding,effect,262144,true);
+   if(!grant)return {status:'denied' as const,potentiallySent:false};
+   return await this.runtime.broker.dispatchEffect(grant,'analytics:csv-export',()=>{});
+  }catch{
+   return {status:'denied' as const,potentiallySent:false};
+  }finally{
+   if(intent&&this.#intent===intent)this.#intent=null;
+   if(derived&&this.#derivedAnalytics===derived)this.#derivedAnalytics=null;
+   this.adapters.delete('analytics:csv-export');
+   if(ctx)this.runtime.finish(ctx);
+  }
  }
  async invoke(effect:ScopedEffect,adapterId:string,binding:GrantBinding,ctx:Parameters<PrivacyRuntime['finish']>[0],check:()=>boolean){
   if(this.#intent||!check()||!this.adapters.has(adapterId))throw new Error('POLICY_DENIED');
@@ -144,7 +236,6 @@ export class SyncSessionHost{
    if(await this.runtime.resumeOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
   }else{
    await this.runtime.boot(signal);
-   if(this.runtime.strict.state!=='STRICT_READY')throw new Error('POLICY_DENIED');
    this.runtime.prepareAccountGeneration(this.accounts.nextGeneration);
    if(await this.runtime.allowOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
   }
@@ -165,13 +256,19 @@ export class SyncSessionHost{
     await this.invoke({purpose:'account-select',destination:this.release.authDestination,provider:'google.com'},'sync:account',binding,ctx,check);
     const result=selected as SelectionOutcome|undefined;
     if(result?.status!=='selected'){await this.disconnect(signal);return result?.status??'unavailable';}
-    const user=selectedGoogleIdentity(this.#auth?.currentUser??null);
+    const currentUser=this.#auth?.currentUser??null;
+    const user=selectedGoogleIdentity(currentUser);
     if(!user||user.uid!==result.identity.uid||await readEpoch(this.db)!==ctx.policyEpoch||!check())throw new Error('STALE_OPERATION');
     this.#selection=this.accounts.select(this.profileId,user,ctx.policyEpoch,true);
     if(this.#selection.generation!==binding.fence.accountGeneration)throw new Error('STALE_OPERATION');
+    this.#account=Object.freeze({uid:user.uid,email:currentUser?.email??null,displayName:currentUser?.displayName??null});
     this.changed();return 'selected';
    }finally{this.adapters.delete('sync:account');this.runtime.finish(ctx);}
-  }catch{await this.disconnect(signal).catch(()=>{});throw new Error('POLICY_DENIED');}
+  }catch(error){
+   await this.disconnect(signal).catch(()=>{});
+   if(error instanceof Error&&['ATTESTATION_DENIED','CANCELLED','STALE_OPERATION'].includes(error.message))throw error;
+   throw new Error('POLICY_DENIED');
+  }
  }
  async disconnect(signal:AbortSignal){
   const old=this.#selection;
@@ -243,11 +340,19 @@ export class SyncSessionHost{
   try{await this.invoke(effect,'sync:inspect',binding,ctx,check);if(!state||!check())throw new Error('STALE_OPERATION');return state;}
   finally{this.adapters.delete('sync:inspect');this.runtime.finish(ctx);}
  }
+ async hasNormalKey():Promise<boolean>{
+  const s=this.#selection;if(!s||!this.selected(s))return false;
+  return this.keys.has(s);
+ }
  async setupNormal(confirmed:boolean,retain:(material:{secret:string;namespace:string;keyId:string;envelope:KeyEnvelope})=>Promise<boolean>){
   const s=this.#selection;if(!s||!confirmed||!this.selected(s))throw new Error('POLICY_DENIED');
+  if(await this.keys.has(s))throw new Error('ALREADY_CONFIGURED');
   const remote=await this.inspect('NORMAL',true,s.signal);
   if(remote.key)throw new Error('RECOVERY_REQUIRED');
-  return this.keys.setup(s,true,retain);
+  const material=await this.keys.setup(s,true,retain);
+  const access=await this.unlockNormal(material.secret);
+  await this.enrollWriter('NORMAL',access,true);
+  return material;
  }
  async unlockNormal(secret:string){
   const s=this.#selection;if(!s||!this.selected(s))throw new Error('POLICY_DENIED');

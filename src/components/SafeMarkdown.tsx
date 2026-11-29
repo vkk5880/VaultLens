@@ -1,5 +1,6 @@
 import { createElement, Fragment, lazy, Suspense, useEffect, useState } from 'react';
 import { canUseStreamdown, parseSafeMarkdown, safeInline } from '../core/policy/safe-content';
+import './streamdown.css';
 
 const StreamdownRenderer = lazy(() => import('./StreamdownRenderer'));
 
@@ -21,23 +22,27 @@ function LiteralMarkdown({ text }: { text: string }) {
       {blocks.map((block, index) => {
         switch (block.kind) {
           case 'heading':
-            return createElement('h' + Math.min(6, block.level + 2), { key: index }, inline(block.text));
+            return createElement(
+              'h' + Math.min(6, block.level + 2),
+              { key: index, className: 'vl-markdown__heading' },
+              inline(block.text),
+            );
           case 'code':
             return (
-              <pre key={index} style={{ overflowX: 'auto' }}>
+              <pre key={index} className="vl-markdown__pre" style={{ overflowX: 'auto' }}>
                 <code>{block.text}</code>
               </pre>
             );
           case 'paragraph':
             return (
-              <p key={index} style={{ whiteSpace: 'pre-wrap' }}>
+              <p key={index} className="vl-markdown__p" style={{ whiteSpace: 'pre-wrap' }}>
                 {inline(block.text)}
               </p>
             );
           case 'list': {
             const Tag = block.ordered ? 'ol' : 'ul';
             return (
-              <Tag key={index}>
+              <Tag key={index} className="vl-markdown__list">
                 {block.items.map((item, i) => (
                   <li key={i}>{inline(item)}</li>
                 ))}
@@ -46,8 +51,8 @@ function LiteralMarkdown({ text }: { text: string }) {
           }
           case 'table':
             return (
-              <div key={index} style={{ overflowX: 'auto' }}>
-                <table>
+              <div key={index} className="vl-markdown__table-wrap" style={{ overflowX: 'auto' }}>
+                <table className="vl-markdown__table">
                   <thead>
                     <tr>
                       {block.header.map((cell, i) => (
@@ -102,7 +107,7 @@ export function SafeMarkdown({
   const allowEnhanced = mounted && (enhanced || streaming) && canUseStreamdown(text);
 
   return (
-    <div aria-label="Markdown preview" style={{ overflowWrap: 'anywhere' }}>
+    <div aria-label="Markdown preview" className="vl-markdown" style={{ overflowWrap: 'anywhere' }}>
       {allowEnhanced ? (
         <Suspense fallback={fallback}>
           <StreamdownRenderer text={text} streaming={streaming} fallback={fallback} />

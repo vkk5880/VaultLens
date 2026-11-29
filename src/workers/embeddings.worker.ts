@@ -5,20 +5,30 @@ import {digestBytes} from '../core/storage/transactions';
 const endpoint=globalThis as unknown as Parameters<typeof serveWorker>[0];
 serveWorker(endpoint,embeddingCodec,async(input,context)=>{
  const check=()=>{if(context.signal.aborted||performance.now()>=context.deadline)throw new Error('CANCELLED');};
+ check();
+ if(typeof caches==='undefined')throw new Error('MODEL_UNAVAILABLE');
  const assets=new Map(input.assets.map(a=>[new URL(a.path,location.origin).href,a]));
  const cache=await caches.open('vaultlens-verified-model-assets-'+EMBEDDING_REVISION);
+ // Fail fast before loading @huggingface/transformers if verified local weights are not cached.
+ const readVerifiedAsset=async(href:string)=>{
+  check();
+  const asset=assets.get(href);
+  if(!asset)throw new Error('POLICY_DENIED');
+  const response=await cache.match(href);
+  if(!response||!response.ok)throw new Error('MODEL_UNAVAILABLE');
+  const bytes=new Uint8Array(await response.clone().arrayBuffer());
+  if(bytes.byteLength!==asset.bytes||await digestBytes(bytes)!==asset.sha256)throw new Error('MODEL_INTEGRITY');
+  check();
+  return response;
+ };
+ for(const href of assets.keys())await readVerifiedAsset(href);
  // No model downloads or remote fallback in an inference worker. Only verified, preloaded static assets.
  globalThis.fetch=async(resource,init)=>{
   check();
   const request=new Request(resource,init);
   const url=new URL(request.url,location.origin);
-  const asset=assets.get(url.href);
-  if(request.method!=='GET'||url.origin!==location.origin||!asset)throw new Error('POLICY_DENIED');
-  const response=await cache.match(url.href);
-  if(!response||!response.ok)throw new Error('MODEL_UNAVAILABLE');
-  const bytes=new Uint8Array(await response.clone().arrayBuffer());
-  if(bytes.byteLength!==asset.bytes||await digestBytes(bytes)!==asset.sha256)throw new Error('MODEL_INTEGRITY');
-  check();return response;
+  if(request.method!=='GET'||url.origin!==location.origin||!assets.has(url.href))throw new Error('POLICY_DENIED');
+  return readVerifiedAsset(url.href);
  };
  const {env,pipeline}=await import('@huggingface/transformers');
  if(env.version!==EMBEDDING_RUNTIME)throw new Error('MODEL_UNAVAILABLE');

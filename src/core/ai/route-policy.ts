@@ -24,7 +24,8 @@ export function decideRoute(input:RouteInput):RouteDecision{
   Object.freeze({requested:mode,effective,next,reason,approvalRequired});
  const onlyLocal=()=>local?result('ONLY_ON_DEVICE','generate','local-ready'):result(null,'local-alternative','local-unavailable');
  if(input.strict||input.chatLocalOnly||config.config.emergency_local_only)return onlyLocal();
- if(mode==='sanitize-cloud')return result(null,'rewrite','independent-public-review',true);
+ if(mode==='sanitize-cloud')return cloud?result(null,'rewrite','independent-public-review',true):
+  local?onlyLocal():result(null,'blocked','cloud-unavailable');
  if(!input.publicEligible)return mode==='cloud-only'?result(null,'blocked','private-input'):onlyLocal();
  const online=(effective:Mode)=>cloud?(input.exactApproval?result(effective,'generate','approved',true):
   result(null,'review','approval-required',true)):result(null,'blocked','cloud-unavailable');

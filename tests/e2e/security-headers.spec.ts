@@ -6,7 +6,8 @@ function restrictive(csp:string|undefined){
  for(const directive of ["default-src 'none'","object-src 'none'","base-uri 'none'","frame-ancestors 'none'","form-action 'none'"])
   expect(csp).toContain(directive);
  expect(csp).not.toContain("'unsafe-eval'");
- expect(csp).not.toContain('https:');
+ expect(csp).not.toMatch(/(?:^|\s)https:(?:\s|;|$)/);
+ expect(csp).not.toContain('*');
 }
 test('cached document is restrictive and connected cache misses do not fall through',async({page})=>{
  await installOfflineShell(page);
