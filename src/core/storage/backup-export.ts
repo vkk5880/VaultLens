@@ -77,10 +77,12 @@ export class BackupExports{
    const url=URL.createObjectURL(proof.blob),anchor=document.createElement('a');
    try{
     anchor.href=url;anchor.download='vaultlens-encrypted-backup.vlbak';anchor.rel='noopener';
+    anchor.style.display='none';
     if(signal.aborted||proof.ctx.signal.aborted)throw new Error('CANCELLED');
+    document.body?.appendChild(anchor);
     proof.delivered=true;anchor.click();
     return {status:'complete',receipt:effect.artifactId};
-   }finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
+   }finally{anchor.remove();setTimeout(()=>URL.revokeObjectURL(url),10_000);}
   }};
  }
 }

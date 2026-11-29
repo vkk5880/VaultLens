@@ -18,6 +18,7 @@ export interface BackupPanelProps {
 export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
   const [tier, setTier] = useState<Tier>('NORMAL');
   const [items, setItems] = useState<Item[]>([]);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   const [history, setHistory] = useState(false);
   const [secrets, setSecrets] = useState(false);
@@ -37,6 +38,7 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
     const clear = () => {
       generation.current++;
       setItems([]);
+      setHasLoaded(false);
       setSelected([]);
       setSecrets(false);
     };
@@ -62,8 +64,17 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
     setStatus('');
     try {
       await action();
-    } catch {
-      setStatus('Backup unavailable, locked, or permission denied.');
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      if (code === 'BUSY') {
+        setStatus('Another workspace session is currently active. Finish it before starting a backup.');
+      } else if (code === 'QUOTA') {
+        setStatus('Selected backup exceeds the portable archive size limit.');
+      } else if (code === 'STALE_OPERATION' || code === 'CONFLICT') {
+        setStatus('Records changed while preparing backup. Reload selection and try again.');
+      } else {
+        setStatus('Backup unavailable, locked, or permission denied.');
+      }
     } finally {
       setBusy(false);
     }
@@ -122,6 +133,7 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
             onChange={event => {
               setTier(event.target.value === 'VAULT' ? 'VAULT' : 'NORMAL');
               setItems([]);
+              setHasLoaded(false);
               setSelected([]);
               setSecrets(false);
             }}
@@ -140,6 +152,7 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
                 const rows = await workspace.backupCandidates(tier);
                 if (ticket === generation.current) {
                   setItems(rows);
+                  setHasLoaded(true);
                   setSelected([]);
                 }
               })
@@ -148,6 +161,14 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
             Load eligible selection
           </UiButton>
         </div>
+
+        {hasLoaded && items.length === 0 && (
+          <p className="vl-settings__lead" role="status">
+            {tier === 'VAULT'
+              ? 'No export-eligible Vault items found. Unlock Vault and enable encrypted backup permission on the items you want to export.'
+              : 'No export-eligible Normal records found. Only records whose privacy policy permits encrypted backup (and eligible deletion markers) appear here.'}
+          </p>
+        )}
 
         {items.length > 0 && (
           <div className="vl-backup-checklist">
@@ -234,11 +255,17 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
           message="Keep your backup password and exported .vlbak archive safely. Earlier backups retain their original contents."
         />
 
+        {!sessionAuthorized && (
+          <p className="vl-settings__lead">
+            Authorize a backup session in Step 1 before exporting an encrypted archive.
+          </p>
+        )}
+
         <form
           className="vl-backup-form"
           onSubmit={event => {
             event.preventDefault();
-            if (busy || !selected.length || !password) return;
+            if (!sessionAuthorized || busy || !selected.length || !password) return;
             pendingExportPassword.current = password;
             setPassword('');
             setExportDialogOpen(true);
@@ -259,7 +286,7 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
               variant="primary"
               icon="lock"
               busy={busy}
-              disabled={busy || !selected.length || !password}
+              disabled={!sessionAuthorized || busy || !selected.length || !password}
             >
               Export selected records
             </UiButton>
@@ -304,6 +331,7 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
                   await workspace.beginBackupSession(true);
                   setSessionAuthorized(true);
                   setItems([]);
+                  setHasLoaded(false);
                   setSelected([]);
                   setStatus('Backup session ready. Unlock Vault again if needed.');
                 });
@@ -356,7 +384,7 @@ export function BackupPanel({ workspace, onClose }: BackupPanelProps) {
                     history,
                     true,
                   );
-                  setStatus('Encrypted backup export requested.');
+                  setStatus('Encrypted .vlbak backup downloaded.');
                 });
               }}
             >

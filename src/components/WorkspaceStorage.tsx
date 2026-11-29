@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { BackupPanel } from './BackupPanel';
-import { StorageDashboard } from './StorageDashboard';
+import { StorageDashboard, type StorageMetrics } from './StorageDashboard';
 import { UiButton } from './UiButton';
 import { UiBanner, UiToastStatus } from './UiFeedback';
 import { UiPasswordInput } from './UiField';
@@ -46,6 +46,7 @@ export function WorkspaceStorage({
   const [usage, setUsage] = useState<number | null>(null);
   const [quota, setQuota] = useState<number | null>(null);
   const [persisted, setPersisted] = useState(false);
+  const [metrics, setMetrics] = useState<StorageMetrics | undefined>(undefined);
   const [status, setStatus] = useState('');
   const [activity, setActivity] =
     useState<Awaited<ReturnType<LocalWorkspace['storageActivity']>> | undefined>();
@@ -58,6 +59,8 @@ export function WorkspaceStorage({
   const [internalMaintenanceStatus, setInternalMaintenanceStatus] = useState('');
   const [internalMaintenanceWarning, setInternalMaintenanceWarning] = useState(false);
   const maintenanceFlightRef = useRef(false);
+  const lastRestoreConflictsRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const [removeConfirm, setRemoveConfirm] = useState<ConfirmDialogState | null>(null);
   const pendingRemoveRef = useRef<ConfirmDialogState | null>(null);
@@ -67,27 +70,140 @@ export function WorkspaceStorage({
   const pendingRestoreRef = useRef<ConfirmDialogState | null>(null);
   pendingRestoreRef.current = restoreConfirm;
 
-  useEffect(() => {
-    let active = true;
+  const refreshStorageOverview = useCallback(async () => {
     const storageApi = typeof navigator !== 'undefined' ? navigator.storage : undefined;
-    if (!storageApi?.estimate || !storageApi?.persisted) {
-      return () => {
-        active = false;
-      };
-    }
-    void Promise.all([storageApi.estimate(), storageApi.persisted()])
-      .then(([estimate, granted]) => {
-        if (active) {
+    if (storageApi?.estimate && storageApi?.persisted) {
+      try {
+        const [estimate, granted] = await Promise.all([
+          storageApi.estimate(),
+          storageApi.persisted(),
+        ]);
+        if (mountedRef.current) {
           setUsage(estimate.usage ?? null);
           setQuota(estimate.quota ?? null);
           setPersisted(granted);
         }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
+      } catch {
+        // Keep previous estimate if storage estimate is temporarily unavailable.
+      }
+    }
+
+    if (typeof workspace.list !== 'function') {
+      return;
+    }
+
+    try {
+      const listResult = await workspace.list();
+      if (!mountedRef.current) return;
+
+      let notes = 0;
+      let documents = 0;
+      let datasets = 0;
+      let attachments = 0;
+      let chats = 0;
+      let otherRecords = 0;
+
+      for (const record of listResult.records) {
+        switch (record.metadata.kind) {
+          case 'note':
+            notes++;
+            break;
+          case 'document': {
+            documents++;
+            const fields = record.payload.fields as { attachmentIds?: unknown };
+            if (Array.isArray(fields.attachmentIds)) {
+              attachments += fields.attachmentIds.length;
+            }
+            break;
+          }
+          case 'dataset':
+            datasets++;
+            attachments++;
+            break;
+          case 'chat':
+            chats++;
+            break;
+          default:
+            otherRecords++;
+            break;
+        }
+      }
+
+      let vaultStatus: StorageMetrics['vaultStatus'] = 'unavailable';
+      let vaultRecords: number | undefined;
+      if (typeof workspace.openVault === 'function') {
+        try {
+          const vault = await workspace.openVault();
+          const snap = vault.snapshot?.();
+          if (snap) {
+            if (!snap.configured) {
+              vaultStatus = 'not-configured';
+            } else if (snap.unlocked) {
+              vaultStatus = 'unlocked';
+              if (typeof vault.list === 'function') {
+                const items = await vault.list(false).catch(() => null);
+                if (items) vaultRecords = items.length;
+              }
+            } else {
+              vaultStatus = 'locked';
+            }
+          }
+        } catch {
+          vaultStatus = 'unavailable';
+        }
+      }
+
+      if (mountedRef.current) {
+        setMetrics({
+          notes,
+          documents,
+          datasets,
+          attachments,
+          chats,
+          otherRecords,
+          totalNormalRecords: listResult.records.length,
+          partial: listResult.partial,
+          vaultStatus,
+          vaultRecords,
+        });
+      }
+    } catch {
+      // Preserve existing metrics if list fails temporarily.
+    }
   }, [workspace]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    let disposed = false;
+    let unsubVault: (() => void) | undefined;
+    const unsubSync =
+      typeof workspace.syncSubscribe === 'function'
+        ? workspace.syncSubscribe(() => {
+            void refreshStorageOverview();
+          })
+        : () => {};
+
+    if (typeof workspace.openVault === 'function') {
+      void workspace
+        .openVault()
+        .then(vault => {
+          if (!disposed && typeof vault.subscribe === 'function') {
+            unsubVault = vault.subscribe(() => {
+              void refreshStorageOverview();
+            });
+          }
+        })
+        .catch(() => {});
+    }
+
+    void refreshStorageOverview();
+    return () => {
+      disposed = true;
+      mountedRef.current = false;
+      unsubVault?.();
+      unsubSync();
+    };
+  }, [workspace, refreshStorageOverview]);
 
   useEffect(() => {
     return () => {
@@ -113,6 +229,7 @@ export function WorkspaceStorage({
   };
 
   const confirmRestore = (count: number, conflicts: number) => {
+    lastRestoreConflictsRef.current = conflicts;
     if (conflicts !== 0) {
       return Promise.resolve(false);
     }
@@ -141,6 +258,7 @@ export function WorkspaceStorage({
     try {
       const result = await workspace.recoverCleanup();
       await onChanged();
+      void refreshStorageOverview();
       if (result.pending > 0) {
         setInternalMaintenanceStatus(`Local cleanup still pending (${result.pending}).`);
         setInternalMaintenanceWarning(true);
@@ -202,6 +320,7 @@ export function WorkspaceStorage({
         quota={quota}
         persisted={persisted}
         recoveryEnabled={workspace.recoveryEnabled && !busy}
+        metrics={metrics}
         onRequestPersistence={async () => {
           const storageApi = typeof navigator !== 'undefined' ? navigator.storage : undefined;
           if (!storageApi?.persist) {
@@ -209,7 +328,14 @@ export function WorkspaceStorage({
             return;
           }
           try {
-            setPersisted(await storageApi.persist());
+            const granted = await storageApi.persist();
+            setPersisted(granted);
+            setStatus(
+              granted
+                ? 'Persistent browser storage granted.'
+                : 'Browser declined persistent storage request.',
+            );
+            void refreshStorageOverview();
           } catch {
             setStatus('Persistence request unavailable.');
           }
@@ -235,6 +361,7 @@ export function WorkspaceStorage({
                 try {
                   const result = await workspace.removeListedNormal(confirmRemoveListed);
                   await onChanged();
+                  void refreshStorageOverview();
                   setStatus(
                     'Local removals: ' +
                       result.removed +
@@ -263,12 +390,21 @@ export function WorkspaceStorage({
         onRestore={async selected => {
           setRestoreBackupPassword('');
           setRestoreSourcePassword('');
+          lastRestoreConflictsRef.current = 0;
           setFile(selected);
           setStatus('');
         }}
       />
 
-      {showBackup && <BackupPanel workspace={workspace} onClose={() => setShowBackup(false)} />}
+      {showBackup && (
+        <BackupPanel
+          workspace={workspace}
+          onClose={() => {
+            setShowBackup(false);
+            void refreshStorageOverview();
+          }}
+        />
+      )}
 
       {file && (
         <section aria-label="Restore encrypted backup" className="vl-card vl-storage-card">
@@ -294,6 +430,7 @@ export function WorkspaceStorage({
               if (busy) return;
               const password = restoreBackupPassword;
               const source = restoreSourcePassword;
+              lastRestoreConflictsRef.current = 0;
               setRestoreBackupPassword('');
               setRestoreSourcePassword('');
               setBusy(true);
@@ -303,6 +440,7 @@ export function WorkspaceStorage({
                 .then(async result => {
                   setFile(null);
                   await onChanged();
+                  void refreshStorageOverview();
                   setStatus(
                     'Restored ' +
                       result.count +
@@ -311,11 +449,26 @@ export function WorkspaceStorage({
                       ' deletion markers.',
                   );
                 })
-                .catch(() =>
-                  setStatus(
-                    'Restore refused: invalid backup, locked Vault, conflict, or unavailable recovery.',
-                  ),
-                )
+                .catch(error => {
+                  if (lastRestoreConflictsRef.current > 0) {
+                    setStatus(
+                      `Restore refused: ${lastRestoreConflictsRef.current} record${lastRestoreConflictsRef.current === 1 ? '' : 's'} or deletion marker${lastRestoreConflictsRef.current === 1 ? '' : 's'} already exist locally (existing records are never overwritten).`,
+                    );
+                    return;
+                  }
+                  const code = error instanceof Error ? error.message : '';
+                  if (code === 'CONFLICT') {
+                    setStatus(
+                      'Restore refused: one or more records or deletion markers already exist locally (existing records are never overwritten).',
+                    );
+                  } else if (code === 'STORAGE_FULL' || code === 'QUOTA') {
+                    setStatus('Restore refused: local storage quota exceeded.');
+                  } else {
+                    setStatus(
+                      'Restore refused: invalid backup, wrong password, locked Vault, or unavailable recovery.',
+                    );
+                  }
+                })
                 .finally(() => setBusy(false));
             }}
           >

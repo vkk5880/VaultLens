@@ -1,4 +1,6 @@
 /// <reference lib="webworker" />
+import { DEVICE_ONLY,readExistingSettings } from '../core/storage/db';
+import { STATIC_SETUP_KEY,staticSetupLeaseRemaining } from '../core/policy/static-setup';
 import { cacheName,cacheRequestPath,readManifest,STRICT_CSP } from './cache-manifest';
 import { workerStaticFetch } from './worker-setup';
 import { ClientBarrier } from './client-barrier';
@@ -11,6 +13,14 @@ const manifest=()=>readManifest(scope.__VAULTLENS_OFFLINE_MANIFEST__);
 const failure=(status=503)=>new Response('Local asset unavailable.',{status,headers:{
  'Content-Type':'text/plain; charset=utf-8','Content-Security-Policy':STRICT_CSP,'Cache-Control':'no-store',
 }});
+async function onlinePermitted():Promise<boolean>{
+ try{
+  const rows=await readExistingSettings([DEVICE_ONLY,STATIC_SETUP_KEY]);
+  if(!rows)return false;
+  const [strict,lease]=rows;
+  return strict?.value===false&&staticSetupLeaseRemaining(lease?.value)===0;
+ }catch{return false;}
+}
 scope.addEventListener('install',event=>{
  // All bytes were staged by explicit setup. An update check never triggers asset downloads.
  event.waitUntil((async()=>{if(!await cacheReady(manifest(),scope.location.origin))throw new Error('CACHE_INCOMPLETE');})());
@@ -19,8 +29,14 @@ scope.addEventListener('fetch',event=>{
  event.respondWith((async()=>{
   try{
    const m=manifest(),origin=scope.location.origin,request=event.request;
+   if(request.cache==='only-if-cached'&&request.mode!=='same-origin')return failure(403);
    const path=cacheRequestPath(request.url,request.method,request.mode,origin,m);
-   if(!path)return failure(403);
+   if(!path){
+    if(await onlinePermitted()){
+     try{return await fetch(request);}catch{return failure();}
+    }
+    return failure(403);
+   }
    if(!await caches.has(cacheName(m)))return failure();
    const cache=await caches.open(cacheName(m));
    // Never fetch on miss; never serve a partially staged build.

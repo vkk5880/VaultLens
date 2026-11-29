@@ -73,6 +73,8 @@ export function OfflineSetup({
   const [running, setRunning] = useState(false);
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
   const active = useRef<AbortController | null>(null);
+  const checkedForUpdateRef = useRef(false);
+  const recheckRef = useRef<(() => void) | null>(null);
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
 
@@ -85,17 +87,57 @@ export function OfflineSetup({
     let checking = false;
     let needsFull = true;
     let previousPhase: string | undefined;
+    let observedRegistration: ServiceWorkerRegistration | undefined;
+    let observedWorker: ServiceWorker | undefined;
+    let refreshQueued = false;
+
+    const detachWorker = () => {
+      if (observedWorker && typeof observedWorker.removeEventListener === 'function') {
+        observedWorker.removeEventListener('statechange', onLifecycleChange);
+      }
+      observedWorker = undefined;
+    };
+
+    const detachRegistration = () => {
+      detachWorker();
+      if (observedRegistration && typeof observedRegistration.removeEventListener === 'function') {
+        observedRegistration.removeEventListener('updatefound', onLifecycleChange);
+      }
+      observedRegistration = undefined;
+    };
+
+    const attachLifecycle = (reg: ServiceWorkerRegistration | undefined) => {
+      if (reg !== observedRegistration) {
+        detachRegistration();
+        observedRegistration = reg;
+        if (reg && typeof reg.addEventListener === 'function') {
+          reg.addEventListener('updatefound', onLifecycleChange);
+        }
+      }
+      const nextWorker = reg?.installing ?? reg?.waiting ?? undefined;
+      if (nextWorker !== observedWorker) {
+        detachWorker();
+        observedWorker = nextWorker;
+        if (nextWorker && typeof nextWorker.addEventListener === 'function') {
+          nextWorker.addEventListener('statechange', onLifecycleChange);
+        }
+      }
+    };
 
     const refresh = async (full: boolean) => {
       if (active.current) {
         needsFull = true;
         return;
       }
-      if (checking || controller.signal.aborted) return;
+      if (checking || controller.signal.aborted) {
+        if (full) refreshQueued = true;
+        return;
+      }
       checking = true;
       try {
         const reg = await navigator.serviceWorker?.getRegistration();
         if (controller.signal.aborted || active.current) return;
+        attachLifecycle(reg);
         const phase = reg?.waiting
           ? 'waiting'
           : reg?.installing
@@ -107,6 +149,7 @@ export function OfflineSetup({
         previousPhase = phase;
         if (reg?.waiting) {
           needsFull = true;
+          checkedForUpdateRef.current = false;
           setState('pending');
           const status = await readWaitingUpdateStatus(
             reg,
@@ -115,9 +158,9 @@ export function OfflineSetup({
           );
           if (!controller.signal.aborted && !active.current) setUpdate(status);
         } else {
-          setUpdate(null);
           if (reg?.installing) {
             needsFull = true;
+            setUpdate(null);
             setState('pending');
             return;
           }
@@ -125,7 +168,13 @@ export function OfflineSetup({
             const shell = await readShellStatus(controller.signal);
             if (!controller.signal.aborted && !active.current) {
               needsFull = false;
-              setState(shell.ready ? 'ready' : reg?.active ? 'pending' : 'missing');
+              const nextState = shell.ready ? 'ready' : reg?.active ? 'pending' : 'missing';
+              setState(nextState);
+              if (nextState === 'ready' && checkedForUpdateRef.current) {
+                setUpdate('current');
+              } else {
+                setUpdate(null);
+              }
             }
           }
         }
@@ -136,10 +185,19 @@ export function OfflineSetup({
         }
       } finally {
         checking = false;
+        if (refreshQueued && !controller.signal.aborted && !active.current) {
+          refreshQueued = false;
+          void refresh(true);
+        }
       }
     };
 
+    function onLifecycleChange() {
+      void refresh(true);
+    }
+
     const recheck = () => void refresh(true);
+    recheckRef.current = recheck;
     recheck();
     navigator.serviceWorker?.addEventListener('controllerchange', recheck);
     window.addEventListener('pageshow', recheck);
@@ -147,7 +205,9 @@ export function OfflineSetup({
     return () => {
       controller.abort();
       active.current?.abort();
+      recheckRef.current = null;
       clearInterval(timer);
+      detachRegistration();
       navigator.serviceWorker?.removeEventListener('controllerchange', recheck);
       window.removeEventListener('pageshow', recheck);
     };
@@ -162,15 +222,22 @@ export function OfflineSetup({
     ) {
       return;
     }
+    const wasReady = state === 'ready';
     const controller = new AbortController();
     active.current = controller;
+    checkedForUpdateRef.current = wasReady;
     setRunning(true);
     setUpdate(null);
     setState('setup');
     try {
       await workspace.prepareOffline(true, controller.signal);
-      if (!controller.signal.aborted) setState('pending');
+      if (!controller.signal.aborted) {
+        setState('pending');
+        active.current = null;
+        recheckRef.current?.();
+      }
     } catch {
+      checkedForUpdateRef.current = false;
       setState('failed');
     } finally {
       active.current = null;
@@ -216,7 +283,9 @@ export function OfflineSetup({
         <UiProgress label="Preparing static application files" variant="bar" />
       ) : null}
 
-      {state === 'pending' && update ? <UpdateNotice status={update} /> : null}
+      {(state === 'pending' || (state === 'ready' && update === 'current')) && update ? (
+        <UpdateNotice status={update} />
+      ) : null}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-2)' }}>
         {state === 'missing' || state === 'failed' || state === 'ready' ? (
