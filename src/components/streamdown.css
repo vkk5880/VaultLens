@@ -1,2 +1,126 @@
 @import 'streamdown/styles.css';
 @import 'katex/dist/katex.min.css';
+
+/* Scoped Markdown visual language across LiteralMarkdown and Streamdown (UI-05.04) */
+
+.vl-markdown {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--color-text);
+  line-height: var(--line-height-body);
+}
+
+.vl-markdown > :first-child {
+  margin-top: 0;
+}
+
+.vl-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.vl-markdown h3,
+.vl-markdown h4,
+.vl-markdown h5,
+.vl-markdown h6 {
+  margin: 20px 0 0;
+  font-weight: var(--font-weight-card);
+  line-height: var(--line-height-heading);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-markdown > h3:first-child,
+.vl-markdown > h4:first-child,
+.vl-markdown > h5:first-child,
+.vl-markdown > h6:first-child {
+  margin-top: 0;
+}
+
+.vl-markdown__p,
+.vl-markdown p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.vl-markdown__list,
+.vl-markdown ul,
+.vl-markdown ol {
+  margin: 0;
+  padding-inline-start: var(--space-6);
+  display: grid;
+  gap: var(--space-1);
+}
+
+.vl-markdown code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  background-color: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 0.1em 0.35em;
+  overflow-wrap: anywhere;
+}
+
+.vl-markdown__pre,
+.vl-markdown pre {
+  margin: 0;
+  background-color: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  padding: var(--space-3);
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.vl-markdown__pre code,
+.vl-markdown pre code {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  font-size: 0.875em;
+  overflow-wrap: normal;
+}
+
+.vl-markdown blockquote {
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border-inline-start: 3px solid var(--color-primary);
+  color: var(--color-muted);
+  background-color: var(--color-surface-muted);
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+}
+
+.vl-markdown__table-wrap,
+.vl-markdown [data-streamdown="table-wrapper"] {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+}
+
+.vl-markdown__table,
+.vl-markdown table {
+  width: 100%;
+  max-width: 100%;
+  border-collapse: collapse;
+  display: table;
+  overflow-x: visible;
+  font-variant-numeric: tabular-nums;
+}
+
+.vl-markdown th,
+.vl-markdown td {
+  border: 1px solid var(--color-border);
+  padding: var(--space-2) var(--space-3);
+  text-align: left;
+  vertical-align: top;
+}
+
+.vl-markdown th {
+  background-color: var(--color-surface-muted);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+}
