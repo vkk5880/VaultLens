@@ -17,12 +17,20 @@ const SECTION_LINKS = [
   { label: 'FAQ', href: '#faq' },
 ] as const;
 
+const TRUST_HIGHLIGHTS = [
+  { metric: '0 B', label: 'Unsolicited cloud egress' },
+  { metric: 'AES-GCM', label: 'Independent Vault key' },
+  { metric: 'BigInt', label: 'Exact fixed-scale math' },
+  { metric: '100%', label: 'On-device IndexedDB storage' },
+] as const;
+
 interface BentoFeatureItem {
   title: string;
   icon: UiIconName;
   badgeLabel: string;
   badgeTone: UiStatusTone;
   description: string;
+  actionLabel: string;
 }
 
 const BENTO_FEATURES: readonly BentoFeatureItem[] = [
@@ -33,6 +41,7 @@ const BENTO_FEATURES: readonly BentoFeatureItem[] = [
     badgeTone: 'privacy',
     description:
       'Starts in Device Only mode on launch. Two independent Global Privacy HUD indicators report verified egress status and Vault lock state without styling pending checks as verified.',
+    actionLabel: 'Open privacy workspace',
   },
   {
     title: 'On-Device Gemini Nano + Reviewed Cloud Consent',
@@ -41,6 +50,7 @@ const BENTO_FEATURES: readonly BentoFeatureItem[] = [
     badgeTone: 'warning',
     description:
       'Runs locally when desktop Chrome Prompt API is ready, and requires standalone redaction review, exact serialized UTF-8 byte inspection, and separate approval before any cloud send.',
+    actionLabel: 'Start private chat',
   },
   {
     title: 'Deterministic CSV/Workbook Decimal Analytics',
@@ -49,6 +59,7 @@ const BENTO_FEATURES: readonly BentoFeatureItem[] = [
     badgeTone: 'privacy',
     description:
       'Executes Count, Sum, Average, Min, and Max queries locally through DuckDB-Wasm and fixed-scale BigInt decimals with formula-neutral CSV export and gated workbook import.',
+    actionLabel: 'Analyze local datasets',
   },
   {
     title: 'Independent AES-GCM Encrypted Vault',
@@ -57,6 +68,7 @@ const BENTO_FEATURES: readonly BentoFeatureItem[] = [
     badgeTone: 'vault',
     description:
       'Protects sensitive notes, chats, secrets, and encrypted attachments under an independent password lifecycle—exposing zero protected counts, titles, or snippets while locked.',
+    actionLabel: 'Explore encrypted Vault',
   },
   {
     title: 'Markdown Notes, PDF & Citation Lineage',
@@ -65,6 +77,7 @@ const BENTO_FEATURES: readonly BentoFeatureItem[] = [
     badgeTone: 'neutral',
     description:
       'Pairs a distraction-free Markdown editor and bounded local PDF/document ingestion (up to 100 pages) with source-revision citations that resolve verbatim excerpts locally.',
+    actionLabel: 'Capture local notes',
   },
   {
     title: 'Offline-First Static Shell & Encrypted .vlbak Recovery',
@@ -73,6 +86,7 @@ const BENTO_FEATURES: readonly BentoFeatureItem[] = [
     badgeTone: 'privacy',
     description:
       'Caches static application assets for warm offline reloads while supporting password-encrypted .vlbak backup archives and verified local snapshot restoration.',
+    actionLabel: 'Open workspace setup',
   },
 ];
 
@@ -289,6 +303,20 @@ export function LandingPage({ onLaunch, repositoryUrl }: LandingPageProps) {
                 </a>
               )}
             </div>
+
+            <dl
+              aria-label="Local-first trust summary"
+              className="vl-landing__highlights"
+            >
+              {TRUST_HIGHLIGHTS.map(item => (
+                <div key={item.label} className="vl-landing__highlight">
+                  <dd className="vl-landing__highlight-metric vl-tabular">
+                    {item.metric}
+                  </dd>
+                  <dt className="vl-landing__highlight-label">{item.label}</dt>
+                </div>
+              ))}
+            </dl>
           </div>
 
           <section
@@ -326,32 +354,42 @@ export function LandingPage({ onLaunch, repositoryUrl }: LandingPageProps) {
 
                   <rect
                     x="12"
-                    y="18"
+                    y="16"
                     width="204"
-                    height="96"
+                    height="100"
                     rx="12"
-                    fill="var(--color-surface)"
+                    fill="var(--color-vault-surface)"
                     stroke="var(--color-vault)"
                     strokeWidth="1.5"
                   />
                   <text
                     x="114"
-                    y="58"
+                    y="54"
                     textAnchor="middle"
                     fill="var(--color-text)"
-                    fontSize="13"
-                    fontWeight="600"
+                    fontSize="13.5"
+                    fontWeight="650"
                   >
                     On-Device Vault
                   </text>
                   <text
                     x="114"
-                    y="78"
+                    y="75"
                     textAnchor="middle"
-                    fill="var(--color-muted)"
-                    fontSize="11"
+                    fill="var(--color-vault-text)"
+                    fontSize="11.5"
+                    fontWeight="500"
                   >
                     IndexedDB + AES-GCM tier
+                  </text>
+                  <text
+                    x="114"
+                    y="95"
+                    textAnchor="middle"
+                    fill="var(--color-muted)"
+                    fontSize="10.5"
+                  >
+                    Zero DOM metadata when sealed
                   </text>
 
                   <path
@@ -365,32 +403,42 @@ export function LandingPage({ onLaunch, repositoryUrl }: LandingPageProps) {
 
                   <rect
                     x="258"
-                    y="18"
+                    y="16"
                     width="204"
-                    height="96"
+                    height="100"
                     rx="12"
-                    fill="var(--color-surface)"
+                    fill="var(--color-privacy-surface)"
                     stroke="var(--color-privacy)"
                     strokeWidth="1.5"
                   />
                   <text
                     x="360"
-                    y="58"
+                    y="54"
                     textAnchor="middle"
                     fill="var(--color-text)"
-                    fontSize="13"
-                    fontWeight="600"
+                    fontSize="13.5"
+                    fontWeight="650"
                   >
                     DuckDB / Decimal
                   </text>
                   <text
                     x="360"
-                    y="78"
+                    y="75"
                     textAnchor="middle"
-                    fill="var(--color-muted)"
-                    fontSize="11"
+                    fill="var(--color-privacy-text)"
+                    fontSize="11.5"
+                    fontWeight="500"
                   >
                     Fixed-scale math &amp; lineage
+                  </text>
+                  <text
+                    x="360"
+                    y="95"
+                    textAnchor="middle"
+                    fill="var(--color-muted)"
+                    fontSize="10.5"
+                  >
+                    Deterministic BigInt precision
                   </text>
 
                   <path
@@ -404,32 +452,42 @@ export function LandingPage({ onLaunch, repositoryUrl }: LandingPageProps) {
 
                   <rect
                     x="504"
-                    y="18"
+                    y="16"
                     width="204"
-                    height="96"
+                    height="100"
                     rx="12"
-                    fill="var(--color-surface)"
+                    fill="var(--color-cloud-surface)"
                     stroke="var(--color-cloud)"
                     strokeWidth="1.5"
                   />
                   <text
                     x="606"
-                    y="58"
+                    y="54"
                     textAnchor="middle"
                     fill="var(--color-text)"
-                    fontSize="13"
-                    fontWeight="600"
+                    fontSize="13.5"
+                    fontWeight="650"
                   >
                     Explicit Consent Gate
                   </text>
                   <text
                     x="606"
-                    y="78"
+                    y="75"
                     textAnchor="middle"
-                    fill="var(--color-muted)"
-                    fontSize="11"
+                    fill="var(--color-cloud-text)"
+                    fontSize="11.5"
+                    fontWeight="500"
                   >
                     Byte review before egress
+                  </text>
+                  <text
+                    x="606"
+                    y="95"
+                    textAnchor="middle"
+                    fill="var(--color-muted)"
+                    fontSize="10.5"
+                  >
+                    Blocked while Device Only active
                   </text>
                 </svg>
               </div>
@@ -521,6 +579,19 @@ export function LandingPage({ onLaunch, repositoryUrl }: LandingPageProps) {
                 </div>
                 <h3 className="vl-heading-card">{feature.title}</h3>
                 <p className="vl-landing__bento-copy">{feature.description}</p>
+                <div className="vl-landing__bento-footer">
+                  <UiButton
+                    variant="ghost"
+                    icon="chevron"
+                    iconDirection="right"
+                    iconPosition="end"
+                    iconSize={16}
+                    className="vl-landing__bento-cta"
+                    onClick={() => onLaunch()}
+                  >
+                    {feature.actionLabel}
+                  </UiButton>
+                </div>
               </article>
             ))}
           </div>
@@ -609,6 +680,43 @@ export function LandingPage({ onLaunch, repositoryUrl }: LandingPageProps) {
                 <p className="vl-landing__faq-answer">{item.answer}</p>
               </details>
             ))}
+          </div>
+        </section>
+
+        <section
+          aria-labelledby="vl-landing-cta-heading"
+          className="vl-card vl-landing__cta-banner"
+        >
+          <div className="vl-landing__cta-copy">
+            <UiStatusPill
+              tone="privacy"
+              icon="shield"
+              label="No account required · Local IndexedDB"
+            />
+            <h2 id="vl-landing-cta-heading" className="vl-heading-section">
+              Ready to work privately on your device?
+            </h2>
+            <p className="vl-landing__section-lead">
+              Open your local VaultLens workspace immediately. Capture notes,
+              inspect spreadsheets with exact decimal precision, or seal
+              sensitive items inside your encrypted Vault.
+            </p>
+          </div>
+          <div className="vl-landing__actions">
+            <UiButton
+              variant="primary"
+              icon="shield"
+              onClick={() => onLaunch()}
+            >
+              Launch workspace
+            </UiButton>
+            <a
+              href="#privacy"
+              className="vl-btn vl-btn--outline vl-landing__secondary-link"
+            >
+              <UiIcon name="lock" size={18} />
+              <span>Review privacy guarantees</span>
+            </a>
           </div>
         </section>
       </div>

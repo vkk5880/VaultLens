@@ -114,8 +114,47 @@
   display: grid;
   justify-items: start;
   gap: var(--space-4);
-  max-width: 48rem;
+  max-width: 52rem;
   min-width: 0;
+  padding: var(--space-6);
+  border-radius: var(--radius-dialog);
+  border: 1px solid var(--color-border);
+  background:
+    radial-gradient(circle at top right, var(--color-selected), transparent 58%),
+    var(--color-surface);
+  box-shadow: var(--shadow-button);
+}
+
+.vl-landing__highlights {
+  margin: var(--space-2) 0 0;
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--color-border);
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.vl-landing__highlight {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vl-landing__highlight-metric {
+  margin: 0;
+  font-size: var(--font-size-section);
+  font-weight: var(--font-weight-page);
+  line-height: var(--line-height-heading);
+  color: var(--color-text);
+  letter-spacing: -0.015em;
+}
+
+.vl-landing__highlight-label {
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+  line-height: var(--line-height-heading);
 }
 
 .vl-landing__hero-title {
@@ -167,6 +206,7 @@
 .vl-landing__diagram-svg-wrap {
   width: 100%;
   min-width: 0;
+  overflow-x: auto;
   padding: var(--space-3);
   border-radius: var(--radius-control);
   background-color: var(--color-surface-muted);
@@ -176,6 +216,7 @@
 .vl-landing__diagram-svg {
   display: block;
   width: 100%;
+  min-width: 34rem;
   height: auto;
 }
 
@@ -227,11 +268,32 @@
 }
 
 .vl-landing__bento-card {
-  display: grid;
-  align-content: start;
+  display: flex;
+  flex-direction: column;
   gap: var(--space-3);
   padding: var(--space-6);
   min-width: 0;
+  box-shadow: var(--shadow-button);
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.vl-landing__bento-card:hover,
+.vl-landing__bento-card:focus-within {
+  border-color: var(--color-primary);
+  box-shadow: var(--shadow-button-hover);
+}
+
+.vl-landing__bento-footer {
+  margin-top: auto;
+  padding-top: var(--space-2);
+}
+
+.vl-landing__bento-cta.vl-btn {
+  padding-inline: var(--space-2);
+  margin-left: calc(-1 * var(--space-2));
+  color: var(--color-primary);
 }
 
 .vl-landing__bento-top {
@@ -348,6 +410,27 @@
   padding-top: var(--space-3);
 }
 
+.vl-landing__cta-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  padding: var(--space-6);
+  background:
+    radial-gradient(circle at bottom left, var(--color-selected), transparent 60%),
+    var(--color-surface);
+  box-shadow: var(--shadow-button);
+}
+
+.vl-landing__cta-copy {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  max-width: 40rem;
+  min-width: 0;
+}
+
 .vl-landing__footer {
   width: 100%;
   border-top: 1px solid var(--color-border);
@@ -394,7 +477,9 @@
     padding-top: var(--space-4);
   }
 
-  .vl-landing__bento-card {
+  .vl-landing__hero-copy,
+  .vl-landing__bento-card,
+  .vl-landing__cta-banner {
     padding: var(--space-4);
   }
 }
@@ -402,6 +487,7 @@
 @media (prefers-reduced-motion: reduce) {
   .vl-landing,
   .vl-landing__nav-link,
+  .vl-landing__bento-card,
   .vl-landing__faq-chevron {
     transition: none;
     scroll-behavior: auto;

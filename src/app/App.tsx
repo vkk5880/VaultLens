@@ -20,7 +20,8 @@ const LANDING_SECTION_HASHES = new Set([
 ]);
 
 function isInitialAboutRoute(): boolean {
-  return typeof window !== 'undefined' && window.location.hash === ABOUT_HASH;
+  if (typeof window === 'undefined') return false;
+  return LANDING_SECTION_HASHES.has(window.location.hash);
 }
 
 export function App({
@@ -34,9 +35,15 @@ export function App({
     if (typeof window === 'undefined') return;
     const handleHashChange = () => {
       const hash = window.location.hash;
-      if (hash === ABOUT_HASH) {
+      if (LANDING_SECTION_HASHES.has(hash)) {
         setShowLanding(true);
-      } else if (!hash || hash === '#' || !LANDING_SECTION_HASHES.has(hash)) {
+        if (hash !== ABOUT_HASH && typeof document !== 'undefined') {
+          const targetId = hash.slice(1);
+          window.requestAnimationFrame(() => {
+            document.getElementById(targetId)?.scrollIntoView({ block: 'start' });
+          });
+        }
+      } else {
         setShowLanding(false);
       }
     };
@@ -50,6 +57,12 @@ export function App({
       window.history.replaceState(null, '', cleanUrl);
     }
     setShowLanding(false);
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        const mainEl = document.getElementById('workspace-main');
+        mainEl?.focus();
+      });
+    }
   }, []);
 
   if (showLanding) {

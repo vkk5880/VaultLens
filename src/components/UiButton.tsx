@@ -35,11 +35,14 @@ export const UI_ICON_NAMES = [
   'eye-off',
   'info',
   'more',
+  'menu',
+  'edit',
 ] as const;
 
 export type UiIconName = (typeof UI_ICON_NAMES)[number];
 export type UiIconSize = 14 | 16 | 18 | 20 | 24 | 32 | 40;
 export type UiIconDirection = 'up' | 'down' | 'left' | 'right';
+export type UiTooltipPlacement = 'top' | 'bottom' | 'right';
 
 export interface UiIconProps {
   name: UiIconName;
@@ -236,6 +239,21 @@ function renderIconGeometry(name: UiIconName, direction: UiIconDirection): React
           <circle cx="18" cy="12" r="1.25" fill="currentColor" stroke="none" />
         </>
       );
+    case 'menu':
+      return (
+        <>
+          <path d="M4 7h16" />
+          <path d="M4 12h16" />
+          <path d="M4 17h16" />
+        </>
+      );
+    case 'edit':
+      return (
+        <>
+          <path d="M12 20h9" />
+          <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+        </>
+      );
   }
 }
 
@@ -285,9 +303,11 @@ interface UiButtonBaseProps
   block?: boolean | undefined;
   busy?: boolean | undefined;
   icon?: UiIconName | undefined;
+  iconDirection?: UiIconDirection | undefined;
   iconPosition?: 'start' | 'end' | undefined;
   iconSize?: 16 | 18 | 20 | undefined;
   tooltip?: string | undefined;
+  tooltipPlacement?: UiTooltipPlacement | undefined;
   ref?: Ref<HTMLButtonElement> | undefined;
 }
 
@@ -312,9 +332,11 @@ export function UiButton(props: UiButtonProps) {
     busy = false,
     disabled = false,
     icon,
+    iconDirection,
     iconPosition = 'start',
     iconSize,
     tooltip,
+    tooltipPlacement = 'top',
     className,
     children,
     onClick,
@@ -399,7 +421,7 @@ export function UiButton(props: UiButtonProps) {
   );
 
   const iconNode = icon ? (
-    <UiIcon name={icon} size={resolvedIconSize} />
+    <UiIcon name={icon} size={resolvedIconSize} direction={iconDirection} />
   ) : null;
 
   const describedBy = [
@@ -465,6 +487,7 @@ export function UiButton(props: UiButtonProps) {
         id={tooltipId}
         role="tooltip"
         className="vl-tooltip"
+        data-placement={tooltipPlacement}
         data-visible={tooltipVisible ? 'true' : 'false'}
       >
         {resolvedTooltip}

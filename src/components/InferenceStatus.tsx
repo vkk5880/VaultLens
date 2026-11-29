@@ -42,23 +42,30 @@ export function readInferenceSnapshot(
 }
 
 function deviceModelPillConfig(device: string): {
+  label: string;
   tone: UiStatusTone;
   pending: boolean;
   icon: UiIconName;
 } {
   if (device === 'ready') {
-    return { tone: 'privacy', pending: false, icon: 'check' };
+    return { label: 'Model ready', tone: 'privacy', pending: false, icon: 'check' };
   }
   if (device === 'downloading') {
-    return { tone: 'warning', pending: true, icon: 'refresh' };
+    return { label: 'Preparing model…', tone: 'warning', pending: true, icon: 'refresh' };
   }
   if (device === 'downloadable') {
-    return { tone: 'warning', pending: false, icon: 'info' };
+    return { label: 'Ready to download', tone: 'warning', pending: false, icon: 'info' };
   }
   if (device === 'error') {
-    return { tone: 'danger', pending: false, icon: 'warning' };
+    return { label: 'Preparation error', tone: 'danger', pending: false, icon: 'warning' };
   }
-  return { tone: 'neutral', pending: false, icon: 'info' };
+  if (device === 'unsupported') {
+    return { label: 'Browser unsupported', tone: 'neutral', pending: false, icon: 'info' };
+  }
+  if (device === 'unavailable') {
+    return { label: 'Not configured', tone: 'neutral', pending: false, icon: 'info' };
+  }
+  return { label: device, tone: 'neutral', pending: false, icon: 'info' };
 }
 
 export function InferenceStatus({
@@ -76,7 +83,7 @@ export function InferenceStatus({
 
   useEffect(() => {
     const sync = () => setTick(n => n + 1);
-    const timer = window.setInterval(sync, 500);
+    const timer = window.setInterval(sync, 250);
     window.addEventListener('online', sync);
     window.addEventListener('offline', sync);
     const unsubVault = vault?.subscribe ? vault.subscribe(sync) : undefined;
@@ -213,12 +220,19 @@ export function InferenceStatus({
   }
 
   const modelPill = deviceModelPillConfig(state.device);
-  const cardClasses = ['vl-card', 'vl-section', className ?? ''].filter(Boolean).join(' ');
+  const cardClasses = [
+    'vl-card',
+    'vl-section',
+    'vl-inference-card',
+    className ?? '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   return (
     <section aria-label="Inference availability" className={cardClasses}>
-      <h3 className="vl-heading-card">Inference &amp; capability status</h3>
-      <dl className="vl-inspector-dl">
+      <h3 className="vl-heading-card">Privacy &amp; AI readiness</h3>
+      <dl className="vl-inspector-dl vl-inference-card__grid">
         <div className="vl-inspector-row" data-capability-row="privacy">
           <dt>Privacy</dt>
           <dd>
@@ -248,7 +262,7 @@ export function InferenceStatus({
           <dt>On-device model</dt>
           <dd>
             <UiStatusPill
-              label={state.device}
+              label={modelPill.label}
               tone={modelPill.tone}
               pending={modelPill.pending}
               icon={modelPill.icon}
@@ -258,30 +272,28 @@ export function InferenceStatus({
 
         <div className="vl-inspector-row" data-capability-row="connectivity">
           <dt>Browser connectivity</dt>
-          <dd style={{ display: 'grid', gap: 'var(--space-1)', justifyItems: 'end' }}>
+          <dd className="vl-inference-card__detail">
             <UiStatusPill
               label={state.connected ? 'Connected (advisory)' : 'Offline (advisory)'}
               tone="neutral"
               icon="info"
             />
             <span className="vl-text-meta">
-              Advisory browser state only — offline connectivity is not verified on-device model
-              readiness.
+              Browser network state only — offline status does not verify on-device model readiness.
             </span>
           </dd>
         </div>
 
         <div className="vl-inspector-row" data-capability-row="cloud">
           <dt>Cloud capability</dt>
-          <dd style={{ display: 'grid', gap: 'var(--space-1)', justifyItems: 'end' }}>
+          <dd className="vl-inference-card__detail">
             <UiStatusPill
               label={state.online ? 'Eligible for review' : 'Disabled'}
               tone={state.online ? 'cloud' : 'neutral'}
               icon={state.online ? 'cloud' : 'lock'}
             />
             <span className="vl-text-meta">
-              Individual request payload review is always required; free provider quota is never
-              assumed.
+              Explicit payload review is required per request; free provider quota is never assumed.
             </span>
           </dd>
         </div>
