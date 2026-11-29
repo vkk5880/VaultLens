@@ -26,8 +26,13 @@ export function AggregateReview({
   onApprove,
   onCancel,
 }: AggregateReviewProps) {
-  const payload = readPayload(candidate);
-  if (!aggregatePayloadShape(payload)) {
+  let payload: ReturnType<typeof readPayload> | null = null;
+  try {
+    payload = readPayload(candidate);
+  } catch {
+    payload = null;
+  }
+  if (!payload || !aggregatePayloadShape(payload)) {
     return (
       <UiBanner
         tone="danger"

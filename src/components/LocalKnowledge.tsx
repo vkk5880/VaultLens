@@ -518,6 +518,7 @@ export function LocalKnowledge({
               );
             } catch {
               setStatus('Move unavailable or Vault locked.');
+              throw new Error('MOVE_FAILED');
             } finally {
               moveLease.current = false;
               setMoving(false);
@@ -562,7 +563,12 @@ export function LocalKnowledge({
         {activeRecord.metadata.kind === 'document' && (
           <AttachmentPanel workspace={workspace} record={activeRecord} onChanged={refresh} />
         )}
-        <LocalRecordPolicy workspace={workspace} record={activeRecord} onChanged={refresh} />
+        <LocalRecordPolicy
+          workspace={workspace}
+          record={activeRecord}
+          onChanged={refresh}
+          lockEpoch={vaultLockEpoch}
+        />
       </div>
     );
   };
@@ -575,6 +581,14 @@ export function LocalKnowledge({
   );
   const knowledgeRecords = records.filter(r => r.metadata.kind !== 'chat');
   const vaultUnlocked = Boolean(vaultSnap?.unlocked && !vaultSnap?.pending);
+  const inspectorTarget =
+    section === 'chats' && activeItem?.metadata.kind === 'chat'
+      ? {
+          id: activeItem.metadata.id,
+          revision: activeItem.metadata.revision,
+          lockEpoch: vaultLockEpoch,
+        }
+      : null;
 
   const renderRecordList = (
     items: readonly NormalRecord[],
@@ -602,12 +616,16 @@ export function LocalKnowledge({
 
   return (
     <WorkspaceFrame
+      workspace={workspace}
+      vault={vault}
       activeSection={section}
       onSelectSection={switchSection}
       onNewChat={workspace ? requestNewChat : undefined}
       newChatDisabled={!workspace || moving}
       onSearch={() => switchSection('knowledge')}
       vaultUnlocked={vaultUnlocked}
+      onLockVault={vault ? () => vault.lock() : undefined}
+      inspectorTarget={inspectorTarget}
       sidebarBody={
         <ChatSidebar
           records={records}
@@ -640,6 +658,7 @@ export function LocalKnowledge({
                   renderSelectedDetails(activeItem)
                 ) : (
                   <WorkspaceWelcome
+                    workspace={workspace}
                     storageError={storageError}
                     busy={moving}
                     onAskKnowledge={requestNewChat}

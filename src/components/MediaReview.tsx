@@ -10,19 +10,32 @@ export interface MediaReviewProps {
   readonly candidate: FrozenPayload;
   readonly id: string;
   readonly providerHandling: string;
+  readonly durationMs?: number | undefined;
+  readonly uses?: number | undefined;
+  readonly maxBytes?: number | undefined;
   readonly onApprove: () => void;
   readonly onCancel: () => void;
+  readonly onEdit?: (() => void) | undefined;
 }
 
 export function MediaReview({
   candidate,
   id,
   providerHandling,
+  durationMs,
+  uses,
+  maxBytes,
   onApprove,
   onCancel,
+  onEdit,
 }: MediaReviewProps) {
-  const payload = readPayload(candidate);
-  if (!payload.attachments.length || payload.config.mode !== 'ONLY_IN_CLOUD') {
+  let payload: ReturnType<typeof readPayload> | null = null;
+  try {
+    payload = readPayload(candidate);
+  } catch {
+    payload = null;
+  }
+  if (!payload || !payload.attachments.length || payload.config.mode !== 'ONLY_IN_CLOUD') {
     return (
       <UiBanner
         tone="danger"
@@ -78,13 +91,13 @@ export function MediaReview({
       <CloudReview
         candidate={candidate}
         reviewId={id}
-        durationMs={120000}
-        uses={1}
-        maxBytes={candidate.bytes}
+        durationMs={durationMs ?? 120000}
+        uses={uses ?? 1}
+        maxBytes={maxBytes ?? candidate.bytes}
         providerHandling={providerHandling}
         onApprove={onApprove}
         onCancel={onCancel}
-        onEdit={onCancel}
+        onEdit={onEdit ?? onCancel}
       />
     </section>
   );

@@ -287,4 +287,48 @@ describe('UI-06.06 MediaReview and AggregateReview', () => {
       host.remove();
     }
   });
+
+  it('fails closed with role="alert" instead of throwing on unregistered/malformed FrozenPayload in MediaReview and AggregateReview', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const malformed = {
+      serialized: '{not-valid-json',
+      bytes: 15,
+      digest: 'deadbeef',
+    } as unknown as ReturnType<typeof makeMediaCandidate>;
+
+    try {
+      await act(async () => {
+        root.render(
+          createElement(MediaReview, {
+            candidate: malformed,
+            id: 'media-malformed',
+            providerHandling: 'Zero retention',
+            onApprove: vi.fn(),
+            onCancel: vi.fn(),
+          }),
+        );
+      });
+      expect(host.querySelector('[role="alert"]')).not.toBeNull();
+      expect(host.textContent).toContain('Invalid media review');
+
+      await act(async () => {
+        root.render(
+          createElement(AggregateReview, {
+            candidate: malformed,
+            id: 'agg-malformed',
+            providerHandling: 'Zero retention',
+            onApprove: vi.fn(),
+            onCancel: vi.fn(),
+          }),
+        );
+      });
+      expect(host.querySelector('[role="alert"]')).not.toBeNull();
+      expect(host.textContent).toContain('Invalid aggregate review');
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
 });

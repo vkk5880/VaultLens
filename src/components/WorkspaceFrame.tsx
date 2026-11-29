@@ -187,8 +187,9 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     prevLockEpochRef.current = activeLockEpoch;
     if (activeRightSlot || !activeInspectorTarget || lockAdvanced) {
       setInternalInspectorOpen(false);
+      active.onInspectorOpenChange?.(false);
     }
-  }, [host, activeRightSlot, activeInspectorTarget, activeLockEpoch]);
+  }, [host, activeRightSlot, activeInspectorTarget, activeLockEpoch, active]);
 
   // If mounted inside an outer WorkspaceFrame (e.g. App -> LocalKnowledge), delegate chrome slots upward
   // while preserving a single #workspace-main landmark and avoiding remounting LocalKnowledge.

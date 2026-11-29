@@ -8,7 +8,9 @@ import { SafeMarkdown } from './SafeMarkdown';
 import { AggregateSelection } from './AggregateSelection';
 import { AggregateReview } from './AggregateReview';
 import type { AggregateSelection as Selection } from '../core/ai/cloud-aggregate-session';
+import { readPayload, type FrozenPayload } from '../core/policy/payload';
 import { CloudReview } from './CloudReview';
+import { MediaReview } from './MediaReview';
 import { RedactionReview } from './RedactionReview';
 import { UiButton } from './UiButton';
 import { UiBanner, UiToastStatus } from './UiFeedback';
@@ -27,6 +29,14 @@ export interface CloudComposerProps {
   canStart?: (() => boolean) | undefined;
   onActive: (value: boolean) => void;
   onChanged: () => Promise<void>;
+}
+
+function hasMediaAttachments(candidate: FrozenPayload): boolean {
+  try {
+    return readPayload(candidate).attachments.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 export function CloudComposer({
@@ -669,19 +679,35 @@ export function CloudComposer({
 
       {preview?.kind === 'review' && !preview.prepareRequired && !approved ? (
         <div aria-busy={busy}>
-          <CloudReview
-            reviewId={preview.value.id}
-            candidate={preview.value.candidate}
-            durationMs={preview.value.expiresInMs}
-            uses={preview.value.budget.uses}
-            maxBytes={preview.value.budget.bytes}
-            providerHandling={preview.providerHandling}
-            onApprove={() => {
-              if (!busy) void approve(preview.value.id);
-            }}
-            onEdit={cancel}
-            onCancel={cancel}
-          />
+          {hasMediaAttachments(preview.value.candidate) ? (
+            <MediaReview
+              id={preview.value.id}
+              candidate={preview.value.candidate}
+              durationMs={preview.value.expiresInMs}
+              uses={preview.value.budget.uses}
+              maxBytes={preview.value.budget.bytes}
+              providerHandling={preview.providerHandling}
+              onApprove={() => {
+                if (!busy) void approve(preview.value.id);
+              }}
+              onEdit={cancel}
+              onCancel={cancel}
+            />
+          ) : (
+            <CloudReview
+              reviewId={preview.value.id}
+              candidate={preview.value.candidate}
+              durationMs={preview.value.expiresInMs}
+              uses={preview.value.budget.uses}
+              maxBytes={preview.value.budget.bytes}
+              providerHandling={preview.providerHandling}
+              onApprove={() => {
+                if (!busy) void approve(preview.value.id);
+              }}
+              onEdit={cancel}
+              onCancel={cancel}
+            />
+          )}
         </div>
       ) : null}
 

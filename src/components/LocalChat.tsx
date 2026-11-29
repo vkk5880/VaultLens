@@ -368,10 +368,10 @@ export function LocalChat({
       <div className="vl-chat-header">
         <InferenceStatus workspace={workspace} />
         <ExecutionInspector
-          key={lockEpoch}
           workspace={workspace}
           id={id}
           revision={revision}
+          lockEpoch={lockEpoch}
         />
         <h3 className="vl-heading-card">{record.payload.title}</h3>
         <p className="vl-text-meta">
