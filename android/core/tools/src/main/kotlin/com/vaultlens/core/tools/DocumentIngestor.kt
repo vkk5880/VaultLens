@@ -58,12 +58,13 @@ data class IngestedDocument(
 class IngestionRejectedException(message: String) : RuntimeException(message)
 
 /**
- * Bounded document & image ingestion pipeline with magic-byte MIME verification,
+ * Bounded document, image & audio ingestion pipeline with magic-byte MIME verification,
  * real-world Android `ContentResolver` MIME + extension normalization (`.pdf`, `.xlsx`,
  * `.docx`, `.md`, `.txt`, `.json`, `.csv`, `.tsv`, `.jpg`, `.png`, `.webp`, `.heic`,
- * `.gif`, `.bmp`), ZIP-bomb & image decompression-bomb protection (`<= 4096x4096` /
- * `<= 25 MiB` decoded ARGB), NFC UTF-8 normalization, 1-based PDF page locators,
- * and SHA-256 content addressing.
+ * `.gif`, `.bmp`, `.m4a`, `.mp3`, `.wav`, `.ogg`), ZIP-bomb & image decompression-bomb
+ * protection (`<= 16384x16384` container headers with power-of-two `inSampleSize` verification
+ * into `<= 4096x4096` / `<= 25 MiB` decoded ARGB), NFC UTF-8 normalization, structure-aware
+ * overlapping text chunking, 1-based PDF page locators, and SHA-256 content addressing.
  */
 class DocumentIngestor(
     context: Context,
@@ -95,7 +96,7 @@ class DocumentIngestor(
 
         val zipEntries: Map<String, ByteArray>? = if (hasZipMagicHeader(bytes)) {
             val ext = safeName.substringAfterLast('.', missingDelimiterValue = "").lowercase(Locale.ROOT)
-            if (ext in KNOWN_BINARY_EXTENSIONS) {
+            if (ext in KNOWN_BINARY_EXTENSIONS || ext in SUPPORTED_AUDIO_EXTENSIONS) {
                 throw IngestionRejectedException("INVALID_INPUT")
             }
             readBoundedZipXmlEntries(bytes)
@@ -108,22 +109,25 @@ class DocumentIngestor(
         var decodedText: String? = null
         var extractedPdf: ExtractedPdfContent? = null
 
-        when (rawDetectedMime) {
-            in SUPPORTED_IMAGE_MIMES -> validateImageBounds(bytes, rawDetectedMime)
-            "application/pdf" -> extractedPdf = extractPdfContent(bytes)
-            MIME_XLSX -> {
+        when {
+            rawDetectedMime in SUPPORTED_IMAGE_MIMES -> validateImageBounds(bytes, rawDetectedMime)
+            rawDetectedMime.startsWith("audio/") -> {
+                decodedText = "[Audio Attachment: $safeName, ${bytes.size} bytes]"
+            }
+            rawDetectedMime == "application/pdf" -> extractedPdf = extractPdfContent(bytes)
+            rawDetectedMime == MIME_XLSX -> {
                 val entries = zipEntries ?: throw IngestionRejectedException("INVALID_INPUT")
                 decodedText = extractXlsxAsCsv(entries)
                 // Emit canonical text/csv so downstream CsvDatasetParser, DeterministicAnalyticsEngine,
                 // and SheetResultExplorer chart & aggregate .xlsx workbooks automatically.
                 effectiveMime = "text/csv"
             }
-            MIME_DOCX -> {
+            rawDetectedMime == MIME_DOCX -> {
                 val entries = zipEntries ?: throw IngestionRejectedException("INVALID_INPUT")
                 val docXml = entries["word/document.xml"] ?: throw IngestionRejectedException("INVALID_INPUT")
                 decodedText = extractDocxAsMarkdown(docXml)
             }
-            in SUPPORTED_TEXT_MIMES -> decodedText = decodeStrictUtf8(bytes)
+            rawDetectedMime in SUPPORTED_TEXT_MIMES -> decodedText = decodeStrictUtf8(bytes)
             else -> throw IngestionRejectedException("INVALID_INPUT")
         }
 
@@ -136,8 +140,8 @@ class DocumentIngestor(
             }
         }
 
-        when (effectiveMime) {
-            "application/pdf" -> {
+        when {
+            effectiveMime == "application/pdf" -> {
                 val pdf = extractedPdf!!
                 IngestedDocument(
                     sanitizedFilename = safeName,
@@ -150,7 +154,7 @@ class DocumentIngestor(
                     chunks = pdf.chunks,
                 )
             }
-            in SUPPORTED_IMAGE_MIMES -> IngestedDocument(
+            effectiveMime in SUPPORTED_IMAGE_MIMES -> IngestedDocument(
                 sanitizedFilename = safeName,
                 detectedMime = effectiveMime,
                 blob = blob,
@@ -158,12 +162,25 @@ class DocumentIngestor(
                 pageLocators = emptyList(),
                 chunks = emptyList(),
             )
+            effectiveMime.startsWith("audio/") -> {
+                val metadataText = decodedText ?: "[Audio Attachment: $safeName, ${bytes.size} bytes]"
+                val (chunks, chunkPartial) = chunkTextWithTruncation(metadataText, effectiveMime)
+                IngestedDocument(
+                    sanitizedFilename = safeName,
+                    detectedMime = effectiveMime,
+                    blob = blob,
+                    normalizedText = metadataText,
+                    pageLocators = emptyList(),
+                    partial = chunkPartial,
+                    chunks = chunks,
+                )
+            }
             else -> {
                 val rawText = (decodedText ?: decodeStrictUtf8(bytes)).removePrefix("\uFEFF")
                 val normalized = Normalizer.normalize(rawText, Normalizer.Form.NFC)
                     .replace("\r\n", "\n")
                     .replace('\r', '\n')
-                val (chunks, chunkPartial) = chunkTextWithTruncation(normalized)
+                val (chunks, chunkPartial) = chunkTextWithTruncation(normalized, effectiveMime)
                 IngestedDocument(
                     sanitizedFilename = safeName,
                     detectedMime = effectiveMime,
