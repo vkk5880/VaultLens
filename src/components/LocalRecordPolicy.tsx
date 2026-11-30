@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react';
-import type { Policy } from '../core/contracts/domain';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import {
+  policyFromTwoAxis,
+  twoAxisFromPolicy,
+  type AiAccessMode,
+  type CloudSyncMode,
+} from '../core/policy/server-models-and-privacy';
 import type { NormalRecord } from '../core/storage/schema';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiSelect } from './UiField';
-import { UiDialog } from './UiOverlay';
 import { UiStatusPill } from './UiStatus';
 import './knowledge.css';
 
@@ -16,32 +20,28 @@ export interface LocalRecordPolicyProps {
   lockEpoch?: number | undefined;
 }
 
-const EGRESS_OPTIONS = [
-  { value: 'NEVER', label: 'Private — Device only (no transfer)' },
-  { value: 'CIPHERTEXT_ONLY', label: 'Encrypted cloud sync only (blocked from Cloud AI)' },
-  { value: 'APPROVED_CLOUD', label: 'Allow Cloud AI (non-private record eligible for Gemini)' },
+const AI_ACCESS_OPTIONS: ReadonlyArray<{ value: AiAccessMode; label: string }> = [
+  { value: 'NANO_ONLY', label: 'Only Nano 4 / Device AI — Local RAG only, never sent to Cloud AI' },
+  { value: 'ANY_MODEL', label: 'Allow Any Model — Accessible to Nano 4 & Cloud AI' },
 ];
 
-const SYNC_OPTIONS = [
-  { value: 'NEVER', label: 'Not permitted (device only)' },
-  { value: 'CIPHERTEXT_OPT_IN', label: 'Permit encrypted cloud sync' },
+const AI_ACCESS_HELPER_TEXT: Record<AiAccessMode, string> = {
+  NANO_ONLY: 'Local RAG only — never sent to Cloud AI models, even when Cloud Sync is enabled.',
+  ANY_MODEL: 'Accessible to both Gemini Nano 4 on-device and Cloud AI RAG.',
+};
+
+const CLOUD_SYNC_OPTIONS: ReadonlyArray<{ value: CloudSyncMode; label: string }> = [
+  { value: 'LOCAL_ONLY', label: 'Local only — Do not upload to Cloud Sync' },
+  {
+    value: 'ENCRYPTED_CLOUD',
+    label: 'Encrypted Cloud Sync — Upload AES-256-GCM ciphertext when Sync is active',
+  },
 ];
 
-const EGRESS_LABELS: Record<Policy['egress'], string> = {
-  NEVER: 'Private — Device only (no transfer)',
-  CIPHERTEXT_ONLY: 'Encrypted cloud sync only (blocked from Cloud AI)',
-  APPROVED_CLOUD: 'Allow Cloud AI (non-private record eligible for Gemini)',
-};
-
-const EGRESS_HELPER_TEXT: Record<Policy['egress'], string> = {
-  NEVER: 'Local RAG only — blocked from Cloud AI and encrypted cloud sync.',
-  CIPHERTEXT_ONLY: 'Encrypted cloud sync only — blocked from Cloud AI.',
-  APPROVED_CLOUD: 'Non-private record allowed for direct Cloud Gemini RAG answers.',
-};
-
-const SYNC_LABELS: Record<Policy['sync'], string> = {
-  NEVER: 'Not permitted (device only)',
-  CIPHERTEXT_OPT_IN: 'Permit encrypted cloud sync',
+const CLOUD_SYNC_HELPER_TEXT: Record<CloudSyncMode, string> = {
+  LOCAL_ONLY: 'Stays strictly on this device — never uploaded to Cloud Sync.',
+  ENCRYPTED_CLOUD:
+    'Independent of AI access: uploads AES-256-GCM encrypted ciphertext when Sync is active.',
 };
 
 export function LocalRecordPolicy({
@@ -51,21 +51,17 @@ export function LocalRecordPolicy({
   lockEpoch = 0,
 }: LocalRecordPolicyProps) {
   const policy = record.metadata.policy;
-  const [egress, setEgress] = useState<Policy['egress']>(policy.egress);
-  const [sync, setSync] = useState<Policy['sync']>(policy.sync);
-  const [publicConfirmed, setPublicConfirmed] = useState(false);
-  const [syncConfirmed, setSyncConfirmed] = useState(false);
-  const [confirmOpen, setConfirmOpen] = useState(false);
+  const initialTwoAxis = twoAxisFromPolicy(policy);
+  const [aiAccess, setAiAccess] = useState<AiAccessMode>(initialTwoAxis.aiAccess);
+  const [syncMode, setSyncMode] = useState<CloudSyncMode>(initialTwoAxis.syncMode);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
 
   useEffect(() => {
-    setEgress(policy.egress);
-    setSync(policy.sync);
-    setPublicConfirmed(false);
-    setSyncConfirmed(false);
-    setConfirmOpen(false);
+    const synced = twoAxisFromPolicy(policy);
+    setAiAccess(synced.aiAccess);
+    setSyncMode(synced.syncMode);
     setError('');
   }, [
     record.metadata.id,
@@ -80,21 +76,15 @@ export function LocalRecordPolicy({
     setStatus('');
   }, [record.metadata.id, lockEpoch]);
 
-  const publicChange = egress === 'APPROVED_CLOUD' && policy.egress !== 'APPROVED_CLOUD';
-  const syncChange = sync === 'CIPHERTEXT_OPT_IN' && policy.sync !== 'CIPHERTEXT_OPT_IN';
-  const changed = egress !== policy.egress || sync !== policy.sync;
-  const canApply =
-    changed &&
-    (!publicChange || publicConfirmed) &&
-    (!syncChange || syncConfirmed) &&
-    !busy;
+  const nextPolicy = policyFromTwoAxis(aiAccess, syncMode);
+  const changed = nextPolicy.egress !== policy.egress || nextPolicy.sync !== policy.sync;
+  const canApply = changed && !busy;
 
   function resetDraftPolicy() {
     if (busy) return;
-    setEgress(policy.egress);
-    setSync(policy.sync);
-    setPublicConfirmed(false);
-    setSyncConfirmed(false);
+    const synced = twoAxisFromPolicy(policy);
+    setAiAccess(synced.aiAccess);
+    setSyncMode(synced.syncMode);
     setError('');
     setStatus('');
   }
@@ -109,18 +99,16 @@ export function LocalRecordPolicy({
         record.metadata.id,
         record.metadata.revision,
         policy.version,
-        { egress, sync },
+        nextPolicy,
         {
           confirmed: true,
-          independentPublic: publicConfirmed,
-          ciphertextOptIn: syncConfirmed,
+          independentPublic: nextPolicy.egress === 'APPROVED_CLOUD',
+          ciphertextOptIn: nextPolicy.sync === 'CIPHERTEXT_OPT_IN',
         },
       );
-      setConfirmOpen(false);
       await onChanged();
-      setStatus('Privacy permission updated.');
+      setStatus('Privacy & sync updated.');
     } catch {
-      setConfirmOpen(false);
       setError('Permission change denied or record changed.');
     } finally {
       setBusy(false);
@@ -135,11 +123,11 @@ export function LocalRecordPolicy({
           <h3 className="vl-heading-card">Record privacy</h3>
           <UiStatusPill
             tone={
-              policy.egress === 'NEVER'
-                ? 'privacy'
-                : policy.egress === 'CIPHERTEXT_ONLY'
+              policy.egress === 'APPROVED_CLOUD'
+                ? 'cloud'
+                : policy.egress === 'CIPHERTEXT_ONLY' || policy.sync === 'CIPHERTEXT_OPT_IN'
                   ? 'vault'
-                  : 'cloud'
+                  : 'privacy'
             }
             label={`Policy v${policy.version} (rev ${record.metadata.revision})`}
           />
@@ -147,101 +135,55 @@ export function LocalRecordPolicy({
 
         <div className="vl-record-policy__grid">
           <UiSelect
-            label="Allowed transfer"
-            value={egress}
-            options={EGRESS_OPTIONS}
-            helperText={EGRESS_HELPER_TEXT[egress]}
+            label="AI Model Access"
+            value={aiAccess}
+            options={AI_ACCESS_OPTIONS}
+            helperText={AI_ACCESS_HELPER_TEXT[aiAccess]}
             onChange={event => {
               const value = event.target.value;
-              if (
-                value !== 'NEVER' &&
-                value !== 'CIPHERTEXT_ONLY' &&
-                value !== 'APPROVED_CLOUD'
-              ) {
-                return;
-              }
-              setEgress(value);
-              setPublicConfirmed(false);
-              setSyncConfirmed(false);
+              if (value !== 'NANO_ONLY' && value !== 'ANY_MODEL') return;
+              setAiAccess(value);
               setError('');
               setStatus('');
-              if (value === 'NEVER') {
-                setSync('NEVER');
-              }
             }}
           />
 
           <UiSelect
-            label="Encrypted sync permission"
-            disabled={egress === 'NEVER' || busy}
-            value={sync}
-            options={SYNC_OPTIONS}
-            helperText={
-              egress === 'NEVER'
-                ? 'Disabled while Allowed transfer is set to Device only.'
-                : undefined
-            }
+            label="Cloud Sync for this item"
+            value={syncMode}
+            options={CLOUD_SYNC_OPTIONS}
+            helperText={CLOUD_SYNC_HELPER_TEXT[syncMode]}
             onChange={event => {
               const value = event.target.value;
-              if (value === 'NEVER' || value === 'CIPHERTEXT_OPT_IN') {
-                setSync(value);
-                setSyncConfirmed(false);
-                setError('');
-                setStatus('');
-              }
+              if (value !== 'LOCAL_ONLY' && value !== 'ENCRYPTED_CLOUD') return;
+              setSyncMode(value);
+              setError('');
+              setStatus('');
             }}
           />
         </div>
 
-        {publicChange ? (
-          <label className="vl-record-policy__check">
-            <input
-              type="checkbox"
-              checked={publicConfirmed}
-              onChange={event => setPublicConfirmed(event.target.checked)}
-            />
-            <span>
-              This complete record and its sources are independently public or synthetic,
-              nonpersonal and nonconfidential.
-            </span>
-          </label>
-        ) : null}
-
-        {syncChange ? (
-          <label className="vl-record-policy__check">
-            <input
-              type="checkbox"
-              checked={syncConfirmed}
-              onChange={event => setSyncConfirmed(event.target.checked)}
-            />
-            <span>
-              I explicitly permit encrypted sync for this record, subject to separate account
-              and encryption setup.
-            </span>
-          </label>
-        ) : null}
-
         <p className="vl-text-meta">
-          Allow Cloud AI lets Gemini answer questions directly from this non-private record. Keep
-          private records on Device only or move sensitive secrets to the Encrypted Vault.
+          AI Model Access and Cloud Sync are independent: you can keep a record on Only Nano 4 /
+          Device AI while enabling Encrypted Cloud Sync, or keep any item Local only.
         </p>
         <p className="vl-text-meta">
-          Changing permissions does not send data, enable sync, or turn off global Device Only.
-          Every cloud request still requires review.
+          Saving updates local record metadata and advances Revision {record.metadata.revision} to{' '}
+          {record.metadata.revision + 1}. No data is transmitted immediately.
         </p>
 
         {error ? <UiBanner tone="danger" message={error} /> : null}
 
         <div className="vl-record-policy__actions">
           <UiButton
-            variant="outline"
+            type="button"
+            variant="primary"
             icon="shield"
+            busy={busy}
             disabled={!canApply}
-            onClick={() => {
-              if (canApply) setConfirmOpen(true);
-            }}
+            onClick={() => void applyPolicyChange()}
           >
-            Apply reviewed permission
+            Save privacy & sync
           </UiButton>
           {changed && !busy ? (
             <UiButton
@@ -258,48 +200,6 @@ export function LocalRecordPolicy({
           </p>
         </div>
       </fieldset>
-
-      <UiDialog
-        open={confirmOpen}
-        onClose={() => {
-          if (!busy) setConfirmOpen(false);
-        }}
-        title="Confirm record privacy change"
-        description={`Change privacy permission for exact saved Revision ${record.metadata.revision}?`}
-        closeDisabled={busy}
-        footer={
-          <>
-            <UiButton
-              variant="outline"
-              disabled={busy}
-              onClick={() => setConfirmOpen(false)}
-            >
-              Cancel
-            </UiButton>
-            <UiButton
-              variant="primary"
-              busy={busy}
-              disabled={busy}
-              onClick={() => void applyPolicyChange()}
-            >
-              Confirm permission change
-            </UiButton>
-          </>
-        }
-      >
-        <div className="vl-record-policy__summary">
-          <p>
-            <strong>Allowed transfer:</strong> {EGRESS_LABELS[egress]}
-          </p>
-          <p>
-            <strong>Encrypted sync permission:</strong> {SYNC_LABELS[sync]}
-          </p>
-          <p className="vl-text-meta">
-            This updates local record metadata and advances Revision {record.metadata.revision} to{' '}
-            {record.metadata.revision + 1}. No data is transmitted or uploaded.
-          </p>
-        </div>
-      </UiDialog>
     </section>
   );
 }

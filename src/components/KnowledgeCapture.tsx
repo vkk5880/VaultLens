@@ -2,6 +2,12 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { Policy } from '../core/contracts/domain';
 import type { CaptureInput } from '../core/knowledge/capture';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import {
+  policyFromTwoAxis,
+  twoAxisFromPolicy,
+  type AiAccessMode,
+  type CloudSyncMode,
+} from '../core/policy/server-models-and-privacy';
 import { isBlankOrDefaultNoteTitle, resolveAutoNoteTitle } from './LocalRecordEditor';
 import { readSetupPreferences } from './OnboardingWizard';
 import { UiButton } from './UiButton';
@@ -55,17 +61,23 @@ export interface CaptureSharingSelection {
 
 export const SETUP_PREFERENCES_STORAGE_KEY = 'vaultlens:setup-preferences:v1';
 
-const SHARING_OPTIONS: ReadonlyArray<{ value: SharingMode; label: string }> = [
-  { value: 'NEVER', label: 'Private — Device only' },
-  { value: 'CIPHERTEXT_ONLY', label: 'Encrypted cloud sync' },
-  { value: 'APPROVED_CLOUD', label: 'Allow Cloud AI' },
+const AI_ACCESS_OPTIONS: ReadonlyArray<{ value: AiAccessMode; label: string }> = [
+  { value: 'NANO_ONLY', label: 'Only Nano 4 / Device AI (never sent to Cloud models)' },
+  { value: 'ANY_MODEL', label: 'Allow Any Model (Nano 4 + Cloud AI RAG)' },
 ];
 
-const SHARING_HELPER_TEXT: Record<SharingMode, string> = {
-  NEVER: 'Strictly private on this device — blocked from Cloud AI and cloud sync.',
-  CIPHERTEXT_ONLY: 'Encrypted cloud sync + accessible to Cloud AI (not marked Device only).',
-  APPROVED_CLOUD: 'Non-private record allowed for direct Cloud Gemini RAG answers.',
+const AI_ACCESS_HELPER_TEXT: Record<AiAccessMode, string> = {
+  NANO_ONLY: 'Gemini Nano 4 / On-device AI only — never sent to Cloud AI models.',
+  ANY_MODEL: 'Accessible to both Gemini Nano 4 on-device and Cloud AI RAG.',
 };
+
+const CLOUD_SYNC_OPTIONS: ReadonlyArray<{ value: CloudSyncMode; label: string }> = [
+  { value: 'LOCAL_ONLY', label: 'Do not sync to cloud (Local only)' },
+  { value: 'ENCRYPTED_CLOUD', label: 'Sync on Cloud (Encrypted by default)' },
+];
+
+const CLOUD_SYNC_HELPER_TEXT =
+  'Independent of AI access: even when Cloud Sync is on, you can mark any individual note Local only.';
 
 function parseSharingMode(value: unknown): SharingMode | null {
   if (value === 'NEVER' || value === 'CIPHERTEXT_ONLY' || value === 'APPROVED_CLOUD') {
@@ -104,32 +116,9 @@ export function readSetupDefaultSharingMode(): SharingMode {
   }
 }
 
-function buildSharingSelection(
-  mode: SharingMode,
-  publicConfirmed: boolean,
-): CaptureSharingSelection {
-  if (mode === 'CIPHERTEXT_ONLY') {
-    return {
-      egress: 'CIPHERTEXT_ONLY',
-      sync: 'CIPHERTEXT_OPT_IN',
-      independentPublic: false,
-      ciphertextOptIn: true,
-    };
-  }
-  if (mode === 'APPROVED_CLOUD') {
-    return {
-      egress: 'APPROVED_CLOUD',
-      sync: 'NEVER',
-      independentPublic: publicConfirmed,
-      ciphertextOptIn: false,
-    };
-  }
-  return {
-    egress: 'NEVER',
-    sync: 'NEVER',
-    independentPublic: false,
-    ciphertextOptIn: false,
-  };
+function readSetupTwoAxisDefaults(): { aiAccess: AiAccessMode; syncMode: CloudSyncMode } {
+  const prefs = readSetupPreferences();
+  return twoAxisFromPolicy({ egress: prefs.defaultEgress, sync: prefs.defaultSync });
 }
 
 type FieldErrors = Partial<
@@ -137,7 +126,6 @@ type FieldErrors = Partial<
     | 'title'
     | 'text'
     | 'tags'
-    | 'sharing'
     | 'subject'
     | 'predicate'
     | 'value'
@@ -178,9 +166,11 @@ export function KnowledgeCapture({
   const [text, setText] = useState('');
   const [tags, setTags] = useState('');
   const [extras, setExtras] = useState<Record<string, string>>({});
-  const [sharingMode, setSharingMode] = useState<SharingMode>(() => readSetupDefaultSharingMode());
-  const [publicConfirmed, setPublicConfirmed] = useState<boolean>(
-    () => readSetupDefaultSharingMode() === 'APPROVED_CLOUD',
+  const [aiAccess, setAiAccess] = useState<AiAccessMode>(
+    () => readSetupTwoAxisDefaults().aiAccess,
+  );
+  const [cloudSync, setCloudSync] = useState<CloudSyncMode>(
+    () => readSetupTwoAxisDefaults().syncMode,
   );
   const [errors, setErrors] = useState<FieldErrors>({});
   const [busy, setBusy] = useState(false);
@@ -208,9 +198,9 @@ export function KnowledgeCapture({
     setText('');
     setTags('');
     setExtras({});
-    const nextDefaultMode = readSetupDefaultSharingMode();
-    setSharingMode(nextDefaultMode);
-    setPublicConfirmed(nextDefaultMode === 'APPROVED_CLOUD');
+    const nextDefaults = readSetupTwoAxisDefaults();
+    setAiAccess(nextDefaults.aiAccess);
+    setCloudSync(nextDefaults.syncMode);
     setAutoNaming(false);
     setErrors({});
     setStatus('');
@@ -255,9 +245,9 @@ export function KnowledgeCapture({
     setText('');
     setTags('');
     setExtras({});
-    const nextDefaultMode = readSetupDefaultSharingMode();
-    setSharingMode(nextDefaultMode);
-    setPublicConfirmed(nextDefaultMode === 'APPROVED_CLOUD');
+    const nextDefaults = readSetupTwoAxisDefaults();
+    setAiAccess(nextDefaults.aiAccess);
+    setCloudSync(nextDefaults.syncMode);
     setAutoNaming(false);
     setErrors({});
     setStatus('');
@@ -304,10 +294,6 @@ export function KnowledgeCapture({
     }
     if (kind !== 'document' && !text.trim()) {
       nextErrors.text = `${kind === 'note' ? 'Note' : 'Content'} is required.`;
-    }
-    if (sharingMode === 'APPROVED_CLOUD' && !publicConfirmed) {
-      nextErrors.sharing =
-        'Confirm that this non-private record is safe for direct Cloud Gemini RAG answers.';
     }
 
     const parsedTags = Array.from(
@@ -405,14 +391,20 @@ export function KnowledgeCapture({
         tags: check.parsedTags,
         fields: check.fields,
       };
-      const sharing = buildSharingSelection(sharingMode, publicConfirmed);
+      const { egress, sync } = policyFromTwoAxis(aiAccess, cloudSync);
+      const sharing: CaptureSharingSelection = {
+        egress,
+        sync,
+        independentPublic: egress === 'APPROVED_CLOUD',
+        ciphertextOptIn: sync === 'CIPHERTEXT_OPT_IN',
+      };
 
       if (onCaptureWithPolicy) {
         await onCaptureWithPolicy(captureInput, sharing);
       } else {
         const result = await onCapture(captureInput);
         if (
-          sharing.egress !== 'NEVER' &&
+          (sharing.egress !== 'NEVER' || sharing.sync !== 'NEVER') &&
           workspace &&
           typeof workspace.changePolicy === 'function' &&
           result &&
@@ -438,9 +430,9 @@ export function KnowledgeCapture({
       setText('');
       setTags('');
       setExtras({});
-      const postSaveDefaultMode = readSetupDefaultSharingMode();
-      setSharingMode(postSaveDefaultMode);
-      setPublicConfirmed(postSaveDefaultMode === 'APPROVED_CLOUD');
+      const postSaveDefaults = readSetupTwoAxisDefaults();
+      setAiAccess(postSaveDefaults.aiAccess);
+      setCloudSync(postSaveDefaults.syncMode);
       setErrors({});
       setStatus('Saved locally');
     } catch {
@@ -451,12 +443,20 @@ export function KnowledgeCapture({
   }
 
   const headerPill =
-    sharingMode === 'APPROVED_CLOUD' ? (
-      <UiStatusPill tone="cloud" icon="cloud" label="Allow Cloud AI" />
-    ) : sharingMode === 'CIPHERTEXT_ONLY' ? (
-      <UiStatusPill tone="vault" icon="lock" label="Encrypted cloud sync" />
+    aiAccess === 'ANY_MODEL' ? (
+      <UiStatusPill
+        tone="cloud"
+        icon="cloud"
+        label={
+          cloudSync === 'ENCRYPTED_CLOUD'
+            ? 'Any Model · Encrypted Sync'
+            : 'Any Model · Local Only'
+        }
+      />
+    ) : cloudSync === 'ENCRYPTED_CLOUD' ? (
+      <UiStatusPill tone="vault" icon="lock" label="Only Nano 4 · Encrypted Sync" />
     ) : (
-      <UiStatusPill tone="privacy" icon="shield" label="Device only" />
+      <UiStatusPill tone="privacy" icon="shield" label="Only Nano 4 · Local Only" />
     );
 
   return (
@@ -691,47 +691,36 @@ export function KnowledgeCapture({
             }}
           />
 
-          <div style={{ display: 'grid', gap: 'var(--space-2)' }}>
+          <div className="vl-capture-grid">
             <UiSelect
-              label="AI & Cloud Sharing"
-              value={sharingMode}
-              options={SHARING_OPTIONS}
+              label="AI Model Access"
+              value={aiAccess}
+              options={AI_ACCESS_OPTIONS}
               disabled={busy}
-              helperText={SHARING_HELPER_TEXT[sharingMode]}
+              helperText={AI_ACCESS_HELPER_TEXT[aiAccess]}
               onChange={event => {
                 const next = event.target.value;
-                if (
-                  next === 'NEVER' ||
-                  next === 'CIPHERTEXT_ONLY' ||
-                  next === 'APPROVED_CLOUD'
-                ) {
-                  setSharingMode(next);
-                  setPublicConfirmed(false);
-                  clearError('sharing');
+                if (next === 'NANO_ONLY' || next === 'ANY_MODEL') {
+                  setAiAccess(next);
                   if (status) setStatus('');
                 }
               }}
             />
-            {sharingMode === 'APPROVED_CLOUD' ? (
-              <label className="vl-record-policy__check">
-                <input
-                  type="checkbox"
-                  checked={publicConfirmed}
-                  disabled={busy}
-                  onChange={event => {
-                    setPublicConfirmed(event.target.checked);
-                    clearError('sharing');
-                    if (status) setStatus('');
-                  }}
-                />
-                <span>
-                  I confirm this non-private record is independently public or synthetic,
-                  contains no secrets or sensitive personal data, and is eligible for direct
-                  Cloud Gemini RAG answers.
-                </span>
-              </label>
-            ) : null}
-            {errors.sharing ? <UiBanner tone="danger" message={errors.sharing} /> : null}
+
+            <UiSelect
+              label="Cloud Sync"
+              value={cloudSync}
+              options={CLOUD_SYNC_OPTIONS}
+              disabled={busy}
+              helperText={CLOUD_SYNC_HELPER_TEXT}
+              onChange={event => {
+                const next = event.target.value;
+                if (next === 'LOCAL_ONLY' || next === 'ENCRYPTED_CLOUD') {
+                  setCloudSync(next);
+                  if (status) setStatus('');
+                }
+              }}
+            />
           </div>
 
           <div className="vl-capture-actions">
