@@ -253,8 +253,13 @@ class FirestoreSyncStore(
                 val keySnap = tx.get(keyPath)
                 if (!normal || normalKeyId == null) {
                     if (keySnap.exists) {
-                        if (!keyMatches(keySnap, namespace, StorageTier.NORMAL, deviceId)) {
+                        if (!keyMatches(keySnap, namespace, StorageTier.NORMAL, keyId)) {
                             throw IllegalStateException("CONFLICT")
+                        }
+                        if (keySnap.getString("writerDeviceId") != deviceId &&
+                            keySnap.getString("lastWriterDeviceId") != deviceId
+                        ) {
+                            tx.update(keyPath, "lastWriterDeviceId", deviceId)
                         }
                     } else {
                         if (normalKeyId != null) {
@@ -284,7 +289,7 @@ class FirestoreSyncStore(
                     return@runTx null
                 }
 
-                if (!keySnap.exists || !keyMatches(keySnap, namespace, StorageTier.NORMAL, deviceId)) {
+                if (!keySnap.exists || !keyMatches(keySnap, namespace, StorageTier.NORMAL, keyId)) {
                     throw IllegalStateException("CONFLICT")
                 }
                 val deviceSnap = tx.get(devicePath)
@@ -299,10 +304,20 @@ class FirestoreSyncStore(
                     if (gen < prevDeviceGen) {
                         throw IllegalStateException("CONFLICT")
                     }
+                    if (keySnap.getString("writerDeviceId") != deviceId &&
+                        keySnap.getString("lastWriterDeviceId") != deviceId
+                    ) {
+                        tx.update(keyPath, "lastWriterDeviceId", deviceId)
+                    }
                     if (prevDeviceGen != gen || deviceSnap.getBoolean("active") != true) {
                         tx.set(devicePath, deviceMap(gen, namespace, StorageTier.NORMAL, keyId))
                     }
                 } else {
+                    if (keySnap.getString("writerDeviceId") != deviceId &&
+                        keySnap.getString("lastWriterDeviceId") != deviceId
+                    ) {
+                        tx.update(keyPath, "lastWriterDeviceId", deviceId)
+                    }
                     tx.set(devicePath, deviceMap(gen, namespace, StorageTier.NORMAL, keyId))
                 }
                 gen
@@ -363,12 +378,9 @@ class FirestoreSyncStore(
                     "active" -> {
                         val cleanupGen = cleanupSnap.getLong("generation")
                         val settingsGen = settingsSnap.getLong("generation")
-                        val normal = settingsSnap.getBoolean("normal") ?: false
                         val cleanupTier = cleanupSnap.getString("tier")
-                        if (!settingsSnap.exists ||
-                            cleanupGen == null ||
-                            cleanupGen != settingsGen ||
-                            normal ||
+                        if (cleanupGen == null ||
+                            (settingsSnap.exists && cleanupGen != settingsGen) ||
                             cleanupTier != StorageTier.NORMAL.name
                         ) {
                             throw IllegalStateException("CONFLICT")
@@ -379,38 +391,28 @@ class FirestoreSyncStore(
                 }
             }
 
-            if (!recSnap.exists || !settingsSnap.exists) {
+            if (!recSnap.exists) {
                 return@runTx false
             }
 
-            val gen = settingsSnap.getLong("generation") ?: throw IllegalStateException("CONFLICT")
-            val vault = settingsSnap.getBoolean("vault") ?: false
-            val normalKeyId = settingsSnap.getString("normalKeyId")
-            val vaultKeyId = settingsSnap.getString("vaultKeyId")
+            val gen = if (settingsSnap.exists) {
+                settingsSnap.getLong("generation") ?: throw IllegalStateException("CONFLICT")
+            } else {
+                recSnap.getLong("generation") ?: 1L
+            }
             val recNamespace = recSnap.getString("namespace") ?: throw IllegalStateException("CONFLICT")
             val recTier = recSnap.getString("tier") ?: throw IllegalStateException("CONFLICT")
             if (recTier != StorageTier.NORMAL.name) {
                 throw IllegalStateException("POLICY_DENIED")
             }
 
-            val nextGen = gen + 1L
-            tx.set(
-                settingsPath,
-                settingsMap(
-                    generation = nextGen,
-                    normal = false,
-                    vault = vault,
-                    normalKeyId = normalKeyId,
-                    vaultKeyId = vaultKeyId,
-                ),
-            )
             tx.set(
                 cleanupPath,
                 mapOf(
                     "recordId" to recordId,
                     "namespace" to recNamespace,
                     "tier" to recTier,
-                    "generation" to nextGen,
+                    "generation" to gen,
                     "intentId" to UUID.randomUUID().toString(),
                     "state" to "active",
                 ),
@@ -437,11 +439,14 @@ class FirestoreSyncStore(
         keySnap: FirestoreDocSnapshot,
         namespace: String,
         tier: StorageTier,
-        deviceId: String,
-    ): Boolean = keySnap.getLong("version") == 1L &&
-        keySnap.getString("namespace") == namespace &&
-        keySnap.getString("tier") == tier.name &&
-        keySnap.getString("writerDeviceId") == deviceId
+        keyId: String,
+    ): Boolean {
+        val remoteKeyId = keySnap.getString("keyId")
+        return keySnap.getLong("version") == 1L &&
+            keySnap.getString("namespace") == namespace &&
+            keySnap.getString("tier") == tier.name &&
+            (remoteKeyId == null || remoteKeyId == keyId)
+    }
 
     private fun settingsMap(
         generation: Long,
