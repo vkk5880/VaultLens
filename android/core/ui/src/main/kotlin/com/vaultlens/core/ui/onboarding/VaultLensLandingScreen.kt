@@ -29,23 +29,36 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.ArrowForward
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BarChart
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.FactCheck
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Label
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PhoneAndroid
+import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.SyncLock
+import androidx.compose.material.icons.outlined.TableChart
 import androidx.compose.material.icons.outlined.TabletMac
 import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.Button
@@ -121,6 +134,8 @@ fun VaultLensLandingScreen(
                 HeroSection()
                 HighlightsSection()
                 HybridAISection()
+                RAGEngineSection()
+                RAGWorkflowSection()
                 FeatureGrid()
                 PrivacySection()
                 EcosystemSection()
@@ -439,22 +454,22 @@ private fun HighlightsSection() {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         HighlightCard(
-            "AES-256",
-            "Encryption",
-            Purple,
-            Modifier.weight(1f),
-        )
-
-        HighlightCard(
-            "Hybrid",
-            "AI Engine",
+            "Private RAG",
+            "Knowledge Engine",
             Mint,
             Modifier.weight(1f),
         )
 
         HighlightCard(
-            "Offline",
-            "Knowledge",
+            "AES-256",
+            "Protected Vault",
+            Purple,
+            Modifier.weight(1f),
+        )
+
+        HighlightCard(
+            "Hybrid AI",
+            "Device + Cloud",
             Blue,
             Modifier.weight(1f),
         )
@@ -595,6 +610,680 @@ private fun EngineCard(
             color = color,
             fontSize = 11.sp,
             textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun RAGEngineSection() {
+    LandingPanel {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Outlined.Psychology,
+                contentDescription = null,
+                tint = Mint,
+                modifier = Modifier.size(36.dp),
+            )
+
+            Spacer(Modifier.width(12.dp))
+
+            Column {
+                Text(
+                    "Private RAG Engine",
+                    color = PrimaryText,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+
+                Text(
+                    "PERSONAL KNOWLEDGE INTELLIGENCE",
+                    color = Mint,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.8.sp,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(20.dp))
+
+        Text(
+            "Ask anything.\nConnect everything.",
+            color = PrimaryText,
+            fontSize = 27.sp,
+            lineHeight = 32.sp,
+            fontWeight = FontWeight.Bold,
+        )
+
+        Spacer(Modifier.height(10.dp))
+
+        Text(
+            "Transform your scattered information into " +
+                "an intelligent personal knowledge system.",
+            color = SecondaryText,
+            fontSize = 13.sp,
+            lineHeight = 20.sp,
+        )
+
+        Spacer(Modifier.height(22.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            RAGSourceCard(
+                Icons.Outlined.PictureAsPdf,
+                "PDFs",
+                Color(0xFFF87171),
+                Modifier.weight(1f),
+            )
+
+            RAGSourceCard(
+                Icons.Outlined.Description,
+                "Notes",
+                Gold,
+                Modifier.weight(1f),
+            )
+
+            RAGSourceCard(
+                Icons.Outlined.TableChart,
+                "Sheets",
+                Mint,
+                Modifier.weight(1f),
+            )
+
+            RAGSourceCard(
+                Icons.Outlined.ChatBubbleOutline,
+                "Chats",
+                Purple,
+                Modifier.weight(1f),
+            )
+        }
+
+        RAGConnectionLines()
+
+        RAGPipelineCard(
+            icon = Icons.Outlined.Storage,
+            title = "Local Knowledge Index",
+            description = "Extract · Chunk · Tag · Index",
+            color = Mint,
+        )
+
+        RAGArrow(Mint)
+
+        RAGPipelineCard(
+            icon = Icons.Outlined.Search,
+            title = "Intelligent Retrieval",
+            description = "Privacy-filtered relevant context",
+            color = Purple,
+        )
+
+        RAGArrow(Purple)
+
+        RAGPipelineCard(
+            icon = Icons.Outlined.Psychology,
+            title = "Gemini AI Reasoning",
+            description = "Grounded answers with citations",
+            color = Mint,
+        )
+
+        Spacer(Modifier.height(22.dp))
+
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                RAGCapability(
+                    Icons.Outlined.Storage,
+                    "Persistent knowledge",
+                    Modifier.weight(1f),
+                )
+
+                RAGCapability(
+                    Icons.Outlined.WifiOff,
+                    "Offline retrieval",
+                    Modifier.weight(1f),
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                RAGCapability(
+                    Icons.Outlined.Shield,
+                    "Privacy-aware RAG",
+                    Modifier.weight(1f),
+                )
+
+                RAGCapability(
+                    Icons.Outlined.FactCheck,
+                    "Source citations",
+                    Modifier.weight(1f),
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                RAGCapability(
+                    Icons.Outlined.AccountTree,
+                    "Multi-document reasoning",
+                    Modifier.weight(1f),
+                )
+
+                RAGCapability(
+                    Icons.Outlined.Label,
+                    "Intelligent indexing",
+                    Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RAGSourceCard(
+    icon: ImageVector,
+    title: String,
+    color: Color,
+    modifier: Modifier,
+) {
+    Column(
+        modifier = modifier
+            .background(
+                Color(0xFF203247),
+                RoundedCornerShape(14.dp),
+            )
+            .border(
+                1.dp,
+                color.copy(alpha = 0.18f),
+                RoundedCornerShape(14.dp),
+            )
+            .padding(horizontal = 4.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(
+            icon,
+            contentDescription = null,
+            tint = color,
+            modifier = Modifier.size(28.dp),
+        )
+
+        Spacer(Modifier.height(8.dp))
+
+        Text(
+            title,
+            color = PrimaryText,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun RAGConnectionLines() {
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(34.dp),
+    ) {
+        val centerX = size.width / 2
+        val middleY = size.height * 0.45f
+        val lineColor = Teal.copy(alpha = 0.55f)
+
+        for (index in 0..3) {
+            val startX = size.width * (index + 0.5f) / 4f
+
+            val path = Path().apply {
+                moveTo(startX, 0f)
+                lineTo(startX, middleY)
+                lineTo(centerX, middleY)
+                lineTo(centerX, size.height)
+            }
+
+            drawPath(
+                path = path,
+                color = lineColor,
+                style = Stroke(width = 1.4.dp.toPx()),
+            )
+        }
+
+        drawCircle(
+            color = Mint,
+            radius = 3.dp.toPx(),
+            center = Offset(centerX, middleY),
+        )
+    }
+}
+
+@Composable
+private fun RAGPipelineCard(
+    icon: ImageVector,
+    title: String,
+    description: String,
+    color: Color,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                color.copy(alpha = 0.09f),
+                RoundedCornerShape(16.dp),
+            )
+            .border(
+                1.dp,
+                color.copy(alpha = 0.35f),
+                RoundedCornerShape(16.dp),
+            )
+            .padding(16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .background(
+                    color.copy(alpha = 0.12f),
+                    RoundedCornerShape(12.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = color,
+                modifier = Modifier.size(27.dp),
+            )
+        }
+
+        Spacer(Modifier.width(12.dp))
+
+        Column(
+            modifier = Modifier.weight(1f),
+        ) {
+            Text(
+                title,
+                color = color,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+            )
+
+            Spacer(Modifier.height(5.dp))
+
+            Text(
+                description,
+                color = SecondaryText,
+                fontSize = 11.sp,
+                lineHeight = 17.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RAGArrow(color: Color) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Outlined.KeyboardArrowDown,
+            contentDescription = null,
+            tint = color,
+            modifier = Modifier.size(25.dp),
+        )
+    }
+}
+
+@Composable
+private fun RAGCapability(
+    icon: ImageVector,
+    title: String,
+    modifier: Modifier,
+) {
+    Row(
+        modifier = modifier
+            .heightIn(min = 52.dp)
+            .background(
+                Color(0xFF203247),
+                RoundedCornerShape(12.dp),
+            )
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            icon,
+            contentDescription = null,
+            tint = Mint,
+            modifier = Modifier.size(19.dp),
+        )
+
+        Spacer(Modifier.width(8.dp))
+
+        Text(
+            title,
+            color = PrimaryText,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun RAGWorkflowSection() {
+    LandingPanel {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Outlined.AutoAwesome,
+                contentDescription = null,
+                tint = Purple,
+                modifier = Modifier.size(30.dp),
+            )
+
+            Spacer(Modifier.width(10.dp))
+
+            Text(
+                "Your knowledge. One question.",
+                color = PrimaryText,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Text(
+            "ILLUSTRATIVE WORKFLOW",
+            color = SecondaryText,
+            fontSize = 10.sp,
+            letterSpacing = 1.sp,
+            fontWeight = FontWeight.Medium,
+        )
+
+        Spacer(Modifier.height(16.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Color(0xFF203247),
+                    RoundedCornerShape(18.dp),
+                )
+                .padding(16.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Outlined.Person,
+                    contentDescription = null,
+                    tint = Purple,
+                    modifier = Modifier.size(20.dp),
+                )
+
+                Spacer(Modifier.width(8.dp))
+
+                Text(
+                    "YOU ASK",
+                    color = Purple,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            Text(
+                "How much did I spend on travel this month, " +
+                    "and which expenses are reimbursable?",
+                color = PrimaryText,
+                fontSize = 15.sp,
+                lineHeight = 23.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Outlined.Search,
+                contentDescription = null,
+                tint = Mint,
+            )
+
+            Spacer(Modifier.width(8.dp))
+
+            Text(
+                "Retrieve relevant knowledge",
+                color = Mint,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            RAGDocumentRow(
+                icon = Icons.Outlined.TableChart,
+                title = "Travel expenses.csv",
+                description = "Expense records",
+                color = Mint,
+            )
+
+            RAGDocumentRow(
+                icon = Icons.Outlined.PictureAsPdf,
+                title = "Reimbursement policy.pdf",
+                description = "Policy document",
+                color = Color(0xFFF87171),
+            )
+
+            RAGDocumentRow(
+                icon = Icons.Outlined.ReceiptLong,
+                title = "Travel receipts",
+                description = "Supporting evidence",
+                color = Gold,
+            )
+        }
+
+        RAGArrow(Mint)
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Color(0xFF103B3B),
+                    RoundedCornerShape(18.dp),
+                )
+                .border(
+                    1.dp,
+                    Teal.copy(alpha = 0.30f),
+                    RoundedCornerShape(18.dp),
+                )
+                .padding(16.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Outlined.Psychology,
+                    contentDescription = null,
+                    tint = Mint,
+                    modifier = Modifier.size(28.dp),
+                )
+
+                Spacer(Modifier.width(10.dp))
+
+                Text(
+                    "Grounded AI answer",
+                    color = Mint,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Text(
+                "Combine expense records, calculate exact " +
+                    "totals and compare eligible expenses " +
+                    "against the policy.",
+                color = PrimaryText,
+                fontSize = 13.sp,
+                lineHeight = 21.sp,
+            )
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 14.dp),
+                color = Teal.copy(alpha = 0.18f),
+            )
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                RAGWorkflowCheck(
+                    "Retrieve authorized knowledge",
+                )
+
+                RAGWorkflowCheck(
+                    "Calculate using local tools",
+                )
+
+                RAGWorkflowCheck(
+                    "Reason across multiple documents",
+                )
+
+                RAGWorkflowCheck(
+                    "Provide traceable source citations",
+                )
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Outlined.Shield,
+                contentDescription = null,
+                tint = Mint,
+                modifier = Modifier.size(18.dp),
+            )
+
+            Spacer(Modifier.width(7.dp))
+
+            Text(
+                "Private retrieval · Grounded intelligence",
+                color = Mint,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RAGDocumentRow(
+    icon: ImageVector,
+    title: String,
+    description: String,
+    color: Color,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                Color(0xFF203247),
+                RoundedCornerShape(13.dp),
+            )
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .background(
+                    color.copy(alpha = 0.12f),
+                    RoundedCornerShape(10.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = color,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+
+        Spacer(Modifier.width(12.dp))
+
+        Column(
+            modifier = Modifier.weight(1f),
+        ) {
+            Text(
+                title,
+                color = PrimaryText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+
+            Spacer(Modifier.height(4.dp))
+
+            Text(
+                description,
+                color = SecondaryText,
+                fontSize = 10.sp,
+            )
+        }
+
+        Icon(
+            Icons.Outlined.CheckCircle,
+            contentDescription = null,
+            tint = Mint,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun RAGWorkflowCheck(
+    text: String,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            Icons.Outlined.CheckCircle,
+            contentDescription = null,
+            tint = Mint,
+            modifier = Modifier.size(16.dp),
+        )
+
+        Spacer(Modifier.width(9.dp))
+
+        Text(
+            text,
+            color = PrimaryText,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
         )
     }
 }
