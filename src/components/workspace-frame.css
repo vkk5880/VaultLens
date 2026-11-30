@@ -26,23 +26,30 @@
 }
 
 .vl-shell__sidebar {
+  position: relative;
+  z-index: 25;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  height: 100%;
+  max-height: 100dvh;
   background-color: var(--color-sidebar);
   border-right: 1px solid var(--color-border);
-  overflow: hidden;
+  overflow: visible;
 }
 
 .vl-shell__sidebar-inner {
   display: flex;
   flex-direction: column;
+  flex: 1 1 0%;
   height: 100%;
   min-height: 0;
+  min-width: 0;
 }
 
 .vl-shell__sidebar-brand {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -56,6 +63,22 @@
 .vl-shell[data-sidebar-collapsed="true"] .vl-shell__sidebar-brand {
   justify-content: center;
   padding: 0 var(--space-2);
+}
+
+.vl-shell__sidebar-account {
+  position: relative;
+  z-index: 5;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.vl-shell[data-sidebar-collapsed="true"] .vl-shell__sidebar-account {
+  justify-content: center;
+  padding: var(--space-2);
 }
 
 .vl-shell__brand {
@@ -100,16 +123,18 @@
 }
 
 .vl-shell__sidebar-cta {
-  padding: var(--space-3) var(--space-3) var(--space-2);
+  flex-shrink: 0;
+  padding: var(--space-3) var(--space-3) var(--space-1);
 }
 
 .vl-shell[data-sidebar-collapsed="true"] .vl-shell__sidebar-cta {
   display: flex;
   justify-content: center;
-  padding: var(--space-3) var(--space-2) var(--space-2);
+  padding: var(--space-3) var(--space-2) var(--space-1);
 }
 
 .vl-shell__nav-list {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
@@ -185,17 +210,36 @@
 }
 
 .vl-shell__sidebar-scroll {
+  display: flex;
+  flex-direction: column;
   flex: 1 1 0%;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
-  padding: var(--space-2) var(--space-3);
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.vl-shell[data-sidebar-collapsed="true"] .vl-shell__sidebar-scroll {
+  scrollbar-gutter: auto;
+}
+
+.vl-shell__sidebar-body {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: var(--space-2) var(--space-3) var(--space-4);
   border-top: 1px solid var(--color-border);
 }
 
 .vl-shell__sidebar-footer {
+  flex-shrink: 0;
   margin-top: auto;
   padding: var(--space-2) var(--space-3) var(--space-3);
   border-top: 1px solid var(--color-border);
+  background-color: var(--color-sidebar);
 }
 
 .vl-shell[data-sidebar-collapsed="true"] .vl-shell__sidebar-footer {
@@ -206,6 +250,7 @@
 
 /* Chat history sidebar (UI-03.04) */
 .vl-chat-history {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -219,6 +264,7 @@
 }
 
 .vl-chat-history__group {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
@@ -226,7 +272,11 @@
 }
 
 .vl-chat-history__heading {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   padding: var(--space-1) var(--space-2);
+  background-color: var(--color-sidebar);
   color: var(--color-muted);
   font-weight: var(--font-weight-card);
   text-transform: uppercase;
@@ -243,6 +293,7 @@
 }
 
 .vl-chat-history__entry {
+  flex-shrink: 0;
   min-width: 0;
 }
 
@@ -450,12 +501,40 @@
   max-width: 100%;
 }
 
+.vl-account-control--sidebar {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+}
+
+.vl-account-control--collapsed {
+  width: auto;
+  justify-content: center;
+}
+
 .vl-account-control__signin.vl-btn {
   min-height: 32px;
   padding: var(--space-1) var(--space-3);
   font-size: var(--font-size-meta);
   white-space: nowrap;
   max-width: 100%;
+}
+
+.vl-account-control--sidebar .vl-account-control__signin.vl-btn {
+  width: 100%;
+  min-height: 36px;
+  justify-content: center;
+}
+
+.vl-account-control__signin--collapsed.vl-btn,
+.vl-account-control--collapsed .vl-account-control__signin.vl-btn {
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 9999px;
+  justify-content: center;
 }
 
 .vl-account-control__notice {
@@ -503,6 +582,11 @@
   font-size: var(--font-size-meta);
 }
 
+.vl-account-control--sidebar .vl-account-control__notice {
+  left: 0;
+  right: auto;
+}
+
 .vl-account-pill {
   display: inline-flex;
   align-items: center;
@@ -519,6 +603,25 @@
   transition:
     background-color var(--duration-fast) var(--ease-standard),
     border-color var(--duration-fast) var(--ease-standard);
+}
+
+.vl-account-pill--sidebar {
+  display: flex;
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-control);
+  justify-content: flex-start;
+}
+
+.vl-account-pill--collapsed {
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 9999px;
+  justify-content: center;
 }
 
 .vl-account-pill:hover:not(:disabled) {
@@ -550,6 +653,11 @@
   font-size: var(--font-size-meta);
 }
 
+.vl-account-pill--collapsed .vl-account-pill__avatar {
+  width: 30px;
+  height: 30px;
+}
+
 .vl-account-menu__avatar {
   width: 36px;
   height: 36px;
@@ -561,6 +669,10 @@
   text-align: left;
   min-width: 0;
   line-height: 1.2;
+}
+
+.vl-account-pill--sidebar .vl-account-pill__text {
+  flex: 1 1 0%;
 }
 
 .vl-account-pill__name {
@@ -582,9 +694,18 @@
   max-width: 160px;
 }
 
+.vl-account-pill--sidebar .vl-account-pill__name,
+.vl-account-pill--sidebar .vl-account-pill__email {
+  max-width: none;
+}
+
 .vl-account-pill__chevron {
   flex-shrink: 0;
   color: var(--color-muted);
+}
+
+.vl-account-pill--sidebar .vl-account-pill__chevron {
+  margin-left: auto;
 }
 
 .vl-account-menu {
@@ -592,6 +713,11 @@
   max-width: min(320px, calc(100vw - 24px));
   padding: var(--space-2);
   gap: var(--space-1);
+}
+
+.vl-account-menu--sidebar {
+  left: 0;
+  right: auto;
 }
 
 .vl-account-menu__header {
@@ -915,6 +1041,8 @@ section[aria-label="Local knowledge"] > p[role="status"] {
   flex-direction: column;
   flex: 1 1 0%;
   min-height: 0;
+  overflow: hidden;
+  padding: 0;
 }
 
 @media (min-width: 1440px) {
@@ -980,13 +1108,46 @@ section[aria-label="Local knowledge"] > p[role="status"] {
     padding: 0 var(--space-2);
   }
 
+  .vl-shell__sidebar .vl-shell__sidebar-account {
+    justify-content: center;
+    padding: var(--space-2);
+  }
+
+  .vl-shell__sidebar .vl-account-control--sidebar {
+    width: auto;
+    justify-content: center;
+  }
+
   .vl-shell__sidebar .vl-shell__brand-title,
   .vl-shell__sidebar .vl-shell__collapse-toggle,
   .vl-shell__sidebar .vl-nav-item__label,
   .vl-shell__sidebar .vl-nav-item__shortcut,
-  .vl-shell__sidebar .vl-shell__sidebar-scroll,
-  .vl-shell__sidebar .vl-shell__sidebar-cta .vl-btn__label {
+  .vl-shell__sidebar .vl-shell__sidebar-body,
+  .vl-shell__sidebar .vl-shell__sidebar-cta .vl-btn__label,
+  .vl-shell__sidebar .vl-account-control--sidebar .vl-account-control__signin .vl-btn__label,
+  .vl-shell__sidebar .vl-account-pill__text,
+  .vl-shell__sidebar .vl-account-pill__chevron {
     display: none;
+  }
+
+  .vl-shell__sidebar .vl-shell__sidebar-scroll {
+    scrollbar-gutter: auto;
+  }
+
+  .vl-shell__sidebar .vl-account-control--sidebar .vl-account-control__signin.vl-btn,
+  .vl-shell__sidebar .vl-account-pill--sidebar {
+    width: 40px;
+    min-width: 40px;
+    height: 40px;
+    min-height: 40px;
+    padding: 0;
+    border-radius: 9999px;
+    justify-content: center;
+  }
+
+  .vl-shell__sidebar .vl-account-pill--sidebar .vl-account-pill__avatar {
+    width: 30px;
+    height: 30px;
   }
 
   .vl-shell__sidebar .vl-shell__sidebar-cta,
@@ -1042,7 +1203,9 @@ section[aria-label="Local knowledge"] > p[role="status"] {
     min-height: var(--touch-target-min);
   }
 
-  .vl-shell[data-sidebar-collapsed="true"] .vl-nav-item {
+  .vl-shell[data-sidebar-collapsed="true"] .vl-nav-item,
+  .vl-account-control__signin--collapsed.vl-btn,
+  .vl-account-pill--collapsed {
     width: var(--touch-target-min);
     min-width: var(--touch-target-min);
   }

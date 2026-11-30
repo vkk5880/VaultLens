@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiStatusPill } from './UiStatus';
@@ -34,8 +35,42 @@ export function SyncAccount({
   onSelect,
   onDisconnect,
 }: SyncAccountProps) {
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!pending) {
+      setBusy(false);
+    }
+  }, [pending, outcome, selected]);
+
+  const isBusy = pending || busy;
+
+  async function handleSelect() {
+    if (!enabled || isBusy) return;
+    setBusy(true);
+    try {
+      await onSelect();
+    } catch {
+      // Cancellation or failure resets button immediately via finally.
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDisconnect() {
+    if (isBusy) return;
+    setBusy(true);
+    try {
+      await onDisconnect();
+    } catch {
+      // Reset busy state immediately on failure.
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const pillProps = selected
-    ? { tone: 'cloud' as const, icon: 'cloud' as const, label: 'Account connected', pending }
+    ? { tone: 'cloud' as const, icon: 'cloud' as const, label: 'Account connected', pending: isBusy }
     : !enabled
       ? { tone: 'neutral' as const, icon: 'lock' as const, label: 'Release gate closed' }
       : { tone: 'neutral' as const, icon: 'shield' as const, label: 'Local only' };
@@ -94,10 +129,10 @@ export function SyncAccount({
           <UiButton
             variant="secondary"
             icon="cloud"
-            busy={pending}
-            disabled={!enabled || pending}
+            busy={isBusy}
+            disabled={!enabled || isBusy}
             onClick={() => {
-              void onSelect().catch(() => {});
+              void handleSelect();
             }}
           >
             Select Google account
@@ -105,10 +140,10 @@ export function SyncAccount({
         ) : (
           <UiButton
             variant="outline"
-            busy={pending}
-            disabled={pending}
+            busy={isBusy}
+            disabled={isBusy}
             onClick={() => {
-              void onDisconnect().catch(() => {});
+              void handleDisconnect();
             }}
           >
             Disconnect account
