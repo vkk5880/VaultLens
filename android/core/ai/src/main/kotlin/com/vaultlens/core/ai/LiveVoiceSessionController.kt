@@ -3,11 +3,8 @@
 package com.vaultlens.core.ai
 
 import android.annotation.SuppressLint
-import com.google.firebase.Firebase
 import com.google.firebase.ai.FirebaseAI
-import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.FunctionResponsePart
-import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.LiveSession
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.ResponseModality
@@ -54,6 +51,11 @@ enum class LiveSessionState {
 interface LiveTransportHandle {
     suspend fun connect(publicOnlyDisclosureAccepted: Boolean)
     suspend fun sendToolResult(callId: String, payload: String)
+    suspend fun sendToolResult(
+        callId: String,
+        payload: String,
+        functionName: String,
+    ) = sendToolResult(callId, payload)
     suspend fun closeMicAndSocket()
 }
 
@@ -73,10 +75,7 @@ class FirebaseLiveTransportHandle(
         if (!publicOnlyDisclosureAccepted) {
             throw PolicyDeniedException("POLICY_DENIED")
         }
-        val ai = Firebase.ai(
-            backend = GenerativeBackend.googleAI(),
-            useLimitedUseAppCheckTokens = true,
-        )
+        val ai = FirebaseHybridTransportPort.firebaseAi()
         val session = connectFirstAvailableLiveSession(ai)
         val newAudioJob = audioScope.launch {
             runCatching { startAudioConversationCompat(session) }
@@ -98,9 +97,9 @@ class FirebaseLiveTransportHandle(
     private suspend fun connectFirstAvailableLiveSession(ai: FirebaseAI): LiveSession {
         val candidates = listOf(
             modelId,
-            "gemini-2.0-flash-live-preview-04-09",
+            DEFAULT_LIVE_MODEL_ID,
             "gemini-live-2.5-flash-preview",
-            "gemini-3-flash-preview",
+            "gemini-2.0-flash-live-preview-04-09",
         ).distinct()
         var lastError: Throwable? = null
         for (candidate in candidates) {
@@ -131,13 +130,22 @@ class FirebaseLiveTransportHandle(
     }
 
     override suspend fun sendToolResult(callId: String, payload: String) {
+        sendToolResult(callId = callId, payload = payload, functionName = callId)
+    }
+
+    override suspend fun sendToolResult(
+        callId: String,
+        payload: String,
+        functionName: String,
+    ) {
         val session = mutex.withLock { activeSession }
             ?: throw PolicyDeniedException("POLICY_DENIED")
         val jsonPayload = parseJsonObjectOrWrap(payload)
+        val resolvedName = functionName.trim().ifBlank { callId }
         session.sendFunctionResponse(
             listOf(
                 FunctionResponsePart(
-                    name = callId,
+                    name = resolvedName,
                     response = jsonPayload,
                     id = callId,
                 )
@@ -165,7 +173,7 @@ class FirebaseLiveTransportHandle(
     }
 
     companion object {
-        const val DEFAULT_LIVE_MODEL_ID = "gemini-2.0-flash-live-preview-04-09"
+        const val DEFAULT_LIVE_MODEL_ID = "gemini-2.5-flash-native-audio-preview-12-2025"
     }
 }
 
@@ -262,6 +270,7 @@ class LiveVoiceSessionController(
         recordPolicy: RecordPolicy,
         isSecret: Boolean,
         resultPayload: String,
+        functionName: String = callId,
     ): Boolean {
         if (callId.isBlank()) return false
         if (_state.value != LiveSessionState.ACTIVE) return false
@@ -282,7 +291,11 @@ class LiveVoiceSessionController(
         if (_state.value != LiveSessionState.ACTIVE || callId in cancelledCallIds) {
             return false
         }
-        transport.sendToolResult(callId, resultPayload)
+        if (functionName == callId) {
+            transport.sendToolResult(callId, resultPayload)
+        } else {
+            transport.sendToolResult(callId, resultPayload, functionName)
+        }
         return true
     }
 
