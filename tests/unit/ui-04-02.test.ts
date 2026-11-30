@@ -185,10 +185,18 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
     }
 
     // OfflineSetup pending state -> warning pill, never privacy/green or claiming ready
+    const reloadSpy = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadSpy },
+    });
+
     Object.defineProperty(navigator, 'serviceWorker', {
       configurable: true,
       value: {
         controller: null,
+        ready: Promise.resolve({}),
         getRegistration: vi.fn(async () => ({
           installing: {},
           waiting: null,
@@ -224,8 +232,23 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
       expect(section!.querySelector('.vl-pill--privacy')).toBeNull();
       expect(section!.querySelector('.vl-pill--warning')).not.toBeNull();
       expect(workspace.prepareOffline).not.toHaveBeenCalled();
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      const reloadBtn = Array.from(section!.querySelectorAll('button')).find(b =>
+        b.textContent?.includes('Reload to activate offline mode'),
+      ) as HTMLButtonElement;
+      expect(reloadBtn).toBeDefined();
+      await act(async () => {
+        reloadBtn.click();
+        await Promise.resolve();
+      });
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
     } finally {
       offlineView.unmount();
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
     }
   });
 

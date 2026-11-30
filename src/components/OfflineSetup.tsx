@@ -94,6 +94,7 @@ export function OfflineSetup({
 }: OfflineSetupProps) {
   const [state, setState] = useState<OfflineShellState>('checking');
   const [running, setRunning] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
   const [failureDetail, setFailureDetail] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
@@ -273,6 +274,25 @@ export function OfflineSetup({
     }
   }
 
+  async function reloadToActivate() {
+    if (reloading) return;
+    setReloading(true);
+    try {
+      const ready = navigator.serviceWorker?.ready;
+      if (ready) {
+        await Promise.race([
+          ready,
+          new Promise<void>(resolve => {
+            setTimeout(resolve, 5000);
+          }),
+        ]);
+      }
+    } catch {
+      // Proceed to browser reload
+    }
+    window.location.reload();
+  }
+
   if (hideWhenReady && state === 'ready') {
     return null;
   }
@@ -316,6 +336,15 @@ export function OfflineSetup({
       ) : null}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-2)' }}>
+        {state === 'pending' && update === null ? (
+          <UiButton
+            variant="primary"
+            disabled={reloading}
+            onClick={() => void reloadToActivate()}
+          >
+            {reloading ? 'Activating…' : 'Reload to activate offline mode'}
+          </UiButton>
+        ) : null}
         {state === 'missing' || state === 'failed' || state === 'ready' ? (
           <UiButton
             variant={state === 'ready' ? 'ghost' : 'secondary'}
