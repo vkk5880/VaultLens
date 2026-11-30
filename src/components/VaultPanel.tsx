@@ -4,16 +4,26 @@ import type { VaultWorkspace } from '../core/knowledge/vault-workspace';
 import { UiBanner, UiProgress } from './UiFeedback';
 import { VaultDrawer } from './VaultDrawer';
 import type { VaultLockNotice } from './VaultDrawer';
-import { VaultRecords } from './VaultRecords';
+import { VaultRecords, type VaultAskTarget } from './VaultRecords';
 import './vault.css';
+
+export type { VaultAskTarget };
 
 export interface VaultPanelProps {
   workspace: LocalWorkspace;
   onChanged?: (() => Promise<void>) | undefined;
   onLock?: (() => void) | undefined;
+  onAskLocalAI?: ((target: VaultAskTarget) => void) | undefined;
+  onAskCloudAI?: ((target: VaultAskTarget) => void) | undefined;
 }
 
-export function VaultPanel({ workspace, onChanged, onLock }: VaultPanelProps) {
+export function VaultPanel({
+  workspace,
+  onChanged,
+  onLock,
+  onAskLocalAI,
+  onAskCloudAI,
+}: VaultPanelProps) {
   const [vault, setVault] = useState<VaultWorkspace | null>(null);
   const [unavailable, setUnavailable] = useState(false);
 
@@ -59,6 +69,8 @@ export function VaultPanel({ workspace, onChanged, onLock }: VaultPanelProps) {
       workspace={workspace}
       onChanged={onChanged}
       onLock={onLock}
+      onAskLocalAI={onAskLocalAI}
+      onAskCloudAI={onAskCloudAI}
     />
   );
 }
@@ -68,11 +80,15 @@ function ConnectedVault({
   workspace,
   onChanged,
   onLock,
+  onAskLocalAI,
+  onAskCloudAI,
 }: {
   vault: VaultWorkspace;
   workspace: LocalWorkspace;
   onChanged?: (() => Promise<void>) | undefined;
   onLock?: (() => void) | undefined;
+  onAskLocalAI?: ((target: VaultAskTarget) => void) | undefined;
+  onAskCloudAI?: ((target: VaultAskTarget) => void) | undefined;
 }) {
   const view = useSyncExternalStore(vault.subscribe, vault.snapshot, vault.snapshot);
   const subscribeSync =
@@ -122,6 +138,8 @@ function ConnectedVault({
             vault={vault}
             moveEnabled={workspace.vaultMovesEnabled}
             syncEnabled={vaultSyncEnabled}
+            onAskLocalAI={onAskLocalAI}
+            onAskCloudAI={onAskCloudAI}
             onStatus={message => setTransition(message)}
             onPasswordOutcome={outcome => {
               if (outcome === 'success') {

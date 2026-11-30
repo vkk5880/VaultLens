@@ -25,11 +25,17 @@ import { MutationReview } from './MutationReview';
 import type { MutationPreview } from '../core/tools/mutation-review';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { deriveSmartTitleSync, isPlaceholderTitle } from '../core/ai/auto-title';
+import { publicQuestion, redactSensitiveText } from '../core/ai/redaction';
 import { readSetupPreferences } from './OnboardingWizard';
+import {
+  ProtectedCloudConfirmDialog,
+  type ProtectedSourceMatch,
+} from './ProtectedCloudConfirmDialog';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
-import { UiTextarea } from './UiField';
+import { UiPasswordInput, UiTextarea } from './UiField';
 import { UiBanner, UiMenu, UiToastStatus } from './UiFeedback';
 import { UiChip, UiStatusPill } from './UiStatus';
+import type { VaultAskTarget } from './VaultRecords';
 import './chat.css';
 
 const SCROLL_ANCHOR_THRESHOLD_PX = 80;
@@ -152,6 +158,50 @@ type WorkspaceCreateChatResult =
   | { readonly record: NormalRecord }
   | { readonly id: string; readonly revision: number; readonly profileId?: string | undefined };
 
+interface CloudSendInspectionResult {
+  readonly requiresConfirm: boolean;
+  readonly protectedMatches?: readonly ProtectedSourceMatch[] | undefined;
+  readonly matches?: readonly ProtectedSourceMatch[] | undefined;
+  readonly sanitizedPrompt?: string | undefined;
+  readonly initialSanitizedPrompt?: string | undefined;
+  readonly removedSummary?: readonly string[] | undefined;
+  readonly usedOnDeviceAI?: boolean | undefined;
+  readonly reSanitize?:
+    | ((
+        excludedSourceIds: readonly string[],
+        extraOmissions: readonly string[],
+      ) => Promise<string> | string)
+    | undefined;
+}
+
+interface VaultStatusSnapshot {
+  readonly configured: boolean;
+  readonly unlocked: boolean;
+}
+
+interface DirectCloudSendOptions {
+  readonly confirmedSanitized?: boolean | undefined;
+  readonly parentId?: string | null | undefined;
+  readonly regenerateUserId?: string | undefined;
+  readonly mode?: ComposerMode | undefined;
+}
+
+interface PendingCloudConfirmState {
+  readonly originalPrompt: string;
+  readonly initialSanitizedPrompt: string;
+  readonly matches: readonly ProtectedSourceMatch[];
+  readonly removedSummary: readonly string[];
+  readonly usedOnDeviceAI: boolean;
+  readonly parentId?: string | null | undefined;
+  readonly regenerateUserId?: string | undefined;
+  readonly onReSanitize?:
+    | ((
+        excludedSourceIds: readonly string[],
+        extraOmissions: readonly string[],
+      ) => Promise<string> | string)
+    | undefined;
+}
+
 interface WorkspaceExtendedChatApi {
   createChatWithOptions?: (options: {
     title: string;
@@ -166,6 +216,19 @@ interface WorkspaceExtendedChatApi {
   }) => Promise<WorkspaceCreateChatResult>;
   suggestTitle?: (sourceText: string, kind?: 'chat' | 'note' | string) => Promise<string>;
   autoNameRecord?: (id: string, firstPrompt?: string) => Promise<unknown>;
+  inspectCloudSendRequirement?: (
+    question: string,
+    currentThreadId?: string,
+  ) => Promise<CloudSendInspectionResult> | CloudSendInspectionResult;
+  sendDirectCloudChat?: (
+    id: string,
+    revision: number,
+    question: string,
+    signal: AbortSignal,
+    onDelta: (value: string) => void,
+    options?: DirectCloudSendOptions,
+  ) => Promise<unknown>;
+  checkVaultStatus?: () => Promise<VaultStatusSnapshot>;
 }
 
 function isNormalRecordLike(value: unknown): value is NormalRecord {
@@ -223,6 +286,8 @@ export interface LocalChatProps {
   ephemeral?: boolean | undefined;
   ephemeralKey?: string | number | undefined;
   initialDraft?: string | undefined;
+  initialMode?: ComposerMode | undefined;
+  initialCloudVaultTarget?: VaultAskTarget | null | undefined;
   workspace: LocalWorkspace;
   onChanged: () => Promise<void>;
   onMaterializeThread?:
@@ -249,6 +314,8 @@ export function LocalChat({
   ephemeral,
   ephemeralKey,
   initialDraft,
+  initialMode,
+  initialCloudVaultTarget,
   workspace,
   onChanged,
   onMaterializeThread,
@@ -296,8 +363,19 @@ export function LocalChat({
   const [liveOpen, setLiveOpen] = useState(false);
   const [liveBusy, setLiveBusy] = useState(false);
   const [liveStatusMsg, setLiveStatusMsg] = useState('');
+  const [inspectingCloud, setInspectingCloud] = useState(false);
+  const [pendingCloudConfirm, setPendingCloudConfirm] =
+    useState<PendingCloudConfirmState | null>(null);
+  const [advancedCloudOpen, setAdvancedCloudOpen] = useState(false);
+  const [vaultStatus, setVaultStatus] = useState<VaultStatusSnapshot | null>(null);
+  const [vaultUnlockOpen, setVaultUnlockOpen] = useState(false);
+  const [vaultPassphrase, setVaultPassphrase] = useState('');
+  const [vaultUnlockBusy, setVaultUnlockBusy] = useState(false);
+  const [vaultUnlockError, setVaultUnlockError] = useState('');
   const liveAbortRef = useRef<AbortController | null>(null);
   const active = useRef<AbortController | null>(null);
+  const generatingKindRef = useRef<'local' | 'cloud' | null>(null);
+  const handledVaultTargetKeyRef = useRef<string | null>(null);
   const localWrite = useRef(false);
   const cloudLease = useRef(false);
   const draftDirtyForRev = useRef(false);
@@ -356,7 +434,7 @@ export function LocalChat({
   }, []);
   const canStartLocalAction = () => !active.current && !localWrite.current && !cloudLease.current;
   const canStartCloud = () => canStartLocalAction() && workspace.chatAIIdle;
-  const [mode, setMode] = useState<ComposerMode>('auto');
+  const [mode, setMode] = useState<ComposerMode>(() => initialMode ?? 'auto');
   const [fork, setFork] = useState<{ parentId: string | null; regenerateUserId?: string } | null>(null);
   const [branchTip, setBranchTip] = useState<string | null>(null);
   const [, setSyncTick] = useState(0);
@@ -375,10 +453,17 @@ export function LocalChat({
     () => () => {
       const lease = active.current;
       active.current = null;
+      const activeKind = generatingKindRef.current;
+      generatingKindRef.current = null;
       if (lease) {
         lease.abort();
-        workspace.cancelAI();
+        if (activeKind === 'cloud') {
+          void workspace.cancelCloudAI().catch(() => {});
+        } else {
+          workspace.cancelAI();
+        }
       }
+      setVaultPassphrase('');
       liveAbortRef.current?.abort();
       liveAbortRef.current = null;
       if (liveSnapRef.current?.state === 'CONSENT') {
@@ -387,6 +472,29 @@ export function LocalChat({
     },
     [workspace],
   );
+
+  const refreshVaultStatus = useCallback(async () => {
+    const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
+    if (typeof extWorkspace.checkVaultStatus !== 'function') {
+      setVaultStatus(null);
+      return;
+    }
+    try {
+      const next = await extWorkspace.checkVaultStatus();
+      setVaultStatus(next);
+      if (next.unlocked) {
+        setVaultUnlockOpen(false);
+        setVaultPassphrase('');
+        setVaultUnlockError('');
+      }
+    } catch {
+      // Keep prior status if unavailable
+    }
+  }, [workspace]);
+
+  useEffect(() => {
+    void refreshVaultStatus();
+  }, [refreshVaultStatus, lockEpoch]);
 
   useEffect(
     () => () => {
@@ -437,9 +545,13 @@ export function LocalChat({
       justMaterializedIdRef.current = null;
       pendingFirstTurnRef.current = null;
       setMaterializedRecord(null);
+      setPendingCloudConfirm(null);
+      setInspectingCloud(false);
+      setAdvancedCloudOpen(false);
       if (propIsEphemeral) {
         draftDirtyForRev.current = Boolean(initialDraft);
         setDraft(initialDraft ?? '');
+        setMode(initialMode ?? 'auto');
         setPolicyChoice(defaultEgressPolicy ?? 'NEVER');
         policyTouchedRef.current = false;
         setFork(null);
@@ -454,6 +566,7 @@ export function LocalChat({
     ephemeralKey,
     materializedRecord?.metadata.id,
     initialDraft,
+    initialMode,
     defaultEgressPolicy,
   ]);
 
@@ -606,7 +719,7 @@ export function LocalChat({
     setShowJumpToLatest(false);
   };
 
-  const blocked = busy || cloudActive || setup || !!proposal;
+  const blocked = busy || inspectingCloud || cloudActive || setup || !!proposal;
   const canAnswerLocally = workspace.aiAvailable || workspace.localSynthesisAvailable === true;
   const effectiveMode: ComposerMode =
     workspace.cloudAIAvailable && (strict !== 'STRICT_PENDING' || cloudActive) ? mode : 'auto';
@@ -622,6 +735,15 @@ export function LocalChat({
     (deviceState === 'ready' || workspace.localSynthesisAvailable === true) &&
     strict !== 'ONLINE_ALLOWED' &&
     hostIdle;
+  const canAnswerLocallyNow =
+    canAnswerLocally &&
+    ready &&
+    (deviceState === 'ready' || workspace.localSynthesisAvailable === true) &&
+    strict !== 'ONLINE_ALLOWED' &&
+    hostIdle;
+  const isCloudRoute = !localRoute && workspace.cloudAIAvailable && strict !== 'STRICT_PENDING';
+  const isDirectCloudMode =
+    isCloudRoute && (effectiveMode === 'cloud-only' || effectiveMode === 'prefer-cloud');
   const readiness = workspace.deviceReadiness ?? deviceState;
 
   const updateDraft = (value: string) => {
@@ -842,11 +964,13 @@ export function LocalChat({
     parentId?: string | null,
     regenerateUserId?: string,
     toolsOverride?: boolean,
+    forceLocal = false,
   ) => {
+    const allowedLocal = forceLocal ? canAnswerLocallyNow : localReady;
     if (
       !canStartCloud() ||
       blocked ||
-      !localReady ||
+      !allowedLocal ||
       !question.trim() ||
       question.length > CHAT_PROMPT_LIMIT
     ) {
@@ -855,6 +979,7 @@ export function LocalChat({
     const wasFirstTurn = isEphemeral || turns.length === 0;
     const controller = new AbortController();
     active.current = controller;
+    generatingKindRef.current = 'local';
     setBusy(true);
     setPartial('');
     const current = () => active.current === controller && !controller.signal.aborted;
@@ -917,11 +1042,327 @@ export function LocalChat({
     } finally {
       if (active.current === controller) {
         active.current = null;
+        generatingKindRef.current = null;
         setPartial('');
         setBusy(false);
       }
     }
   };
+
+  const runDirectCloudSend = async (
+    promptToSend: string,
+    options: {
+      readonly titlePrompt: string;
+      readonly confirmedSanitized: boolean;
+      readonly parentId?: string | null | undefined;
+      readonly regenerateUserId?: string | undefined;
+    },
+  ) => {
+    if (
+      !canStartCloud() ||
+      blocked ||
+      !ready ||
+      !promptToSend.trim() ||
+      promptToSend.length > CHAT_PROMPT_LIMIT
+    ) {
+      return;
+    }
+    const wasFirstTurn = isEphemeral || turns.length === 0;
+    const controller = new AbortController();
+    active.current = controller;
+    generatingKindRef.current = 'cloud';
+    setBusy(true);
+    setPartial('');
+    const current = () => active.current === controller && !controller.signal.aborted;
+    try {
+      let targetId = id;
+      let targetRevision = revision;
+      let usedFallbackNewChat = false;
+      const desiredPolicy = policyChoice;
+
+      if (isEphemeral) {
+        const materialized = await materializeThread(options.titlePrompt);
+        if (!current()) return;
+        targetId = materialized.record.metadata.id;
+        targetRevision = materialized.record.metadata.revision;
+        usedFallbackNewChat = materialized.usedFallbackNewChat;
+      }
+
+      const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
+      const onDelta = (value: string) => {
+        if (current()) setPartial(old => appendChatPreview(old, value));
+      };
+
+      if (typeof extWorkspace.sendDirectCloudChat === 'function') {
+        await extWorkspace.sendDirectCloudChat(
+          targetId,
+          targetRevision,
+          promptToSend,
+          controller.signal,
+          onDelta,
+          {
+            confirmedSanitized: options.confirmedSanitized,
+            parentId: options.parentId,
+            regenerateUserId: options.regenerateUserId,
+            mode: effectiveMode,
+          },
+        );
+      } else {
+        const preview = await workspace.prepareCloudAI(
+          targetId,
+          targetRevision,
+          promptToSend,
+          effectiveMode,
+          controller.signal,
+          undefined,
+          undefined,
+          options.parentId,
+          options.regenerateUserId,
+        );
+        if (!current()) return;
+        if (preview.kind !== 'review') {
+          throw new Error('CLOUD_REVIEW_REQUIRED');
+        }
+        const approved = await workspace.approveCloudAI(preview.value.id);
+        if (!current()) return;
+        if (!approved) {
+          throw new Error('CLOUD_APPROVAL_DENIED');
+        }
+        await workspace.sendCloudAI(preview.value.id, onDelta);
+      }
+
+      if (!current()) return;
+      pendingFirstTurnRef.current = null;
+      draftDirtyForRev.current = false;
+      setDraft('');
+      setFork(null);
+      setBranchTip(null);
+      onClearFollowUpRef.current?.();
+      setStatus(
+        workspace.onlineAllowed
+          ? 'Cloud response saved locally. Online session remained open; return to Device Only when finished.'
+          : 'Cloud response saved locally.',
+      );
+      if (wasFirstTurn) {
+        await runPostFirstTurnEffects(
+          targetId,
+          options.titlePrompt,
+          usedFallbackNewChat,
+          desiredPolicy,
+        );
+      }
+      if (typeof workspace.read === 'function' && propIsEphemeral) {
+        const refreshed = await workspace.read(targetId);
+        if (refreshed) {
+          setMaterializedRecord(refreshed);
+        }
+      }
+      await onChanged();
+    } catch (error) {
+      if (current()) {
+        const code = error instanceof Error ? error.message : '';
+        if (code === 'ATTESTATION_DENIED') {
+          setStatus('App Check verification failed. Verify App Check configuration before retrying.');
+        } else if (code === 'MODEL_UNAVAILABLE') {
+          setStatus('Cloud model unavailable in the current project configuration.');
+        } else {
+          setStatus('Cloud request unavailable or cancelled.');
+        }
+      }
+    } finally {
+      if (active.current === controller) {
+        active.current = null;
+        generatingKindRef.current = null;
+        setPartial('');
+        setBusy(false);
+      }
+    }
+  };
+
+  const handleDirectCloudSubmit = async (
+    question: string,
+    parentId?: string | null,
+    regenerateUserId?: string,
+  ) => {
+    if (
+      !canStartCloud() ||
+      blocked ||
+      !ready ||
+      !isDirectCloudMode ||
+      !question.trim() ||
+      question.length > CHAT_PROMPT_LIMIT
+    ) {
+      return;
+    }
+    setInspectingCloud(true);
+    try {
+      const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
+      const inspection: CloudSendInspectionResult =
+        typeof extWorkspace.inspectCloudSendRequirement === 'function'
+          ? await extWorkspace.inspectCloudSendRequirement(
+              question,
+              isEphemeral ? undefined : id,
+            )
+          : {
+              requiresConfirm: !publicQuestion(question, []),
+              protectedMatches: [],
+              sanitizedPrompt: redactSensitiveText(question, []).redacted,
+              removedSummary: [],
+            };
+
+      if (!inspection.requiresConfirm) {
+        setInspectingCloud(false);
+        await runDirectCloudSend(question, {
+          titlePrompt: question,
+          confirmedSanitized: false,
+          parentId,
+          regenerateUserId,
+        });
+        return;
+      }
+
+      const matches = inspection.protectedMatches ?? inspection.matches ?? [];
+      const initialSanitized =
+        inspection.sanitizedPrompt ??
+        inspection.initialSanitizedPrompt ??
+        redactSensitiveText(question, []).redacted;
+      const removedSummary = inspection.removedSummary ?? [];
+      setInspectingCloud(false);
+      setPendingCloudConfirm({
+        originalPrompt: question,
+        initialSanitizedPrompt: initialSanitized,
+        matches,
+        removedSummary,
+        usedOnDeviceAI: Boolean(inspection.usedOnDeviceAI),
+        parentId,
+        regenerateUserId,
+        onReSanitize: inspection.reSanitize,
+      });
+    } catch {
+      setInspectingCloud(false);
+      setStatus('Unable to inspect cloud privacy boundary. Nothing was sent.');
+    }
+  };
+
+  const handleInlineVaultUnlock = async () => {
+    if (vaultUnlockBusy || !vaultPassphrase) return;
+    const passphrase = vaultPassphrase;
+    setVaultUnlockBusy(true);
+    setVaultUnlockError('');
+    try {
+      const vault = await workspace.openVault();
+      const result = (await vault.unlock(passphrase, false)) as unknown;
+      const snap = typeof vault.snapshot === 'function' ? vault.snapshot() : null;
+      const unlockedNow = snap !== null ? snap.unlocked : result !== false;
+      if (!unlockedNow) {
+        setVaultUnlockError('Incorrect Vault passphrase.');
+        return;
+      }
+      setVaultPassphrase('');
+      setVaultUnlockOpen(false);
+      setVaultStatus({ configured: true, unlocked: true });
+      setStatus('Protected Vault unlocked for Local AI.');
+      void refreshVaultStatus();
+    } catch {
+      setVaultUnlockError('Incorrect Vault passphrase or Vault unavailable.');
+    } finally {
+      setVaultUnlockBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!initialCloudVaultTarget) return;
+    const targetKey = `${ephemeralKey ?? ''}:${initialCloudVaultTarget.id}`;
+    if (handledVaultTargetKeyRef.current === targetKey) return;
+    handledVaultTargetKeyRef.current = targetKey;
+
+    let cancelled = false;
+    const basePrompt = `Based on my protected note "${initialCloudVaultTarget.title}", `;
+    const noteBody = initialCloudVaultTarget.text.trim();
+    const inspectionInput = noteBody ? `${basePrompt}\n\n${noteBody}` : basePrompt;
+
+    void (async () => {
+      setInspectingCloud(true);
+      try {
+        const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
+        let inspection: CloudSendInspectionResult | null = null;
+        if (typeof extWorkspace.inspectCloudSendRequirement === 'function') {
+          inspection = await extWorkspace.inspectCloudSendRequirement(
+            inspectionInput,
+            undefined,
+          );
+        }
+        if (cancelled) return;
+
+        const redaction = redactSensitiveText(noteBody, []);
+        const existingMatches = inspection?.protectedMatches ?? inspection?.matches ?? [];
+        const hasVaultMatch = existingMatches.some(
+          m => m.id === initialCloudVaultTarget.id,
+        );
+        const vaultMatch: ProtectedSourceMatch = {
+          id: initialCloudVaultTarget.id,
+          title: initialCloudVaultTarget.title || 'Protected note',
+          tier: 'VAULT',
+          originalExcerpt: noteBody || '(Empty protected note)',
+          sanitizedExcerpt: redaction.redacted || '(No public excerpt)',
+          removedFindings:
+            redaction.redacted !== noteBody ? ['sensitive-content'] : ['vault-protected'],
+        };
+        const matches = hasVaultMatch
+          ? existingMatches
+          : [vaultMatch, ...existingMatches];
+        const sanitizedFallback = redaction.redacted
+          ? `${basePrompt}\n\n${redaction.redacted}`
+          : basePrompt;
+        const initialSanitized =
+          inspection?.sanitizedPrompt ??
+          inspection?.initialSanitizedPrompt ??
+          sanitizedFallback;
+        const removedSummary =
+          inspection?.removedSummary && inspection.removedSummary.length > 0
+            ? inspection.removedSummary
+            : vaultMatch.removedFindings;
+
+        setPendingCloudConfirm({
+          originalPrompt: basePrompt,
+          initialSanitizedPrompt: initialSanitized,
+          matches,
+          removedSummary,
+          usedOnDeviceAI: Boolean(inspection?.usedOnDeviceAI),
+          onReSanitize: inspection?.reSanitize,
+        });
+      } catch {
+        if (!cancelled) {
+          const redaction = redactSensitiveText(noteBody, []);
+          const vaultMatch: ProtectedSourceMatch = {
+            id: initialCloudVaultTarget.id,
+            title: initialCloudVaultTarget.title || 'Protected note',
+            tier: 'VAULT',
+            originalExcerpt: noteBody || '(Empty protected note)',
+            sanitizedExcerpt: redaction.redacted || '(No public excerpt)',
+            removedFindings: ['vault-protected'],
+          };
+          setPendingCloudConfirm({
+            originalPrompt: basePrompt,
+            initialSanitizedPrompt: redaction.redacted
+              ? `${basePrompt}\n\n${redaction.redacted}`
+              : basePrompt,
+            matches: [vaultMatch],
+            removedSummary: ['vault-protected'],
+            usedOnDeviceAI: false,
+          });
+        }
+      } finally {
+        if (!cancelled) {
+          setInspectingCloud(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialCloudVaultTarget, ephemeralKey, workspace]);
 
   const handleSaveDraft = () => {
     void saveLocal(async () => {
@@ -1035,6 +1476,18 @@ export function LocalChat({
       (window.matchMedia('(max-width: 767px)').matches ||
         window.matchMedia('(pointer: coarse)').matches);
     if (isMobileOrCoarse) return;
+    if (isDirectCloudMode) {
+      if (blocked || !ready || !hostIdle || !draft.trim() || draft.length > CHAT_PROMPT_LIMIT) {
+        return;
+      }
+      event.preventDefault();
+      void handleDirectCloudSubmit(
+        draft,
+        fork ? fork.parentId : selectedParent === last?.id ? undefined : selectedParent,
+        fork?.regenerateUserId,
+      );
+      return;
+    }
     if (
       blocked ||
       !localReady ||
@@ -1062,7 +1515,6 @@ export function LocalChat({
     : undefined;
 
   const isLocalGenerating = busy && active.current !== null && !setup;
-  const isCloudRoute = !localRoute && workspace.cloudAIAvailable && strict !== 'STRICT_PENDING';
   const canVerifyDeviceOnly = typeof workspace.enforceDeviceOnly === 'function';
   const isCloudModeSelected = isCloudComposerMode(effectiveMode);
   const isLiveCloudActive =
@@ -1231,6 +1683,75 @@ export function LocalChat({
               <UiStatusPill tone="cloud" icon="eye" label="Online session permitted" />
             ) : strict === 'STRICT_PENDING' ? (
               <UiStatusPill tone="warning" pending label="Verifying privacy…" />
+            ) : null}
+            {vaultStatus?.unlocked ? (
+              <UiStatusPill
+                tone="privacy"
+                icon="shield"
+                label="Protected Vault accessible to Local AI"
+              />
+            ) : vaultStatus?.configured ? (
+              <div className="vl-chat-vault-unlock-anchor">
+                <UiButton
+                  variant="outline"
+                  icon="lock"
+                  iconSize={16}
+                  className="vl-chat-header__cloud-cta"
+                  aria-expanded={vaultUnlockOpen}
+                  disabled={blocked || vaultUnlockBusy}
+                  onClick={() => {
+                    setVaultUnlockError('');
+                    setVaultUnlockOpen(prev => !prev);
+                  }}
+                >
+                  Unlock Protected Notes for Local AI
+                </UiButton>
+                {vaultUnlockOpen ? (
+                  <form
+                    className="vl-card vl-chat-vault-popover"
+                    aria-label="Unlock Protected Notes for Local AI"
+                    onSubmit={event => {
+                      event.preventDefault();
+                      void handleInlineVaultUnlock();
+                    }}
+                  >
+                    <UiPasswordInput
+                      label="Vault passphrase"
+                      autoComplete="current-password"
+                      value={vaultPassphrase}
+                      disabled={vaultUnlockBusy}
+                      error={vaultUnlockError || undefined}
+                      onChange={event => {
+                        setVaultPassphrase(event.target.value);
+                        if (vaultUnlockError) setVaultUnlockError('');
+                      }}
+                    />
+                    <div className="vl-chat-vault-popover__actions">
+                      <UiButton
+                        type="button"
+                        variant="ghost"
+                        disabled={vaultUnlockBusy}
+                        onClick={() => {
+                          setVaultUnlockOpen(false);
+                          setVaultPassphrase('');
+                          setVaultUnlockError('');
+                        }}
+                      >
+                        Cancel
+                      </UiButton>
+                      <UiButton
+                        type="submit"
+                        variant="primary"
+                        icon="unlock"
+                        busy={vaultUnlockBusy}
+                        disabled={vaultUnlockBusy || !vaultPassphrase}
+                      >
+                        Unlock
+                      </UiButton>
+                    </div>
+                  </form>
+                ) : null}
+              </div>
             ) : null}
           </div>
         </div>
@@ -1435,7 +1956,13 @@ export function LocalChat({
                       );
                       if (!question || !canStartCloud()) return;
                       if (localReady) void ask(question.text, question.parentId, question.id);
-                      else {
+                      else if (isDirectCloudMode) {
+                        void handleDirectCloudSubmit(
+                          question.text,
+                          question.parentId,
+                          question.id,
+                        );
+                      } else {
                         draftDirtyForRev.current = true;
                         setDraft(question.text);
                         setFork({ parentId: question.parentId, regenerateUserId: question.id });
@@ -1475,7 +2002,11 @@ export function LocalChat({
             <section className="vl-chat-partial" aria-label="Uncommitted partial response">
               <div className="vl-chat-partial__header">
                 <span className="vl-chat-partial__dot" aria-hidden="true" />
-                <span>Generating locally — not yet saved</span>
+                <span>
+                  {generatingKindRef.current === 'cloud'
+                    ? 'Generating with Cloud AI — not yet saved'
+                    : 'Generating locally — not yet saved'}
+                </span>
               </div>
               <div className="vl-text-chat">
                 <SafeMarkdown text={partial} streaming />
@@ -1712,14 +2243,42 @@ export function LocalChat({
                   onClick={() => {
                     const lease = active.current;
                     active.current = null;
+                    const activeKind = generatingKindRef.current;
+                    generatingKindRef.current = null;
                     lease?.abort();
-                    workspace.cancelAI();
+                    if (activeKind === 'cloud') {
+                      void workspace.cancelCloudAI().catch(() => {});
+                    } else {
+                      workspace.cancelAI();
+                    }
                     setBusy(false);
                     setPartial('');
                     setStatus('Stop requested. Any already committed response remains saved.');
                   }}
                 >
                   Stop
+                </UiButton>
+              ) : isDirectCloudMode ? (
+                <UiButton
+                  variant="primary"
+                  icon="cloud"
+                  busy={inspectingCloud}
+                  disabled={
+                    blocked || !ready || !hostIdle || !draft.trim() || draft.length > CHAT_PROMPT_LIMIT
+                  }
+                  onClick={() =>
+                    void handleDirectCloudSubmit(
+                      draft,
+                      fork
+                        ? fork.parentId
+                        : selectedParent === last?.id
+                          ? undefined
+                          : selectedParent,
+                      fork?.regenerateUserId,
+                    )
+                  }
+                >
+                  Send to Cloud AI
                 </UiButton>
               ) : isCloudRoute ? (
                 <UiButton
@@ -2030,69 +2589,127 @@ export function LocalChat({
           />
         )}
 
-        <CloudComposer
-          workspace={workspace}
-          thread={id}
-          revision={revision}
-          question={draft}
-          mode={effectiveMode}
-          onModeChange={setMode}
-          onEnsureThread={async question => {
-            const materialized = await materializeThread(question);
-            return {
-              id: materialized.record.metadata.id,
-              revision: materialized.record.metadata.revision,
-            };
-          }}
-          parentId={
-            fork
-              ? fork.parentId
-              : selectedParent === last?.id || !last
-                ? undefined
-                : selectedParent
-          }
-          regenerateUserId={fork?.regenerateUserId}
-          canStart={canStartCloud}
-          disabled={busy || setup || !!proposal || !ready}
-          onActive={onCloudActive}
-          onChanged={async () => {
-            const firstTurn = pendingFirstTurnRef.current;
-            const wasFirstTurn = firstTurn !== null || turns.length === 0;
-            const targetId = firstTurn?.id ?? id;
-            const sentPrompt = firstTurn?.prompt ?? draft;
-            const usedFallback = firstTurn?.usedFallbackNewChat ?? false;
-            const desiredPolicy = firstTurn?.policy ?? policyChoice;
-            pendingFirstTurnRef.current = null;
-            draftDirtyForRev.current = false;
-            setDraft('');
-            setFork(null);
-            setBranchTip(null);
-            onClearFollowUpRef.current?.();
-            if (wasFirstTurn && targetId && sentPrompt.trim()) {
-              await runPostFirstTurnEffects(
-                targetId,
-                sentPrompt,
-                usedFallback,
-                desiredPolicy,
-              );
+        {isDirectCloudMode && (
+          <div className="vl-chat-advanced-cloud-toggle">
+            <UiButton
+              variant="ghost"
+              icon="chevron"
+              iconPosition="end"
+              aria-expanded={advancedCloudOpen}
+              disabled={blocked && !advancedCloudOpen}
+              onClick={() => setAdvancedCloudOpen(prev => !prev)}
+            >
+              Advanced cloud options
+            </UiButton>
+          </div>
+        )}
+
+        {(!isDirectCloudMode || advancedCloudOpen || cloudActive) && (
+          <CloudComposer
+            workspace={workspace}
+            thread={id}
+            revision={revision}
+            question={draft}
+            mode={effectiveMode}
+            onModeChange={setMode}
+            onEnsureThread={async question => {
+              const materialized = await materializeThread(question);
+              return {
+                id: materialized.record.metadata.id,
+                revision: materialized.record.metadata.revision,
+              };
+            }}
+            parentId={
+              fork
+                ? fork.parentId
+                : selectedParent === last?.id || !last
+                  ? undefined
+                  : selectedParent
             }
-            if (targetId && typeof workspace.read === 'function' && propIsEphemeral) {
-              const refreshed = await workspace.read(targetId);
-              if (refreshed) {
-                setMaterializedRecord(refreshed);
+            regenerateUserId={fork?.regenerateUserId}
+            canStart={canStartCloud}
+            disabled={busy || inspectingCloud || setup || !!proposal || !ready}
+            onActive={onCloudActive}
+            onChanged={async () => {
+              const firstTurn = pendingFirstTurnRef.current;
+              const wasFirstTurn = firstTurn !== null || turns.length === 0;
+              const targetId = firstTurn?.id ?? id;
+              const sentPrompt = firstTurn?.prompt ?? draft;
+              const usedFallback = firstTurn?.usedFallbackNewChat ?? false;
+              const desiredPolicy = firstTurn?.policy ?? policyChoice;
+              pendingFirstTurnRef.current = null;
+              draftDirtyForRev.current = false;
+              setDraft('');
+              setFork(null);
+              setBranchTip(null);
+              onClearFollowUpRef.current?.();
+              if (wasFirstTurn && targetId && sentPrompt.trim()) {
+                await runPostFirstTurnEffects(
+                  targetId,
+                  sentPrompt,
+                  usedFallback,
+                  desiredPolicy,
+                );
               }
-            }
-            await onChanged();
-          }}
-        />
+              if (targetId && typeof workspace.read === 'function' && propIsEphemeral) {
+                const refreshed = await workspace.read(targetId);
+                if (refreshed) {
+                  setMaterializedRecord(refreshed);
+                }
+              }
+              await onChanged();
+            }}
+          />
+        )}
 
         <CloudDrafts
           workspace={workspace}
           thread={id}
           revision={revision}
           turns={turns.map(turn => turn.id)}
-          disabled={busy || cloudActive || setup || !!proposal || isEphemeral}
+          disabled={busy || inspectingCloud || cloudActive || setup || !!proposal || isEphemeral}
           defaultExpanded={isCloudRoute}
+        />
+
+        <ProtectedCloudConfirmDialog
+          open={pendingCloudConfirm !== null}
+          originalPrompt={pendingCloudConfirm?.originalPrompt ?? ''}
+          initialSanitizedPrompt={pendingCloudConfirm?.initialSanitizedPrompt ?? ''}
+          matches={pendingCloudConfirm?.matches ?? []}
+          removedSummary={pendingCloudConfirm?.removedSummary ?? []}
+          usedOnDeviceAI={pendingCloudConfirm?.usedOnDeviceAI ?? false}
+          busy={busy}
+          canAnswerLocally={canAnswerLocallyNow}
+          onReSanitize={pendingCloudConfirm?.onReSanitize}
+          onConfirmSend={async finalSanitizedPrompt => {
+            const pending = pendingCloudConfirm;
+            if (!pending) return;
+            setPendingCloudConfirm(null);
+            await runDirectCloudSend(finalSanitizedPrompt, {
+              titlePrompt: pending.originalPrompt || finalSanitizedPrompt,
+              confirmedSanitized: true,
+              parentId: pending.parentId,
+              regenerateUserId: pending.regenerateUserId,
+            });
+          }}
+          onAnswerLocally={() => {
+            const pending = pendingCloudConfirm;
+            if (!pending) return;
+            setPendingCloudConfirm(null);
+            setMode('auto');
+            void ask(
+              pending.originalPrompt,
+              pending.parentId,
+              pending.regenerateUserId,
+              undefined,
+              true,
+            );
+          }}
+          onCancel={() => {
+            if (!busy) {
+              setPendingCloudConfirm(null);
+            }
+          }}
         />
 
         <UiToastStatus message={status} />
