@@ -7,6 +7,63 @@ import { build as viteBuild, defineConfig, type Plugin } from 'vite';
 const extensionRoot = dirname(fileURLToPath(import.meta.url));
 const webSrcDir = resolve(extensionRoot, '../src');
 
+export function extensionMv3WebBridgePlugin(
+  sourceExtensionDir: string = extensionRoot,
+  sourceWebDir: string = webSrcDir,
+): Plugin {
+  const contextBarrierShim = resolve(sourceExtensionDir, 'src/host/extension-context-barrier.ts');
+  const sessionAuthShim = resolve(sourceExtensionDir, 'src/host/extension-session-auth.ts');
+  const cloudHybridShim = resolve(sourceExtensionDir, 'src/host/firebase-ai-hybrid.ts');
+  const extensionAuthHelper = resolve(sourceExtensionDir, 'src/host/extension-auth.ts');
+
+  const stripExt = (p: string) => p.replace(/\.(?:ts|tsx|js|mjs)$/, '');
+  const targetContextBarrier = stripExt(resolve(sourceWebDir, 'sw/context-barrier'));
+  const targetReadiness = stripExt(resolve(sourceWebDir, 'sw/readiness'));
+  const targetSessionServices = stripExt(resolve(sourceWebDir, 'firebase/session-services'));
+  const targetFirebaseAuth = stripExt(resolve(sourceWebDir, 'firebase/auth'));
+  const targetCloudAdapter = stripExt(resolve(sourceWebDir, 'core/ai/adapters/cloud'));
+
+  return {
+    name: 'vaultlens-extension-mv3-web-bridge',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (!importer || importer.startsWith('\0')) {
+        return null;
+      }
+      const cleanImporter = stripExt(importer.split('?')[0] ?? importer);
+      let resolvedCandidate: string | null = null;
+      if (source.startsWith('@web/')) {
+        resolvedCandidate = stripExt(resolve(sourceWebDir, source.slice('@web/'.length)));
+      } else if (source.startsWith('.')) {
+        resolvedCandidate = stripExt(resolve(dirname(cleanImporter), source));
+      }
+      if (!resolvedCandidate) {
+        return null;
+      }
+
+      if (resolvedCandidate === targetContextBarrier || resolvedCandidate === targetReadiness) {
+        return cleanImporter === stripExt(contextBarrierShim) ? null : contextBarrierShim;
+      }
+      if (resolvedCandidate === targetSessionServices) {
+        return cleanImporter === stripExt(sessionAuthShim) ? null : sessionAuthShim;
+      }
+      if (resolvedCandidate === targetFirebaseAuth) {
+        if (
+          cleanImporter === stripExt(sessionAuthShim) ||
+          cleanImporter === stripExt(extensionAuthHelper)
+        ) {
+          return null;
+        }
+        return sessionAuthShim;
+      }
+      if (resolvedCandidate === targetCloudAdapter) {
+        return cleanImporter === stripExt(cloudHybridShim) ? null : cloudHybridShim;
+      }
+      return null;
+    },
+  };
+}
+
 const ENTRY_CANDIDATES: ReadonlyArray<{
   readonly name: string;
   readonly relativePaths: readonly string[];
@@ -139,6 +196,7 @@ export default defineConfig({
   base: './',
   publicDir: false,
   plugins: [
+    extensionMv3WebBridgePlugin(extensionRoot, webSrcDir),
     react(),
     extensionStaticAssetsPlugin(extensionRoot),
     extensionContentClipperIifePlugin(extensionRoot, contentClipperInput),

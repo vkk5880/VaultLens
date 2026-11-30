@@ -648,6 +648,32 @@ test.describe('VaultLens MV3 Real-Chromium Loaded-Extension Full Lifecycle (ET01
       await expect(liveConsent.getByText('google-ai', { exact: true })).toBeVisible();
       await liveConsent.getByRole('button', { name: 'Cancel' }).click();
 
+      // Verify Chats Routing Intent modes (Auto, Prefer device, Sanitize & cloud, Prefer cloud, Cloud only)
+      // and CloudComposer (Grounding, Media) are completely unblocked under Hybrid Ready (strictState === STRICT_READY)
+      await studioPage
+        .getByRole('complementary', { name: 'Workspace navigation' })
+        .getByRole('button', { name: 'New chat' })
+        .click();
+      const localChat = studioPage.getByRole('region', { name: 'Local chat history' });
+      await expect(localChat).toBeVisible();
+      const routingSelect = localChat.getByLabel('Routing intent');
+      await expect(routingSelect).toBeEnabled();
+      await routingSelect.selectOption('cloud-only');
+      const cloudComposer = localChat.getByRole('region', {
+        name: 'Optional reviewed cloud inference',
+      });
+      await expect(cloudComposer).toBeVisible();
+      await expect(cloudComposer.getByText('Cloud grounding (optional)')).toBeVisible();
+      await expect(cloudComposer.getByText('Public media (optional)')).toBeVisible();
+      await routingSelect.selectOption('auto');
+
+      // Verify Firebase AI Logic Hybrid Studio companion bar is mounted on both Studio and Side Panel
+      await expect(studioPage.getByTestId('ext-hybrid-ai-panel')).toBeVisible();
+      await expect(studioPage.getByTestId('ext-hybrid-posture-badge')).toContainText(
+        'Auto Hybrid (Nano 4 + Cloud)',
+      );
+      await expect(sidePanelPage.getByTestId('ext-hybrid-ai-panel')).toBeVisible();
+
       // Re-enforce Device Only across all views
       await studioPage.getByTestId('ext-privacy-pill').click();
       await expect(studioPage.getByTestId('ext-privacy-pill')).toContainText('Device Only');

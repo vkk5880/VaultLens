@@ -40,6 +40,13 @@ import {
   createExtensionWorkspaceRelease,
   type ExtensionWorkspaceReleaseBundle,
 } from '../host/extension-release';
+import { configureExtensionAuthBridge } from '../host/extension-session-auth';
+import {
+  createExtensionFirebaseHost,
+  type ExtensionFirebaseHost,
+} from '../host/firebase-host';
+import { createExtensionHybridAiEngine } from '../host/firebase-ai-hybrid';
+import { ExtensionHybridAiPanel } from '../ui/ExtensionHybridAiPanel';
 import {
   ExtensionSurfaceBar,
   type ExtensionStatusTone,
@@ -65,6 +72,7 @@ export type ActiveSidePanelClipHandoff =
 export interface SidePanelAppProps {
   readonly releaseBundle?: ExtensionWorkspaceReleaseBundle | undefined;
   readonly coordinator?: CrossViewCoordinator | undefined;
+  readonly firebaseHost?: ExtensionFirebaseHost | undefined;
   readonly clipQueueOptions?: ClipQueueOptions | undefined;
   readonly env?: Readonly<Record<string, unknown>> | undefined;
 }
@@ -208,14 +216,11 @@ function resolveDefaultEnv(): Readonly<Record<string, unknown>> {
 export function SidePanelApp({
   releaseBundle,
   coordinator: externalCoordinator,
+  firebaseHost: explicitFirebaseHost,
   clipQueueOptions,
   env,
 }: SidePanelAppProps = {}) {
   const resolvedEnv = useMemo(() => env ?? resolveDefaultEnv(), [env]);
-  const resolvedRelease = useMemo(
-    () => releaseBundle ?? createExtensionWorkspaceRelease(resolvedEnv),
-    [releaseBundle, resolvedEnv],
-  );
 
   const coordinator = useCrossViewCoordinator(externalCoordinator, {
     surface: 'sidepanel',
@@ -223,6 +228,7 @@ export function SidePanelApp({
 
   const initialSnapshot = coordinator.getSnapshot();
   const [deviceOnly, setDeviceOnly] = useState<boolean>(initialSnapshot.deviceOnly);
+  const [lockEpoch, setLockEpoch] = useState<number>(initialSnapshot.lockEpoch);
   const [busVaultLocked, setBusVaultLocked] = useState<boolean>(
     initialSnapshot.vaultLocked,
   );
@@ -247,11 +253,77 @@ export function SidePanelApp({
 
   const workspaceRef = useRef<LocalWorkspace | null>(null);
   const vaultRef = useRef<VaultWorkspace | null>(null);
+  const deviceOnlyRef = useRef<boolean>(initialSnapshot.deviceOnly);
+  deviceOnlyRef.current = deviceOnly;
   const prevDeviceOnlyRef = useRef<boolean>(initialSnapshot.deviceOnly);
   const prevLocalUnlockedRef = useRef<boolean>(false);
   const lastHandledLockEpochRef = useRef<number>(initialSnapshot.lockEpoch);
   const clipQueueOptionsRef = useRef<ClipQueueOptions | undefined>(clipQueueOptions);
   clipQueueOptionsRef.current = clipQueueOptions;
+
+  const resolvedRelease = useMemo(
+    () =>
+      releaseBundle ??
+      createExtensionWorkspaceRelease(resolvedEnv, undefined, {
+        isDeviceOnly: () => deviceOnlyRef.current,
+      }),
+    [releaseBundle, resolvedEnv],
+  );
+
+  const firebaseHost = useMemo(
+    () =>
+      explicitFirebaseHost ??
+      createExtensionFirebaseHost({
+        env: resolvedEnv,
+        runtimeOrigin: resolvedRelease.surfaceOrigin,
+      }),
+    [explicitFirebaseHost, resolvedEnv, resolvedRelease.surfaceOrigin],
+  );
+
+  const hybridEngine = useMemo(
+    () =>
+      createExtensionHybridAiEngine({
+        firebaseHost,
+        workspaceTools: {
+          async searchNotes(query: string) {
+            const ws = workspaceRef.current;
+            if (!ws) return [];
+            const listed = await ws.list();
+            const q = query.trim().toLowerCase();
+            return listed.records
+              .filter(r => r.metadata.kind !== 'chat')
+              .filter(r => !q || r.payload.title.toLowerCase().includes(q))
+              .slice(0, 5)
+              .map(r => {
+                const fields = r.payload.fields as { text?: unknown };
+                return {
+                  title: r.payload.title,
+                  excerpt: typeof fields.text === 'string' ? fields.text.slice(0, 240) : '',
+                };
+              });
+          },
+        },
+      }),
+    [firebaseHost],
+  );
+
+  useEffect(() => {
+    const envWebClientId = resolvedEnv.VITE_GOOGLE_OAUTH_WEB_CLIENT_ID;
+    return configureExtensionAuthBridge({
+      isDeviceOnly: () => deviceOnlyRef.current,
+      ...(typeof envWebClientId === 'string' && envWebClientId.trim()
+        ? { webClientId: envWebClientId.trim() }
+        : {}),
+    });
+  }, [resolvedEnv]);
+
+  useEffect(() => {
+    return () => {
+      if (!explicitFirebaseHost) {
+        void firebaseHost.teardownOnlineApp().catch(() => undefined);
+      }
+    };
+  }, [explicitFirebaseHost, firebaseHost]);
 
   const drainingRef = useRef<boolean>(false);
   const redrainRequestedRef = useRef<boolean>(false);
@@ -267,10 +339,12 @@ export function SidePanelApp({
   const effectiveVaultLocked = busVaultLocked && !localVaultUnlocked;
 
   const applyExternalVaultLock = useCallback((incomingEpoch: number) => {
-    lastHandledLockEpochRef.current = Math.max(
+    const nextEpoch = Math.max(
       lastHandledLockEpochRef.current,
       incomingEpoch,
     );
+    lastHandledLockEpochRef.current = nextEpoch;
+    setLockEpoch(nextEpoch);
     const activeVault = vaultRef.current;
     vaultRef.current = null;
     workspaceRef.current = null;
@@ -398,7 +472,11 @@ export function SidePanelApp({
       const transitionedToDeviceOnly =
         !prevDeviceOnlyRef.current && snapshot.deviceOnly;
       prevDeviceOnlyRef.current = snapshot.deviceOnly;
+      deviceOnlyRef.current = snapshot.deviceOnly;
       setDeviceOnly(snapshot.deviceOnly);
+      if (firebaseHost.isDeviceOnly() !== snapshot.deviceOnly) {
+        void firebaseHost.setDeviceOnly(snapshot.deviceOnly).catch(() => undefined);
+      }
 
       if (
         snapshot.deviceOnly &&
@@ -418,6 +496,7 @@ export function SidePanelApp({
 
       if (snapshot.lockEpoch >= lastHandledLockEpochRef.current) {
         lastHandledLockEpochRef.current = snapshot.lockEpoch;
+        setLockEpoch(snapshot.lockEpoch);
         setBusVaultLocked(snapshot.vaultLocked);
         if (
           !snapshot.vaultLocked &&
@@ -432,7 +511,7 @@ export function SidePanelApp({
 
     syncFromSnapshot(coordinator.getSnapshot());
     return coordinator.subscribe(syncFromSnapshot);
-  }, [coordinator, applyExternalVaultLock]);
+  }, [coordinator, firebaseHost, applyExternalVaultLock]);
 
   // Subscribe to EC01 CLIP_STAGED bus events (vault/device/theme state is handled solely by coordinator.subscribe)
   useEffect(() => {
@@ -530,8 +609,10 @@ export function SidePanelApp({
       const transitionedToDeviceOnly =
         !prevDeviceOnlyRef.current && nextDeviceOnly;
       prevDeviceOnlyRef.current = nextDeviceOnly;
+      deviceOnlyRef.current = nextDeviceOnly;
       const nextSnap = coordinator.broadcastDeviceOnly(nextDeviceOnly);
       setDeviceOnly(nextSnap.deviceOnly);
+      void firebaseHost.setDeviceOnly(nextSnap.deviceOnly).catch(() => undefined);
       if (
         nextDeviceOnly &&
         workspaceRef.current &&
@@ -546,7 +627,7 @@ export function SidePanelApp({
         tone: nextDeviceOnly ? 'privacy' : 'warning',
       });
     },
-    [coordinator],
+    [coordinator, firebaseHost],
   );
 
   const handleLockVault = useCallback(() => {
@@ -562,10 +643,12 @@ export function SidePanelApp({
     notifyPolicyEpoch();
     lastHandledLockEpochRef.current = coordinator.getSnapshot().lockEpoch + 1;
     const nextSnap = coordinator.broadcastVaultLock();
-    lastHandledLockEpochRef.current = Math.max(
+    const nextEpoch = Math.max(
       lastHandledLockEpochRef.current,
       nextSnap.lockEpoch,
     );
+    lastHandledLockEpochRef.current = nextEpoch;
+    setLockEpoch(nextEpoch);
 
     setActiveHandoff(null);
     setLocalVaultUnlocked(false);
@@ -928,6 +1011,33 @@ export function SidePanelApp({
         onLockVault={handleLockVault}
         onOpenStudio={() => {
           void handleOpenStudio();
+        }}
+      />
+
+      <ExtensionHybridAiPanel
+        engine={hybridEngine}
+        deviceOnly={deviceOnly}
+        lockEpoch={lockEpoch}
+        seedPrompt={
+          activeHandoff?.kind === 'chat-draft'
+            ? activeHandoff.handoff.prefillPrompt
+            : undefined
+        }
+        onEnableHybridReady={() => handleToggleDeviceOnly(false)}
+        onSaveNote={async (title, markdown) => {
+          const ws = workspaceRef.current;
+          if (!ws) return;
+          await ws.capture({
+            kind: 'note',
+            title,
+            tags: ['hybrid-ai'],
+            fields: { text: markdown },
+          });
+          notifyKnowledgeChanged();
+          setStatus({
+            message: `Saved Hybrid AI note locally: "${title}".`,
+            tone: 'privacy',
+          });
         }}
       />
 

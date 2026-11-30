@@ -1,0 +1,195 @@
+.vl-ext-hybrid-panel {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text, #172033);
+  border-bottom: 1px solid var(--color-border, #e2e6ef);
+  font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+}
+
+.vl-ext-hybrid-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 6px var(--space-3, 12px);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vl-ext-hybrid-bar__meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vl-ext-hybrid-bar__title {
+  font-size: var(--font-size-meta, 0.75rem);
+  font-weight: var(--font-weight-card, 600);
+  color: var(--color-text, #172033);
+}
+
+.vl-ext-hybrid-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.25;
+  background: var(--color-surface-muted, #f4f6fb);
+  color: var(--color-muted, #647084);
+  border: 1px solid var(--color-border, #e2e6ef);
+}
+
+.vl-ext-hybrid-badge--device {
+  background: var(--color-privacy-surface, #e6f6f2);
+  color: var(--color-privacy-text, #065f4c);
+  border-color: var(--color-privacy, #087f65);
+}
+
+.vl-ext-hybrid-badge--cloud {
+  background: var(--color-cloud-surface, #ebf2ff);
+  color: var(--color-cloud-text, #1d4ed8);
+  border-color: var(--color-cloud, #2563eb);
+}
+
+.vl-ext-hybrid-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: var(--radius-control, 8px);
+  font-family: inherit;
+  font-size: var(--font-size-meta, 0.75rem);
+  font-weight: var(--font-weight-button, 550);
+  background: var(--color-button-bg, #ffffff);
+  color: var(--color-text, #172033);
+  border: 1px solid var(--color-border-strong, #727f95);
+  cursor: pointer;
+}
+
+.vl-ext-hybrid-toggle-btn:hover {
+  background: var(--color-button-bg-hover, #f3f5fa);
+}
+
+.vl-ext-hybrid-body {
+  display: grid;
+  gap: 8px;
+  padding: 8px var(--space-3, 12px) 12px;
+  border-top: 1px solid var(--color-border, #e2e6ef);
+  background: var(--color-surface-muted, #f4f6fb);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.vl-ext-hybrid-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vl-ext-hybrid-field {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 160px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--font-size-meta, 0.75rem);
+}
+
+.vl-ext-hybrid-select,
+.vl-ext-hybrid-textarea {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border-radius: var(--radius-control, 8px);
+  border: 1px solid var(--color-border-strong, #727f95);
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text, #172033);
+  font-family: inherit;
+  font-size: var(--font-size-button, 0.875rem);
+  padding: 6px 8px;
+}
+
+.vl-ext-hybrid-textarea {
+  min-height: 60px;
+  resize: vertical;
+}
+
+.vl-ext-hybrid-checks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: var(--font-size-meta, 0.75rem);
+  min-width: 0;
+}
+
+.vl-ext-hybrid-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.vl-ext-hybrid-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vl-ext-hybrid-output {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control, 8px);
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border, #e2e6ef);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.vl-ext-hybrid-output__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vl-ext-hybrid-output__text {
+  margin: 0;
+  font-size: var(--font-size-button, 0.875rem);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.vl-ext-hybrid-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--font-size-meta, 0.75rem);
+  display: grid;
+  gap: 2px;
+}

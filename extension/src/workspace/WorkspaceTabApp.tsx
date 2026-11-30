@@ -42,10 +42,13 @@ import {
   createExtensionFirebaseHost,
   type ExtensionFirebaseHost,
 } from '../host/firebase-host';
+import { createExtensionHybridAiEngine } from '../host/firebase-ai-hybrid';
+import { configureExtensionAuthBridge } from '../host/extension-session-auth';
 import {
   createExtensionWorkspaceRelease,
   type ExtensionWorkspaceReleaseBundle,
 } from '../host/extension-release';
+import { ExtensionHybridAiPanel } from '../ui/ExtensionHybridAiPanel';
 import {
   ExtensionSurfaceBar,
   type ExtensionStatusTone,
@@ -299,24 +302,9 @@ export function WorkspaceTabApp({
     [explicitWebClientId, resolvedEnv],
   );
 
-  const releaseBundle = useMemo(
-    () => explicitReleaseBundle ?? createExtensionWorkspaceRelease(resolvedEnv),
-    [explicitReleaseBundle, resolvedEnv],
-  );
-
   const coordinator = useCrossViewCoordinator(explicitCoordinator, {
     surface: 'workspace',
   });
-
-  const firebaseHost = useMemo(
-    () =>
-      explicitFirebaseHost ??
-      createExtensionFirebaseHost({
-        env: resolvedEnv,
-        runtimeOrigin: releaseBundle.surfaceOrigin,
-      }),
-    [explicitFirebaseHost, resolvedEnv, releaseBundle.surfaceOrigin],
-  );
 
   const initialSnapshot = coordinator.getSnapshot();
   const initialDeepLink = useMemo(
@@ -328,6 +316,7 @@ export function WorkspaceTabApp({
   );
 
   const [deviceOnly, setDeviceOnly] = useState<boolean>(initialSnapshot.deviceOnly);
+  const [lockEpoch, setLockEpoch] = useState<number>(initialSnapshot.lockEpoch);
   const [vaultLocked, setVaultLocked] = useState<boolean>(initialSnapshot.vaultLocked);
   const [appMountKey, setAppMountKey] = useState<number>(0);
   const [activeSection, setActiveSection] = useState<WorkspaceSection>(
@@ -355,6 +344,71 @@ export function WorkspaceTabApp({
   const appHostRef = useRef<HTMLDivElement | null>(null);
   const deviceOnlyRef = useRef<boolean>(deviceOnly);
   deviceOnlyRef.current = deviceOnly;
+
+  const releaseBundle = useMemo(
+    () =>
+      explicitReleaseBundle ??
+      createExtensionWorkspaceRelease(resolvedEnv, undefined, {
+        isDeviceOnly: () => deviceOnlyRef.current,
+      }),
+    [explicitReleaseBundle, resolvedEnv],
+  );
+
+  const firebaseHost = useMemo(
+    () =>
+      explicitFirebaseHost ??
+      createExtensionFirebaseHost({
+        env: resolvedEnv,
+        runtimeOrigin: releaseBundle.surfaceOrigin,
+      }),
+    [explicitFirebaseHost, resolvedEnv, releaseBundle.surfaceOrigin],
+  );
+
+  const hybridEngine = useMemo(
+    () =>
+      createExtensionHybridAiEngine({
+        firebaseHost,
+        workspaceTools: {
+          async searchNotes(query: string) {
+            const ws = await LocalWorkspace.open(
+              () => {},
+              () => {},
+              undefined,
+              undefined,
+              releaseBundle.transitionVerified,
+              releaseBundle.recoveryVerified,
+              releaseBundle.release,
+            );
+            try {
+              const listed = await ws.list();
+              const q = query.trim().toLowerCase();
+              return listed.records
+                .filter(r => r.metadata.kind !== 'chat')
+                .filter(r => !q || r.payload.title.toLowerCase().includes(q))
+                .slice(0, 5)
+                .map(r => {
+                  const fields = r.payload.fields as { text?: unknown };
+                  return {
+                    title: r.payload.title,
+                    excerpt: typeof fields.text === 'string' ? fields.text.slice(0, 240) : '',
+                  };
+                });
+            } finally {
+              ws.close();
+            }
+          },
+        },
+      }),
+    [firebaseHost, releaseBundle],
+  );
+
+  useEffect(() => {
+    return configureExtensionAuthBridge({
+      isDeviceOnly: () => deviceOnlyRef.current,
+      ...(chromeIdentity ? { identity: chromeIdentity } : {}),
+      ...(resolvedWebClientId ? { webClientId: resolvedWebClientId } : {}),
+    });
+  }, [chromeIdentity, resolvedWebClientId]);
   const vaultLockedRef = useRef<boolean>(vaultLocked);
   vaultLockedRef.current = vaultLocked;
   const activeSectionRef = useRef<WorkspaceSection>(activeSection);
@@ -419,6 +473,7 @@ export function WorkspaceTabApp({
         const epochAdvanced = snapshot.lockEpoch > handledLockEpochRef.current;
         if (epochAdvanced) {
           handledLockEpochRef.current = snapshot.lockEpoch;
+          setLockEpoch(snapshot.lockEpoch);
         }
         const needsWorkspaceTearDown =
           epochAdvanced || !vaultLockedRef.current || domVaultUnlockedRef.current;
@@ -438,6 +493,7 @@ export function WorkspaceTabApp({
         }
       } else if (snapshot.lockEpoch >= handledLockEpochRef.current) {
         handledLockEpochRef.current = snapshot.lockEpoch;
+        setLockEpoch(snapshot.lockEpoch);
         vaultLockedRef.current = false;
         setVaultLocked(false);
       }
@@ -760,6 +816,7 @@ export function WorkspaceTabApp({
           await firebaseHost.setDeviceOnly(nextDeviceOnly);
           if (nextDeviceOnly) {
             await disconnectExtensionAuth();
+            notifyPolicyEpoch();
             setAuthStatusMessage('');
             setStatusTone('privacy');
             setStatusMessage('Device Only enforced. Online sessions closed.');
@@ -784,7 +841,9 @@ export function WorkspaceTabApp({
     setAuthStatusMessage('');
     handledLockEpochRef.current = coordinator.getSnapshot().lockEpoch + 1;
     const snap = coordinator.broadcastVaultLock();
-    handledLockEpochRef.current = Math.max(handledLockEpochRef.current, snap.lockEpoch);
+    const nextEpoch = Math.max(handledLockEpochRef.current, snap.lockEpoch);
+    handledLockEpochRef.current = nextEpoch;
+    setLockEpoch(nextEpoch);
     clickedDesiredSectionRef.current = null;
     desiredSectionRef.current = activeSectionRef.current;
     setDesiredSection(activeSectionRef.current);
@@ -938,6 +997,45 @@ export function WorkspaceTabApp({
         onToggleDeviceOnly={handleToggleDeviceOnly}
         onLockVault={handleLockVault}
         onOpenSidePanel={sendOpenSidePanel}
+      />
+
+      <ExtensionHybridAiPanel
+        engine={hybridEngine}
+        deviceOnly={deviceOnly}
+        lockEpoch={lockEpoch}
+        onEnableHybridReady={() => handleToggleDeviceOnly(false)}
+        onSaveNote={async (title, markdown) => {
+          const ws = await LocalWorkspace.open(
+            () => {},
+            () => {},
+            undefined,
+            undefined,
+            releaseBundle.transitionVerified,
+            releaseBundle.recoveryVerified,
+            releaseBundle.release,
+          );
+          try {
+            await ws.capture({
+              kind: 'note',
+              title,
+              tags: ['hybrid-ai'],
+              fields: { text: markdown },
+            });
+          } finally {
+            ws.close();
+          }
+          if (typeof BroadcastChannel === 'function') {
+            try {
+              const ch = new BroadcastChannel('vaultlens:knowledge-changed');
+              ch.postMessage({ type: 'invalidate', senderId: crypto.randomUUID() });
+              setTimeout(() => ch.close(), 25);
+            } catch {
+              // Ignore BroadcastChannel unavailability.
+            }
+          }
+          setStatusTone('privacy');
+          setStatusMessage(`Saved Hybrid AI note locally: "${title}".`);
+        }}
       />
 
       {activeSection === 'settings' ? (
