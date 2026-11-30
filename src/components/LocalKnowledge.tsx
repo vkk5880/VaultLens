@@ -9,8 +9,9 @@ import {
   type ArtifactFollowUpContext,
 } from './ArtifactWorkspace';
 import { RecordActions } from './RecordActions';
-import { VaultPanel } from './VaultPanel';
+import { VaultPanel, type VaultAskTarget } from './VaultPanel';
 import { Settings, type SettingsSectionId, type ThemeOption } from './Settings';
+import type { ComposerMode } from '../core/ai/route-policy';
 import { readSetupPreferences, useSetupPreferences } from './OnboardingWizard';
 import {
   KnowledgeBrowser,
@@ -218,6 +219,11 @@ export function LocalKnowledge({
   const [creatingNote, setCreatingNote] = useState(false);
   const [newNoteDraftOpen, setNewNoteDraftOpen] = useState(false);
   const [ephemeralChatKey, setEphemeralChatKey] = useState(0);
+  const [ephemeralSeed, setEphemeralSeed] = useState<{
+    readonly draft: string;
+    readonly mode?: ComposerMode | undefined;
+    readonly cloudVaultTarget?: VaultAskTarget | null | undefined;
+  } | null>(null);
   const [focusComposerTick, setFocusComposerTick] = useState(0);
   const pendingFocusComposerRef = useRef(false);
   const [captureDefaultKind, setCaptureDefaultKind] = useState<ManualKnowledgeKind>('note');
@@ -624,12 +630,51 @@ export function LocalKnowledge({
     searchGeneration.current++;
     setSearchView(null);
     pendingCreatedChatIdRef.current = null;
+    setEphemeralSeed(null);
     applySelection(null);
     sectionRef.current = 'chats';
     setSection('chats');
     setEphemeralChatKey(key => key + 1);
     focusChatsComposer();
   }, [applySelection, focusChatsComposer]);
+
+  const handleAskVaultLocalAI = useCallback(
+    (target: VaultAskTarget) => {
+      closeAllSourceViewers();
+      searchGeneration.current++;
+      setSearchView(null);
+      pendingCreatedChatIdRef.current = null;
+      setEphemeralSeed({
+        draft: `Based on my protected note "${target.title}", `,
+      });
+      applySelection(null);
+      sectionRef.current = 'chats';
+      setSection('chats');
+      setEphemeralChatKey(key => key + 1);
+      focusChatsComposer();
+    },
+    [applySelection, focusChatsComposer],
+  );
+
+  const handleAskVaultCloudAI = useCallback(
+    (target: VaultAskTarget) => {
+      if (target.kind === 'secret') return;
+      closeAllSourceViewers();
+      searchGeneration.current++;
+      setSearchView(null);
+      pendingCreatedChatIdRef.current = null;
+      setEphemeralSeed({
+        draft: `Based on my protected note "${target.title}", `,
+        mode: 'cloud-only',
+        cloudVaultTarget: target,
+      });
+      applySelection(null);
+      sectionRef.current = 'chats';
+      setSection('chats');
+      setEphemeralChatKey(key => key + 1);
+    },
+    [applySelection],
+  );
 
   const requestNewChat = useCallback(() => {
     if (!current.current) return;
@@ -1169,6 +1214,7 @@ export function LocalKnowledge({
     setContextIds([]);
     setUnsavedDrafts({});
     setNewNoteDraftOpen(false);
+    setEphemeralSeed(null);
     pendingCreatedChatIdRef.current = null;
     artifactTriggerRef.current = null;
   }, [vaultLockEpoch]);
@@ -1516,6 +1562,9 @@ export function LocalKnowledge({
                         key={`ephemeral-${ephemeralChatKey}-${vaultLockEpoch}`}
                         ephemeral
                         ephemeralKey={ephemeralChatKey}
+                        initialDraft={ephemeralSeed?.draft}
+                        initialMode={ephemeralSeed?.mode}
+                        initialCloudVaultTarget={ephemeralSeed?.cloudVaultTarget ?? null}
                         workspace={workspace}
                         defaultEgressPolicy={setupPrefs.defaultEgress}
                         onChanged={handleEphemeralChatChanged}
@@ -1713,6 +1762,8 @@ export function LocalKnowledge({
                   <VaultPanel
                     workspace={workspace}
                     onChanged={refresh}
+                    onAskLocalAI={handleAskVaultLocalAI}
+                    onAskCloudAI={handleAskVaultCloudAI}
                     onLock={() => {
                       const snap = vault?.snapshot();
                       if (snap && !snap.unlocked && lastVaultUnlockedRef.current === true) {

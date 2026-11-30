@@ -26,6 +26,13 @@ type PendingVaultAction =
   | { kind: 'move-normal'; id: string; revision: number }
   | { kind: 'delete-record'; id: string; revision: number };
 
+export interface VaultAskTarget {
+  readonly id: string;
+  readonly title: string;
+  readonly kind: VaultRecord['metadata']['kind'];
+  readonly text: string;
+}
+
 export interface VaultRecordsProps {
   vault: VaultWorkspace;
   moveEnabled: boolean;
@@ -35,6 +42,8 @@ export interface VaultRecordsProps {
   onSync: (id: string, rev: number) => Promise<void>;
   onStatus?: ((message: string) => void) | undefined;
   onPasswordOutcome?: ((outcome: 'success' | 'error') => void) | undefined;
+  onAskLocalAI?: ((target: VaultAskTarget) => void) | undefined;
+  onAskCloudAI?: ((target: VaultAskTarget) => void) | undefined;
 }
 
 const NOOP_SUBSCRIBE = () => () => {};
@@ -86,6 +95,8 @@ export function VaultRecords({
   onSync,
   onStatus,
   onPasswordOutcome,
+  onAskLocalAI,
+  onAskCloudAI,
 }: VaultRecordsProps) {
   const view = useSyncExternalStore(
     typeof vault.subscribe === 'function' ? vault.subscribe : NOOP_SUBSCRIBE,
@@ -586,6 +597,44 @@ export function VaultRecords({
                     }
                   >
                     {selected ? 'Save revision' : 'Save encrypted record'}
+                  </UiButton>
+                ) : null}
+
+                {selected && onAskLocalAI ? (
+                  <UiButton
+                    type="button"
+                    variant="secondary"
+                    icon="shield"
+                    disabled={busy}
+                    onClick={() => {
+                      onAskLocalAI({
+                        id: selected.metadata.id,
+                        title: selected.payload.title || 'Untitled',
+                        kind: selected.metadata.kind,
+                        text: selected.payload.fields.text ?? '',
+                      });
+                    }}
+                  >
+                    Ask Local AI
+                  </UiButton>
+                ) : null}
+
+                {selected && selected.metadata.kind !== 'secret' && onAskCloudAI ? (
+                  <UiButton
+                    type="button"
+                    variant="outline"
+                    icon="cloud"
+                    disabled={busy}
+                    onClick={() => {
+                      onAskCloudAI({
+                        id: selected.metadata.id,
+                        title: selected.payload.title || 'Untitled',
+                        kind: selected.metadata.kind,
+                        text: selected.payload.fields.text ?? '',
+                      });
+                    }}
+                  >
+                    Ask Cloud AI (sanitize first)
                   </UiButton>
                 ) : null}
 

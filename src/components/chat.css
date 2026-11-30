@@ -888,3 +888,36 @@
     transition: none;
   }
 }
+
+/* Inline Vault Unlock Popover & Advanced Cloud Toggle (PR-04) */
+
+.vl-chat-vault-unlock-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.vl-chat-vault-popover {
+  position: absolute;
+  top: calc(100% + var(--space-2));
+  right: 0;
+  z-index: 30;
+  display: grid;
+  gap: var(--space-3);
+  width: min(320px, calc(100vw - var(--space-6)));
+  padding: var(--space-3);
+  box-shadow: var(--shadow-button-hover);
+}
+
+.vl-chat-vault-popover__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.vl-chat-advanced-cloud-toggle {
+  display: flex;
+  justify-content: flex-start;
+  min-width: 0;
+}
