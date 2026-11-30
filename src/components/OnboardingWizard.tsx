@@ -835,9 +835,15 @@ function OnboardingWizardInner({
     setDraftCloudSync(prefs.defaultCloudSync);
   }, [prefs.defaultCloudSync]);
 
+  const [syncConnectedInSession, setSyncConnectedInSession] = useState(() =>
+    Boolean(workspace.syncSelected),
+  );
+
   useEffect(() => {
+    setSyncConnectedInSession(Boolean(workspace.syncSelected));
     if (typeof workspace.syncSubscribe !== 'function') return;
     return workspace.syncSubscribe(() => {
+      setSyncConnectedInSession(Boolean(workspace.syncSelected));
       bumpSyncTick(n => n + 1);
     });
   }, [workspace]);
@@ -1007,6 +1013,9 @@ function OnboardingWizardInner({
     setSyncMessage('');
     try {
       const outcome = await Promise.resolve(workspace.connectSync(true));
+      if (outcome === 'selected') {
+        setSyncConnectedInSession(true);
+      }
       setSyncMessage(describeConnectOutcome(outcome, workspace.syncAccountLabel ?? null));
     } catch {
       setSyncMessage(
@@ -1066,7 +1075,7 @@ function OnboardingWizardInner({
   const serverCloudModels = useServerCloudModels(workspace);
   const stepMeta = ONBOARDING_STEPS[activeStep - 1] ?? ONBOARDING_STEPS[0]!;
   const syncEnabled = Boolean(workspace.syncEnabled);
-  const syncSelected = Boolean(workspace.syncSelected);
+  const syncSelected = Boolean(workspace.syncSelected) || syncConnectedInSession;
   const syncAccountLabel = workspace.syncAccountLabel ?? null;
   const isWelcomeCompact = mode === 'welcome' || embeddedInDialog;
   const wrapperClass = [

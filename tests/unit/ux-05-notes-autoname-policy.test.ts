@@ -198,6 +198,7 @@ describe('UX-05 chats composer wiring, lazy new-chat, AI note auto-naming, and i
       strictState: 'STRICT_READY',
       aiState: 'ready',
       aiAvailable: true,
+      deviceSupported: true,
       localSynthesisAvailable: true,
       deviceReadiness: 'ready',
       cloudAIAvailable: false,
@@ -245,11 +246,12 @@ describe('UX-05 chats composer wiring, lazy new-chat, AI note auto-naming, and i
 
       const chatsSection = view.host.querySelector('#workspace-chats')!;
       expect(chatsSection).not.toBeNull();
-      expect(chatsSection.textContent).toContain('Your knowledge. Your control.');
+      expect(chatsSection.textContent).toContain('Start a private conversation');
+      expect(chatsSection.textContent).not.toContain('Your knowledge. Your control.');
       expect(chatsSection.querySelector('textarea')).not.toBeNull();
       expect(newChat).not.toHaveBeenCalled();
 
-      // Clicking "New chat" and "Ask your knowledge" must NOT persist an empty chat
+      // Clicking "New chat" must NOT persist an empty chat and focuses the composer
       const newChatBtn = Array.from(view.host.querySelectorAll('button')).find(b =>
         b.textContent?.includes('New chat'),
       )!;
@@ -260,23 +262,13 @@ describe('UX-05 chats composer wiring, lazy new-chat, AI note auto-naming, and i
       expect(newChat).not.toHaveBeenCalled();
       expect(document.activeElement).toBe(chatsSection.querySelector('textarea'));
 
-      const askBtn = Array.from(chatsSection.querySelectorAll('button')).find(b =>
-        b.textContent?.includes('Ask your knowledge'),
-      )!;
-      await act(async () => {
-        askBtn.click();
-        await new Promise(resolve => setTimeout(resolve, 25));
-      });
-      expect(newChat).not.toHaveBeenCalled();
-      expect(document.activeElement).toBe(chatsSection.querySelector('textarea'));
-
       // Submitting a prompt materializes the chat once and delegates to answerChat
       const composer = chatsSection.querySelector('textarea') as HTMLTextAreaElement;
       act(() => {
         setControlValue(composer, 'Summarize Q4 security priorities');
       });
-      const sendBtn = Array.from(chatsSection.querySelectorAll('button')).find(b =>
-        b.textContent?.includes('Send privately'),
+      const sendBtn = Array.from(chatsSection.querySelectorAll('button')).find(
+        b => b.textContent?.trim() === 'Send',
       ) as HTMLButtonElement;
       await act(async () => {
         sendBtn.click();
@@ -286,7 +278,7 @@ describe('UX-05 chats composer wiring, lazy new-chat, AI note auto-naming, and i
       });
 
       expect(newChat).toHaveBeenCalledTimes(1);
-      expect(newChat).toHaveBeenCalledWith('Summarize Q4 security priorities');
+      expect(newChat).toHaveBeenCalledWith('Q4 Security Priorities');
       expect(answerChat).toHaveBeenCalledTimes(1);
       expect(answerChat).toHaveBeenCalledWith(
         createdId,
@@ -538,7 +530,7 @@ describe('UX-05 chats composer wiring, lazy new-chat, AI note auto-naming, and i
     }
   });
 
-  it('pre-fills sharing mode from setup-preferences, requires confirmation for APPROVED_CLOUD, and applies APPROVED_CLOUD and CIPHERTEXT_ONLY policies on capture', async () => {
+  it('pre-fills 2-axis sharing controls from setup-preferences and applies ANY_MODEL and ENCRYPTED_CLOUD policies on capture', async () => {
     window.localStorage.setItem(
       SETUP_PREFERENCES_STORAGE_KEY,
       JSON.stringify({ defaultSharingMode: 'CIPHERTEXT_ONLY' }),
@@ -559,10 +551,12 @@ describe('UX-05 chats composer wiring, lazy new-chat, AI note auto-naming, and i
     );
 
     try {
-      const sharingSelect = getControlByLabel<HTMLSelectElement>(view.host, 'AI & Cloud Sharing');
-      expect(sharingSelect.value).toBe('CIPHERTEXT_ONLY');
+      const aiAccessSelect = getControlByLabel<HTMLSelectElement>(view.host, 'AI Model Access');
+      const cloudSyncSelect = getControlByLabel<HTMLSelectElement>(view.host, 'Cloud Sync');
+      expect(aiAccessSelect.value).toBe('NANO_ONLY');
+      expect(cloudSyncSelect.value).toBe('ENCRYPTED_CLOUD');
 
-      // Capture with blank title + CIPHERTEXT_ONLY -> auto-names and passes CIPHERTEXT_ONLY + CIPHERTEXT_OPT_IN
+      // Capture with blank title + NANO_ONLY + ENCRYPTED_CLOUD -> auto-names and passes CIPHERTEXT_ONLY + CIPHERTEXT_OPT_IN
       act(() => {
         setControlValue(
           getControlByLabel<HTMLTextAreaElement>(view.host, 'Note'),
@@ -591,26 +585,14 @@ describe('UX-05 chats composer wiring, lazy new-chat, AI note auto-naming, and i
         },
       });
 
-      // Switch to APPROVED_CLOUD -> requires confirmation checkbox before saving
+      // Switch to ANY_MODEL + LOCAL_ONLY -> passes APPROVED_CLOUD + NEVER
       act(() => {
-        setControlValue(sharingSelect, 'APPROVED_CLOUD');
+        setControlValue(aiAccessSelect, 'ANY_MODEL');
+        setControlValue(cloudSyncSelect, 'LOCAL_ONLY');
         setControlValue(
           getControlByLabel<HTMLTextAreaElement>(view.host, 'Note'),
           'Public API docs summary',
         );
-      });
-      await act(async () => {
-        view.host
-          .querySelector('form')!
-          .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-        await Promise.resolve();
-      });
-      expect(captured).toHaveLength(1);
-      expect(view.host.textContent).toContain('Confirm that this non-private record is safe');
-
-      const confirmCheckbox = view.host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-      act(() => {
-        confirmCheckbox.click();
       });
       await act(async () => {
         view.host
@@ -636,7 +618,7 @@ describe('UX-05 chats composer wiring, lazy new-chat, AI note auto-naming, and i
       view.unmount();
     }
 
-    // Verify LocalRecordPolicy shows improved Allow Cloud AI / Encrypted Vault copy
+    // Verify LocalRecordPolicy shows independent 2-axis AI Model Access & Cloud Sync copy
     const policyView = renderIntoBody(
       createElement(LocalRecordPolicy, {
         record: makeNoteRecord(),
@@ -646,9 +628,10 @@ describe('UX-05 chats composer wiring, lazy new-chat, AI note auto-naming, and i
     );
     try {
       expect(policyView.host.textContent).toContain(
-        'Allow Cloud AI lets Gemini answer questions directly from this non-private record.',
+        'AI Model Access and Cloud Sync are independent',
       );
-      expect(policyView.host.textContent).toContain('Encrypted Vault');
+      expect(policyView.host.textContent).toContain('Only Nano 4 / Device AI');
+      expect(policyView.host.textContent).toContain('Encrypted Cloud Sync');
     } finally {
       policyView.unmount();
     }
@@ -733,18 +716,16 @@ describe('UX-05 chats composer wiring, lazy new-chat, AI note auto-naming, and i
       });
 
       const form = lkView.host.querySelector('form[aria-label="Capture knowledge"]')!;
-      const sharing = getControlByLabel<HTMLSelectElement>(lkView.host, 'AI & Cloud Sharing');
-      expect(sharing.value).toBe('APPROVED_CLOUD');
+      const aiSelect = getControlByLabel<HTMLSelectElement>(lkView.host, 'AI Model Access');
+      const syncSelect = getControlByLabel<HTMLSelectElement>(lkView.host, 'Cloud Sync');
+      expect(aiSelect.value).toBe('ANY_MODEL');
+      expect(syncSelect.value).toBe('LOCAL_ONLY');
 
       act(() => {
         setControlValue(
           getControlByLabel<HTMLTextAreaElement>(lkView.host, 'Note'),
           'Public knowledge base entry',
         );
-      });
-      const checkbox = form.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-      act(() => {
-        checkbox.click();
       });
       await act(async () => {
         form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));

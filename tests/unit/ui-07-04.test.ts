@@ -222,7 +222,7 @@ describe('UI-07.04 record editor and policy controls', () => {
     }
   });
 
-  it('requires explicit attestations + UiDialog confirmation for APPROVED_CLOUD and CIPHERTEXT_OPT_IN, and forces sync=NEVER when egress=NEVER', async () => {
+  it('supports independent 2-axis AI Model Access and Cloud Sync controls, reset, and exact workspace.changePolicy updates', async () => {
     const rec = makeRecord({ revision: 5, policyVersion: 7, egress: 'NEVER', sync: 'NEVER' });
     const changePolicy = vi.fn(async () => ({ operationId: 'op-pol', revision: 6 }));
     const onChanged = vi.fn(async () => {});
@@ -237,90 +237,74 @@ describe('UI-07.04 record editor and policy controls', () => {
     );
 
     try {
-      const egressSelect = getControlByLabel<HTMLSelectElement>(view.host, 'Allowed transfer');
-      const syncSelect = getControlByLabel<HTMLSelectElement>(view.host, 'Encrypted sync permission');
-      const applyBtn = Array.from(view.host.querySelectorAll('button')).find(b =>
-        b.textContent?.includes('Apply reviewed permission'),
+      const aiSelect = getControlByLabel<HTMLSelectElement>(view.host, 'AI Model Access');
+      const syncSelect = getControlByLabel<HTMLSelectElement>(
+        view.host,
+        'Cloud Sync for this item',
+      );
+      const saveBtn = Array.from(view.host.querySelectorAll('button')).find(b =>
+        b.textContent?.includes('Save privacy & sync'),
       ) as HTMLButtonElement;
 
-      expect(syncSelect.disabled).toBe(true);
-      expect(applyBtn.disabled).toBe(true);
-
-      // Promote egress to APPROVED_CLOUD and sync to CIPHERTEXT_OPT_IN
-      act(() => {
-        setControlValue(egressSelect, 'APPROVED_CLOUD');
-      });
+      expect(aiSelect.value).toBe('NANO_ONLY');
+      expect(syncSelect.value).toBe('LOCAL_ONLY');
       expect(syncSelect.disabled).toBe(false);
-      act(() => {
-        setControlValue(syncSelect, 'CIPHERTEXT_OPT_IN');
-      });
+      expect(saveBtn.disabled).toBe(true);
 
-      // Both attestation checkboxes required
-      const checkboxes = Array.from(
-        view.host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
-      );
-      expect(checkboxes.length).toBe(2);
-      expect(applyBtn.disabled).toBe(true);
+      // Axis 1 (Cloud Sync) can be enabled independently while keeping Axis 2 on NANO_ONLY
+      act(() => {
+        setControlValue(syncSelect, 'ENCRYPTED_CLOUD');
+      });
+      expect(aiSelect.value).toBe('NANO_ONLY');
+      expect(saveBtn.disabled).toBe(false);
 
-      act(() => {
-        checkboxes[0]!.click();
-      });
-      expect(applyBtn.disabled).toBe(true);
-
-      act(() => {
-        checkboxes[1]!.click();
-      });
-      expect(applyBtn.disabled).toBe(false);
-
-      // Switching back to NEVER forces sync to NEVER and disables sync select
-      act(() => {
-        setControlValue(egressSelect, 'NEVER');
-      });
-      expect(syncSelect.value).toBe('NEVER');
-      expect(syncSelect.disabled).toBe(true);
-
-      // Re-select APPROVED_CLOUD + CIPHERTEXT_OPT_IN + check both attestations
-      act(() => {
-        setControlValue(egressSelect, 'APPROVED_CLOUD');
-      });
-      act(() => {
-        setControlValue(syncSelect, 'CIPHERTEXT_OPT_IN');
-      });
-      const reBoxes = Array.from(
-        view.host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
-      );
-      act(() => {
-        reBoxes[0]!.click();
-        reBoxes[1]!.click();
-      });
-
-      // Clicking Apply opens UiDialog confirmation (not window.confirm)
-      act(() => {
-        applyBtn.click();
-      });
-      const dialog = document.body.querySelector('[role="dialog"]');
-      expect(dialog).not.toBeNull();
-      expect(changePolicy).not.toHaveBeenCalled();
-
-      // Confirm inside dialog -> calls workspace.changePolicy with exact id, revision, policyVersion
-      const confirmBtn = Array.from(dialog!.querySelectorAll('button')).find(b =>
-        b.textContent?.includes('Confirm permission change'),
+      // Reset selection restores original 2-axis state and disables Save
+      const resetBtn = Array.from(view.host.querySelectorAll('button')).find(b =>
+        b.textContent?.includes('Reset selection'),
       ) as HTMLButtonElement;
-      expect(confirmBtn).not.toBeUndefined();
+      expect(resetBtn).toBeDefined();
+      act(() => {
+        resetBtn.click();
+      });
+      expect(aiSelect.value).toBe('NANO_ONLY');
+      expect(syncSelect.value).toBe('LOCAL_ONLY');
+      expect(saveBtn.disabled).toBe(true);
 
+      // Save NANO_ONLY + ENCRYPTED_CLOUD -> CIPHERTEXT_ONLY + CIPHERTEXT_OPT_IN
+      act(() => {
+        setControlValue(syncSelect, 'ENCRYPTED_CLOUD');
+      });
       await act(async () => {
-        confirmBtn.click();
+        saveBtn.click();
+        await Promise.resolve();
+      });
+      expect(changePolicy).toHaveBeenCalledWith(
+        rec.metadata.id,
+        5,
+        7,
+        { egress: 'CIPHERTEXT_ONLY', sync: 'CIPHERTEXT_OPT_IN' },
+        { confirmed: true, independentPublic: false, ciphertextOptIn: true },
+      );
+      expect(onChanged).toHaveBeenCalledTimes(1);
+
+      // Promote both axes to ANY_MODEL + ENCRYPTED_CLOUD -> APPROVED_CLOUD + CIPHERTEXT_OPT_IN
+      act(() => {
+        setControlValue(aiSelect, 'ANY_MODEL');
+        setControlValue(syncSelect, 'ENCRYPTED_CLOUD');
+      });
+      await act(async () => {
+        saveBtn.click();
         await Promise.resolve();
       });
 
-      expect(changePolicy).toHaveBeenCalledWith(
+      expect(changePolicy).toHaveBeenLastCalledWith(
         rec.metadata.id,
         5,
         7,
         { egress: 'APPROVED_CLOUD', sync: 'CIPHERTEXT_OPT_IN' },
         { confirmed: true, independentPublic: true, ciphertextOptIn: true },
       );
-      expect(onChanged).toHaveBeenCalledTimes(1);
+      expect(onChanged).toHaveBeenCalledTimes(2);
     } finally {
       view.unmount();
     }
