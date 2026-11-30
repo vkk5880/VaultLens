@@ -5,9 +5,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
@@ -18,6 +20,11 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.Density
+import com.vaultlens.core.ui.editor.MarkdownNoteEditorScreen
+import com.vaultlens.core.ui.editor.NoteEditorUiState
+import com.vaultlens.core.ui.knowledge.KnowledgeBrowserScreen
+import com.vaultlens.core.ui.knowledge.KnowledgeBrowserUiState
+import com.vaultlens.core.ui.knowledge.KnowledgeSourceUi
 import com.vaultlens.core.ui.theme.AppearanceMode
 import com.vaultlens.core.ui.theme.VaultLensTheme
 import org.junit.Assert.assertEquals
@@ -315,5 +322,153 @@ class AppearanceAndActionHonestyTest {
             composeRule.onAllNodesWithText("Ready to sync encrypted changes", substring = true)
                 .fetchSemanticsNodes().size,
         )
+    }
+
+    @Test
+    fun `informational capability rows show clear ready and policy gate status pills without fake switches`() {
+        var deviceOnly by mutableStateOf(true)
+        composeRule.setContent {
+            VaultLensTheme {
+                SettingsScreen(
+                    state = SettingsUiState(
+                        isDeviceOnly = deviceOnly,
+                        nanoStatusLabel = "Ready Offline",
+                        vaultTimeoutMinutes = 5,
+                        isSyncAvailable = false,
+                        isSyncEnabled = false,
+                        speechGateEnabled = true,
+                        speechGateReason = "On-device voice dictation ready",
+                        groundingGateEnabled = true,
+                        groundingGateReason = "Paused while Device Only Shield is active",
+                        liveGateEnabled = true,
+                        liveGateReason = "Paused while Device Only Shield is active",
+                        privacyAuditSummary = "STRICT_READY — Zero cloud egress",
+                    ),
+                    onToggleDeviceOnly = { deviceOnly = it },
+                    onSelectVaultTimeout = {},
+                    onToggleSync = {},
+                    onOpenInspector = {},
+                    onExportBackup = {},
+                    onConfirmDeleteAll = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Available via Mic button in Chat").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Ready in Chat").performScrollTo().assertIsDisplayed()
+        val speechNode = composeRule.onNodeWithTag("settings_speech_switch")
+            .performScrollTo()
+            .assertIsEnabled()
+            .fetchSemanticsNode()
+        assertFalse(SemanticsProperties.ToggleableState in speechNode.config)
+
+        composeRule.onNodeWithTag("settings_grounding_switch").performScrollTo().assertIsNotEnabled()
+        composeRule.onNodeWithText("Paused while Device Only Shield is active — zero cloud egress")
+            .performScrollTo()
+            .assertIsDisplayed()
+
+        deviceOnly = false
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_grounding_switch").performScrollTo().assertIsEnabled()
+        composeRule.onNodeWithText("Per-query approval gate in Sanitize & Cloud mode")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_live_switch").performScrollTo().assertIsEnabled()
+    }
+
+    @Test
+    fun `note editor collapses privacy toggles into summary bar and knowledge search avoids auto focus`() {
+        var showEditor by mutableStateOf(true)
+        var editorState by mutableStateOf(
+            NoteEditorUiState(
+                noteId = "n_compact",
+                title = "Compact Note",
+                bodyMarkdown = "Body content",
+                isVaultTier = false,
+                previewMode = false,
+                dirty = false,
+                wordCount = 2,
+            ),
+        )
+
+        composeRule.setContent {
+            VaultLensTheme {
+                if (showEditor) {
+                    MarkdownNoteEditorScreen(
+                        state = editorState,
+                        onTitleChange = {},
+                        onBodyChange = {},
+                        onTogglePreview = {},
+                        onInsertSnippet = {},
+                        onSave = {},
+                        onBack = {},
+                        onToggleAllowCloudAi = { editorState = editorState.copy(allowCloudAi = it) },
+                        onToggleAllowEncryptedSync = { editorState = editorState.copy(allowEncryptedSync = it) },
+                    )
+                } else {
+                    KnowledgeBrowserScreen(
+                        state = KnowledgeBrowserUiState(
+                            sources = listOf(
+                                KnowledgeSourceUi(
+                                    sourceId = "k_local",
+                                    title = "Local Field Log",
+                                    sourceKind = "NOTE",
+                                    tierLabel = "NORMAL",
+                                    sensitivity = "NEVER",
+                                    sizeLabel = "2 KB",
+                                    updatedLabel = "Today",
+                                    isVault = false,
+                                    isLocked = false,
+                                    canDelete = true,
+                                    canMoveToVault = true,
+                                    rawContentPreview = "Strictly local note",
+                                ),
+                                KnowledgeSourceUi(
+                                    sourceId = "k_cloud",
+                                    title = "Public Travel Guide",
+                                    sourceKind = "PDF",
+                                    tierLabel = "NORMAL",
+                                    sensitivity = "SANITIZE_AND_CLOUD",
+                                    sizeLabel = "18 KB",
+                                    updatedLabel = "Today",
+                                    isVault = false,
+                                    isLocked = false,
+                                    canDelete = true,
+                                    canMoveToVault = true,
+                                    rawContentPreview = "Approved cloud guide",
+                                ),
+                            ),
+                        ),
+                        onQueryChange = {},
+                        onFilterChange = {},
+                        onImportFile = {},
+                        onImportCsv = {},
+                        onSelectSource = {},
+                        onDismissViewer = {},
+                        onMoveToVault = {},
+                        onDeleteSource = {},
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("note_privacy_summary_toggle").assertIsDisplayed()
+        composeRule.onNodeWithText("Cloud AI Allowed · Options ▾").assertIsDisplayed()
+        composeRule.onNodeWithTag("editor_allow_cloud_ai_switch").assertDoesNotExist()
+        composeRule.onNodeWithTag("editor_formatting_toolbar").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("note_privacy_summary_toggle").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("editor_allow_cloud_ai_switch").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Local AI Only · Options ▴").assertIsDisplayed()
+
+        showEditor = false
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("knowledge_search_input").assertIsDisplayed().assertIsNotFocused()
+        composeRule.onNodeWithText("Never Egress").assertIsDisplayed()
+        composeRule.onNodeWithText("Cloud Eligible").assertIsDisplayed()
     }
 }
