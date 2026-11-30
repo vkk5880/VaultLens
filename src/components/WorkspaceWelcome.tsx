@@ -97,7 +97,7 @@ export function WorkspaceWelcome({
     (hasExplicitDeviceProp || isActionableOrBlockedDevice);
   const showOfflineCard = Boolean(workspace);
   const showOnboarding = Boolean(workspace && !setupPrefs.completed && !setupPrefs.dismissed);
-  const wizardOnReadinessStep = showOnboarding && setupPrefs.currentStep === 5;
+  const wizardOnReadinessStep = showOnboarding && setupPrefs.currentStep === 6;
   const showReadinessRegion = showDeviceCard || (showOfflineCard && shellState !== 'ready');
 
   const cards: readonly WelcomeCardItem[] = [

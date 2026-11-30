@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import {
+  BASELINE_SERVER_CLOUD_MODELS,
+  BASELINE_SERVER_DEFAULT_MODEL,
+  formatCloudModelOptionLabel,
+  formatServerModelName,
+  policyFromTwoAxis,
+  readServerCloudModels,
+  subscribeServerCloudModels,
+  twoAxisFromPolicy,
+  writeServerCloudModels,
+  type AiAccessMode,
+  type CloudSyncMode,
+  type ServerCloudModelsState,
+} from '../core/policy/server-models-and-privacy';
 import { DeviceStatus, type DeviceReadiness } from './DeviceStatus';
 import { OfflineSetup } from './OfflineSetup';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
@@ -17,12 +31,58 @@ export type PreferredComposerMode =
   | 'prefer-cloud'
   | 'cloud-only';
 
-export const FIREBASE_CLOUD_MODEL_OPTIONS = [
-  { value: '', label: 'Default Cloud (Firebase AI Logic)' },
-  { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash' },
-  { value: 'gemini-3.1-flash-lite-preview', label: 'Gemini 3.1 Flash Lite' },
-  { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro' },
-] as const;
+export const FIREBASE_CLOUD_MODEL_OPTIONS = BASELINE_SERVER_CLOUD_MODELS.map(modelId => ({
+  value: modelId,
+  label: formatCloudModelOptionLabel(modelId, BASELINE_SERVER_DEFAULT_MODEL),
+}));
+
+/**
+ * Subscribes to Firebase Remote Config cloud model metadata and refreshes from
+ * `workspace.routingStatus()` when a fresh server snapshot is available.
+ */
+export function useServerCloudModels(
+  workspace?: LocalWorkspace | null,
+): ServerCloudModelsState {
+  const state = useSyncExternalStore(
+    subscribeServerCloudModels,
+    readServerCloudModels,
+    readServerCloudModels,
+  );
+
+  useEffect(() => {
+    if (typeof workspace?.routingStatus !== 'function') return;
+    let cancelled = false;
+    void workspace
+      .routingStatus()
+      .then(st => {
+        if (cancelled) return;
+        const serverModel = st?.config?.cloud_model?.trim();
+        if (st?.source === 'fresh' && serverModel) {
+          const current = readServerCloudModels();
+          if (
+            current.source !== 'server' ||
+            current.defaultModel !== serverModel ||
+            !current.models.includes(serverModel)
+          ) {
+            writeServerCloudModels({
+              defaultModel: serverModel,
+              models: [serverModel, ...current.models.filter(m => m !== serverModel)],
+              source: 'server',
+              fetchedAt: st.fetchedAt ?? Date.now(),
+            });
+          }
+        }
+      })
+      .catch(() => {
+        // Keep cached or baseline models when routing status cannot be read
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspace]);
+
+  return state;
+}
 
 export interface FirebaseCloudModelCatalogItem {
   readonly value: string;
@@ -41,74 +101,73 @@ export interface FirebaseCloudModelGroup {
 
 export const FIREBASE_ALL_CLOUD_MODEL_GROUPS: readonly FirebaseCloudModelGroup[] = [
   {
-    id: 'gemini-3-flagship',
-    group: 'Gemini 3 & 3.1 Flagship Series',
-    label: 'Gemini 3 & 3.1 Flagship Series',
+    id: 'gemini-4-series',
+    group: 'Gemini 4 Series',
+    label: 'Gemini 4 Series',
     description:
-      'Flagship Gemini 3 and 3.1 preview models via Firebase AI Logic for reasoning, low-latency chat, and multimodal generation.',
+      'Latest Gemini 4 models via Firebase AI Logic for reasoning, coding, low-latency chat, and Cloud RAG.',
     models: [
       {
-        value: 'gemini-3-flash-preview',
-        label: 'Gemini 3 Flash',
-        badge: 'Fast flagship',
-        description: 'High-speed multimodal reasoning and responsive Cloud RAG synthesis.',
+        value: 'gemini-4-hydrogen',
+        label: 'Gemini 4 Hydrogen',
+        badge: 'Server default',
+        description:
+          'Balanced flagship Gemini 4 model configured on Firebase AI Logic for responsive reasoning and Cloud RAG.',
       },
       {
-        value: 'gemini-3.1-flash-lite-preview',
-        label: 'Gemini 3.1 Flash Lite',
-        badge: 'Ultra-low latency',
+        value: 'gemini-4-carbon',
+        label: 'Gemini 4 Carbon',
+        badge: 'High capability',
         description:
-          'Lightweight, cost-efficient Gemini 3.1 model tuned for instant answers and high throughput.',
+          'High-precision Gemini 4 model for deep multi-document synthesis, coding, and complex analysis.',
       },
       {
-        value: 'gemini-3.1-pro-preview',
-        label: 'Gemini 3.1 Pro',
-        badge: 'Deep reasoning',
+        value: 'gemini-4-neon',
+        label: 'Gemini 4 Neon',
+        badge: 'Fast reasoning',
         description:
-          'Most capable Gemini 3.1 model for complex analysis, coding, and multi-document RAG.',
+          'Low-latency Gemini 4 model tuned for rapid everyday answers and interactive workflows.',
       },
       {
-        value: 'gemini-3-pro-preview',
-        label: 'Gemini 3 Pro',
-        badge: 'Pro preview',
+        value: 'gemini-4-argon',
+        label: 'Gemini 4 Argon',
+        badge: 'Extended reasoning',
         description:
-          'Flagship Gemini 3 Pro reasoning model for deep synthesis and structured workflows.',
-      },
-      {
-        value: 'gemini-3-pro-image-preview',
-        label: 'Gemini 3 Pro Image',
-        badge: 'Multimodal image',
-        description:
-          'Specialized Gemini 3 Pro model supporting high-fidelity visual understanding and image generation.',
+          'High-capacity Gemini 4 model for dense analytical and structured multi-step synthesis.',
       },
     ],
   },
   {
-    id: 'gemini-2-5-cloud',
-    group: 'Gemini 2.5 Cloud Series',
-    label: 'Gemini 2.5 Cloud Series',
-    description: 'General-availability Gemini 2.5 Cloud models on Firebase AI Logic.',
+    id: 'gemini-3-series',
+    group: 'Gemini 3.x Series',
+    label: 'Gemini 3.x Series',
+    description: 'Gemini 3.x Cloud models available through Firebase AI Logic.',
     models: [
       {
-        value: 'gemini-2.5-pro',
-        label: 'Gemini 2.5 Pro',
-        badge: 'Stable Pro',
-        description:
-          'General-availability deep thinking model for long-context documents and complex reasoning.',
+        value: 'gemini-3.8-flash',
+        label: 'Gemini 3.8 Flash',
+        badge: 'Fast Cloud',
+        description: 'High-speed Gemini 3.8 Flash model for responsive Cloud RAG and multimodal tasks.',
       },
       {
-        value: 'gemini-2.5-flash',
-        label: 'Gemini 2.5 Flash',
-        badge: 'Balanced GA',
+        value: 'gemini-3.5-flash-lite',
+        label: 'Gemini 3.5 Flash Lite',
+        badge: 'Ultra-low latency',
         description:
-          'General-availability workhorse balancing low latency, quality, and multimodal accuracy.',
+          'Lightweight Gemini 3.5 model tuned for instant responses and high throughput.',
       },
       {
-        value: 'gemini-2.5-flash-lite',
-        label: 'Gemini 2.5 Flash Lite',
-        badge: 'Fast GA',
+        value: 'gemini-3-flash-preview',
+        label: 'Gemini 3 Flash Preview',
+        badge: 'Flash preview',
+        description: 'Gemini 3 Flash preview model for multimodal reasoning and fast synthesis.',
+      },
+      {
+        value: 'gemini-3.1-pro-preview',
+        label: 'Gemini 3.1 Pro Preview',
+        badge: 'Pro preview',
         description:
-          'Compact general-availability model optimized for rapid everyday Q&A and summarization.',
+          'Gemini 3.1 Pro preview model for complex multi-step reasoning and long-context RAG.',
       },
     ],
   },
@@ -116,23 +175,29 @@ export const FIREBASE_ALL_CLOUD_MODEL_GROUPS: readonly FirebaseCloudModelGroup[]
 
 export function buildPrimaryCloudModelSelectOptions(
   activeModel: string,
+  serverState: ServerCloudModelsState = readServerCloudModels(),
 ): Array<{ value: string; label: string }> {
-  const options: Array<{ value: string; label: string }> = FIREBASE_CLOUD_MODEL_OPTIONS.map(opt => ({
-    value: opt.value,
-    label: opt.label,
-  }));
-  const trimmed = activeModel.trim();
-  if (!trimmed || options.some(opt => opt.value === trimmed)) {
+  const options: Array<{ value: string; label: string }> = serverState.models
+    .slice(0, 4)
+    .map(modelId => ({
+      value: modelId,
+      label: formatCloudModelOptionLabel(modelId, serverState.defaultModel),
+    }));
+  const effectiveSelectedModel = activeModel.trim() || serverState.defaultModel;
+  if (!effectiveSelectedModel || options.some(opt => opt.value === effectiveSelectedModel)) {
     return options;
   }
   for (const group of FIREBASE_ALL_CLOUD_MODEL_GROUPS) {
-    const match = group.models.find(item => item.value === trimmed);
+    const match = group.models.find(item => item.value === effectiveSelectedModel);
     if (match) {
       options.push({ value: match.value, label: `${match.label} (${match.value})` });
       return options;
     }
   }
-  options.push({ value: trimmed, label: `Custom model (${trimmed})` });
+  options.push({
+    value: effectiveSelectedModel,
+    label: `${formatServerModelName(effectiveSelectedModel)} (${effectiveSelectedModel})`,
+  });
   return options;
 }
 
@@ -142,6 +207,8 @@ export interface WorkspaceSetupPreferences {
   currentStep: number;
   defaultEgress: DefaultDataSharingMode;
   defaultSync: 'NEVER' | 'CIPHERTEXT_OPT_IN';
+  defaultAiAccess: AiAccessMode;
+  defaultCloudSync: CloudSyncMode;
   autoNameNotesAndChats: boolean;
   onlyDeviceMode: boolean;
   preferredComposerMode: PreferredComposerMode;
@@ -197,8 +264,8 @@ export const ONBOARDING_STEPS: readonly OnboardingStepMeta[] = [
   {
     step: 6,
     id: 'offline',
-    shortLabel: 'Offline & On-Device AI',
-    title: 'Offline App & On-Device AI Readiness',
+    shortLabel: 'Storage & Required Files',
+    title: 'Storage & Required Files',
     icon: 'refresh',
   },
 ] as const;
@@ -269,6 +336,56 @@ export const DEFAULT_DATA_SHARING_OPTIONS: readonly DefaultSharingOptionMeta[] =
   },
 ] as const;
 
+export interface CloudSyncOptionMeta {
+  readonly value: CloudSyncMode;
+  readonly label: string;
+  readonly description: string;
+  readonly pillLabel: string;
+  readonly pillTone: UiStatusTone;
+}
+
+export const CLOUD_SYNC_MODE_OPTIONS: readonly CloudSyncOptionMeta[] = [
+  {
+    value: 'LOCAL_ONLY',
+    label: 'Local only',
+    description: 'Keep notes and chats on this device only (do not upload to cloud).',
+    pillLabel: 'Device only',
+    pillTone: 'privacy',
+  },
+  {
+    value: 'ENCRYPTED_CLOUD',
+    label: 'Sync on Cloud (Encrypted by default)',
+    description: 'Save encrypted backups to cloud sync. You can still mark any individual note not to sync.',
+    pillLabel: 'Encrypted',
+    pillTone: 'vault',
+  },
+] as const;
+
+export interface AiAccessOptionMeta {
+  readonly value: AiAccessMode;
+  readonly label: string;
+  readonly description: string;
+  readonly pillLabel: string;
+  readonly pillTone: UiStatusTone;
+}
+
+export const AI_ACCESS_MODE_OPTIONS: readonly AiAccessOptionMeta[] = [
+  {
+    value: 'NANO_ONLY',
+    label: 'Only Nano 4 / Device AI',
+    description: 'Gemini Nano 4 on-device AI can always access; data never goes to Cloud AI models.',
+    pillLabel: 'Device AI',
+    pillTone: 'privacy',
+  },
+  {
+    value: 'ANY_MODEL',
+    label: 'Allow Any Model (Nano 4 + Cloud AI)',
+    description: 'Nano 4 always sees your data, and Cloud AI models can also use it to answer your questions.',
+    pillLabel: 'Nano 4 + Cloud',
+    pillTone: 'cloud',
+  },
+] as const;
+
 export const SETUP_PREFERENCES_STORAGE_KEY = 'vaultlens:setup-preferences:v1';
 
 export const DEFAULT_SETUP_PREFERENCES: Readonly<WorkspaceSetupPreferences> = {
@@ -277,6 +394,8 @@ export const DEFAULT_SETUP_PREFERENCES: Readonly<WorkspaceSetupPreferences> = {
   currentStep: 1,
   defaultEgress: 'APPROVED_CLOUD',
   defaultSync: 'NEVER',
+  defaultAiAccess: 'ANY_MODEL',
+  defaultCloudSync: 'LOCAL_ONLY',
   autoNameNotesAndChats: true,
   onlyDeviceMode: false,
   preferredComposerMode: 'auto',
@@ -323,6 +442,14 @@ function isValidDefaultSync(value: unknown): value is 'NEVER' | 'CIPHERTEXT_OPT_
   return value === 'NEVER' || value === 'CIPHERTEXT_OPT_IN';
 }
 
+function isAiAccessMode(value: unknown): value is AiAccessMode {
+  return value === 'NANO_ONLY' || value === 'ANY_MODEL';
+}
+
+function isCloudSyncMode(value: unknown): value is CloudSyncMode {
+  return value === 'LOCAL_ONLY' || value === 'ENCRYPTED_CLOUD';
+}
+
 export function resolveDefaultSyncForEgress(
   egress: DefaultDataSharingMode,
   explicitSync?: 'NEVER' | 'CIPHERTEXT_OPT_IN' | undefined,
@@ -342,10 +469,14 @@ function parseSetupPreferencesJson(raw: string | null): WorkspaceSetupPreference
   }
   const directMode = raw.trim();
   if (isDefaultDataSharingMode(directMode)) {
+    const defaultSync = resolveDefaultSyncForEgress(directMode);
+    const twoAxis = twoAxisFromPolicy({ egress: directMode, sync: defaultSync });
     return {
       ...DEFAULT_SETUP_PREFERENCES,
       defaultEgress: directMode,
-      defaultSync: resolveDefaultSyncForEgress(directMode),
+      defaultSync,
+      defaultAiAccess: twoAxis.aiAccess,
+      defaultCloudSync: twoAxis.syncMode,
     };
   }
   try {
@@ -355,11 +486,23 @@ function parseSetupPreferencesJson(raw: string | null): WorkspaceSetupPreference
     }
     const record = parsed as Record<string, unknown>;
     const rawEgress = record.defaultEgress ?? record.defaultSharingMode ?? record.sharingMode;
-    const defaultEgress = isDefaultDataSharingMode(rawEgress)
+    const parsedEgress = isDefaultDataSharingMode(rawEgress)
       ? rawEgress
       : DEFAULT_SETUP_PREFERENCES.defaultEgress;
     const rawSync = isValidDefaultSync(record.defaultSync) ? record.defaultSync : undefined;
-    const defaultSync = resolveDefaultSyncForEgress(defaultEgress, rawSync);
+    const parsedSync = resolveDefaultSyncForEgress(parsedEgress, rawSync);
+    const derivedTwoAxis = twoAxisFromPolicy({ egress: parsedEgress, sync: parsedSync });
+    const hasTwoAxis =
+      isAiAccessMode(record.defaultAiAccess) || isCloudSyncMode(record.defaultCloudSync);
+    const defaultAiAccess = isAiAccessMode(record.defaultAiAccess)
+      ? record.defaultAiAccess
+      : derivedTwoAxis.aiAccess;
+    const defaultCloudSync = isCloudSyncMode(record.defaultCloudSync)
+      ? record.defaultCloudSync
+      : derivedTwoAxis.syncMode;
+    const resolvedPolicy = hasTwoAxis
+      ? policyFromTwoAxis(defaultAiAccess, defaultCloudSync)
+      : { egress: parsedEgress, sync: parsedSync };
     return {
       completed:
         typeof record.completed === 'boolean'
@@ -370,8 +513,10 @@ function parseSetupPreferencesJson(raw: string | null): WorkspaceSetupPreference
           ? record.dismissed
           : DEFAULT_SETUP_PREFERENCES.dismissed,
       currentStep: clampSetupStep(record.currentStep),
-      defaultEgress,
-      defaultSync,
+      defaultEgress: resolvedPolicy.egress,
+      defaultSync: resolvedPolicy.sync,
+      defaultAiAccess,
+      defaultCloudSync,
       autoNameNotesAndChats:
         typeof record.autoNameNotesAndChats === 'boolean'
           ? record.autoNameNotesAndChats
@@ -426,18 +571,51 @@ export function writeSetupPreferences(
   patch: Partial<WorkspaceSetupPreferences>,
 ): WorkspaceSetupPreferences {
   const current = readSetupPreferences();
-  const nextEgress =
-    patch.defaultEgress !== undefined && isDefaultDataSharingMode(patch.defaultEgress)
-      ? patch.defaultEgress
-      : current.defaultEgress;
-  const nextSync: 'NEVER' | 'CIPHERTEXT_OPT_IN' =
-    nextEgress === 'NEVER'
-      ? 'NEVER'
-      : patch.defaultSync !== undefined && isValidDefaultSync(patch.defaultSync)
-        ? patch.defaultSync
-        : patch.defaultEgress !== undefined
-          ? resolveDefaultSyncForEgress(nextEgress)
-          : current.defaultSync;
+
+  let nextEgress: DefaultDataSharingMode;
+  let nextSync: 'NEVER' | 'CIPHERTEXT_OPT_IN';
+  let nextAiAccess: AiAccessMode;
+  let nextCloudSync: CloudSyncMode;
+
+  const hasTwoAxisPatch =
+    isAiAccessMode(patch.defaultAiAccess) || isCloudSyncMode(patch.defaultCloudSync);
+
+  if (hasTwoAxisPatch) {
+    nextAiAccess = isAiAccessMode(patch.defaultAiAccess)
+      ? patch.defaultAiAccess
+      : current.defaultAiAccess;
+    nextCloudSync = isCloudSyncMode(patch.defaultCloudSync)
+      ? patch.defaultCloudSync
+      : current.defaultCloudSync;
+    const policy = policyFromTwoAxis(nextAiAccess, nextCloudSync);
+    nextEgress = policy.egress;
+    nextSync = policy.sync;
+  } else {
+    nextEgress =
+      patch.defaultEgress !== undefined && isDefaultDataSharingMode(patch.defaultEgress)
+        ? patch.defaultEgress
+        : current.defaultEgress;
+    if (nextEgress === 'NEVER') {
+      if (
+        patch.defaultSync === 'CIPHERTEXT_OPT_IN' &&
+        patch.defaultEgress === undefined
+      ) {
+        nextEgress = 'CIPHERTEXT_ONLY';
+        nextSync = 'CIPHERTEXT_OPT_IN';
+      } else {
+        nextSync = 'NEVER';
+      }
+    } else if (patch.defaultSync !== undefined && isValidDefaultSync(patch.defaultSync)) {
+      nextSync = patch.defaultSync;
+    } else if (patch.defaultEgress === 'CIPHERTEXT_ONLY') {
+      nextSync = 'CIPHERTEXT_OPT_IN';
+    } else {
+      nextSync = current.defaultSync;
+    }
+    const twoAxis = twoAxisFromPolicy({ egress: nextEgress, sync: nextSync });
+    nextAiAccess = twoAxis.aiAccess;
+    nextCloudSync = twoAxis.syncMode;
+  }
 
   const next: WorkspaceSetupPreferences = {
     completed: patch.completed !== undefined ? Boolean(patch.completed) : current.completed,
@@ -446,6 +624,8 @@ export function writeSetupPreferences(
       patch.currentStep !== undefined ? clampSetupStep(patch.currentStep) : current.currentStep,
     defaultEgress: nextEgress,
     defaultSync: nextSync,
+    defaultAiAccess: nextAiAccess,
+    defaultCloudSync: nextCloudSync,
     autoNameNotesAndChats:
       patch.autoNameNotesAndChats !== undefined
         ? Boolean(patch.autoNameNotesAndChats)
@@ -620,7 +800,8 @@ function OnboardingWizardInner({
     prefs.preferredComposerMode,
   );
   const [draftCloudModel, setDraftCloudModel] = useState<string>(prefs.preferredCloudModel);
-  const [draftEgress, setDraftEgress] = useState<DefaultDataSharingMode>(prefs.defaultEgress);
+  const [draftAiAccess, setDraftAiAccess] = useState<AiAccessMode>(prefs.defaultAiAccess);
+  const [draftCloudSync, setDraftCloudSync] = useState<CloudSyncMode>(prefs.defaultCloudSync);
   const [syncBusy, setSyncBusy] = useState<boolean>(false);
   const [syncMessage, setSyncMessage] = useState<string>('');
   const [vaultMessage, setVaultMessage] = useState<string>('');
@@ -647,8 +828,12 @@ function OnboardingWizardInner({
   }, [prefs.preferredCloudModel]);
 
   useEffect(() => {
-    setDraftEgress(prefs.defaultEgress);
-  }, [prefs.defaultEgress]);
+    setDraftAiAccess(prefs.defaultAiAccess);
+  }, [prefs.defaultAiAccess]);
+
+  useEffect(() => {
+    setDraftCloudSync(prefs.defaultCloudSync);
+  }, [prefs.defaultCloudSync]);
 
   useEffect(() => {
     if (typeof workspace.syncSubscribe !== 'function') return;
@@ -699,7 +884,8 @@ function OnboardingWizardInner({
       setDraftComposerMode(prefs.preferredComposerMode);
       setDraftCloudModel(prefs.preferredCloudModel);
     } else if (activeStep === 3) {
-      setDraftEgress(prefs.defaultEgress);
+      setDraftAiAccess(prefs.defaultAiAccess);
+      setDraftCloudSync(prefs.defaultCloudSync);
     }
     if (activeStep < 6) {
       writeSetupPreferences({ currentStep: activeStep + 1 });
@@ -716,7 +902,8 @@ function OnboardingWizardInner({
     onClose,
     onDismiss,
     prefs.autoNameNotesAndChats,
-    prefs.defaultEgress,
+    prefs.defaultAiAccess,
+    prefs.defaultCloudSync,
     prefs.onlyDeviceMode,
     prefs.preferredCloudModel,
     prefs.preferredComposerMode,
@@ -760,9 +947,12 @@ function OnboardingWizardInner({
       return;
     }
     if (activeStep === 3) {
+      const { egress, sync } = policyFromTwoAxis(draftAiAccess, draftCloudSync);
       writeSetupPreferences({
-        defaultEgress: draftEgress,
-        defaultSync: resolveDefaultSyncForEgress(draftEgress),
+        defaultAiAccess: draftAiAccess,
+        defaultCloudSync: draftCloudSync,
+        defaultEgress: egress,
+        defaultSync: sync,
         currentStep: 4,
       });
       return;
@@ -771,6 +961,7 @@ function OnboardingWizardInner({
       writeSetupPreferences({ currentStep: activeStep + 1 });
       return;
     }
+    const { egress, sync } = policyFromTwoAxis(draftAiAccess, draftCloudSync);
     const next = writeSetupPreferences({
       completed: true,
       dismissed: false,
@@ -779,16 +970,19 @@ function OnboardingWizardInner({
       onlyDeviceMode: effectiveOnlyDeviceMode,
       preferredComposerMode: effectiveComposerMode,
       preferredCloudModel: draftCloudModel,
-      defaultEgress: draftEgress,
-      defaultSync: resolveDefaultSyncForEgress(draftEgress),
+      defaultAiAccess: draftAiAccess,
+      defaultCloudSync: draftCloudSync,
+      defaultEgress: egress,
+      defaultSync: sync,
     });
     onComplete?.(next);
     onClose?.();
   }, [
     activeStep,
+    draftAiAccess,
     draftAutoName,
     draftCloudModel,
-    draftEgress,
+    draftCloudSync,
     effectiveComposerMode,
     effectiveOnlyDeviceMode,
     onClose,
@@ -869,12 +1063,15 @@ function OnboardingWizardInner({
         }
       : undefined);
 
+  const serverCloudModels = useServerCloudModels(workspace);
   const stepMeta = ONBOARDING_STEPS[activeStep - 1] ?? ONBOARDING_STEPS[0]!;
   const syncEnabled = Boolean(workspace.syncEnabled);
   const syncSelected = Boolean(workspace.syncSelected);
   const syncAccountLabel = workspace.syncAccountLabel ?? null;
+  const isWelcomeCompact = mode === 'welcome' || embeddedInDialog;
   const wrapperClass = [
     embeddedInDialog ? 'vl-onboarding vl-onboarding--in-dialog' : 'vl-card vl-onboarding',
+    'vl-onboarding--compact',
     className ?? '',
   ]
     .filter(Boolean)
@@ -883,7 +1080,63 @@ function OnboardingWizardInner({
   const showWizardCloudModel =
     !effectiveOnlyDeviceMode &&
     (isCloudComposerMode(effectiveComposerMode) || effectiveComposerMode === 'auto');
-  const wizardCloudModelOptions = buildPrimaryCloudModelSelectOptions(draftCloudModel);
+  const selectedWizardCloudModel = draftCloudModel.trim() || serverCloudModels.defaultModel;
+  const wizardCloudModelOptions = buildPrimaryCloudModelSelectOptions(
+    selectedWizardCloudModel,
+    serverCloudModels,
+  );
+  const leadCopyClass = isWelcomeCompact ? 'vl-settings__lead vl-text-meta' : 'vl-settings__lead';
+
+  function renderPrivacyRadioOptions<T extends string>(
+    groupLabel: string,
+    radioName: string,
+    options: ReadonlyArray<{
+      readonly value: T;
+      readonly label: string;
+      readonly description: string;
+      readonly pillLabel: string;
+      readonly pillTone: UiStatusTone;
+    }>,
+    selectedValue: T,
+    onSelect: (nextValue: T) => void,
+  ) {
+    return (
+      <div className="vl-onboarding__choice-list" role="radiogroup" aria-label={groupLabel}>
+        {options.map(option => {
+          const checked = selectedValue === option.value;
+          const radioId = `${baseId}-${radioName}-${option.value}`;
+          return (
+            <label
+              key={option.value}
+              htmlFor={radioId}
+              className={
+                checked
+                  ? 'vl-onboarding__choice vl-onboarding__choice--selected'
+                  : 'vl-onboarding__choice'
+              }
+            >
+              <input
+                id={radioId}
+                type="radio"
+                name={`${baseId}-${radioName}`}
+                value={option.value}
+                checked={checked}
+                onChange={() => onSelect(option.value)}
+                className="vl-onboarding__choice-radio"
+              />
+              <span className="vl-onboarding__choice-body">
+                <span className="vl-onboarding__choice-top">
+                  <span className="vl-onboarding__choice-title">{option.label}</span>
+                  <UiStatusPill label={option.pillLabel} tone={option.pillTone} />
+                </span>
+                <span className="vl-onboarding__choice-desc">{option.description}</span>
+              </span>
+            </label>
+          );
+        })}
+      </div>
+    );
+  }
 
   return (
     <section
@@ -900,14 +1153,14 @@ function OnboardingWizardInner({
               <h2 className="vl-heading-section">First-Time Quick Setup</h2>
             ) : null}
             <UiStatusPill
-              label={`Step ${activeStep} of 6`}
+              label={`${activeStep}/6`}
               tone="privacy"
               icon={stepMeta.icon}
             />
           </div>
           {!embeddedInDialog ? (
-            <p className="vl-onboarding__subtitle">
-              Configure essentials in six optional steps—skip any step or revisit anytime in Settings.
+            <p className="vl-onboarding__subtitle vl-text-meta">
+              Six optional steps — skip any step or revisit anytime in Settings.
             </p>
           ) : null}
         </div>
@@ -941,52 +1194,56 @@ function OnboardingWizardInner({
 
       {!collapsed || embeddedInDialog ? (
         <div id={bodyId} className="vl-onboarding__body">
-          <div
-            className="vl-onboarding__steps"
-            role="group"
-            aria-label="Quick setup steps"
-          >
-            {ONBOARDING_STEPS.map(item => {
-              const isCurrent = item.step === activeStep;
-              const isPast = item.step < activeStep;
-              const pillClasses = [
-                'vl-onboarding__step-pill',
-                isCurrent ? 'vl-onboarding__step-pill--active' : '',
-                isPast ? 'vl-onboarding__step-pill--done' : '',
-              ]
-                .filter(Boolean)
-                .join(' ');
-              return (
-                <button
-                  key={item.step}
-                  type="button"
-                  className={pillClasses}
-                  aria-current={isCurrent ? 'step' : undefined}
-                  aria-label={`Step ${item.step}: ${item.shortLabel}`}
-                  onClick={() => goToStep(item.step)}
-                >
-                  <span className="vl-onboarding__step-num">{item.step}</span>
-                  <span className="vl-onboarding__step-label">{item.shortLabel}</span>
-                </button>
-              );
-            })}
-          </div>
+          {!isWelcomeCompact ? (
+            <div
+              className="vl-onboarding__steps"
+              role="group"
+              aria-label="Quick setup steps"
+            >
+              {ONBOARDING_STEPS.map(item => {
+                const isCurrent = item.step === activeStep;
+                const isPast = item.step < activeStep;
+                const pillClasses = [
+                  'vl-onboarding__step-pill',
+                  isCurrent ? 'vl-onboarding__step-pill--active' : '',
+                  isPast ? 'vl-onboarding__step-pill--done' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+                return (
+                  <button
+                    key={item.step}
+                    type="button"
+                    className={pillClasses}
+                    aria-current={isCurrent ? 'step' : undefined}
+                    aria-label={`Step ${item.step}: ${item.shortLabel}`}
+                    onClick={() => goToStep(item.step)}
+                  >
+                    <span className="vl-onboarding__step-num">{item.step}</span>
+                    <span className="vl-onboarding__step-label">{item.shortLabel}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
 
           <div className="vl-onboarding__step-card">
             <div className="vl-onboarding__step-header">
               <span className="vl-onboarding__step-badge" aria-hidden="true">
-                <UiIcon name={stepMeta.icon} size={18} />
+                <UiIcon name={stepMeta.icon} size={isWelcomeCompact ? 16 : 18} />
               </span>
-              <h3 className="vl-heading-card">
-                {stepMeta.step}. {stepMeta.title}
+              <h3
+                className="vl-heading-card"
+                style={isWelcomeCompact ? { fontSize: '0.95rem' } : undefined}
+              >
+                {isWelcomeCompact ? stepMeta.title : `${stepMeta.step}. ${stepMeta.title}`}
               </h3>
             </div>
 
             {activeStep === 1 && (
               <div className="vl-onboarding__step-content">
-                <p className="vl-settings__lead">
-                  Pick how VaultLens looks on this device and whether AI automatically names new
-                  chats and notes after your first prompt or save.
+                <p className={leadCopyClass}>
+                  Choose your theme and whether AI automatically names new chats and notes.
                 </p>
 
                 <div
@@ -1032,9 +1289,8 @@ function OnboardingWizardInner({
 
             {activeStep === 2 && (
               <div className="vl-onboarding__step-content">
-                <p className="vl-settings__lead">
-                  Choose whether VaultLens stays strictly on-device or can route eligible prompts to
-                  Firebase AI Logic Cloud models.
+                <p className={leadCopyClass}>
+                  Choose on-device AI or Firebase AI Logic Cloud models.
                 </p>
 
                 <UiSwitch
@@ -1132,8 +1388,8 @@ function OnboardingWizardInner({
                       <div className="vl-onboarding__nested-field">
                         <UiSelect
                           label="Firebase AI Logic Cloud model"
-                          value={draftCloudModel}
-                          helperText="Choose which Gemini model Firebase AI Logic uses for Cloud routing and Auto fallback."
+                          value={selectedWizardCloudModel}
+                          helperText={`Configured from Firebase server (default: ${formatServerModelName(serverCloudModels.defaultModel)}).`}
                           onChange={event => setDraftCloudModel(event.target.value)}
                           options={wizardCloudModelOptions}
                         />
@@ -1146,57 +1402,42 @@ function OnboardingWizardInner({
 
             {activeStep === 3 && (
               <div className="vl-onboarding__step-content">
-                <p className="vl-settings__lead">
-                  Choose how newly saved non-Vault notes and chats behave by default for RAG and
-                  sync. You can still override any individual record later.
+                <p className={leadCopyClass}>
+                  Set your default storage sync and AI privacy for new non-Vault notes and chats.
                 </p>
 
-                <div
-                  className="vl-onboarding__choice-list"
-                  role="radiogroup"
-                  aria-label="Default data sharing for new notes and chats"
-                >
-                  {DEFAULT_DATA_SHARING_OPTIONS.map(option => {
-                    const checked = draftEgress === option.value;
-                    const radioId = `${baseId}-egress-${option.value}`;
-                    return (
-                      <label
-                        key={option.value}
-                        htmlFor={radioId}
-                        className={
-                          checked
-                            ? 'vl-onboarding__choice vl-onboarding__choice--selected'
-                            : 'vl-onboarding__choice'
-                        }
-                      >
-                        <input
-                          id={radioId}
-                          type="radio"
-                          name={`${baseId}-default-egress`}
-                          value={option.value}
-                          checked={checked}
-                          onChange={() => setDraftEgress(option.value)}
-                          className="vl-onboarding__choice-radio"
-                        />
-                        <span className="vl-onboarding__choice-body">
-                          <span className="vl-onboarding__choice-top">
-                            <span className="vl-onboarding__choice-title">{option.label}</span>
-                            <UiStatusPill label={option.pillLabel} tone={option.pillTone} />
-                          </span>
-                          <span className="vl-onboarding__choice-desc">{option.description}</span>
-                        </span>
-                      </label>
-                    );
-                  })}
+                <div className="vl-onboarding__privacy-section">
+                  <h4 className="vl-text-meta" style={{ fontWeight: 600, marginBottom: '0.35rem' }}>
+                    1. Cloud Sync (Where notes &amp; chats are stored)
+                  </h4>
+                  {renderPrivacyRadioOptions(
+                    'Cloud Sync (Where notes and chats are stored)',
+                    'default-cloud-sync',
+                    CLOUD_SYNC_MODE_OPTIONS,
+                    draftCloudSync,
+                    setDraftCloudSync,
+                  )}
+                </div>
+
+                <div className="vl-onboarding__privacy-section">
+                  <h4 className="vl-text-meta" style={{ fontWeight: 600, marginBottom: '0.35rem' }}>
+                    2. Note &amp; Data AI Privacy (Which AI models can read your data)
+                  </h4>
+                  {renderPrivacyRadioOptions(
+                    'Note and Data AI Privacy (Which AI models can read your data)',
+                    'default-ai-access',
+                    AI_ACCESS_MODE_OPTIONS,
+                    draftAiAccess,
+                    setDraftAiAccess,
+                  )}
                 </div>
               </div>
             )}
 
             {activeStep === 4 && (
               <div className="vl-onboarding__step-content">
-                <p className="vl-settings__lead">
-                  Optionally link your Google account for end-to-end encrypted backup and cross-device
-                  sync, or skip to keep everything strictly on this device.
+                <p className={leadCopyClass}>
+                  Link Google for encrypted sync, or skip to stay local on this device.
                 </p>
 
                 <div className="vl-onboarding__status-row">
@@ -1205,7 +1446,7 @@ function OnboardingWizardInner({
                       syncSelected
                         ? syncAccountLabel
                           ? `Connected: ${syncAccountLabel}`
-                          : 'Google account connected'
+                          : 'Connected: Google account'
                         : syncEnabled
                           ? 'Not connected · Local only'
                           : 'Cloud sync not configured'
@@ -1234,9 +1475,11 @@ function OnboardingWizardInner({
                   >
                     {syncSelected ? 'Switch Google account' : 'Sign in with Google'}
                   </UiButton>
-                  <UiButton variant="outline" onClick={handleSkipStep}>
-                    Skip — stay local
-                  </UiButton>
+                  {!syncSelected ? (
+                    <UiButton variant="outline" onClick={handleSkipStep}>
+                      Skip — stay local
+                    </UiButton>
+                  ) : null}
                 </div>
 
                 {syncMessage ? (
@@ -1249,7 +1492,7 @@ function OnboardingWizardInner({
 
             {activeStep === 5 && (
               <div className="vl-onboarding__step-content">
-                <p className="vl-settings__lead">
+                <p className={leadCopyClass}>
                   Sensitive passwords, recovery keys, API tokens, and private notes belong in the{' '}
                   <strong>Protected Vault</strong>—secured by an independent passphrase-derived
                   AES-256-GCM lock with full <strong>Local AI RAG access when unlocked</strong> and{' '}
@@ -1284,14 +1527,13 @@ function OnboardingWizardInner({
 
             {activeStep === 6 && (
               <div className="vl-onboarding__step-content">
-                <p className="vl-settings__lead">
-                  Prepare the static offline shell or local on-device model if supported, or start
-                  immediately—
+                <p className={leadCopyClass}>
+                  Prepare offline app files or on-device AI—
                   {effectiveOnlyDeviceMode
-                    ? 'Only Device mode is active, keeping all AI, notes, search, Vault, and spreadsheet math strictly on this device.'
+                    ? 'Only Device mode keeps all AI, notes, search, Vault, and math strictly local.'
                     : workspace.cloudAIAvailable
-                      ? 'Cloud AI is ready whenever approved, while local notes, search, Vault, and spreadsheet math work offline right away.'
-                      : 'local notes, search, Vault, and spreadsheet math work offline right away.'}
+                      ? 'Cloud AI is ready when approved, and local notes, search, Vault, and math work offline.'
+                      : 'local notes, search, Vault, and math work offline right away.'}
                 </p>
 
                 <div className="vl-onboarding__readiness-stack">
