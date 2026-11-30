@@ -192,6 +192,7 @@ data class ChatThreadEntity(
     val createdAt: String,
     val updatedAt: String,
     val selectedModeId: String = "AUTO",
+    val isPinned: Boolean = false,
 )
 
 /**

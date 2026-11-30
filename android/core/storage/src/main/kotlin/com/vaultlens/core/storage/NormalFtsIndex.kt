@@ -238,6 +238,41 @@ class NormalFtsIndex(
         }
     }
 
+    fun listRecentIndexed(
+        profileId: String,
+        cloudEligibleOnly: Boolean,
+        limit: Int = 10,
+    ): List<FtsSearchHit> {
+        if (!ftsInitialized) {
+            ensureTablesInitializedOnly(db.openHelper.writableDatabase)
+        }
+        val sqlite = db.openHelper.readableDatabase
+        val table = if (cloudEligibleOnly) TABLE_CLOUD else TABLE_LOCAL
+        val boundedLimit = max(1, limit)
+        return runCatching {
+            val sql = "SELECT profileId, recordId, title, body FROM $table WHERE profileId = ? ORDER BY rowid DESC LIMIT ?"
+            val hits = ArrayList<FtsSearchHit>(boundedLimit)
+            val seenRecordIds = HashSet<String>(boundedLimit)
+            sqlite.query(sql, arrayOf<Any>(profileId, boundedLimit)).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val pId = cursor.getString(0)
+                    val rId = cursor.getString(1)
+                    if (!seenRecordIds.add(rId)) continue
+                    val title = cursor.getString(2)
+                    val body = cursor.getString(3)
+                    hits += FtsSearchHit(
+                        profileId = pId,
+                        recordId = rId,
+                        title = title,
+                        snippet = body.take(240),
+                        score = 0.05,
+                    )
+                }
+            }
+            hits
+        }.getOrDefault(emptyList())
+    }
+
     private fun ensureTablesInitializedOnly(sqlite: SupportSQLiteDatabase) {
         if (ftsInitialized) return
         synchronized(this) {
