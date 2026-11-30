@@ -94,26 +94,23 @@ export function CloudComposer({
     parentId,
     regenerateUserId,
   });
-  const [routeReady, setRouteReady] = useState(
-    workspace.aiState === 'ready' || workspace.localSynthesisAvailable === true,
-  );
+  const deviceNanoReady =
+    Boolean(workspace.deviceSupported) && workspace.aiState === 'ready';
+  const [routeReady, setRouteReady] = useState(deviceNanoReady);
 
   useEffect(() => {
-    const timer = window.setInterval(
-      () =>
-        setRouteReady(
-          workspace.aiState === 'ready' ||
-            (mode === 'auto' && workspace.localSynthesisAvailable === true),
-        ),
-      250,
-    );
+    const syncRouteReady = () =>
+      setRouteReady(
+        Boolean(workspace.deviceSupported) && workspace.aiState === 'ready',
+      );
+    syncRouteReady();
+    const timer = window.setInterval(syncRouteReady, 250);
     return () => window.clearInterval(timer);
-  }, [workspace, mode]);
+  }, [workspace]);
 
   const localPreferred = preferLocal(
     mode,
-    workspace.aiState === 'ready' ||
-      (mode === 'auto' && (routeReady || workspace.localSynthesisAvailable === true)),
+    deviceNanoReady && routeReady,
     workspace.cloudAIAvailable,
   );
   const current = (ticket: number) =>
@@ -258,8 +255,7 @@ export function CloudComposer({
     const targetMode = modeOverride ?? mode;
     const targetLocalPreferred = preferLocal(
       targetMode,
-      workspace.aiState === 'ready' ||
-        (targetMode === 'auto' && (routeReady || workspace.localSynthesisAvailable === true)),
+      Boolean(workspace.deviceSupported) && workspace.aiState === 'ready',
       workspace.cloudAIAvailable,
     );
     if (
@@ -311,7 +307,7 @@ export function CloudComposer({
     }
     if (targetMode !== 'sanitize-cloud' && !publicQuestion(question, [])) {
       setStatus(
-        'Direct cloud review requires a public question up to 2,048 UTF-8 bytes without emails, phone numbers, secrets, or URL query strings. Switch to Sanitize & cloud or edit the draft.',
+        'Direct cloud review requires a public question up to 32,768 UTF-8 bytes without emails, phone numbers, secrets, or URL query strings. Switch to Sanitize & cloud or edit the draft.',
       );
       return;
     }
@@ -751,7 +747,7 @@ export function CloudComposer({
             <UiBanner
               tone="warning"
               icon="shield"
-              message="Direct cloud review requires a public question up to 2,048 UTF-8 bytes without emails, phone numbers, secrets, or URL query strings."
+              message="Direct cloud review requires a public question up to 32,768 UTF-8 bytes without emails, phone numbers, secrets, or URL query strings."
               action={
                 <UiButton
                   variant="secondary"

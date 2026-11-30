@@ -91,6 +91,7 @@ export function VoiceControls({
 
   async function run(kind: 'dictate' | 'read') {
     if (disabled || active.current || !workspace.localSpeechAvailable) return;
+    if (kind === 'read' && (!lastResponse || !id)) return;
     const lease = new AbortController();
     active.current = lease;
     setBusy(true);
@@ -107,7 +108,7 @@ export function VoiceControls({
         if (!lease.signal.aborted && active.current === lease) {
           onTranscript(text);
         }
-      } else if (lastResponse) {
+      } else if (lastResponse && id) {
         await workspace.readResponse(
           id,
           revision,
@@ -160,7 +161,9 @@ export function VoiceControls({
         <UiButton
           variant="outline"
           aria-pressed={busy && activeKind === 'read'}
-          disabled={disabled || busy || !lastResponse || !speechAvailable}
+          disabled={
+            disabled || busy || !lastResponse || !id || !speechAvailable
+          }
           onClick={() => void run('read')}
         >
           <SpeakerIcon />
