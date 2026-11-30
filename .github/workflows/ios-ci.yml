@@ -103,8 +103,9 @@ jobs:
             CODE_SIGNING_REQUIRED=NO
           (
             cd Packages/VaultLensKit
+            KIT_SCHEME=$(xcodebuild -list | grep -q "VaultLensKit-Package" && echo "VaultLensKit-Package" || echo "VaultLensKit")
             xcodebuild test \
-              -scheme VaultLensKit-Package \
+              -scheme "$KIT_SCHEME" \
               -destination "platform=iOS Simulator,$SIM_DEST" \
               -clonedSourcePackagesDirPath "$HOME/Library/Developer/Xcode/DerivedData/SourcePackages" \
               -derivedDataPath "$RUNNER_TEMP/DerivedDataKit" \

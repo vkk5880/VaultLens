@@ -7,14 +7,19 @@ let package = Package(
         .iOS(.v18)
     ],
     products: [
-        .library(name: "VaultLensContracts", targets: ["VaultLensContracts"]),
-        .library(name: "VaultLensCrypto", targets: ["VaultLensCrypto"]),
-        .library(name: "VaultLensPolicy", targets: ["VaultLensPolicy"]),
-        .library(name: "VaultLensStorage", targets: ["VaultLensStorage"]),
-        .library(name: "VaultLensTools", targets: ["VaultLensTools"]),
-        .library(name: "VaultLensAI", targets: ["VaultLensAI"]),
-        .library(name: "VaultLensSync", targets: ["VaultLensSync"]),
-        .library(name: "VaultLensUI", targets: ["VaultLensUI"]),
+        .library(
+            name: "VaultLensKit",
+            targets: [
+                "VaultLensContracts",
+                "VaultLensCrypto",
+                "VaultLensPolicy",
+                "VaultLensStorage",
+                "VaultLensTools",
+                "VaultLensAI",
+                "VaultLensSync",
+                "VaultLensUI",
+            ]
+        ),
     ],
     dependencies: [
         .package(url: "https://github.com/firebase/firebase-ios-sdk.git", exact: "13.2.0"),
