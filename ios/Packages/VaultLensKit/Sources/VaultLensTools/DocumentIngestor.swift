@@ -48,7 +48,7 @@ public struct DocumentIngestor: Sendable, Equatable {
 
     private static let disallowedBinaryExtensions: Set<String> = [
         "zip", "gz", "tar", "7z", "rar", "dmg", "pkg", "ipa", "app", "exe", "dll",
-        "dylib", "so", "bin", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "dylib", "so", "bin", "doc", "xls", "ppt", "pptx",
         "mp3", "mp4", "m4a", "wav", "ogg", "flac", "mov", "avi", "mkv", "sqlite", "db",
     ]
 
@@ -115,6 +115,39 @@ public struct DocumentIngestor: Sendable, Equatable {
                 parsedCsv: nil
             )
 
+        case OfficeDocumentExtractor.docxMimeType:
+            let rawMarkdown = try OfficeDocumentExtractor.extractDocxMarkdown(from: data)
+            let normalized = normalizePlainText(rawMarkdown)
+            return IngestedDocumentResult(
+                title: title,
+                kind: .document,
+                extractedText: truncateUtf8(normalized, maxBytes: maxExtractedTextBytes),
+                mimeType: OfficeDocumentExtractor.docxMimeType,
+                byteCount: data.count,
+                pageCount: nil,
+                parsedCsv: nil
+            )
+
+        case OfficeDocumentExtractor.xlsxMimeType:
+            let csvText = try OfficeDocumentExtractor.extractXlsxCsv(from: data)
+            let parsedCsv = try? CsvDatasetParser.parse(csvText, delimiter: ",")
+            let searchableText: String
+            if let parsedCsv {
+                searchableText = buildDatasetSearchableText(parsedCsv)
+            } else {
+                let normalizedCsv = normalizePlainText(csvText).trimmingCharacters(in: .whitespacesAndNewlines)
+                searchableText = truncateUtf8(normalizedCsv, maxBytes: maxExtractedTextBytes)
+            }
+            return IngestedDocumentResult(
+                title: title,
+                kind: .dataset,
+                extractedText: searchableText,
+                mimeType: OfficeDocumentExtractor.xlsxMimeType,
+                byteCount: data.count,
+                pageCount: nil,
+                parsedCsv: parsedCsv
+            )
+
         case "image/png", "image/jpeg", "image/heic", "image/webp":
             let ocrText = try performImageOcr(on: data)
             return IngestedDocumentResult(
@@ -171,6 +204,47 @@ public struct DocumentIngestor: Sendable, Equatable {
         }
     }
 
+    public static func ingestResilient(
+        data: Data,
+        fileName: String,
+        mimeTypeHint: String? = nil
+    ) -> IngestedDocumentResult {
+        if let result = try? ingest(data: data, fileName: fileName, mimeTypeHint: mimeTypeHint) {
+            return result
+        }
+
+        let cleanName = salvageFileName(fileName)
+        let title = deriveTitle(from: cleanName)
+        let (fallbackKind, fallbackMime) = inferFallbackKindAndMime(for: cleanName)
+        let fallbackHeader = "Imported document: \(cleanName) (\(data.count) bytes)"
+
+        guard !data.isEmpty, !hasKnownBinaryContainerSignature(data) else {
+            return IngestedDocumentResult(
+                title: title,
+                kind: fallbackKind,
+                extractedText: fallbackHeader,
+                mimeType: fallbackMime,
+                byteCount: data.count,
+                pageCount: nil,
+                parsedCsv: nil
+            )
+        }
+
+        let salvaged = salvagePrintableUtf8(from: data.prefix(maxExtractedTextBytes))
+        let finalText = salvaged.isEmpty ? fallbackHeader : salvaged
+        let finalMime = salvaged.isEmpty ? fallbackMime : (fallbackMime == "application/octet-stream" ? "text/plain" : fallbackMime)
+
+        return IngestedDocumentResult(
+            title: title,
+            kind: fallbackKind,
+            extractedText: finalText,
+            mimeType: finalMime,
+            byteCount: data.count,
+            pageCount: nil,
+            parsedCsv: nil
+        )
+    }
+
     public func ingest(
         fileURL: URL,
         mimeTypeHint: String? = nil
@@ -184,6 +258,14 @@ public struct DocumentIngestor: Sendable, Equatable {
         mimeTypeHint: String? = nil
     ) throws -> IngestedDocumentResult {
         try Self.ingest(data: data, fileName: fileName, mimeTypeHint: mimeTypeHint)
+    }
+
+    public func ingestResilient(
+        data: Data,
+        fileName: String,
+        mimeTypeHint: String? = nil
+    ) -> IngestedDocumentResult {
+        Self.ingestResilient(data: data, fileName: fileName, mimeTypeHint: mimeTypeHint)
     }
 
     // MARK: - PDFKit Extraction
@@ -403,8 +485,23 @@ public struct DocumentIngestor: Sendable, Equatable {
             }
         }
 
-        // 2. Extension & MIME hint resolution for text/tabular formats
+        // 2. OpenXML Office (.docx / .xlsx) detection BEFORE generic .zip rejection
+        if let officeMime = OfficeDocumentExtractor.detectOfficeKind(
+            data: data,
+            fileName: fileName,
+            mimeTypeHint: mimeTypeHint
+        ) {
+            return officeMime
+        }
+
+        // 3. Extension & MIME hint resolution for text/tabular formats
         let ext = (fileName as NSString).pathExtension.lowercased()
+        if ext == "docx" {
+            throw VaultToolsError.invalidInput("Invalid .docx OpenXML archive header")
+        }
+        if ext == "xlsx" {
+            throw VaultToolsError.invalidInput("Invalid .xlsx OpenXML archive header")
+        }
         if disallowedBinaryExtensions.contains(ext) {
             throw VaultToolsError.invalidInput("Unsupported binary file extension: .\(ext)")
         }
@@ -448,6 +545,10 @@ public struct DocumentIngestor: Sendable, Equatable {
             } else {
                 throw VaultToolsError.invalidInput("Binary Excel workbooks are not supported; export as CSV first")
             }
+        case OfficeDocumentExtractor.docxMimeType:
+            throw VaultToolsError.invalidInput("Invalid .docx OpenXML archive header")
+        case OfficeDocumentExtractor.xlsxMimeType:
+            throw VaultToolsError.invalidInput("Invalid .xlsx OpenXML archive header")
         case "", "application/octet-stream", "*/*":
             hintMime = nil
         default:
@@ -546,5 +647,142 @@ public struct DocumentIngestor: Sendable, Equatable {
             usedBytes += charBytes
         }
         return result
+    }
+
+    // MARK: - Resilient Fallback Salvaging Helpers
+
+    private static func salvageFileName(_ raw: String) -> String {
+        if let valid = try? sanitizeFileName(raw) {
+            return valid
+        }
+        var scalars = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if v >= 0x20 && v != 0x7F && !(0x80...0x9F).contains(v) {
+                scalars.append(scalar)
+            }
+        }
+        let cleaned = String(scalars)
+            .replacingOccurrences(of: "\\", with: "/")
+            .replacingOccurrences(of: "..", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = (cleaned as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if baseName.isEmpty || baseName == "." {
+            return "Untitled Document"
+        }
+        if baseName.count > 255 {
+            return String(baseName.prefix(255))
+        }
+        return baseName
+    }
+
+    private static func inferFallbackKindAndMime(for fileName: String) -> (kind: RecordKind, mimeType: String) {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        switch ext {
+        case "md", "markdown":
+            return (.note, "text/markdown")
+        case "csv":
+            return (.dataset, "text/csv")
+        case "tsv":
+            return (.dataset, "text/tab-separated-values")
+        case "xlsx":
+            return (.dataset, OfficeDocumentExtractor.xlsxMimeType)
+        case "docx":
+            return (.document, OfficeDocumentExtractor.docxMimeType)
+        case "pdf":
+            return (.document, "application/pdf")
+        case "json":
+            return (.document, "application/json")
+        case "txt", "text", "log":
+            return (.document, "text/plain")
+        default:
+            return (.document, "application/octet-stream")
+        }
+    }
+
+    private static func hasKnownBinaryContainerSignature(_ data: Data) -> Bool {
+        if hasPdfMagicHeader(data) {
+            return true
+        }
+        let prefix = Array(data.prefix(16))
+        if prefix.count >= 4 {
+            // PKZIP / OpenXML / JAR / IPA
+            if prefix[0] == 0x50 && prefix[1] == 0x4B && (prefix[2] == 0x03 || prefix[2] == 0x05 || prefix[2] == 0x07) {
+                return true
+            }
+            // PNG
+            if prefix[0] == 0x89 && prefix[1] == 0x50 && prefix[2] == 0x4E && prefix[3] == 0x47 {
+                return true
+            }
+            // ELF
+            if prefix[0] == 0x7F && prefix[1] == 0x45 && prefix[2] == 0x4C && prefix[3] == 0x46 {
+                return true
+            }
+            // Mach-O
+            if (prefix[0] == 0xCF || prefix[0] == 0xCE) && prefix[1] == 0xFA && prefix[2] == 0xED && prefix[3] == 0xFE {
+                return true
+            }
+            if prefix[0] == 0xCA && prefix[1] == 0xFE && prefix[2] == 0xBA && prefix[3] == 0xBE {
+                return true
+            }
+            // OLE2 Compound Document (.doc / .xls / .ppt)
+            if prefix[0] == 0xD0 && prefix[1] == 0xCF && prefix[2] == 0x11 && prefix[3] == 0xE0 {
+                return true
+            }
+        }
+        if prefix.count >= 3 && prefix[0] == 0xFF && prefix[1] == 0xD8 && prefix[2] == 0xFF {
+            return true
+        }
+        if prefix.count >= 2 {
+            // gzip or MZ PE executable
+            if (prefix[0] == 0x1F && prefix[1] == 0x8B) || (prefix[0] == 0x4D && prefix[1] == 0x5A) {
+                return true
+            }
+        }
+        if prefix.count >= 15,
+           String(bytes: prefix[0..<15], encoding: .ascii) == "SQLite format 3" {
+            return true
+        }
+        return false
+    }
+
+    private static func salvagePrintableUtf8(from slice: Data) -> String {
+        let rawDecoded = String(decoding: slice, as: UTF8.self)
+        var cleanedScalars = String.UnicodeScalarView()
+        cleanedScalars.reserveCapacity(rawDecoded.unicodeScalars.count)
+
+        var printableCount = 0
+        var replacementCount = 0
+
+        for scalar in rawDecoded.unicodeScalars {
+            let v = scalar.value
+            if v == 0xFFFD {
+                replacementCount += 1
+                continue
+            }
+            if v == 0x00 {
+                continue
+            }
+            if v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D {
+                continue
+            }
+            if (0x7F...0x9F).contains(v) {
+                continue
+            }
+            cleanedScalars.append(scalar)
+            if !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                printableCount += 1
+            }
+        }
+
+        guard printableCount > 0, replacementCount <= printableCount else {
+            return ""
+        }
+
+        let normalized = normalizePlainText(String(cleanedScalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else {
+            return ""
+        }
+        return truncateUtf8(normalized, maxBytes: maxExtractedTextBytes)
     }
 }
