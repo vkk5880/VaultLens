@@ -2,24 +2,34 @@ import Foundation
 import VaultLensContracts
 import VaultLensCrypto
 
-/// Strictly RAM-only lexical search index for unlocked non-secret `VaultUnlockedItem` records.
-/// Never touches SQLite or disk, excludes `RecordKind.secret`, and automatically purges
-/// all entries when bound to a `VaultSession` that locks.
+/// Strictly RAM-only O(1) inverted-token lexical search index for unlocked `VaultUnlockedItem` records.
+/// Never touches SQLite or disk, excludes `RecordKind.secret` by default unless `includeSecrets == true`
+/// is explicitly passed for authorized Local AI access, and automatically purges all entries and
+/// inverted token maps immediately when bound to a `VaultSession` that locks.
 public final class VaultRamSearchIndex: @unchecked Sendable {
-    private struct CompositeKey: Hashable {
-        let profileId: String
-        let id: String
-    }
-
     private struct IndexedVaultEntry {
+        let key: String
         let item: VaultUnlockedItem
         let normalizedTitle: String
+        let normalizedBody: String
+        let normalizedTags: String
         let normalizedHaystack: String
         let tokens: Set<String>
+        let prefixes3: Set<String>
+        let snippet: String
+    }
+
+    private struct PreparedKeyword {
+        let raw: String
+        let isCjk: Bool
+        let prefix3: String?
     }
 
     private let lock = NSLock()
-    private var entries: [CompositeKey: IndexedVaultEntry] = [:]
+    private var entries: [String: IndexedVaultEntry] = [:]
+    private var tokenToItemKeys: [String: Set<String>] = [:]
+    private var prefix3ToItemKeys: [String: Set<String>] = [:]
+    private var keysByProfile: [String: Set<String>] = [:]
     private weak var boundSession: VaultSession?
     private var lockListenerId: UUID?
 
@@ -62,32 +72,75 @@ public final class VaultRamSearchIndex: @unchecked Sendable {
         count
     }
 
-    public func replaceItems(_ items: [VaultUnlockedItem]) {
-        var nextEntries: [CompositeKey: IndexedVaultEntry] = [:]
+    public func replaceItems(_ items: [VaultUnlockedItem], includeSecrets: Bool = false) {
+        var nextEntries: [String: IndexedVaultEntry] = [:]
+        var nextTokenToItemKeys: [String: Set<String>] = [:]
+        var nextPrefix3ToItemKeys: [String: Set<String>] = [:]
+        var nextKeysByProfile: [String: Set<String>] = [:]
         nextEntries.reserveCapacity(items.count)
-        for item in items where item.kind != .secret {
-            let key = CompositeKey(profileId: item.profileId, id: item.id)
-            nextEntries[key] = Self.buildEntry(for: item)
+
+        for item in items {
+            if !includeSecrets && item.kind == .secret {
+                continue
+            }
+            let key = Self.makeItemKey(profileId: item.profileId, id: item.id)
+            if let previous = nextEntries[key] {
+                for token in previous.tokens {
+                    nextTokenToItemKeys[token]?.remove(key)
+                    if nextTokenToItemKeys[token]?.isEmpty == true {
+                        nextTokenToItemKeys.removeValue(forKey: token)
+                    }
+                }
+                for prefix in previous.prefixes3 {
+                    nextPrefix3ToItemKeys[prefix]?.remove(key)
+                    if nextPrefix3ToItemKeys[prefix]?.isEmpty == true {
+                        nextPrefix3ToItemKeys.removeValue(forKey: prefix)
+                    }
+                }
+            }
+
+            let built = Self.buildEntry(for: item, key: key)
+            nextEntries[key] = built
+            nextKeysByProfile[item.profileId, default: []].insert(key)
+            for token in built.tokens {
+                nextTokenToItemKeys[token, default: []].insert(key)
+            }
+            for prefix in built.prefixes3 {
+                nextPrefix3ToItemKeys[prefix, default: []].insert(key)
+            }
         }
 
         lock.lock()
         entries = nextEntries
+        tokenToItemKeys = nextTokenToItemKeys
+        prefix3ToItemKeys = nextPrefix3ToItemKeys
+        keysByProfile = nextKeysByProfile
         lock.unlock()
     }
 
-    public func upsert(_ item: VaultUnlockedItem) {
-        guard item.kind != .secret else { return }
-        let key = CompositeKey(profileId: item.profileId, id: item.id)
-        let built = Self.buildEntry(for: item)
+    public func upsert(_ item: VaultUnlockedItem, includeSecrets: Bool = false) {
+        let key = Self.makeItemKey(profileId: item.profileId, id: item.id)
+        if !includeSecrets && item.kind == .secret {
+            lock.lock()
+            if let existing = entries[key] {
+                unindexEntryLocked(existing)
+            }
+            lock.unlock()
+            return
+        }
 
+        let built = Self.buildEntry(for: item, key: key)
         lock.lock()
-        entries[key] = built
+        insertEntryLocked(built)
         lock.unlock()
     }
 
     public func remove(id: String) {
         lock.lock()
-        entries = entries.filter { $0.key.id != id }
+        let matchingEntries = entries.values.filter { $0.item.id == id }
+        for entry in matchingEntries {
+            unindexEntryLocked(entry)
+        }
         lock.unlock()
     }
 
@@ -96,29 +149,45 @@ public final class VaultRamSearchIndex: @unchecked Sendable {
     }
 
     public func remove(id: String, profileId: String) {
-        let key = CompositeKey(profileId: profileId, id: id)
+        let key = Self.makeItemKey(profileId: profileId, id: id)
         lock.lock()
-        entries.removeValue(forKey: key)
+        if let existing = entries[key] {
+            unindexEntryLocked(existing)
+        }
         lock.unlock()
     }
 
     public func clear() {
         lock.lock()
         entries.removeAll(keepingCapacity: false)
+        tokenToItemKeys.removeAll(keepingCapacity: false)
+        prefix3ToItemKeys.removeAll(keepingCapacity: false)
+        keysByProfile.removeAll(keepingCapacity: false)
         lock.unlock()
     }
 
     public func allItems(
         profileId: String,
+        includeSecrets: Bool = false,
         limit: Int = 20
     ) -> [VaultUnlockedItem] {
         let boundedLimit = max(1, min(limit, 100))
         let snapshot: [VaultUnlockedItem] = {
             lock.lock()
             defer { lock.unlock() }
-            return entries.values
-                .map(\.item)
-                .filter { $0.profileId == profileId && $0.kind != .secret }
+            guard let profileKeys = keysByProfile[profileId], !profileKeys.isEmpty else {
+                return []
+            }
+            var items: [VaultUnlockedItem] = []
+            items.reserveCapacity(profileKeys.count)
+            for key in profileKeys {
+                if let entry = entries[key],
+                   entry.item.profileId == profileId,
+                   (includeSecrets || entry.item.kind != .secret) {
+                    items.append(entry.item)
+                }
+            }
+            return items
         }()
         guard !snapshot.isEmpty else { return [] }
         return Array(
@@ -136,64 +205,124 @@ public final class VaultRamSearchIndex: @unchecked Sendable {
     public func search(
         query: String,
         profileId: String,
+        includeSecrets: Bool = false,
         limit: Int = 20
     ) -> [VaultUnlockedItem] {
-        searchScored(query: query, profileId: profileId, limit: limit).map(\.item)
+        searchScored(
+            query: query,
+            profileId: profileId,
+            includeSecrets: includeSecrets,
+            limit: limit
+        ).map(\.item)
     }
 
     public func searchScored(
         query: String,
         profileId: String,
+        includeSecrets: Bool = false,
         limit: Int = 20
     ) -> [(item: VaultUnlockedItem, snippet: String, score: Double)] {
         let boundedLimit = max(1, min(limit, 100))
-        let keywords = NormalFtsIndex.extractKeywords(query)
-        guard !keywords.isEmpty else { return [] }
+        let rawKeywords = NormalFtsIndex.extractKeywords(query)
+        guard !rawKeywords.isEmpty else { return [] }
 
-        let snapshot: [IndexedVaultEntry] = {
+        let preparedKeywords: [PreparedKeyword] = rawKeywords.map { kw in
+            let isCjk = NormalFtsIndex.containsCjk(kw)
+            let prefix3 = (!isCjk && kw.count >= 3) ? String(kw.prefix(3)) : nil
+            return PreparedKeyword(raw: kw, isCjk: isCjk, prefix3: prefix3)
+        }
+
+        let candidateEntries: [IndexedVaultEntry] = {
             lock.lock()
             defer { lock.unlock() }
-            return entries.values.filter { $0.item.profileId == profileId && $0.item.kind != .secret }
-        }()
-        guard !snapshot.isEmpty else { return [] }
 
+            guard let profileKeys = keysByProfile[profileId], !profileKeys.isEmpty else {
+                return []
+            }
+
+            var candidateKeys = Set<String>()
+            for kw in preparedKeywords {
+                // 1. O(1) inverted token lookup first
+                if let exactHits = tokenToItemKeys[kw.raw] {
+                    for key in exactHits where profileKeys.contains(key) {
+                        candidateKeys.insert(key)
+                    }
+                }
+
+                // 2. Fast prefix / CJK candidate fallback
+                if kw.isCjk {
+                    if kw.raw.unicodeScalars.count > 1,
+                       let cjkHits = lookupCjkSubstringCandidateKeysLocked(for: kw.raw, profileKeys: profileKeys) {
+                        candidateKeys.formUnion(cjkHits)
+                    }
+                } else if let prefix3 = kw.prefix3,
+                          let prefixHits = prefix3ToItemKeys[prefix3] {
+                    for key in prefixHits where profileKeys.contains(key) {
+                        candidateKeys.insert(key)
+                    }
+                }
+            }
+
+            guard !candidateKeys.isEmpty else { return [] }
+            var resolved: [IndexedVaultEntry] = []
+            resolved.reserveCapacity(candidateKeys.count)
+            for key in candidateKeys {
+                if let entry = entries[key],
+                   entry.item.profileId == profileId,
+                   (includeSecrets || entry.item.kind != .secret) {
+                    resolved.append(entry)
+                }
+            }
+            return resolved
+        }()
+
+        guard !candidateEntries.isEmpty else { return [] }
+
+        let keywordCount = Double(preparedKeywords.count)
         var scored: [(item: VaultUnlockedItem, snippet: String, score: Double, matchedCount: Int)] = []
-        for entry in snapshot {
+        scored.reserveCapacity(candidateEntries.count)
+
+        for entry in candidateEntries {
             var matchedCount = 0
             var titleMatches = 0
 
-            for kw in keywords {
+            for kw in preparedKeywords {
                 let termMatched: Bool
-                if NormalFtsIndex.containsCjk(kw) {
-                    termMatched = entry.tokens.contains(kw) || entry.normalizedHaystack.contains(kw)
-                } else if kw.count >= 3 {
-                    termMatched = entry.tokens.contains(where: { $0.hasPrefix(kw) })
+                if kw.isCjk {
+                    termMatched = entry.tokens.contains(kw.raw) || entry.normalizedHaystack.contains(kw.raw)
+                } else if let prefix3 = kw.prefix3 {
+                    if kw.raw.count == 3 {
+                        termMatched = entry.prefixes3.contains(prefix3)
+                    } else {
+                        termMatched = entry.tokens.contains(kw.raw)
+                            || (entry.prefixes3.contains(prefix3)
+                                && entry.tokens.contains(where: { $0.hasPrefix(kw.raw) }))
+                    }
                 } else {
-                    termMatched = entry.tokens.contains(kw)
+                    termMatched = entry.tokens.contains(kw.raw)
                 }
 
                 if termMatched {
                     matchedCount += 1
-                    if entry.normalizedTitle.contains(kw) {
+                    if entry.normalizedTitle.contains(kw.raw) {
                         titleMatches += 1
                     }
                 }
             }
 
             guard matchedCount > 0 else { continue }
-            let coverage = Double(matchedCount) / Double(keywords.count)
+            let coverage = Double(matchedCount) / keywordCount
             let score = coverage + Double(matchedCount) + (Double(titleMatches) * 0.25)
-            let snippet = Self.makeSnippet(from: entry.item)
             scored.append((
                 item: entry.item,
-                snippet: snippet,
+                snippet: entry.snippet,
                 score: score,
                 matchedCount: matchedCount
             ))
         }
 
         // Prefer entries matching ALL keywords when available; otherwise rank by coverage & score.
-        let fullMatches = scored.filter { $0.matchedCount == keywords.count }
+        let fullMatches = scored.filter { $0.matchedCount == preparedKeywords.count }
         let pool = fullMatches.isEmpty ? scored : fullMatches
 
         return pool
@@ -204,7 +333,10 @@ public final class VaultRamSearchIndex: @unchecked Sendable {
                 if lhs.score != rhs.score {
                     return lhs.score > rhs.score
                 }
-                return lhs.item.updatedAt > rhs.item.updatedAt
+                if lhs.item.updatedAt != rhs.item.updatedAt {
+                    return lhs.item.updatedAt > rhs.item.updatedAt
+                }
+                return lhs.item.id < rhs.item.id
             }
             .prefix(boundedLimit)
             .map { (item: $0.item, snippet: $0.snippet, score: $0.score) }
@@ -212,17 +344,94 @@ public final class VaultRamSearchIndex: @unchecked Sendable {
 
     // MARK: - Private Indexing Helpers
 
-    private static func buildEntry(for item: VaultUnlockedItem) -> IndexedVaultEntry {
+    private static func makeItemKey(profileId: String, id: String) -> String {
+        "\(profileId)\u{001F}\(id)"
+    }
+
+    private func insertEntryLocked(_ entry: IndexedVaultEntry) {
+        if let existing = entries[entry.key] {
+            unindexEntryLocked(existing)
+        }
+        entries[entry.key] = entry
+        keysByProfile[entry.item.profileId, default: []].insert(entry.key)
+        for token in entry.tokens {
+            tokenToItemKeys[token, default: []].insert(entry.key)
+        }
+        for prefix in entry.prefixes3 {
+            prefix3ToItemKeys[prefix, default: []].insert(entry.key)
+        }
+    }
+
+    private func unindexEntryLocked(_ entry: IndexedVaultEntry) {
+        entries.removeValue(forKey: entry.key)
+        keysByProfile[entry.item.profileId]?.remove(entry.key)
+        if keysByProfile[entry.item.profileId]?.isEmpty == true {
+            keysByProfile.removeValue(forKey: entry.item.profileId)
+        }
+        for token in entry.tokens {
+            tokenToItemKeys[token]?.remove(entry.key)
+            if tokenToItemKeys[token]?.isEmpty == true {
+                tokenToItemKeys.removeValue(forKey: token)
+            }
+        }
+        for prefix in entry.prefixes3 {
+            prefix3ToItemKeys[prefix]?.remove(entry.key)
+            if prefix3ToItemKeys[prefix]?.isEmpty == true {
+                prefix3ToItemKeys.removeValue(forKey: prefix)
+            }
+        }
+    }
+
+    private func lookupCjkSubstringCandidateKeysLocked(
+        for kw: String,
+        profileKeys: Set<String>
+    ) -> Set<String>? {
+        var intersected: Set<String>?
+        for scalar in kw.unicodeScalars where NormalFtsIndex.isCjkScalar(scalar) {
+            let unigram = String(scalar)
+            guard let matchingKeys = tokenToItemKeys[unigram] else {
+                return nil
+            }
+            if var current = intersected {
+                current.formIntersection(matchingKeys)
+                if current.isEmpty {
+                    return nil
+                }
+                intersected = current
+            } else {
+                var initial = matchingKeys
+                initial.formIntersection(profileKeys)
+                if initial.isEmpty {
+                    return nil
+                }
+                intersected = initial
+            }
+        }
+        return intersected
+    }
+
+    private static func buildEntry(for item: VaultUnlockedItem, key: String) -> IndexedVaultEntry {
         let normTitle = item.title.precomposedStringWithCanonicalMapping.lowercased()
         let normTags = item.tags.joined(separator: " ").precomposedStringWithCanonicalMapping.lowercased()
         let normBody = item.secretOrBody.precomposedStringWithCanonicalMapping.lowercased()
         let combined = "\(normTitle)\n\(normTags)\n\(normBody)"
         let tokens = tokenize(combined)
+        var prefixes3 = Set<String>()
+        prefixes3.reserveCapacity(tokens.count)
+        for token in tokens where token.count >= 3 && !NormalFtsIndex.containsCjk(token) {
+            prefixes3.insert(String(token.prefix(3)))
+        }
+        let snippet = makeSnippet(from: item)
         return IndexedVaultEntry(
+            key: key,
             item: item,
             normalizedTitle: normTitle,
+            normalizedBody: normBody,
+            normalizedTags: normTags,
             normalizedHaystack: combined,
-            tokens: tokens
+            tokens: tokens,
+            prefixes3: prefixes3,
+            snippet: snippet
         )
     }
 
