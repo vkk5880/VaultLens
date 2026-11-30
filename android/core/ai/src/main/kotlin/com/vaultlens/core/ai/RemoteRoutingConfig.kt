@@ -32,31 +32,59 @@ data class RemoteRoutingConfig(
     val cloudModelId: String = DEFAULT_CLOUD_MODEL,
     val confidenceThreshold: Int = 70,
     val maxPromptChars: Int = ContractBudgets.CHAT_PROMPT_LIMIT,
+    val cloudDefaultModelId: String = cloudModelId,
+    val cloudLightweightModelId: String = "gemini-4-hydrogen",
+    val cloudAdvancedModelId: String = "gemini-4-carbon",
 ) {
     companion object {
         const val DEFAULT_CLOUD_MODEL = "gemini-3-flash-preview"
+        const val DEFAULT_CLOUD_DEFAULT_MODEL = "gemini-4-neon"
+        const val DEFAULT_CLOUD_LIGHTWEIGHT_MODEL = "gemini-4-hydrogen"
+        const val DEFAULT_CLOUD_ADVANCED_MODEL = "gemini-4-carbon"
 
         const val KEY_EMERGENCY_LOCAL_ONLY = "emergency_local_only"
         const val KEY_CLOUD_ENABLED = "cloud_enabled"
         const val KEY_SEARCH_GROUNDING_ENABLED = "search_enabled"
+        const val KEY_GOOGLE_SEARCH_ENABLED = "google_search_enabled"
         const val KEY_URL_CONTEXT_ENABLED = "url_context_enabled"
         const val KEY_CLOUD_MODEL = "cloud_model"
+        const val KEY_CLOUD_DEFAULT_MODEL = "cloud_default_model"
+        const val KEY_CLOUD_LIGHTWEIGHT_MODEL = "cloud_lightweight_model"
+        const val KEY_CLOUD_ADVANCED_MODEL = "cloud_advanced_model"
         const val KEY_CONFIDENCE_THRESHOLD = "confidence_threshold"
         const val KEY_MAX_PROMPT_CHARS = "max_prompt_chars"
 
         val ALLOWED_CLOUD_MODELS: Set<String> = setOf(
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
             "gemini-3-flash-preview",
             "gemini-3.1-pro-preview",
             "gemini-3.1-flash-lite-preview",
-            "gemini-3.5-flash-lite",
         )
+
+        fun resolveAllowedModel(rawModelId: String?, fallback: String = DEFAULT_CLOUD_MODEL): String {
+            val normalized = rawModelId?.trim()
+            return if (normalized != null && normalized in ALLOWED_CLOUD_MODELS) {
+                normalized
+            } else {
+                fallback
+            }
+        }
 
         fun defaultParameterMap(): Map<String, Any> = mapOf(
             KEY_EMERGENCY_LOCAL_ONLY to false,
             KEY_CLOUD_ENABLED to true,
             KEY_SEARCH_GROUNDING_ENABLED to false,
+            KEY_GOOGLE_SEARCH_ENABLED to false,
             KEY_URL_CONTEXT_ENABLED to false,
             KEY_CLOUD_MODEL to DEFAULT_CLOUD_MODEL,
+            KEY_CLOUD_DEFAULT_MODEL to DEFAULT_CLOUD_DEFAULT_MODEL,
+            KEY_CLOUD_LIGHTWEIGHT_MODEL to DEFAULT_CLOUD_LIGHTWEIGHT_MODEL,
+            KEY_CLOUD_ADVANCED_MODEL to DEFAULT_CLOUD_ADVANCED_MODEL,
             KEY_CONFIDENCE_THRESHOLD to 70L,
             KEY_MAX_PROMPT_CHARS to ContractBudgets.CHAT_PROMPT_LIMIT.toLong(),
         )
@@ -69,13 +97,21 @@ data class RemoteRoutingConfig(
             rawModelId: String? = null,
             rawConfidenceThreshold: Int? = null,
             rawMaxPromptChars: Int? = null,
+            rawDefaultModelId: String? = null,
+            rawLightweightModelId: String? = null,
+            rawAdvancedModelId: String? = null,
         ): RemoteRoutingConfig {
-            val normalizedModel = rawModelId?.trim()
-            val safeModel = if (normalizedModel != null && normalizedModel in ALLOWED_CLOUD_MODELS) {
-                normalizedModel
+            val candidateModelId = rawModelId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: rawDefaultModelId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: rawLightweightModelId?.trim()?.takeIf { it.isNotEmpty() }
+            val safeModel = resolveAllowedModel(candidateModelId, DEFAULT_CLOUD_MODEL)
+            val safeDefaultModel = if (rawDefaultModelId != null) {
+                resolveAllowedModel(rawDefaultModelId, DEFAULT_CLOUD_DEFAULT_MODEL)
             } else {
-                DEFAULT_CLOUD_MODEL
+                safeModel
             }
+            val safeLightweightModel = resolveAllowedModel(rawLightweightModelId, DEFAULT_CLOUD_LIGHTWEIGHT_MODEL)
+            val safeAdvancedModel = resolveAllowedModel(rawAdvancedModelId, DEFAULT_CLOUD_ADVANCED_MODEL)
             val safeConfidence = (rawConfidenceThreshold ?: 70).coerceIn(0, 100)
             val safeMaxPrompt = (rawMaxPromptChars ?: ContractBudgets.CHAT_PROMPT_LIMIT)
                 .coerceIn(1, ContractBudgets.CHAT_PROMPT_LIMIT)
@@ -87,6 +123,9 @@ data class RemoteRoutingConfig(
                 cloudModelId = safeModel,
                 confidenceThreshold = safeConfidence,
                 maxPromptChars = safeMaxPrompt,
+                cloudDefaultModelId = safeDefaultModel,
+                cloudLightweightModelId = safeLightweightModel,
+                cloudAdvancedModelId = safeAdvancedModel,
             )
         }
     }
@@ -149,14 +188,31 @@ class FirebaseRemoteConfigPort(
 
     override fun readCurrentConfig(): RemoteRoutingConfig {
         val rc = remoteConfigProvider()
+        val rawModelId = readRemoteStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_MODEL)
+            ?: readRemoteStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_DEFAULT_MODEL)
+            ?: readRemoteStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_LIGHTWEIGHT_MODEL)
+            ?: readStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_MODEL)
+            ?: readStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_DEFAULT_MODEL)
+            ?: readStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_LIGHTWEIGHT_MODEL)
+        val rawDefaultModel = readStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_DEFAULT_MODEL)
+            ?: RemoteRoutingConfig.DEFAULT_CLOUD_DEFAULT_MODEL
+        val rawLightweightModel = readStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_LIGHTWEIGHT_MODEL)
+            ?: RemoteRoutingConfig.DEFAULT_CLOUD_LIGHTWEIGHT_MODEL
+        val rawAdvancedModel = readStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_ADVANCED_MODEL)
+            ?: RemoteRoutingConfig.DEFAULT_CLOUD_ADVANCED_MODEL
+        val searchGroundingEnabled = readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_SEARCH_GROUNDING_ENABLED, false) ||
+            readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_GOOGLE_SEARCH_ENABLED, false)
         return RemoteRoutingConfig.fromRawSnapshot(
             emergencyLocalOnly = readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_EMERGENCY_LOCAL_ONLY, false),
             cloudEnabled = readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_CLOUD_ENABLED, true),
-            searchGroundingEnabled = readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_SEARCH_GROUNDING_ENABLED, false),
+            searchGroundingEnabled = searchGroundingEnabled,
             urlContextEnabled = readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_URL_CONTEXT_ENABLED, false),
-            rawModelId = readStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_MODEL),
+            rawModelId = rawModelId,
             rawConfidenceThreshold = readIntOrNull(rc, RemoteRoutingConfig.KEY_CONFIDENCE_THRESHOLD),
             rawMaxPromptChars = readIntOrNull(rc, RemoteRoutingConfig.KEY_MAX_PROMPT_CHARS),
+            rawDefaultModelId = rawDefaultModel,
+            rawLightweightModelId = rawLightweightModel,
+            rawAdvancedModelId = rawAdvancedModel,
         )
     }
 
@@ -225,8 +281,16 @@ class FirebaseRemoteConfigPort(
         return value.asString().trim().takeIf { it.isNotEmpty() }
     }
 
+    private fun readRemoteStringOrNull(rc: FirebaseRemoteConfig, key: String): String? {
+        val value = rc.getValue(key)
+        if (value.source != FirebaseRemoteConfig.VALUE_SOURCE_REMOTE) {
+            return null
+        }
+        return value.asString().trim().takeIf { it.isNotEmpty() }
+    }
+
     companion object {
-        const val DEFAULT_FETCH_INTERVAL_SECONDS = 3_600L
+        const val DEFAULT_FETCH_INTERVAL_SECONDS = 60L
     }
 }
 

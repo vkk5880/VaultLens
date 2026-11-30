@@ -109,6 +109,7 @@ sealed class ChatRunEvent {
         override val key: ChatRunKey,
         val previewText: String,
         val observedSource: ObservedInferenceSource,
+        val sentPromptText: String = "",
     ) : ChatRunEvent()
 
     data class Completed(
@@ -116,6 +117,7 @@ sealed class ChatRunEvent {
         val finalText: String,
         val citations: List<OpaqueEvidenceHandle>,
         val trace: ExecutionTrace,
+        val sentPromptText: String = "",
     ) : ChatRunEvent()
 
     data class Cancelled(
@@ -161,6 +163,7 @@ data class ChatTurnRequest(
     val scopedRecordId: String? = null,
     val singleTurnPublicNoTools: Boolean = false,
     val redactionApplied: Boolean = false,
+    val targetModelOverride: String? = null,
 )
 
 /**
@@ -418,11 +421,16 @@ class HybridChatOrchestrator(
                         groundedEvidence = promptEvidence,
                     )
 
+                    val effectiveModelId = request.targetModelOverride
+                        ?.trim()
+                        ?.takeIf { it in HybridInferenceAdapter.ALLOWED_CLOUD_MODELS }
+                        ?: request.routingConfig.cloudModelId
+
                     adapter.stream(
                         request = HybridInferenceRequest(
                             context = ctx,
                             requestedMode = selectedSdkMode,
-                            modelId = request.routingConfig.cloudModelId,
+                            modelId = effectiveModelId,
                             prompt = boundedPrompt,
                             inputPolicy = inputPolicy,
                             isSecret = false,
@@ -442,7 +450,15 @@ class HybridChatOrchestrator(
                         previewUtf8Bytes = appendBoundedPreview(previewBuilder, previewUtf8Bytes, chunk.textDelta)
                         val previewText = previewBuilder.toString()
                         runState.preview = previewText
-                        emitIfCurrent(key, ChatRunEvent.Generating(key, previewText, observedSource))
+                        emitIfCurrent(
+                            key,
+                            ChatRunEvent.Generating(
+                                key = key,
+                                previewText = previewText,
+                                observedSource = observedSource,
+                                sentPromptText = boundedPrompt,
+                            ),
+                        )
                     }
 
                     if (!isActiveAttempt(key, runJob)) {
@@ -465,7 +481,16 @@ class HybridChatOrchestrator(
                     }
                     val finalText = previewBuilder.toString()
                     val trace = buildTrace(key, request.mode, selectedSdkMode, observedSource, decision.reason, effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.COMPLETED)
-                    publishTerminal(key, ChatRunEvent.Completed(key, finalText, verifiedCitations, trace))
+                    publishTerminal(
+                        key,
+                        ChatRunEvent.Completed(
+                            key = key,
+                            finalText = finalText,
+                            citations = verifiedCitations,
+                            trace = trace,
+                            sentPromptText = boundedPrompt,
+                        ),
+                    )
                 }
             } catch (_: TimeoutCancellationException) {
                 val trace = buildTrace(key, request.mode, sdkMode, observedSource, "inference-timeout", effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.FAILED)
@@ -933,16 +958,17 @@ class HybridChatOrchestrator(
         }
 
         const val RICH_RESPONSE_SCHEMA_GUIDE = """[VaultLens Rich Response Schema v1]
-Write clear Markdown prose first. When the answer benefits from a workflow/architecture diagram, side-by-side comparison, structured table, chart, or KPI summary, append ONE fenced JSON block at the very end using ```vaultlens-rich-v1:
+Write clear, well-structured Markdown first (headings, bullet points, Markdown tables, and fenced code blocks) so prose streams smoothly.
+Whenever the user asks for a diagram, flowchart, workflow, sequence, hierarchy, architecture, chart, graph, comparison, KPI metrics, or structured table — or when visual structure clarifies the answer — append ONE fenced JSON block at the very end using ```vaultlens-rich-v1 with `"groundingMode":"ILLUSTRATIVE"`:
 ```vaultlens-rich-v1
 {"schemaVersion":1,"blocks":[...]}
 ```
-Rules: strict JSON object only; use only the keys shown below; IDs match [A-Za-z0-9_-]{1,64}; finite decimal strings for numbers; plain text only (no HTML tags, URLs, SQL, or leading =/+/-/@ formulas).
+Rules: strict single JSON object only (no text after closing fence); use `"groundingMode":"ILLUSTRATIVE"` for `DIAGRAM`, `CHART`, `KPI_METRICS`, `COMPARISON_CALLOUT`, and `DATA_TABLE`; use only the keys shown below; IDs match [A-Za-z0-9_-]{1,64}; finite decimal strings for numbers; plain text only (no HTML tags, URLs, SQL, or leading =/+/-/@ formulas).
 Block shapes:
-- {"kind":"DIAGRAM","blockId":"diag_1","title":"...","diagramKind":"FLOWCHART","groundingMode":"ILLUSTRATIVE","nodes":[{"nodeId":"n1","label":"Step 1"},{"nodeId":"n2","label":"Step 2"}],"edges":[{"fromNodeId":"n1","toNodeId":"n2","label":"next","directed":true}]} (diagramKind: FLOWCHART|SEQUENCE|HIERARCHY|COMPARISON)
-- {"kind":"COMPARISON_CALLOUT","blockId":"cmp_1","title":"...","leftHeader":"Option A","rightHeader":"Option B","groundingMode":"ILLUSTRATIVE","rows":[{"criterion":"Factor","leftValue":"...","rightValue":"..."}]}
-- {"kind":"DATA_TABLE","blockId":"tbl_1","title":"...","groundingMode":"ILLUSTRATIVE","columns":[{"name":"Col","typeHint":"TEXT"}],"illustrativeRows":[["Val"]]} (typeHint: TEXT|INTEGER|DECIMAL|MONEY|DATE_ONLY|BOOLEAN)
-- {"kind":"CHART","blockId":"chart_1","title":"...","geometry":"HORIZONTAL_BAR","groundingMode":"ILLUSTRATIVE","series":[{"seriesName":"Series","points":[{"label":"Item","illustrativeValue":"10.5"}]}]} (geometry: HORIZONTAL_BAR|VERTICAL_BAR|LINE|AREA_TREND|VALIDATED_DONUT)
-- {"kind":"KPI_METRICS","blockId":"kpi_1","title":"...","groundingMode":"ILLUSTRATIVE","tiles":[{"label":"Metric","illustrativeValue":"42","unitOrCurrency":"ms"}]}"""
+- {"kind":"DIAGRAM","blockId":"diag_1","title":"...","diagramKind":"FLOWCHART","groundingMode":"ILLUSTRATIVE","nodes":[{"nodeId":"n1","label":"Step 1"},{"nodeId":"n2","label":"Step 2"}],"edges":[{"fromNodeId":"n1","toNodeId":"n2","label":"next","directed":true}]} (diagramKind: FLOWCHART|SEQUENCE|HIERARCHY|COMPARISON; up to 24 nodes, 48 edges, 80-char node labels)
+- {"kind":"CHART","blockId":"chart_1","title":"...","geometry":"HORIZONTAL_BAR","groundingMode":"ILLUSTRATIVE","xAxisLabel":"Category","yAxisLabel":"Value","series":[{"seriesName":"Series","unitOrCurrency":"USD","points":[{"label":"Item","illustrativeValue":"10.5"}]}]} (geometry: HORIZONTAL_BAR|VERTICAL_BAR|GROUPED_BAR|LINE|AREA_TREND|SCATTER|VALIDATED_DONUT)
+- {"kind":"KPI_METRICS","blockId":"kpi_1","title":"...","groundingMode":"ILLUSTRATIVE","tiles":[{"label":"Metric","illustrativeValue":"42","unitOrCurrency":"ms","deltaLabel":"target met"}]} (1..6 tiles)
+- {"kind":"COMPARISON_CALLOUT","blockId":"cmp_1","title":"...","leftHeader":"Option A","rightHeader":"Option B","groundingMode":"ILLUSTRATIVE","rows":[{"criterion":"Factor","leftValue":"...","rightValue":"..."}]} (1..8 rows)
+- {"kind":"DATA_TABLE","blockId":"tbl_1","title":"...","groundingMode":"ILLUSTRATIVE","columns":[{"name":"Col","typeHint":"TEXT"}],"illustrativeRows":[["Val"]]} (typeHint: TEXT|INTEGER|DECIMAL|MONEY|DATE_ONLY|BOOLEAN; row width must match columns)"""
     }
 }

@@ -537,4 +537,67 @@ class HybridInferenceAdapterTest {
         }
         assertTrue(emptyCloudDenied)
     }
+
+    @Test
+    fun `supports Nov 2026 Gemini 4 and 3_8 models and keeps allowlists synchronized`() = runTest {
+        assertEquals(RemoteRoutingConfig.ALLOWED_CLOUD_MODELS, HybridInferenceAdapter.ALLOWED_CLOUD_MODELS)
+        val expectedModels = setOf(
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-3.1-pro-preview",
+            "gemini-3.1-flash-lite-preview",
+        )
+        assertEquals(expectedModels, HybridInferenceAdapter.ALLOWED_CLOUD_MODELS)
+
+        deviceOnlyStore.load()
+        deviceOnlyStore.setDeviceOnlyEnabled(false, epochStore, profileId)
+
+        val statusPort = object : OnDeviceStatusPort {
+            override suspend fun checkAvailability() = RawOnDeviceAvailability.UNAVAILABLE
+            override fun downloadModel(): Flow<RawModelDownloadEvent> = flow {}
+        }
+        val nanoMgr = NanoReadinessManager(broker, statusPort)
+        nanoMgr.refreshStatus()
+
+        val observedModelIds = mutableListOf<String>()
+        val transport = object : HybridTransportPort {
+            override suspend fun generate(mode: RequestedSdkMode, modelId: String, prompt: String): Pair<String, ObservedInferenceSource> {
+                observedModelIds.add(modelId)
+                return "ack-$modelId" to ObservedInferenceSource.IN_CLOUD
+            }
+
+            override fun stream(mode: RequestedSdkMode, modelId: String, prompt: String): Flow<HybridStreamChunk> = flow {
+                observedModelIds.add(modelId)
+                emit(HybridStreamChunk("stream-$modelId", ObservedInferenceSource.IN_CLOUD, true))
+            }
+        }
+        val adapter = HybridInferenceAdapter(broker, nanoMgr, transport, { epochStore.epoch.value })
+        val cloudPolicy = RecordPolicy(StorageTier.NORMAL, EgressPolicy.APPROVED_CLOUD, SyncPolicy.NEVER, 1L)
+
+        for ((idx, modelId) in listOf("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash").withIndex()) {
+            val grant = EffectRequest.mint(
+                "a0000000-0000-4000-8000-00000000000${idx + 1}",
+                profileId,
+                epochStore.epoch.value,
+                0L,
+                0L,
+                EffectKind.CLOUD_AI,
+                true,
+            )
+            val res = adapter.generate(
+                HybridInferenceRequest(makeCtx(), RequestedSdkMode.ONLY_IN_CLOUD, modelId, "ping", cloudPolicy),
+                grant = grant,
+            )
+            assertEquals("ack-$modelId", res.text)
+        }
+        assertEquals(
+            listOf("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash"),
+            observedModelIds,
+        )
+    }
 }

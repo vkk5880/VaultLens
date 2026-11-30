@@ -393,10 +393,15 @@ class HybridInferenceAdapter(
 
     companion object {
         val ALLOWED_CLOUD_MODELS = setOf(
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
             "gemini-3-flash-preview",
             "gemini-3.1-pro-preview",
             "gemini-3.1-flash-lite-preview",
-            "gemini-3.5-flash-lite",
         )
     }
 }
