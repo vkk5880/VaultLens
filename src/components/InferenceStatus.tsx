@@ -152,7 +152,7 @@ export function InferenceStatus({
               />
               {workspace ? (
                 <UiButton
-                  variant="outline"
+                  variant="ghost"
                   icon="shield"
                   iconSize={16}
                   busy={enforcing}
@@ -185,7 +185,7 @@ export function InferenceStatus({
               />
               {vault || onLockVault ? (
                 <UiButton
-                  variant="outline"
+                  variant="ghost"
                   icon="lock"
                   iconSize={16}
                   busy={locking}

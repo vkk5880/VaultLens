@@ -14,7 +14,7 @@ function request(path:string,grant:WorkerSetupGrant,signal:AbortSignal):Promise<
    if(ok)resolve(value);else reject(new Error('SETUP_FAILED'));
   };
   const abort=()=>{try{channel.port1.postMessage('CANCEL');}catch{/* already closed */}finish(null,false);};
-  const timer=setTimeout(abort,30000);
+  const timer=setTimeout(abort,115000);
   signal.addEventListener('abort',abort,{once:true});
   channel.port1.onmessage=e=>finish(e.data,e.data?.ok===true&&!signal.aborted&&navigator.serviceWorker.controller===worker);
   try{worker.postMessage({type:'STATIC_FETCH',path,...grant},[channel.port2]);}catch{abort();}

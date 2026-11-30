@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import type { Policy } from '../core/contracts/domain';
 import type { CaptureInput } from '../core/knowledge/capture';
+import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import {
+  policyFromTwoAxis,
+  twoAxisFromPolicy,
+  type AiAccessMode,
+  type CloudSyncMode,
+} from '../core/policy/server-models-and-privacy';
+import { isBlankOrDefaultNoteTitle, resolveAutoNoteTitle } from './LocalRecordEditor';
+import { readSetupPreferences } from './OnboardingWizard';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiSelect, UiTextarea, UiTextInput } from './UiField';
@@ -40,6 +50,77 @@ const KIND_LABELS: Record<ManualKnowledgeKind, string> = {
 
 const KIND_OPTIONS = MANUAL_KINDS.map(k => ({ value: k, label: KIND_LABELS[k] }));
 
+export type SharingMode = 'NEVER' | 'CIPHERTEXT_ONLY' | 'APPROVED_CLOUD';
+
+export interface CaptureSharingSelection {
+  readonly egress: Policy['egress'];
+  readonly sync: Policy['sync'];
+  readonly independentPublic: boolean;
+  readonly ciphertextOptIn: boolean;
+}
+
+export const SETUP_PREFERENCES_STORAGE_KEY = 'vaultlens:setup-preferences:v1';
+
+const AI_ACCESS_OPTIONS: ReadonlyArray<{ value: AiAccessMode; label: string }> = [
+  { value: 'NANO_ONLY', label: 'Only Nano 4 / Device AI (never sent to Cloud models)' },
+  { value: 'ANY_MODEL', label: 'Allow Any Model (Nano 4 + Cloud AI RAG)' },
+];
+
+const AI_ACCESS_HELPER_TEXT: Record<AiAccessMode, string> = {
+  NANO_ONLY: 'Gemini Nano 4 / On-device AI only — never sent to Cloud AI models.',
+  ANY_MODEL: 'Accessible to both Gemini Nano 4 on-device and Cloud AI RAG.',
+};
+
+const CLOUD_SYNC_OPTIONS: ReadonlyArray<{ value: CloudSyncMode; label: string }> = [
+  { value: 'LOCAL_ONLY', label: 'Do not sync to cloud (Local only)' },
+  { value: 'ENCRYPTED_CLOUD', label: 'Sync on Cloud (Encrypted by default)' },
+];
+
+const CLOUD_SYNC_HELPER_TEXT =
+  'Independent of AI access: even when Cloud Sync is on, you can mark any individual note Local only.';
+
+function parseSharingMode(value: unknown): SharingMode | null {
+  if (value === 'NEVER' || value === 'CIPHERTEXT_ONLY' || value === 'APPROVED_CLOUD') {
+    return value;
+  }
+  return null;
+}
+
+export function readSetupDefaultSharingMode(): SharingMode {
+  if (typeof window === 'undefined') return 'APPROVED_CLOUD';
+  try {
+    const raw = window.localStorage.getItem(SETUP_PREFERENCES_STORAGE_KEY);
+    if (!raw) return 'APPROVED_CLOUD';
+    const direct = parseSharingMode(raw.trim());
+    if (direct) return direct;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return 'APPROVED_CLOUD';
+    const record = parsed as Record<string, unknown>;
+    const candidates = [
+      record.defaultSharingMode,
+      record.sharingMode,
+      record.defaultEgress,
+      record.egress,
+      record.defaultRecordPolicy,
+      record.cloudSharing,
+      (record.preferences as Record<string, unknown> | undefined)?.defaultSharingMode,
+      (record.policy as Record<string, unknown> | undefined)?.egress,
+    ];
+    for (const candidate of candidates) {
+      const mode = parseSharingMode(candidate);
+      if (mode) return mode;
+    }
+    return 'APPROVED_CLOUD';
+  } catch {
+    return 'APPROVED_CLOUD';
+  }
+}
+
+function readSetupTwoAxisDefaults(): { aiAccess: AiAccessMode; syncMode: CloudSyncMode } {
+  const prefs = readSetupPreferences();
+  return twoAxisFromPolicy({ egress: prefs.defaultEgress, sync: prefs.defaultSync });
+}
+
 type FieldErrors = Partial<
   Record<
     | 'title'
@@ -59,7 +140,13 @@ type FieldErrors = Partial<
 >;
 
 export interface KnowledgeCaptureProps {
-  onCapture: (input: CaptureInput) => Promise<void>;
+  onCapture: (
+    input: CaptureInput,
+  ) => Promise<void | { receipt?: { id?: string; revision?: number } }>;
+  onCaptureWithPolicy?:
+    | ((input: CaptureInput, sharing: CaptureSharingSelection) => Promise<void>)
+    | undefined;
+  workspace?: LocalWorkspace | undefined;
   defaultKind?: ManualKnowledgeKind | undefined;
   defaultExpanded?: boolean | undefined;
   lockEpoch?: number | undefined;
@@ -67,6 +154,8 @@ export interface KnowledgeCaptureProps {
 
 export function KnowledgeCapture({
   onCapture,
+  onCaptureWithPolicy,
+  workspace,
   defaultKind = 'note',
   defaultExpanded = true,
   lockEpoch = 0,
@@ -77,11 +166,19 @@ export function KnowledgeCapture({
   const [text, setText] = useState('');
   const [tags, setTags] = useState('');
   const [extras, setExtras] = useState<Record<string, string>>({});
+  const [aiAccess, setAiAccess] = useState<AiAccessMode>(
+    () => readSetupTwoAxisDefaults().aiAccess,
+  );
+  const [cloudSync, setCloudSync] = useState<CloudSyncMode>(
+    () => readSetupTwoAxisDefaults().syncMode,
+  );
   const [errors, setErrors] = useState<FieldErrors>({});
   const [busy, setBusy] = useState(false);
+  const [autoNaming, setAutoNaming] = useState(false);
   const [status, setStatus] = useState('');
   const prevLockEpochRef = useRef(lockEpoch);
   const prevDefaultKindRef = useRef(defaultKind);
+  const autoNameTicketRef = useRef(0);
 
   useEffect(() => {
     if (prevDefaultKindRef.current === defaultKind) return;
@@ -96,15 +193,36 @@ export function KnowledgeCapture({
   useEffect(() => {
     if (prevLockEpochRef.current === lockEpoch) return;
     prevLockEpochRef.current = lockEpoch;
+    autoNameTicketRef.current += 1;
     setTitle('');
     setText('');
     setTags('');
     setExtras({});
+    const nextDefaults = readSetupTwoAxisDefaults();
+    setAiAccess(nextDefaults.aiAccess);
+    setCloudSync(nextDefaults.syncMode);
+    setAutoNaming(false);
     setErrors({});
     setStatus('');
   }, [lockEpoch]);
 
   const resolvedTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+
+  function deriveCaptureSourceText(): string {
+    if (text.trim()) return text.trim();
+    const fallbackParts = [
+      extras.subject,
+      extras.predicate,
+      extras.value,
+      extras.name,
+      extras.vendor,
+      extras.status,
+      extras.date,
+    ]
+      .map(part => (part ?? '').trim())
+      .filter(Boolean);
+    return fallbackParts.join(' ');
+  }
 
   function clearError(name: keyof FieldErrors) {
     setErrors(old => {
@@ -122,14 +240,43 @@ export function KnowledgeCapture({
   }
 
   function resetDraft(collapse: boolean) {
+    autoNameTicketRef.current += 1;
     setTitle('');
     setText('');
     setTags('');
     setExtras({});
+    const nextDefaults = readSetupTwoAxisDefaults();
+    setAiAccess(nextDefaults.aiAccess);
+    setCloudSync(nextDefaults.syncMode);
+    setAutoNaming(false);
     setErrors({});
     setStatus('');
     if (collapse) {
       setExpanded(false);
+    }
+  }
+
+  async function handleAutoName() {
+    const sourceText = deriveCaptureSourceText();
+    if (busy || autoNaming || !sourceText) return;
+    const ticket = ++autoNameTicketRef.current;
+    setAutoNaming(true);
+    clearError('title');
+    if (status) setStatus('');
+    try {
+      const suggested = await resolveAutoNoteTitle(
+        workspace,
+        sourceText,
+        kind,
+        kind === 'note' ? 'Untitled note' : `Untitled ${kind}`,
+      );
+      if (autoNameTicketRef.current !== ticket) return;
+      setTitle(suggested);
+      setStatus('Title generated from content.');
+    } finally {
+      if (autoNameTicketRef.current === ticket) {
+        setAutoNaming(false);
+      }
     }
   }
 
@@ -140,8 +287,9 @@ export function KnowledgeCapture({
     parsedTags: string[];
   } {
     const nextErrors: FieldErrors = {};
+    const sourceText = deriveCaptureSourceText();
 
-    if (!title.trim()) {
+    if (isBlankOrDefaultNoteTitle(title) && !sourceText) {
       nextErrors.title = 'Title is required.';
     }
     if (kind !== 'document' && !text.trim()) {
@@ -216,7 +364,7 @@ export function KnowledgeCapture({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || autoNaming) return;
     setStatus('');
 
     const check = validate();
@@ -229,16 +377,62 @@ export function KnowledgeCapture({
     setErrors({});
     setBusy(true);
     try {
-      await onCapture({
+      const sourceText = deriveCaptureSourceText();
+      const defaultTitle = kind === 'note' ? 'Untitled note' : `Untitled ${kind}`;
+      const { autoNameNotesAndChats } = readSetupPreferences();
+      const resolvedTitle = isBlankOrDefaultNoteTitle(title)
+        ? autoNameNotesAndChats
+          ? await resolveAutoNoteTitle(workspace, sourceText, kind, defaultTitle)
+          : title.trim() || defaultTitle
+        : title;
+      const captureInput: CaptureInput = {
         kind,
-        title,
+        title: resolvedTitle,
         tags: check.parsedTags,
         fields: check.fields,
-      });
+      };
+      const { egress, sync } = policyFromTwoAxis(aiAccess, cloudSync);
+      const sharing: CaptureSharingSelection = {
+        egress,
+        sync,
+        independentPublic: egress === 'APPROVED_CLOUD',
+        ciphertextOptIn: sync === 'CIPHERTEXT_OPT_IN',
+      };
+
+      if (onCaptureWithPolicy) {
+        await onCaptureWithPolicy(captureInput, sharing);
+      } else {
+        const result = await onCapture(captureInput);
+        if (
+          (sharing.egress !== 'NEVER' || sharing.sync !== 'NEVER') &&
+          workspace &&
+          typeof workspace.changePolicy === 'function' &&
+          result &&
+          typeof result === 'object' &&
+          result.receipt?.id &&
+          result.receipt.revision !== undefined
+        ) {
+          await workspace.changePolicy(
+            result.receipt.id,
+            result.receipt.revision,
+            1,
+            { egress: sharing.egress, sync: sharing.sync },
+            {
+              confirmed: true,
+              independentPublic: sharing.independentPublic,
+              ciphertextOptIn: sharing.ciphertextOptIn,
+            },
+          );
+        }
+      }
+
       setTitle('');
       setText('');
       setTags('');
       setExtras({});
+      const postSaveDefaults = readSetupTwoAxisDefaults();
+      setAiAccess(postSaveDefaults.aiAccess);
+      setCloudSync(postSaveDefaults.syncMode);
       setErrors({});
       setStatus('Saved locally');
     } catch {
@@ -248,12 +442,29 @@ export function KnowledgeCapture({
     }
   }
 
+  const headerPill =
+    aiAccess === 'ANY_MODEL' ? (
+      <UiStatusPill
+        tone="cloud"
+        icon="cloud"
+        label={
+          cloudSync === 'ENCRYPTED_CLOUD'
+            ? 'Any Model · Encrypted Sync'
+            : 'Any Model · Local Only'
+        }
+      />
+    ) : cloudSync === 'ENCRYPTED_CLOUD' ? (
+      <UiStatusPill tone="vault" icon="lock" label="Only Nano 4 · Encrypted Sync" />
+    ) : (
+      <UiStatusPill tone="privacy" icon="shield" label="Only Nano 4 · Local Only" />
+    );
+
   return (
     <section className="vl-card vl-capture-card" aria-label="Add knowledge">
       <div className="vl-capture-card__header">
         <div className="vl-capture-card__title-group">
           <h3 className="vl-heading-card">Add knowledge</h3>
-          <UiStatusPill tone="privacy" icon="shield" label="Device only" />
+          {headerPill}
         </div>
         <UiButton
           variant="outline"
@@ -292,19 +503,34 @@ export function KnowledgeCapture({
               }}
             />
 
-            <UiTextInput
-              label="Title"
-              required
-              maxLength={256}
-              value={title}
-              error={errors.title}
-              disabled={busy}
-              onChange={event => {
-                setTitle(event.target.value);
-                clearError('title');
-                if (status) setStatus('');
-              }}
-            />
+            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+              <div style={{ flex: '1 1 14rem', minWidth: 0 }}>
+                <UiTextInput
+                  label="Title"
+                  maxLength={256}
+                  placeholder={
+                    kind === 'note' ? 'Leave blank to auto-name from your note' : undefined
+                  }
+                  value={title}
+                  error={errors.title}
+                  disabled={busy || autoNaming}
+                  onChange={event => {
+                    setTitle(event.target.value);
+                    clearError('title');
+                    if (status) setStatus('');
+                  }}
+                />
+              </div>
+              <UiButton
+                type="button"
+                variant="outline"
+                busy={autoNaming}
+                disabled={busy || autoNaming || !deriveCaptureSourceText()}
+                onClick={() => void handleAutoName()}
+              >
+                Auto-name
+              </UiButton>
+            </div>
           </div>
 
           <UiTextarea
@@ -465,13 +691,45 @@ export function KnowledgeCapture({
             }}
           />
 
+          <div className="vl-capture-grid">
+            <UiSelect
+              label="AI Model Access"
+              value={aiAccess}
+              options={AI_ACCESS_OPTIONS}
+              disabled={busy}
+              helperText={AI_ACCESS_HELPER_TEXT[aiAccess]}
+              onChange={event => {
+                const next = event.target.value;
+                if (next === 'NANO_ONLY' || next === 'ANY_MODEL') {
+                  setAiAccess(next);
+                  if (status) setStatus('');
+                }
+              }}
+            />
+
+            <UiSelect
+              label="Cloud Sync"
+              value={cloudSync}
+              options={CLOUD_SYNC_OPTIONS}
+              disabled={busy}
+              helperText={CLOUD_SYNC_HELPER_TEXT}
+              onChange={event => {
+                const next = event.target.value;
+                if (next === 'LOCAL_ONLY' || next === 'ENCRYPTED_CLOUD') {
+                  setCloudSync(next);
+                  if (status) setStatus('');
+                }
+              }}
+            />
+          </div>
+
           <div className="vl-capture-actions">
             <UiButton
               type="submit"
               variant="primary"
               icon="plus"
               busy={busy}
-              disabled={busy}
+              disabled={busy || autoNaming}
             >
               Save {kind}
             </UiButton>

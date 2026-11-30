@@ -1,3 +1,4 @@
+import {DEVICE_ONLY} from '../storage/db';
 import type {KnowledgeDb} from '../storage/db';
 import {payloadSourcesCurrent} from './eligible-retrieval';
 import {disclosureReserved} from './disclosure-history';
@@ -7,7 +8,7 @@ import type {RuntimeFence} from './epoch';
 import type {StrictState} from './classification';
 import type {AdmissionCoordinator,AdmissionRequest} from './egress';
 import {isControlPayload} from './payload';
-import type {Payload} from './payload';
+import type {FrozenPayload,Payload} from './payload';
 import {TabCoordinator} from './tab-coordinator';
 import type {EffectRequest,ScopedEffect} from './scoped-effect';
 import {effectPurposeMatches} from './scoped-effect';
@@ -30,6 +31,7 @@ export interface OnlineLifecycle {
 export type HostSession=Readonly<{fence:RuntimeFence;sessionId:string;chatId:string|null;
  configVersion:number;capabilityVersion:number;chatLocalOnly:boolean;transportVerified:boolean;
  activeOperation?:(ctx:AdmissionRequest['context'])=>boolean}>;
+const candidateDigestCache=new WeakMap<FrozenPayload,string>();
 export class StrictMode implements AdmissionCoordinator {
  #state:StrictState='STRICT_PENDING';
  #staticSetup=false;
@@ -41,7 +43,22 @@ export class StrictMode implements AdmissionCoordinator {
  #requested:boolean|null=null;
  #reason:'TEARDOWN_PENDING'|'COORDINATION_UNAVAILABLE'|'FRESH_SESSION_REQUIRED'|null='TEARDOWN_PENDING';
  #reconcileAbort:AbortController|undefined;
- #wake=()=>{if(document.visibilityState==='visible')this.#changed();};
+ #recheckOrInvalidate=()=>{
+  if(this.#disposed)return;
+  if(!this.staticSetupActive){this.#changed();return;}
+  const lease=this.#setupLease,epoch=this.#epoch,generation=this.#generation;
+  void this.db.transaction('r',this.db.settings,async()=>{
+   const state=await this.#tabs.read();
+   const saved=(await this.db.settings.get(STATIC_SETUP_KEY))?.value;
+   return !state.deviceOnly&&state.epoch===epoch&&saved===lease&&staticSetupLeaseRemaining(lease)>0;
+  }).then(valid=>{
+   if(!valid&&!this.#disposed&&this.#generation===generation)this.#changed();
+  },()=>{
+   if(!this.#disposed&&this.#generation===generation)this.#changed();
+  });
+ };
+ #onPageShow=(event:PageTransitionEvent)=>{if(event.persisted)this.#changed();else this.#recheckOrInvalidate();};
+ #wake=()=>{if(document.visibilityState==='visible')this.#recheckOrInvalidate();};
  #invalidate=()=>{
   this.#staticSetup=false;this.#setupLease=null;this.#generation++;this.#state='STRICT_PENDING';this.#epoch=-1;this.#requested=null;this.#reason='TEARDOWN_PENDING';
   this.#reconcileAbort?.abort();
@@ -55,7 +72,17 @@ export class StrictMode implements AdmissionCoordinator {
   const generation=this.#generation,controller=new AbortController();this.#reconcileAbort=controller;
   const timer=setTimeout(()=>controller.abort(),10000);
   try{
-   const pref=await this.run(controller.signal,()=>this.db.transaction('r',this.db.settings,async()=>this.#tabs.read()));
+   const pref=await this.run(controller.signal,async()=>{
+    const existing=(await this.db.settings.get(DEVICE_ONLY))?.value;
+    if(typeof existing!=='boolean'){
+     await this.db.transaction('rw',this.db.settings,async()=>{
+      if(typeof (await this.db.settings.get(DEVICE_ONLY))?.value!=='boolean'){
+       await this.db.settings.put({key:DEVICE_ONLY,value:true});
+      }
+     });
+    }
+    return this.db.transaction('r',this.db.settings,async()=>this.#tabs.read());
+   });
    if(this.#disposed||this.#generation!==generation)return;
    this.#requested=pref.deviceOnly;
    const receipt=await abortable(this.lifecycle.teardown(pref.epoch,controller.signal),controller.signal);
@@ -74,12 +101,13 @@ export class StrictMode implements AdmissionCoordinator {
   private readonly protectedEffects?:ProtectedEffectAuthority){
   this.#tabs=new TabCoordinator(db,this.#changed);
   if(typeof window!=='undefined'){
-   window.addEventListener('pageshow',this.#changed);
+   window.addEventListener('pageshow',this.#onPageShow);
    window.addEventListener('pagehide',this.#invalidate);
-   window.addEventListener('online',this.#changed);
+   window.addEventListener('online',this.#recheckOrInvalidate);
    window.addEventListener('offline',this.#changed);
    document.addEventListener('visibilitychange',this.#wake);
   }
+  void this.reconcile();
  }
  get staticSetupLease():string|null{return this.staticSetupActive?this.#setupLease:null;}
  get staticSetupActive():boolean{return !this.#disposed&&this.#staticSetup&&this.#tabs.supported&&staticSetupLeaseRemaining(this.#setupLease)>0;}
@@ -225,7 +253,16 @@ export class StrictMode implements AdmissionCoordinator {
     if(!isControlPayload(payload)||request.binding.sources.length!==0)return false;
    }else if(!['inference','grounding','tool-followup'].includes(payload.purpose))return false;
    const resultDisclosure=payload.purpose==='tool-followup'&&payload.tools.some(t=>t.name==='public_aggregate')&&payload.toolResults.length>0;
-   const payloadHash=resultDisclosure?await aggregateDigest(new TextEncoder().encode(request.candidate.serialized)):null;
+   let payloadHash:string|null=null;
+   if(resultDisclosure){
+    const cached=candidateDigestCache.get(request.candidate);
+    if(cached!==undefined){
+     payloadHash=cached;
+    }else{
+     payloadHash=await aggregateDigest(new TextEncoder().encode(request.candidate.serialized));
+     candidateDigestCache.set(request.candidate,payloadHash);
+    }
+   }
    return await this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.mutationJournal,this.db.budgets],async()=>{
     const state=await this.#tabs.read();
     if(state.deviceOnly||state.epoch!==request.binding.fence.policyEpoch||
@@ -240,9 +277,9 @@ export class StrictMode implements AdmissionCoordinator {
  close():void{
   this.#disposed=true;this.#invalidate();this.#tabs.close();
   if(typeof window!=='undefined'){
-   window.removeEventListener('pageshow',this.#changed);
+   window.removeEventListener('pageshow',this.#onPageShow);
    window.removeEventListener('pagehide',this.#invalidate);
-   window.removeEventListener('online',this.#changed);
+   window.removeEventListener('online',this.#recheckOrInvalidate);
    window.removeEventListener('offline',this.#changed);
    document.removeEventListener('visibilitychange',this.#wake);
   }

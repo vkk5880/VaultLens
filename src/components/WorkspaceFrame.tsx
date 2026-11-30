@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import { AccountTopbarControl } from './AccountTopbarControl';
 import { ExecutionInspector } from './ExecutionInspector';
 import { InferenceStatus, type VaultHudTarget } from './InferenceStatus';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
@@ -53,6 +54,7 @@ export interface WorkspaceFrameConfig {
   title?: string | undefined;
   activeSection?: WorkspaceSection | undefined;
   onSelectSection?: ((section: WorkspaceSection) => void) | undefined;
+  onOpenAccountSettings?: (() => void) | undefined;
   onNewChat?: (() => void) | undefined;
   newChatDisabled?: boolean | undefined;
   onSearch?: (() => void) | undefined;
@@ -149,6 +151,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     title,
     activeSection,
     onSelectSection,
+    onOpenAccountSettings,
     onNewChat,
     newChatDisabled,
     onSearch,
@@ -179,6 +182,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
       title,
       activeSection,
       onSelectSection,
+      onOpenAccountSettings,
       onNewChat,
       newChatDisabled,
       onSearch,
@@ -206,6 +210,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     title,
     activeSection,
     onSelectSection,
+    onOpenAccountSettings,
     onNewChat,
     newChatDisabled,
     onSearch,
@@ -339,15 +344,32 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     active.vault !== undefined ||
     active.vaultUnlocked !== undefined;
 
+  const handleOpenAccountSettings =
+    active.onOpenAccountSettings || active.onSelectSection
+      ? () => {
+          if (active.onOpenAccountSettings) {
+            active.onOpenAccountSettings();
+          } else {
+            active.onSelectSection?.('settings');
+          }
+        }
+      : undefined;
+
   const renderSidebarContent = (inDrawer: boolean) => {
     const isCollapsed = inDrawer ? false : collapsed;
+    const hasScrollContent = Boolean(
+      active.onNewChat ||
+        active.onSelectSection ||
+        (!isCollapsed && active.sidebarBody),
+    );
+
     return (
       <div className="vl-shell__sidebar-inner">
         {!inDrawer ? (
           <div className="vl-shell__sidebar-brand">
             {!isCollapsed ? (
               <div className="vl-shell__brand">
-                <UiIcon name="shield" size={24} className="vl-shell__brand-icon" />
+                <UiIcon name="shield" size={18} className="vl-shell__brand-icon" />
                 <h1 className="vl-shell__brand-title">VaultLens</h1>
               </div>
             ) : (
@@ -356,6 +378,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
             <UiButton
               variant="icon"
               icon="chevron"
+              iconSize={16}
               iconDirection={isCollapsed ? 'right' : 'left'}
               aria-label={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
               aria-expanded={!isCollapsed}
@@ -367,115 +390,121 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
           </div>
         ) : null}
 
-        {active.onNewChat ? (
-          <div className="vl-shell__sidebar-cta">
-            <UiButton
-              variant="primary"
-              icon="plus"
-              block={!isCollapsed}
-              disabled={active.newChatDisabled}
-              aria-label="New chat"
-              title="New chat"
-              onClick={() => {
-                active.onNewChat?.();
-                setMobileOpen(false);
-              }}
-            >
-              {isCollapsed ? null : 'New chat'}
-            </UiButton>
-          </div>
-        ) : null}
-
-        {active.onSelectSection ? (
-          <nav aria-label="Workspace sections" className="vl-shell__nav-list">
-            {PRIMARY_NAV_SECTIONS.map(section => {
-              const isCurrent = active.activeSection === section.id;
-              const iconName: UiIconName =
-                section.id === 'vault'
-                  ? effectiveVaultUnlocked
-                    ? 'unlock'
-                    : 'lock'
-                  : section.icon;
-              const accessibleLabel =
-                section.id === 'vault'
-                  ? effectiveVaultUnlocked
-                    ? 'Vault (unlocked)'
-                    : 'Vault (locked)'
-                  : section.label;
-              return (
-                <button
-                  key={section.id}
-                  type="button"
-                  className={
-                    isCurrent
-                      ? 'vl-nav-item vl-text-nav vl-selected'
-                      : 'vl-nav-item vl-text-nav'
-                  }
-                  aria-current={isCurrent ? 'page' : undefined}
-                  aria-label={accessibleLabel}
-                  data-vault-unlocked={
-                    section.id === 'vault'
-                      ? effectiveVaultUnlocked
-                        ? 'true'
-                        : 'false'
-                      : undefined
-                  }
-                  title={accessibleLabel}
+        {hasScrollContent ? (
+          <div className="vl-shell__sidebar-scroll">
+            {active.onNewChat ? (
+              <div className="vl-shell__sidebar-cta">
+                <UiButton
+                  variant="ghost"
+                  icon="edit"
+                  iconSize={16}
+                  block={!isCollapsed}
+                  disabled={active.newChatDisabled}
+                  aria-label="New chat"
+                  title="New chat"
+                  className="vl-shell__new-chat-btn"
                   onClick={() => {
-                    active.onSelectSection?.(section.id);
+                    active.onNewChat?.();
                     setMobileOpen(false);
                   }}
                 >
-                  <UiIcon name={iconName} size={18} />
-                  {isCollapsed ? null : (
-                    <span className="vl-nav-item__label">{section.label}</span>
-                  )}
-                </button>
-              );
-            })}
-            {active.onSearch ? (
-              <button
-                type="button"
-                className="vl-nav-item vl-text-nav"
-                aria-label="Search"
-                title="Search (/)"
-                onClick={() => {
-                  active.onSearch?.();
-                  setMobileOpen(false);
-                  focusWorkspaceSearchInput();
+                  {isCollapsed ? null : 'New chat'}
+                </UiButton>
+              </div>
+            ) : null}
+
+            {active.onSelectSection ? (
+              <nav aria-label="Workspace sections" className="vl-shell__nav-list">
+                {active.onSearch ? (
+                  <button
+                    type="button"
+                    className="vl-nav-item vl-text-nav"
+                    aria-label="Search"
+                    title="Search (/)"
+                    onClick={() => {
+                      active.onSearch?.();
+                      setMobileOpen(false);
+                      focusWorkspaceSearchInput();
+                    }}
+                  >
+                    <UiIcon name="search" size={16} />
+                    {isCollapsed ? null : (
+                      <>
+                        <span className="vl-nav-item__label">Search</span>
+                        <kbd className="vl-nav-item__shortcut" aria-hidden="true">
+                          /
+                        </kbd>
+                      </>
+                    )}
+                  </button>
+                ) : null}
+                {PRIMARY_NAV_SECTIONS.map(section => {
+                  const isCurrent = active.activeSection === section.id;
+                  const iconName: UiIconName =
+                    section.id === 'vault'
+                      ? effectiveVaultUnlocked
+                        ? 'unlock'
+                        : 'lock'
+                      : section.icon;
+                  const accessibleLabel =
+                    section.id === 'vault'
+                      ? effectiveVaultUnlocked
+                        ? 'Vault (unlocked)'
+                        : 'Vault (locked)'
+                      : section.label;
+                  return (
+                    <button
+                      key={section.id}
+                      type="button"
+                      className={
+                        isCurrent
+                          ? 'vl-nav-item vl-text-nav vl-selected'
+                          : 'vl-nav-item vl-text-nav'
+                      }
+                      aria-current={isCurrent ? 'page' : undefined}
+                      aria-label={accessibleLabel}
+                      data-vault-unlocked={
+                        section.id === 'vault'
+                          ? effectiveVaultUnlocked
+                            ? 'true'
+                            : 'false'
+                          : undefined
+                      }
+                      title={accessibleLabel}
+                      onClick={() => {
+                        active.onSelectSection?.(section.id);
+                        setMobileOpen(false);
+                      }}
+                    >
+                      <UiIcon name={iconName} size={16} />
+                      {isCollapsed ? null : (
+                        <span className="vl-nav-item__label">{section.label}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+            ) : null}
+
+            {!isCollapsed && active.sidebarBody ? (
+              <div
+                className="vl-shell__sidebar-body"
+                onClick={event => {
+                  if (inDrawer && event.target instanceof Element) {
+                    const clickedButton = event.target.closest('button');
+                    if (
+                      clickedButton &&
+                      !clickedButton.hasAttribute('aria-haspopup') &&
+                      clickedButton.getAttribute('role') !== 'menuitem'
+                    ) {
+                      setMobileOpen(false);
+                    }
+                  }
                 }}
               >
-                <UiIcon name="search" size={18} />
-                {isCollapsed ? null : (
-                  <>
-                    <span className="vl-nav-item__label">Search</span>
-                    <kbd className="vl-nav-item__shortcut" aria-hidden="true">
-                      /
-                    </kbd>
-                  </>
-                )}
-              </button>
+                {active.sidebarBody}
+              </div>
             ) : null}
-          </nav>
-        ) : null}
-
-        {!isCollapsed && active.sidebarBody ? (
-          <div
-            className="vl-shell__sidebar-scroll"
-            onClick={event => {
-              if (inDrawer && event.target instanceof Element) {
-                const clickedButton = event.target.closest('button');
-                if (
-                  clickedButton &&
-                  !clickedButton.hasAttribute('aria-haspopup') &&
-                  clickedButton.getAttribute('role') !== 'menuitem'
-                ) {
-                  setMobileOpen(false);
-                }
-              }
-            }}
-          >
-            {active.sidebarBody}
           </div>
         ) : null}
 
@@ -496,7 +525,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 setMobileOpen(false);
               }}
             >
-              <UiIcon name="info" size={18} />
+              <UiIcon name="info" size={16} />
               {isCollapsed ? null : (
                 <span className="vl-nav-item__label">Settings</span>
               )}
@@ -552,52 +581,62 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 <UiButton
                   variant="icon"
                   icon="menu"
+                  iconSize={18}
                   tooltipPlacement="bottom"
                   aria-label={resolvedMobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
                   aria-expanded={resolvedMobileOpen}
                   className="vl-shell__mobile-toggle"
                   onClick={() => setMobileOpen(!resolvedMobileOpen)}
                 />
-              {active.topbar ? null : (
-                <span className="vl-shell__topbar-title">{displayTitle}</span>
-              )}
-              {canInspect ? (
-                <UiButton
-                  ref={inspectorTriggerRef}
-                  variant={showInspectorStudio ? 'secondary' : 'ghost'}
-                  icon="info"
-                  iconSize={16}
-                  aria-expanded={showInspectorStudio}
-                  aria-controls={
-                    showInspectorStudio ? 'vl-execution-inspector-drawer' : undefined
-                  }
-                  className="vl-shell__inspector-toggle"
-                  onClick={() => setInspectorOpen(!showInspectorStudio)}
-                >
-                  Execution inspector
-                </UiButton>
-              ) : null}
-            </div>
-            {active.topbar ? (
-              <div className="vl-shell__topbar-slot">{active.topbar}</div>
-            ) : null}
-            {showPrivacyHud ? (
-              <div className="vl-shell__topbar-hud">
-                <InferenceStatus
-                  workspace={active.workspace}
-                  compact
-                  vault={active.vault}
-                  vaultUnlocked={effectiveVaultUnlocked}
-                  onLockVault={active.onLockVault}
-                  onOpenVault={
-                    active.onSelectSection
-                      ? () => active.onSelectSection?.('vault')
-                      : undefined
-                  }
-                />
+                {active.topbar ? null : (
+                  <span className="vl-shell__topbar-title">{displayTitle}</span>
+                )}
               </div>
-            ) : null}
-          </header>
+              {active.topbar ? (
+                <div className="vl-shell__topbar-slot">{active.topbar}</div>
+              ) : null}
+              {showPrivacyHud || canInspect ? (
+                <div className="vl-shell__topbar-hud">
+                  {showPrivacyHud ? (
+                    <InferenceStatus
+                      workspace={active.workspace}
+                      compact
+                      vault={active.vault}
+                      vaultUnlocked={effectiveVaultUnlocked}
+                      onLockVault={active.onLockVault}
+                      onOpenVault={
+                        active.onSelectSection
+                          ? () => active.onSelectSection?.('vault')
+                          : undefined
+                      }
+                    />
+                  ) : null}
+                  {canInspect ? (
+                    <UiButton
+                      ref={inspectorTriggerRef}
+                      variant={showInspectorStudio ? 'secondary' : 'ghost'}
+                      icon="info"
+                      iconSize={16}
+                      aria-expanded={showInspectorStudio}
+                      aria-controls={
+                        showInspectorStudio ? 'vl-execution-inspector-drawer' : undefined
+                      }
+                      className="vl-shell__inspector-toggle"
+                      onClick={() => setInspectorOpen(!showInspectorStudio)}
+                    >
+                      Execution inspector
+                    </UiButton>
+                  ) : null}
+                  {showPrivacyHud ? (
+                    <AccountTopbarControl
+                      variant="topbar"
+                      workspace={active.workspace}
+                      onOpenAccountSettings={handleOpenAccountSettings}
+                    />
+                  ) : null}
+                </div>
+              ) : null}
+            </header>
 
           <UiSplitPane
             open={useSplitStudio}
@@ -609,7 +648,12 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
             className="vl-shell__split-pane"
             main={
               <div className="vl-shell__scroll">
-                <main id="workspace-main" tabIndex={-1} aria-label="VaultLens workspace">
+                <main
+                  id="workspace-main"
+                  className={active.activeSection === 'chats' ? 'vl-main--chat-full' : undefined}
+                  tabIndex={-1}
+                  aria-label="VaultLens workspace"
+                >
                   {children}
                 </main>
               </div>

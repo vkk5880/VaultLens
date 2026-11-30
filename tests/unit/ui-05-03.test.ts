@@ -225,6 +225,10 @@ describe('UI-05.03 response actions and branching', () => {
         expect.any(Function),
         null,
         u1,
+        {
+          useWorkspaceData: false,
+          visualTools: { graph: false, table: false, diagram: false },
+        },
       );
 
       // Cloud Regenerate stages fork without auto-sending
@@ -249,14 +253,19 @@ describe('UI-05.03 response actions and branching', () => {
         await Promise.resolve();
       });
 
-      const select = host.querySelector('select[aria-label="Routing intent"]') ??
-        Array.from(host.querySelectorAll('select')).find(s =>
-          Array.from(s.options).some(o => o.value === 'cloud-only'),
-        );
-      expect(select).toBeDefined();
+      const modePill = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Model and routing mode"]',
+      )!;
+      expect(modePill).not.toBeNull();
       await act(async () => {
-        (select as HTMLSelectElement).value = 'cloud-only';
-        select!.dispatchEvent(new Event('change', { bubbles: true }));
+        modePill.click();
+      });
+      const cloudOnlyOption = Array.from(
+        host.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+      ).find(btn => btn.textContent?.includes('Cloud Only (Firebase AI)'))!;
+      expect(cloudOnlyOption).toBeDefined();
+      await act(async () => {
+        cloudOnlyOption.click();
       });
 
       const cloudRegenBtn = Array.from(host.querySelectorAll('button')).find(b =>

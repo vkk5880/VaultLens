@@ -9,8 +9,29 @@ import { inspectImage } from './attachment-policy';
 import type { DatasetManifest } from './dataset';
 import type { Payload } from '../policy/payload';
 import { browserSpeechSupport } from '../tools/local-speech';
+import type { LanguageAction } from '../tools/local-language';
 import type { AttachmentFeature } from './attachment-workspace';
 
+export const MAIN_FIREBASE_CLOUD_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-3.8-flash',
+] as const;
+
+export const ALL_AVAILABLE_FIREBASE_CLOUD_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-3.8-flash',
+  'gemini-4-argon',
+  'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-3.1-pro-preview',
+] as const;
+
+const MODEL_SLUG_PATTERN = /^[a-z0-9._-]{3,64}$/;
 const P0_ATTACHMENT_FEATURES: ReadonlySet<AttachmentFeature> = new Set(['original', 'pdf', 'analytics']);
 const DEFAULT_CONTEXT_CHARS = 8192;
 
@@ -58,9 +79,17 @@ function parseVerifiedModels(raw: unknown): readonly string[] {
     raw
       .split(',')
       .map(s => s.trim())
-      .filter(s => /^[a-z0-9._-]{3,64}$/.test(s))
-      .slice(0, 8),
+      .filter(s => MODEL_SLUG_PATTERN.test(s))
+      .slice(0, 32),
   );
+}
+
+function isAllowedCloudModel(models: readonly string[], model: string): boolean {
+  return models.includes(model) || MODEL_SLUG_PATTERN.test(model);
+}
+
+function isValidLocaleTag(tag: string): boolean {
+  return /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/i.test(tag);
 }
 
 function optionalString(raw: unknown): string | undefined {
@@ -107,7 +136,12 @@ function isEnvEnabled(raw: unknown): boolean {
 export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = {}): WorkspaceRelease {
   const firebaseConfig = readFirebaseConfig(env);
   const policy = firebaseConfig.state === 'configured' ? parseProjectPolicy(env, firebaseConfig.config) : null;
-  const models = parseVerifiedModels(env.VITE_VAULTLENS_VERIFIED_MODELS);
+  const configuredModels = parseVerifiedModels(env.VITE_VAULTLENS_VERIFIED_MODELS);
+  const models: readonly string[] = Object.freeze(
+    firebaseConfig.state === 'configured'
+      ? Array.from(new Set([...configuredModels, ...ALL_AVAILABLE_FIREBASE_CLOUD_MODELS]))
+      : configuredModels,
+  );
   const deviceVerified = firebaseConfig.state === 'configured' && isEnvEnabled(env.VITE_VAULTLENS_DEVICE_VERIFIED);
   const structuredVerified = deviceVerified && isEnvEnabled(env.VITE_VAULTLENS_DEVICE_STRUCTURED_VERIFIED);
   const imageVerified = deviceVerified && isEnvEnabled(env.VITE_VAULTLENS_DEVICE_IMAGE_VERIFIED);
@@ -167,6 +201,23 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
           }),
         }
       : {}),
+    ...(deviceVerified && hasLocalLanguageModelApi()
+      ? {
+          localLanguage: Object.freeze({
+            current: () => deviceVerified && hasLocalLanguageModelApi(),
+            verified: (action: LanguageAction) => {
+              if (!deviceVerified || !hasLocalLanguageModelApi()) return false;
+              if (action.kind === 'summarize' || action.kind === 'detect') return true;
+              return (
+                action.kind === 'translate' &&
+                isValidLocaleTag(action.sourceLanguage) &&
+                isValidLocaleTag(action.targetLanguage) &&
+                action.sourceLanguage.toLowerCase() !== action.targetLanguage.toLowerCase()
+              );
+            },
+          }),
+        }
+      : {}),
 
     target: Object.freeze({
       project: activePolicy,
@@ -198,6 +249,14 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
         current: () => firebaseConfig.state === 'configured' && hasLocalLanguageModelApi(),
         structured: () => structuredVerified && hasLocalLanguageModelApi(),
         image: () => imageVerified && hasLocalLanguageModelApi(),
+        ...(onlineVerified && hasLocalLanguageModelApi()
+          ? {
+              onlinePreparation: Object.freeze({
+                destination: setupDestination,
+                current: () => onlineVerified && hasLocalLanguageModelApi(),
+              }),
+            }
+          : {}),
       }),
       ...(onlineVerified
         ? {
@@ -217,7 +276,7 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
                 ? {
                     web: Object.freeze({
                       evidence: (model: string) =>
-                        models.includes(model)
+                        groundingVerified && isAllowedCloudModel(models, model)
                           ? Object.freeze({
                               entitled: () => groundingVerified,
                               termsAccepted: () => groundingVerified,
@@ -234,7 +293,7 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
                     media: Object.freeze({
                       current: (model: string, mime: CloudMediaMime) =>
                         cloudMediaVerified &&
-                        models.includes(model) &&
+                        isAllowedCloudModel(models, model) &&
                         ['image/jpeg', 'image/png', 'application/pdf', 'audio/wav', 'video/mp4'].includes(mime),
                       inspect: async (bytes: Uint8Array, mime: CloudMediaMime) => {
                         const digest = Array.from(
@@ -258,7 +317,7 @@ export function createWorkspaceRelease(env: Readonly<Record<string, unknown>> = 
               ...(cloudAggregateVerified
                 ? {
                     aggregate: Object.freeze({
-                      current: (model: string) => cloudAggregateVerified && models.includes(model),
+                      current: (model: string) => cloudAggregateVerified && isAllowedCloudModel(models, model),
                       minimumContributors: 5,
                       publicSource: async (
                         manifest: DatasetManifest,

@@ -39,6 +39,7 @@ function makeMockWorkspace(overrides: Partial<LocalWorkspace> = {}): LocalWorksp
   return {
     aiState: 'ready',
     aiAvailable: true,
+    deviceSupported: true,
     deviceReadiness: 'ready',
     strictState: 'STRICT_READY',
     cloudAIAvailable: false,
@@ -428,8 +429,8 @@ describe('UI-19.08 response rendering shell', () => {
         setter?.call(textarea, 'Next prompt');
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
       });
-      const sendBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-        btn.textContent?.includes('Send privately'),
+      const sendBtn = Array.from(host.querySelectorAll('button')).find(
+        btn => btn.textContent?.trim() === 'Send',
       ) as HTMLButtonElement;
       await act(async () => {
         sendBtn.click();

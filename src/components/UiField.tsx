@@ -479,7 +479,7 @@ export function UiTextarea({
 
   useLayoutEffect(() => {
     syncHeight(internalRef.current);
-  });
+  }, [value, minRows, maxHeight]);
 
   function handleChange(event: ChangeEvent<HTMLTextAreaElement>) {
     syncHeight(event.currentTarget);

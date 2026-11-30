@@ -2,6 +2,11 @@ import { useId, useState } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { DeviceStatus, type DeviceReadiness } from './DeviceStatus';
 import { OfflineSetup, type OfflineShellState } from './OfflineSetup';
+import {
+  OnboardingWizard,
+  useSetupPreferences,
+  type OnboardingThemeOption,
+} from './OnboardingWizard';
 import { UiIcon, type UiIconName } from './UiButton';
 import { UiBanner, UiProgress } from './UiFeedback';
 
@@ -13,6 +18,9 @@ export interface WorkspaceWelcomeProps {
   deviceReadiness?: DeviceReadiness | undefined;
   deviceOnly?: boolean | undefined;
   onPrepareModel?: (() => void) | undefined;
+  theme?: OnboardingThemeOption | undefined;
+  onThemeChange?: ((next: OnboardingThemeOption) => void) | undefined;
+  onOpenVault?: (() => void) | undefined;
   onAskKnowledge: () => void;
   onExploreDocument: () => void;
   onAnalyzeSpreadsheet: () => void;
@@ -60,6 +68,9 @@ export function WorkspaceWelcome({
   deviceReadiness,
   deviceOnly,
   onPrepareModel,
+  theme,
+  onThemeChange,
+  onOpenVault,
   onAskKnowledge,
   onExploreDocument,
   onAnalyzeSpreadsheet,
@@ -67,6 +78,7 @@ export function WorkspaceWelcome({
 }: WorkspaceWelcomeProps) {
   const baseId = useId();
   const [shellState, setShellState] = useState<OfflineShellState>('checking');
+  const setupPrefs = useSetupPreferences();
   const trimmedError = storageError?.trim() ?? '';
 
   const resolvedReadiness = resolveWelcomeDeviceReadiness(deviceReadiness, workspace);
@@ -84,6 +96,8 @@ export function WorkspaceWelcome({
     resolvedReadiness.state !== 'ready' &&
     (hasExplicitDeviceProp || isActionableOrBlockedDevice);
   const showOfflineCard = Boolean(workspace);
+  const showOnboarding = Boolean(workspace && !setupPrefs.completed && !setupPrefs.dismissed);
+  const wizardOnReadinessStep = showOnboarding && setupPrefs.currentStep === 6;
   const showReadinessRegion = showDeviceCard || (showOfflineCard && shellState !== 'ready');
 
   const cards: readonly WelcomeCardItem[] = [
@@ -172,7 +186,20 @@ export function WorkspaceWelcome({
             })}
           </div>
 
-          {showDeviceCard || showOfflineCard ? (
+          {showOnboarding && workspace ? (
+            <OnboardingWizard
+              workspace={workspace}
+              theme={theme}
+              onThemeChange={onThemeChange}
+              deviceReadiness={resolvedReadiness ?? undefined}
+              onPrepareModel={onPrepareModel}
+              onOpenVault={onOpenVault}
+              collapsible
+              mode="welcome"
+            />
+          ) : null}
+
+          {!wizardOnReadinessStep && (showDeviceCard || showOfflineCard) ? (
             <div
               className="vl-welcome__readiness"
               aria-label={showReadinessRegion ? 'First-use readiness guidance' : undefined}

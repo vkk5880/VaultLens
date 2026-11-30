@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import type { OfflineDownloadProgress } from '../core/policy/server-models-and-privacy';
 import { readShellStatus, readWaitingUpdateStatus } from '../sw/readiness';
 import type { UpdateStatus } from '../sw/update-coordinator';
 import { UiButton, type UiIconName } from './UiButton';
@@ -45,7 +46,30 @@ function shellPillConfig(state: OfflineShellState): {
   }
 }
 
-function shellStatusMessage(state: OfflineShellState): string {
+function describeFailure(err: unknown, userCancelled: boolean): string {
+  const base = 'Offline setup failed or was cancelled. Existing data is unchanged.';
+  if (userCancelled) return base;
+  const code = err instanceof Error ? err.message : '';
+  const name = err instanceof Error ? err.name : '';
+  if (code === 'INVALID_ASSET') {
+    return `${base} Static build manifest is unavailable—use a production build (npm run build && npm run preview) instead of the dev server.`;
+  }
+  if (code === 'BUSY') {
+    return `${base} Wait for active local indexing, Vault, or AI work to finish and try again.`;
+  }
+  if (code === 'INCOMPATIBLE_SCHEMA') {
+    return `${base} Reload VaultLens to load the latest application version first.`;
+  }
+  if (name === 'TimeoutError' || code === 'CANCELLED') {
+    return `${base} Download timed out—click Prepare offline application again to resume remaining files.`;
+  }
+  if (globalThis.isSecureContext === false || !navigator.serviceWorker) {
+    return `${base} Open VaultLens over HTTPS or localhost to enable Service Worker caching.`;
+  }
+  return base;
+}
+
+function shellStatusMessage(state: OfflineShellState, failureDetail: string | null): string {
   switch (state) {
     case 'ready':
       return 'Static offline shell is cached. Local AI readiness is separate and not verified by shell caching.';
@@ -54,7 +78,7 @@ function shellStatusMessage(state: OfflineShellState): string {
     case 'pending':
       return 'Shell installation pending. Finish active work before closing or reopening VaultLens.';
     case 'failed':
-      return 'Offline setup failed or was cancelled. Existing data is unchanged.';
+      return failureDetail ?? 'Offline setup failed or was cancelled. Existing data is unchanged.';
     case 'checking':
       return 'Checking local shell…';
     case 'missing':
@@ -71,8 +95,12 @@ export function OfflineSetup({
 }: OfflineSetupProps) {
   const [state, setState] = useState<OfflineShellState>('checking');
   const [running, setRunning] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  const [failureDetail, setFailureDetail] = useState<string | null>(null);
+  const [progress, setProgress] = useState<OfflineDownloadProgress | null>(null);
   const active = useRef<AbortController | null>(null);
+  const userCancelledRef = useRef(false);
   const checkedForUpdateRef = useRef(false);
   const recheckRef = useRef<(() => void) | null>(null);
   const onStateChangeRef = useRef(onStateChange);
@@ -214,35 +242,58 @@ export function OfflineSetup({
   }, [workspace]);
 
   async function prepare() {
-    if (
-      active.current ||
-      !window.confirm(
-        'Temporarily allow downloads of VaultLens static application files from this origin? No records or prompts are sent. Device Only is restored afterward.',
-      )
-    ) {
+    if (active.current) {
       return;
     }
     const wasReady = state === 'ready';
     const controller = new AbortController();
     active.current = controller;
+    userCancelledRef.current = false;
     checkedForUpdateRef.current = wasReady;
     setRunning(true);
     setUpdate(null);
+    setFailureDetail(null);
+    setProgress(null);
     setState('setup');
     try {
-      await workspace.prepareOffline(true, controller.signal);
+      const prepareFn = workspace.prepareOffline as (
+        explicit: boolean,
+        signal: AbortSignal,
+        onProgress?: (info: OfflineDownloadProgress) => void,
+      ) => Promise<void>;
+      await prepareFn.call(workspace, true, controller.signal, info => setProgress(info));
       if (!controller.signal.aborted) {
         setState('pending');
         active.current = null;
         recheckRef.current?.();
       }
-    } catch {
+    } catch (err) {
       checkedForUpdateRef.current = false;
+      setFailureDetail(describeFailure(err, userCancelledRef.current));
       setState('failed');
     } finally {
       active.current = null;
       setRunning(false);
     }
+  }
+
+  async function reloadToActivate() {
+    if (reloading) return;
+    setReloading(true);
+    try {
+      const ready = navigator.serviceWorker?.ready;
+      if (ready) {
+        await Promise.race([
+          ready,
+          new Promise<void>(resolve => {
+            setTimeout(resolve, 5000);
+          }),
+        ]);
+      }
+    } catch {
+      // Proceed to browser reload
+    }
+    window.location.reload();
   }
 
   if (hideWhenReady && state === 'ready') {
@@ -277,10 +328,22 @@ export function OfflineSetup({
         />
       </div>
 
-      <p role="status">{shellStatusMessage(state)}</p>
+      <p role="status">{shellStatusMessage(state, failureDetail)}</p>
 
       {state === 'setup' ? (
-        <UiProgress label="Preparing static application files" variant="bar" />
+        <UiProgress
+          value={
+            progress && progress.total > 0
+              ? Math.min(1, Math.max(0, progress.ratio))
+              : undefined
+          }
+          label={
+            progress && progress.total > 0
+              ? `Downloading files: ${progress.staged}/${progress.total} (${Math.round(progress.ratio * 100)}%)`
+              : 'Preparing application files…'
+          }
+          variant="bar"
+        />
       ) : null}
 
       {(state === 'pending' || (state === 'ready' && update === 'current')) && update ? (
@@ -288,6 +351,15 @@ export function OfflineSetup({
       ) : null}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-2)' }}>
+        {state === 'pending' && update === null ? (
+          <UiButton
+            variant="primary"
+            disabled={reloading}
+            onClick={() => void reloadToActivate()}
+          >
+            {reloading ? 'Activating…' : 'Reload to activate offline mode'}
+          </UiButton>
+        ) : null}
         {state === 'missing' || state === 'failed' || state === 'ready' ? (
           <UiButton
             variant={state === 'ready' ? 'ghost' : 'secondary'}
@@ -300,11 +372,69 @@ export function OfflineSetup({
           </UiButton>
         ) : null}
         {running ? (
-          <UiButton variant="outline" onClick={() => active.current?.abort()}>
+          <UiButton
+            variant="outline"
+            onClick={() => {
+              userCancelledRef.current = true;
+              active.current?.abort();
+            }}
+          >
             Cancel setup
           </UiButton>
         ) : null}
       </div>
     </section>
+  );
+}
+
+export interface MandatoryStorageGateProps {
+  workspace: LocalWorkspace | null;
+  storageError: string | null;
+}
+
+/**
+ * Blocks the workspace surface only while IndexedDB storage is still initializing
+ * and local saving is not yet operational.
+ */
+export function MandatoryStorageGate({
+  workspace,
+  storageError,
+}: MandatoryStorageGateProps) {
+  if (workspace || storageError) {
+    return null;
+  }
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label="Initializing local storage"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        minHeight: '100%',
+        padding: 'var(--space-6, 24px)',
+      }}
+    >
+      <section className="vl-card vl-section" style={{ maxWidth: '420px', width: '100%' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 'var(--space-2)',
+          }}
+        >
+          <h2 className="vl-heading-card">Initializing local storage</h2>
+          <UiStatusPill label="Starting" tone="warning" pending icon="refresh" />
+        </div>
+        <p className="vl-text-meta">
+          Opening encrypted IndexedDB storage so notes, chats, and files can be saved locally.
+        </p>
+        <UiProgress label="Preparing local workspace storage…" variant="bar" />
+      </section>
+    </div>
   );
 }

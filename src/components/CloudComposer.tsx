@@ -12,6 +12,7 @@ import {
 import type { GroundedDisplay } from '../core/ai/grounding';
 import type { ComposerMode } from '../core/ai/route-policy';
 import { ChatControls, preferLocal } from './ChatControls';
+import { readSetupPreferences } from './OnboardingWizard';
 import { SafeMarkdown } from './SafeMarkdown';
 import { AggregateSelection } from './AggregateSelection';
 import { AggregateReview } from './AggregateReview';
@@ -33,6 +34,8 @@ export interface CloudComposerProps {
   question: string;
   disabled: boolean;
   mode?: ComposerMode | undefined;
+  onModeChange?: ((mode: ComposerMode) => void) | undefined;
+  onEnsureThread?: ((question: string) => Promise<{ id: string; revision: number }>) | undefined;
   parentId?: string | null | undefined;
   regenerateUserId?: string | undefined;
   canStart?: (() => boolean) | undefined;
@@ -57,6 +60,8 @@ export function CloudComposer({
   onActive,
   onChanged,
   mode: controlledMode,
+  onModeChange,
+  onEnsureThread,
   parentId,
   regenerateUserId,
   canStart,
@@ -81,26 +86,43 @@ export function CloudComposer({
   const generation = useRef(0);
   const action = useRef(false);
   const mediaInput = useRef<HTMLInputElement | null>(null);
-  const [routeReady, setRouteReady] = useState(
-    workspace.aiState === 'ready' || workspace.localSynthesisAvailable === true,
+  const expectedModeTransitionRef = useRef<ComposerMode | null>(null);
+  const materializingTargetRef = useRef<{ id: string; revision: number } | 'pending' | null>(null);
+  const prevScopeRef = useRef({
+    thread,
+    revision,
+    mode,
+    parentId,
+    regenerateUserId,
+  });
+  const extNativeReady = (workspace as unknown as { nativeAiReady?: boolean }).nativeAiReady;
+  const deviceNanoReady =
+    Boolean(workspace.deviceSupported) &&
+    workspace.aiState === 'ready' &&
+    (extNativeReady ?? true);
+  const canPreemptOnline = Boolean(
+    (workspace as unknown as { canPreemptIdleOnline?: boolean }).canPreemptIdleOnline,
   );
+  const cloudHostReady = workspace.chatAIIdle || canPreemptOnline;
+  const [routeReady, setRouteReady] = useState(deviceNanoReady);
 
   useEffect(() => {
-    const timer = window.setInterval(
-      () =>
-        setRouteReady(
-          workspace.aiState === 'ready' ||
-            (mode === 'auto' && workspace.localSynthesisAvailable === true),
-        ),
-      250,
-    );
+    const syncRouteReady = () => {
+      const nextNativeReady = (workspace as unknown as { nativeAiReady?: boolean }).nativeAiReady;
+      setRouteReady(
+        Boolean(workspace.deviceSupported) &&
+          workspace.aiState === 'ready' &&
+          (nextNativeReady ?? true),
+      );
+    };
+    syncRouteReady();
+    const timer = window.setInterval(syncRouteReady, 250);
     return () => window.clearInterval(timer);
-  }, [workspace, mode]);
+  }, [workspace]);
 
   const localPreferred = preferLocal(
     mode,
-    workspace.aiState === 'ready' ||
-      (mode === 'auto' && (routeReady || workspace.localSynthesisAvailable === true)),
+    deviceNanoReady && routeReady,
     workspace.cloudAIAvailable,
   );
   const current = (ticket: number) =>
@@ -164,6 +186,54 @@ export function CloudComposer({
   }, [workspace, onActive]);
 
   useEffect(() => {
+    const prev = prevScopeRef.current;
+    prevScopeRef.current = {
+      thread,
+      revision,
+      mode,
+      parentId,
+      regenerateUserId,
+    };
+
+    const parentChanged =
+      prev.parentId !== parentId || prev.regenerateUserId !== regenerateUserId;
+    const modeChanged = prev.mode !== mode;
+    const threadChanged = prev.thread !== thread || prev.revision !== revision;
+
+    if (!parentChanged && !modeChanged && !threadChanged) {
+      return;
+    }
+
+    if (!parentChanged) {
+      const allowedModeStep =
+        !modeChanged || expectedModeTransitionRef.current === mode;
+      const mat = materializingTargetRef.current;
+      const allowedMaterializeStep =
+        !threadChanged ||
+        (prev.revision === 0 &&
+          (mat === 'pending' ||
+            (mat !== null && mat.id === thread && mat.revision === revision)));
+
+      if (allowedModeStep && allowedMaterializeStep) {
+        if (modeChanged && expectedModeTransitionRef.current === mode) {
+          expectedModeTransitionRef.current = null;
+        }
+        if (
+          threadChanged &&
+          mat !== null &&
+          mat !== 'pending' &&
+          mat.id === thread &&
+          mat.revision === revision
+        ) {
+          materializingTargetRef.current = null;
+        }
+        return;
+      }
+    }
+
+    expectedModeTransitionRef.current = null;
+    materializingTargetRef.current = null;
+
     if (controller.current) {
       cancel();
       return;
@@ -193,33 +263,39 @@ export function CloudComposer({
     if (localPreferred && controller.current) cancel();
   }, [localPreferred, cancel]);
 
-  async function prepare() {
+  async function prepare(modeOverride?: ComposerMode) {
+    const targetMode = modeOverride ?? mode;
+    const targetLocalPreferred = preferLocal(
+      targetMode,
+      deviceNanoReady,
+      workspace.cloudAIAvailable,
+    );
     if (
       disabled ||
       busy ||
       action.current ||
-      !workspace.chatAIIdle ||
+      !cloudHostReady ||
       canStart?.() === false ||
       !question.trim() ||
       question.length > CHAT_PROMPT_LIMIT ||
       controller.current ||
-      localPreferred
+      targetLocalPreferred
     ) {
       return;
     }
     const mediaAllowed =
       workspace.cloudMediaAvailable &&
-      mode === 'cloud-only' &&
+      targetMode === 'cloud-only' &&
       !aggregateMode &&
       regenerateUserId === undefined;
     const aggregateAllowed =
       workspace.cloudAggregateAvailable &&
-      mode === 'cloud-only' &&
+      targetMode === 'cloud-only' &&
       parentId === undefined &&
       regenerateUserId === undefined;
     const groundingAllowed =
       workspace.cloudGroundingAvailable === true &&
-      mode === 'cloud-only' &&
+      targetMode === 'cloud-only' &&
       !aggregateMode &&
       media.length === 0 &&
       parentId === undefined &&
@@ -241,9 +317,9 @@ export function CloudComposer({
     ) {
       return;
     }
-    if (mode !== 'sanitize-cloud' && !publicQuestion(question, [])) {
+    if (targetMode !== 'sanitize-cloud' && !publicQuestion(question, [])) {
       setStatus(
-        'Direct cloud review requires a public question up to 2,048 UTF-8 bytes without emails, phone numbers, secrets, or URL query strings. Switch to Sanitize & cloud or edit the draft.',
+        'Direct cloud review requires a public question up to 32,768 UTF-8 bytes without emails, phone numbers, secrets, or URL query strings. Switch to Sanitize & cloud or edit the draft.',
       );
       return;
     }
@@ -269,11 +345,25 @@ export function CloudComposer({
     setCompletedAggregate('');
     setGroundedResult(null);
     try {
+      let targetThread = thread;
+      let targetRevision = revision;
+      if ((!targetThread || targetRevision === 0) && onEnsureThread) {
+        materializingTargetRef.current = 'pending';
+        const ensured = await onEnsureThread(question);
+        materializingTargetRef.current = { id: ensured.id, revision: ensured.revision };
+        if (ticket !== generation.current || lease.signal.aborted) {
+          materializingTargetRef.current = null;
+          return;
+        }
+        targetThread = ensured.id;
+        targetRevision = ensured.revision;
+      }
+      const preferredModel = readSetupPreferences().preferredCloudModel.trim();
       const value = await workspace.prepareCloudAI(
-        thread,
-        revision,
+        targetThread,
+        targetRevision,
         question,
-        mode,
+        targetMode,
         lease.signal,
         mediaAllowed && media.length
           ? { files: media, publicConfirmed: mediaConfirmed }
@@ -284,11 +374,13 @@ export function CloudComposer({
         parentId,
         regenerateUserId,
         groundingSelection,
+        ...(preferredModel ? [preferredModel] : []),
       );
       if (ticket !== generation.current || lease.signal.aborted) return;
       setPreview(value);
       if (value.kind === 'redaction') setPublicText(value.value.question);
     } catch (error) {
+      materializingTargetRef.current = null;
       if (current(ticket)) {
         const code = error instanceof Error ? error.message : '';
         cancel();
@@ -564,7 +656,7 @@ export function CloudComposer({
   }
 
   const onlineSessionLocked =
-    !workspace.chatAIIdle &&
+    !cloudHostReady &&
     workspace.strictState === 'ONLINE_ALLOWED' &&
     !preview &&
     !busy;
@@ -572,7 +664,7 @@ export function CloudComposer({
     ? ''
     : onlineSessionLocked
       ? 'An online session is already open. Return to Device Only to start a new review.'
-      : !workspace.chatAIIdle || canStart?.() === false
+      : !cloudHostReady || canStart?.() === false
         ? 'Finish the active operation before opening online review.'
         : !question.trim()
           ? 'Enter a question in the draft above to open explicit online review.'
@@ -662,6 +754,43 @@ export function CloudComposer({
               tone="privacy"
               icon="shield"
               message="On-device model ready. Use Send privately; no cloud review is needed."
+            />
+          ) : question.trim().length > 0 &&
+            mode !== 'sanitize-cloud' &&
+            !publicQuestion(question, []) ? (
+            <UiBanner
+              tone="warning"
+              icon="shield"
+              message="Direct cloud review requires a public question up to 32,768 UTF-8 bytes without emails, phone numbers, secrets, or URL query strings."
+              action={
+                <UiButton
+                  variant="secondary"
+                  icon="shield"
+                  disabled={
+                    disabled ||
+                    busy ||
+                    action.current ||
+                    !workspace.chatAIIdle ||
+                    canStart?.() === false ||
+                    question.length > CHAT_PROMPT_LIMIT
+                  }
+                  onClick={() => {
+                    expectedModeTransitionRef.current = 'sanitize-cloud';
+                    setMode('sanitize-cloud');
+                    onModeChange?.('sanitize-cloud');
+                    setAggregateMode(false);
+                    setAggregate(null);
+                    setMedia([]);
+                    setMediaConfirmed(false);
+                    setGroundingFeature('none');
+                    setGroundingUrlsText('');
+                    if (mediaInput.current) mediaInput.current.value = '';
+                    void prepare('sanitize-cloud');
+                  }}
+                >
+                  Sanitize &amp; review for Cloud AI
+                </UiButton>
+              }
             />
           ) : null}
 
@@ -785,7 +914,7 @@ export function CloudComposer({
                 disabled ||
                 busy ||
                 action.current ||
-                !workspace.chatAIIdle ||
+                !cloudHostReady ||
                 canStart?.() === false ||
                 !question.trim() ||
                 question.length > CHAT_PROMPT_LIMIT ||
