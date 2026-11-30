@@ -5,6 +5,176 @@ import VaultLensContracts
 import VaultLensCrypto
 import VaultLensPolicy
 
+/// Descriptor for an allowlisted Firebase AI Logic Gemini model displayed in `SettingsScreen` and setup flows.
+public struct CloudModelCatalogEntry: Sendable, Equatable, Identifiable, Hashable {
+    public let id: String
+    public let displayName: String
+    public let summary: String
+    public let seriesTitle: String
+
+    public init(
+        id: String,
+        displayName: String,
+        summary: String,
+        seriesTitle: String
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.summary = summary
+        self.seriesTitle = seriesTitle
+    }
+}
+
+/// Series grouping over `CloudModelAllowlist.allowedModels` for deep-nested Settings exploration.
+public struct CloudModelSeriesGroup: Sendable, Equatable, Identifiable, Hashable {
+    public let id: String
+    public let title: String
+    public let models: [CloudModelCatalogEntry]
+
+    public init(id: String, title: String, models: [CloudModelCatalogEntry]) {
+        self.id = id
+        self.title = title
+        self.models = models
+    }
+}
+
+/// Self-contained catalog helper built directly over `CloudModelAllowlist.allowedModels`.
+public enum SettingsCloudModelCatalog {
+    private static let metadataById: [String: (displayName: String, summary: String, seriesTitle: String)] = [
+        "gemini-4-neon": (
+            "Gemini 4 Neon",
+            "Balanced flagship reasoning & multimodal default",
+            "Gemini 4 Series"
+        ),
+        "gemini-4-carbon": (
+            "Gemini 4 Carbon",
+            "Deep synthesis, structured artifacts & complex analysis",
+            "Gemini 4 Series"
+        ),
+        "gemini-4-hydrogen": (
+            "Gemini 4 Hydrogen",
+            "Ultra-fast low-latency cloud responses",
+            "Gemini 4 Series"
+        ),
+        "gemini-4-argon": (
+            "Gemini 4 Argon",
+            "High-stability enterprise workspace reasoning",
+            "Gemini 4 Series"
+        ),
+        "gemini-3.8-flash": (
+            "Gemini 3.8 Flash",
+            "Fast general-purpose Gemini 3.8 generation",
+            "Gemini 3.8 & 3.5 Series"
+        ),
+        "gemini-3.5-flash-lite": (
+            "Gemini 3.5 Flash-Lite",
+            "Compact high-throughput cloud inference",
+            "Gemini 3.8 & 3.5 Series"
+        ),
+        "gemini-3-flash-preview": (
+            "Gemini 3 Flash Preview",
+            "Universal fallback & responsive preview model",
+            "Gemini 3 Preview Series"
+        ),
+        "gemini-3.1-pro-preview": (
+            "Gemini 3.1 Pro Preview",
+            "Extended analytical reasoning preview",
+            "Gemini 3 Preview Series"
+        ),
+        "gemini-3.1-flash-lite-preview": (
+            "Gemini 3.1 Flash-Lite Preview",
+            "Lightweight low-cost preview tier",
+            "Gemini 3 Preview Series"
+        ),
+    ]
+
+    public static func entry(for modelId: String) -> CloudModelCatalogEntry {
+        if let meta = metadataById[modelId] {
+            return CloudModelCatalogEntry(
+                id: modelId,
+                displayName: meta.displayName,
+                summary: meta.summary,
+                seriesTitle: meta.seriesTitle
+            )
+        }
+        return CloudModelCatalogEntry(
+            id: modelId,
+            displayName: modelId,
+            summary: "Allowlisted Firebase AI Logic model",
+            seriesTitle: "Additional Allowlisted Models"
+        )
+    }
+
+    public static func displayTitle(for modelId: String) -> String {
+        entry(for: modelId).displayName
+    }
+
+    public static var quickTopModels: [CloudModelCatalogEntry] {
+        let preferredIds = [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-3-flash-preview",
+        ]
+        return preferredIds
+            .filter { CloudModelAllowlist.allowedSet.contains($0) }
+            .map { entry(for: $0) }
+    }
+
+    public static var seriesGroups: [CloudModelSeriesGroup] {
+        let gemini4Ids = [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-4-argon",
+        ].filter { CloudModelAllowlist.allowedSet.contains($0) }
+
+        let gemini38And35Ids = [
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+        ].filter { CloudModelAllowlist.allowedSet.contains($0) }
+
+        let gemini3PreviewIds = [
+            "gemini-3-flash-preview",
+            "gemini-3.1-pro-preview",
+            "gemini-3.1-flash-lite-preview",
+        ].filter { CloudModelAllowlist.allowedSet.contains($0) }
+
+        let covered = Set(gemini4Ids + gemini38And35Ids + gemini3PreviewIds)
+        let extraIds = CloudModelAllowlist.allowedModels.filter { !covered.contains($0) }
+
+        var groups: [CloudModelSeriesGroup] = [
+            CloudModelSeriesGroup(
+                id: "gemini-4-series",
+                title: "Gemini 4 Series",
+                models: gemini4Ids.map { entry(for: $0) }
+            ),
+            CloudModelSeriesGroup(
+                id: "gemini-3-8-3-5-series",
+                title: "Gemini 3.8 & 3.5 Series",
+                models: gemini38And35Ids.map { entry(for: $0) }
+            ),
+            CloudModelSeriesGroup(
+                id: "gemini-3-preview-series",
+                title: "Gemini 3 Preview Series",
+                models: gemini3PreviewIds.map { entry(for: $0) }
+            ),
+        ].filter { !$0.models.isEmpty }
+
+        if !extraIds.isEmpty {
+            groups.append(
+                CloudModelSeriesGroup(
+                    id: "additional-series",
+                    title: "Additional Allowlisted Models",
+                    models: extraIds.map { entry(for: $0) }
+                )
+            )
+        }
+
+        return groups
+    }
+}
+
 /// Named workspace profile presets displayed in `SettingsScreen`.
 public struct WorkspaceProfilePreset: Sendable, Equatable, Identifiable, Hashable {
     public let id: String
@@ -37,9 +207,11 @@ public struct WorkspaceProfilePreset: Sendable, Equatable, Identifiable, Hashabl
 }
 
 /// Settings & Privacy Governance screen featuring:
+/// - Google Account & Guided First-Time Setup card
 /// - Appearance picker (`System` / `Light` / `Dark` persisted in `app_settings`)
-/// - `Device Only` default toggle (`DeviceOnlyState`)
+/// - `Device Only` Shield toggle (`DeviceOnlyState`)
 /// - On-Device Apple Intelligence (`FoundationModels`) & Speech readiness card
+/// - Deep-Nested Cloud AI Models Catalog (`Firebase AI Logic` Gemini 4 / 3.8 / 3.5 / 3 Preview series)
 /// - Remote Config routing status (`CloudRoutingSnapshot`) + `"Refresh Routing Policy"` button
 /// - Active `PolicyEpochStore` profile switcher
 /// - `KeyUsageBudget` AES-GCM `2^24` invocation health
@@ -68,9 +240,25 @@ public struct SettingsScreen: View {
     public let onOpenExecutionInspector: (() -> Void)?
     public let onWipeAllLocalData: () -> Void
 
+    public let selectedCloudModelId: String?
+    public let onSelectCloudModel: ((String?) -> Void)?
+    public let isGoogleSignedIn: Bool
+    public let googleAccountLabel: String?
+    public let onGoogleSignIn: (() -> Void)?
+    public let onGoogleSignOut: (() -> Void)?
+    public let onOpenSetupWizard: (() -> Void)?
+
     @State private var customProfileUuidInput: String = ""
     @State private var localProfileError: String?
     @State private var showWipeConfirmation: Bool = false
+    @State private var showFallbackSetupWizard: Bool = false
+    @State private var localSelectedCloudModelId: String?
+
+    @State private var isCloudModelsExpanded: Bool = true
+    @State private var isAllSeriesExpanded: Bool = false
+    @State private var isGemini4SeriesExpanded: Bool = true
+    @State private var isGemini38And35SeriesExpanded: Bool = false
+    @State private var isGemini3PreviewSeriesExpanded: Bool = false
 
     public init(
         themePreference: AppThemePreference,
@@ -91,7 +279,14 @@ public struct SettingsScreen: View {
         onRefreshRoutingPolicy: @escaping () -> Void,
         onSwitchProfile: @escaping (_ profileId: String) throws -> Void,
         onOpenExecutionInspector: (() -> Void)? = nil,
-        onWipeAllLocalData: @escaping () -> Void
+        onWipeAllLocalData: @escaping () -> Void,
+        selectedCloudModelId: String? = nil,
+        onSelectCloudModel: ((String?) -> Void)? = nil,
+        isGoogleSignedIn: Bool = false,
+        googleAccountLabel: String? = nil,
+        onGoogleSignIn: (() -> Void)? = nil,
+        onGoogleSignOut: (() -> Void)? = nil,
+        onOpenSetupWizard: (() -> Void)? = nil
     ) {
         self.themePreference = themePreference
         self.isDeviceOnly = isDeviceOnly
@@ -112,6 +307,14 @@ public struct SettingsScreen: View {
         self.onSwitchProfile = onSwitchProfile
         self.onOpenExecutionInspector = onOpenExecutionInspector
         self.onWipeAllLocalData = onWipeAllLocalData
+        self.selectedCloudModelId = selectedCloudModelId
+        self.onSelectCloudModel = onSelectCloudModel
+        self.isGoogleSignedIn = isGoogleSignedIn
+        self.googleAccountLabel = googleAccountLabel
+        self.onGoogleSignIn = onGoogleSignIn
+        self.onGoogleSignOut = onGoogleSignOut
+        self.onOpenSetupWizard = onOpenSetupWizard
+        self._localSelectedCloudModelId = State(initialValue: selectedCloudModelId)
     }
 
     public var body: some View {
@@ -135,9 +338,13 @@ public struct SettingsScreen: View {
                     .vaultSurfaceCard(accentTone: .safetyGreen)
                 }
 
+                googleAccountAndGuidedSetupCard(trust: trust)
+
                 appearanceAndShieldSection(trust: trust)
 
                 onDeviceCapabilitiesCard(trust: trust)
+
+                deepNestedCloudModelsCard(trust: trust)
 
                 remoteConfigRoutingCard(trust: trust)
 
@@ -150,6 +357,35 @@ public struct SettingsScreen: View {
             .padding(16)
         }
         .background(trust.canvasBackground.ignoresSafeArea())
+        .onChange(of: selectedCloudModelId) { _, updated in
+            localSelectedCloudModelId = updated
+        }
+        .sheet(isPresented: $showFallbackSetupWizard) {
+            FirstTimeSetupWizardSheet(
+                isDeviceOnly: isDeviceOnly,
+                emergencyLocalOnly: emergencyLocalOnly,
+                onDeviceAiStatus: onDeviceAiStatus,
+                routingSnapshot: routingSnapshot,
+                selectedCloudModelId: localSelectedCloudModelId,
+                isGoogleSignedIn: isGoogleSignedIn,
+                googleAccountLabel: googleAccountLabel,
+                themePreference: themePreference,
+                statusMessage: statusMessage,
+                onToggleDeviceOnly: onToggleDeviceOnly,
+                onSelectCloudModel: { modelId in
+                    localSelectedCloudModelId = modelId
+                    onSelectCloudModel?(modelId)
+                },
+                onSignInWithGoogle: {
+                    onGoogleSignIn?()
+                },
+                onSignOutGoogle: onGoogleSignOut,
+                onSelectTheme: onSelectTheme,
+                onSkipOrFinish: {
+                    showFallbackSetupWizard = false
+                }
+            )
+        }
         .alert("Wipe All Local Workspace Data?", isPresented: $showWipeConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button("Wipe Everything", role: .destructive) {
@@ -158,6 +394,101 @@ public struct SettingsScreen: View {
         } message: {
             Text("This permanently erases all local notes, CSV datasets, attachment blobs, chat threads, Sealed Vault records, sync outbox entries, and Keychain keys on this device.")
         }
+    }
+
+    // MARK: - 0. Google Account & Guided Setup Card
+
+    @ViewBuilder
+    private func googleAccountAndGuidedSetupCard(trust: TrustColors) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Google Account & Guided Setup", systemImage: "person.crop.circle.badge.sparkles")
+                    .font(.headline)
+                    .foregroundStyle(trust.primaryInk)
+                Spacer()
+                TrustBadgePill(
+                    label: isGoogleSignedIn ? "Signed In" : "Local Guest",
+                    tone: isGoogleSignedIn ? .cloudBlue : .neutral
+                )
+            }
+
+            if isGoogleSignedIn {
+                HStack(spacing: 10) {
+                    Image(systemName: "person.crop.circle.fill.badge.checkmark")
+                        .font(.title3)
+                        .foregroundStyle(trust.cloudBlue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(googleAccountLabel ?? "Signed in with Google")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(trust.primaryInk)
+                        Text("Connected for end-to-end encrypted Normal-tier sync.")
+                            .font(.caption2)
+                            .foregroundStyle(trust.secondaryInk)
+                    }
+                    Spacer()
+                    if let onGoogleSignOut {
+                        Button(role: .destructive) {
+                            onGoogleSignOut()
+                        } label: {
+                            Text("Sign Out")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(trust.cloudBlueContainer)
+                )
+            } else {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Not signed in to Google")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(trust.primaryInk)
+                        Text("Sign in anytime to enable Normal-tier E2EE sync across devices.")
+                            .font(.caption2)
+                            .foregroundStyle(trust.secondaryInk)
+                    }
+                    Spacer()
+                    Button {
+                        onGoogleSignIn?()
+                    } label: {
+                        Label("Sign in with Google", systemImage: "person.badge.key.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(trust.cloudBlue)
+                    .disabled(isDeviceOnly || onGoogleSignIn == nil)
+                }
+            }
+
+            Divider().overlay(trust.outlineSubtle)
+
+            Button {
+                if let onOpenSetupWizard {
+                    onOpenSetupWizard()
+                } else {
+                    showFallbackSetupWizard = true
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "wand.and.stars")
+                    Text("Open First-Time Setup Wizard")
+                        .fontWeight(.semibold)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                }
+                .font(.subheadline)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.bordered)
+            .tint(trust.cloudBlue)
+        }
+        .vaultSurfaceCard(accentTone: isGoogleSignedIn ? .cloudBlue : nil)
     }
 
     // MARK: - 1. Appearance & Device Only Shield
@@ -197,7 +528,7 @@ public struct SettingsScreen: View {
                     Text(
                         emergencyLocalOnly
                             ? "Enforced by Remote Emergency Local-Only kill-switch."
-                            : "Default ON on cold boot — blocks all Cloud AI, Grounded Search, Cloud Sync, and Remote Config requests."
+                            : "Blocks all Cloud AI, Grounded Search, Cloud Sync, and Remote Config requests when enabled (Auto Hybrid mode is default on new devices)."
                     )
                     .font(.caption)
                     .foregroundStyle(trust.secondaryInk)
@@ -229,20 +560,26 @@ public struct SettingsScreen: View {
                 .foregroundStyle(trust.primaryInk)
 
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: onDeviceAiStatus.isFoundationModelAvailable ? "apple.intelligence" : "checkmark.shield.fill")
-                    .foregroundStyle(trust.safetyGreen)
-                VStack(alignment: .leading, spacing: 2) {
+                Image(systemName: onDeviceAiStatus.isFoundationModelAvailable ? "apple.intelligence" : "exclamationmark.shield.fill")
+                    .foregroundStyle(onDeviceAiStatus.isFoundationModelAvailable ? trust.safetyGreen : trust.vaultAmber)
+                VStack(alignment: .leading, spacing: 3) {
                     Text("Apple FoundationModels")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(trust.primaryInk)
-                    Text(onDeviceAiStatus.displayLabel)
-                        .font(.caption)
-                        .foregroundStyle(trust.secondaryInk)
+                    Text(
+                        onDeviceAiStatus.isFoundationModelAvailable
+                            ? onDeviceAiStatus.displayLabel
+                            : "\(onDeviceAiStatus.displayLabel) — On-Device Only FoundationModels mode is disabled on this device while Auto routes directly to Firebase Cloud when online."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(trust.secondaryInk)
                 }
                 Spacer()
                 TrustBadgePill(
-                    label: onDeviceAiStatus.isFoundationModelAvailable ? "Ready" : "Offline RAG",
-                    tone: .safetyGreen
+                    label: onDeviceAiStatus.isFoundationModelAvailable
+                        ? "Ready"
+                        : "Disabled (Unsupported on Device)",
+                    tone: onDeviceAiStatus.isFoundationModelAvailable ? .safetyGreen : .vaultAmber
                 )
             }
 
@@ -273,6 +610,169 @@ public struct SettingsScreen: View {
             }
         }
         .vaultSurfaceCard()
+    }
+
+    // MARK: - 2B. Deep-Nested Cloud AI Models Catalog
+
+    @ViewBuilder
+    private func deepNestedCloudModelsCard(trust: TrustColors) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Cloud AI Model Selection", systemImage: "cloud.fill")
+                    .font(.headline)
+                    .foregroundStyle(trust.primaryInk)
+                Spacer()
+                if isDeviceOnly {
+                    TrustBadgePill(
+                        label: "Inactive (Device Only)",
+                        systemImage: "checkmark.shield.fill",
+                        tone: .safetyGreen
+                    )
+                } else {
+                    let activeBadge = localSelectedCloudModelId.map { SettingsCloudModelCatalog.displayTitle(for: $0) }
+                        ?? "Auto (\(routingSnapshot.defaultCloudModel))"
+                    TrustBadgePill(
+                        label: activeBadge,
+                        tone: .cloudBlue
+                    )
+                }
+            }
+
+            if isDeviceOnly {
+                Text("Cloud AI Models are inactive while Device Only Shield is ON. Turn off Device Only Shield to select a preferred Firebase AI Logic Gemini model.")
+                    .font(.caption)
+                    .foregroundStyle(trust.secondaryInk)
+            } else {
+                // Level 1 DisclosureGroup
+                DisclosureGroup(
+                    "Cloud AI Models (Firebase AI Logic)",
+                    isExpanded: $isCloudModelsExpanded
+                ) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Divider().overlay(trust.outlineSubtle)
+
+                        cloudModelSelectionRow(
+                            title: "Auto / Default Cloud Model (\(routingSnapshot.defaultCloudModel))",
+                            subtitle: "Follows Remote Routing Policy primary model automatically",
+                            modelId: nil,
+                            trust: trust
+                        )
+
+                        Text("Quick Top Models")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(trust.secondaryInk)
+                            .padding(.top, 2)
+
+                        ForEach(SettingsCloudModelCatalog.quickTopModels) { entry in
+                            cloudModelSelectionRow(
+                                title: entry.displayName,
+                                subtitle: "\(entry.id) · \(entry.summary)",
+                                modelId: entry.id,
+                                trust: trust
+                            )
+                        }
+
+                        // Level 2 Nested DisclosureGroup
+                        DisclosureGroup(
+                            "All Available Cloud Models by Series",
+                            isExpanded: $isAllSeriesExpanded
+                        ) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(SettingsCloudModelCatalog.seriesGroups) { group in
+                                    // Level 3 Nested DisclosureGroup per Series
+                                    DisclosureGroup(
+                                        group.title,
+                                        isExpanded: seriesExpansionBinding(for: group.title)
+                                    ) {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            ForEach(group.models) { model in
+                                                cloudModelSelectionRow(
+                                                    title: model.displayName,
+                                                    subtitle: "\(model.id) · \(model.summary)",
+                                                    modelId: model.id,
+                                                    trust: trust
+                                                )
+                                            }
+                                        }
+                                        .padding(.top, 6)
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(trust.primaryInk)
+                                    .padding(10)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(trust.surfaceElevated)
+                                    )
+                                }
+                            }
+                            .padding(.top, 8)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(trust.primaryInk)
+                        .padding(.top, 4)
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(trust.primaryInk)
+                .tint(trust.cloudBlue)
+            }
+        }
+        .vaultSurfaceCard(accentTone: isDeviceOnly ? .safetyGreen : .cloudBlue)
+    }
+
+    private func seriesExpansionBinding(for seriesTitle: String) -> Binding<Bool> {
+        switch seriesTitle {
+        case "Gemini 4 Series":
+            return $isGemini4SeriesExpanded
+        case "Gemini 3.8 & 3.5 Series":
+            return $isGemini38And35SeriesExpanded
+        case "Gemini 3 Preview Series":
+            return $isGemini3PreviewSeriesExpanded
+        default:
+            return .constant(true)
+        }
+    }
+
+    @ViewBuilder
+    private func cloudModelSelectionRow(
+        title: String,
+        subtitle: String,
+        modelId: String?,
+        trust: TrustColors
+    ) -> some View {
+        let isSelected = (localSelectedCloudModelId == modelId)
+        Button {
+            localSelectedCloudModelId = modelId
+            onSelectCloudModel?(modelId)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(trust.primaryInk)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(trust.secondaryInk)
+                }
+                Spacer()
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(trust.cloudBlue)
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? trust.cloudBlueContainer : trust.surfaceElevated)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(isSelected ? trust.cloudBlueBorder : trust.outlineSubtle, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 3. Remote Config Routing Status
