@@ -39,7 +39,7 @@ import type {Tier} from '../sync/account-scope';
 import { WorkspaceOnlineRuntime } from '../../sw/offline-setup';
 import { createOperation } from '../contracts/runtime';
 import type { OperationContext } from '../contracts/runtime';
-import type { NormalRecord } from '../storage/schema';
+import type { NormalRecord, ReceiptRow } from '../storage/schema';
 import { normalRecord } from '../storage/schema';
 import { openKnowledgeDb } from '../storage/db';
 import type { UpdateReport } from '../../sw/update-coordinator';
@@ -59,7 +59,11 @@ import { SearchService } from './search-service';
 import { PersistentIndex } from './persistent-index';
 import { canUse } from '../contracts/capabilities';
 import type { Capability } from '../contracts/capabilities';
-import {WorkspaceInference} from '../ai/workspace-inference';
+import {WorkspaceInference,extractSearchTerms,hasWorkspaceListIntent,KIND_SYNONYMS} from '../ai/workspace-inference';
+import {buildSanitizedCloudPrompt,refineSanitizedPromptWithLocalAI} from '../ai/protected-cloud-sanitizer';
+import type {CloudSendGateResult,ProtectedMatchItem} from '../ai/protected-cloud-sanitizer';
+import {publicQuestion,redactSensitiveText} from '../ai/redaction';
+import {normalizedSourceText} from './provenance';
 import {deriveSmartTitleSync,isPlaceholderTitle,refineTitleWithModel} from '../ai/auto-title';
 import type {ComposerMode} from '../ai/route-policy';
 import type {ExecutionTrace} from '../ai/execution-trace';
@@ -161,7 +165,7 @@ export class LocalWorkspace {
    loadManifest:(ctx,id,revision)=>runDatasetRetrieve(ctx,rCtx=>this.attachments.csvLoad(rCtx,id,revision)),
    queryDataset:(ctx,manifest,query)=>runDatasetRetrieve(ctx,rCtx=>this.attachments.csvQuery(rCtx,manifest,query)),
   },this.analyticsHandoff):undefined);
-  this.inference=release?.inference?new WorkspaceInference(db,this.online.inferenceRuntime(),{...release.inference,...(analyticsDelegate?{analytics:analyticsDelegate}:{})},async receipt=>this.cleanup(receipt.operationId)):undefined;
+  this.inference=release?.inference?new WorkspaceInference(db,this.online.inferenceRuntime(),{...release.inference,...(analyticsDelegate?{analytics:analyticsDelegate}:{})},async receipt=>this.cleanup(receipt.operationId),signal=>this.vault?this.vault.readUnlockedForLocalAI(signal):Promise.resolve([])):undefined;
   this.drafts=new ChatDrafts(db,this.repo,current);
   this.index=new IndexJobs(db,current,this.repo);
   this.ingestion=new IngestionJobs(db,current,this.repo);
@@ -193,6 +197,19 @@ export class LocalWorkspace {
    this.vault=vault;return vault;
   }).finally(()=>{this.vaultOpening=undefined;});
   return this.vaultOpening;
+ }
+ get vaultUnlocked():boolean{
+  const s=this.vault?.snapshot();
+  return Boolean(s?.unlocked&&!s.pending);
+ }
+ async checkVaultStatus():Promise<{configured:boolean;unlocked:boolean}>{
+  try{
+   const v=await this.openVault();
+   const s=v.snapshot();
+   return {configured:s.configured,unlocked:s.unlocked&&!s.pending};
+  }catch{
+   return {configured:false,unlocked:false};
+  }
  }
  syncSubscribe=(listener:()=>void)=>this.online.sync.subscribe(listener);
  get syncEnabled(){return this.online.sync.enabled;}
@@ -677,6 +694,216 @@ export class LocalWorkspace {
    if(opening?.kind==='inference'){opening.lease.abort();await opening.settled;}
    return this.online.endInference();
   }
+ /** Inspects whether sending a prompt to Cloud AI touches Protected Vault, private records, or sensitive tokens. */
+ async inspectCloudSendRequirement(
+  question:string,
+  threadId?:string,
+  extraOmissions:readonly string[]=[],
+  excludedSourceIds:readonly string[]=[],
+  signal?:AbortSignal,
+ ):Promise<CloudSendGateResult>{
+  if(signal?.aborted||this.lifetime.signal.aborted)throw new Error('CANCELLED');
+  const trimmedQuestion=question.trim();
+  const promptIsPublic=publicQuestion(trimmedQuestion,extraOmissions);
+  const [normalScan,vaultItems]=await Promise.all([
+   this.list(),
+   this.vault?this.vault.readUnlockedForLocalAI(signal).catch(()=>[]):Promise.resolve([]),
+  ]);
+  if(signal?.aborted||this.lifetime.signal.aborted)throw new Error('CANCELLED');
+
+  const terms=extractSearchTerms(trimmedQuestion);
+  const explicitWorkspaceCue=/\b(my|our|vault|protected|private|local|saved|workspace|secrets?)\b/i.test(trimmedQuestion)
+   ||/\b(list|show|summarize|find)\s+(all|every)\b/i.test(trimmedQuestion);
+  const listIntent=explicitWorkspaceCue&&hasWorkspaceListIntent(trimmedQuestion);
+  const vaultCue=/\b(vault|protected|secrets?)\b/i.test(trimmedQuestion);
+
+  let matchedApprovedCount=0;
+  const protectedMatches:ProtectedMatchItem[]=[];
+  const buildExcerpt=(text:string)=>{
+   const compact=text.replace(/\s+/g,' ').trim();
+   return compact.slice(0,360);
+  };
+
+  for(const row of normalScan.records){
+   const meta=row.metadata;
+   if(meta.id===threadId||meta.state!=='active')continue;
+   const norm=normalizedSourceText(row,{});
+   const titleLower=row.payload.title.normalize('NFC').toLocaleLowerCase('und');
+   const tagsLower=row.payload.tags.join(' ').normalize('NFC').toLocaleLowerCase('und');
+   const fields=row.payload.fields as Record<string,unknown>;
+   const fieldBits:string[]=[];
+   for(const key of ['subject','predicate','value','name','email','phone','vendor','status'] as const){
+    const val=fields[key];
+    if(typeof val==='string'&&val)fieldBits.push(val);
+   }
+   const bodyText=[norm??'',...fieldBits].filter(Boolean).join(' ');
+   const bodyLower=bodyText.normalize('NFC').toLocaleLowerCase('und');
+   const kindSynonyms=KIND_SYNONYMS[meta.kind]??[meta.kind];
+   const termMatched=terms.some(term=>
+    titleLower.includes(term)||tagsLower.includes(term)||bodyLower.includes(term)||(explicitWorkspaceCue&&kindSynonyms.includes(term))
+   );
+   if(!termMatched&&!listIntent)continue;
+
+   const egress=meta.policy.egress;
+   if(egress==='APPROVED_CLOUD'){
+    matchedApprovedCount++;
+    continue;
+   }
+   if(egress==='NEVER'||egress==='CIPHERTEXT_ONLY'){
+    const originalExcerpt=buildExcerpt(bodyText||row.payload.title);
+    const redacted=redactSensitiveText(originalExcerpt,extraOmissions);
+    protectedMatches.push({
+     id:meta.id,
+     title:row.payload.title||'Untitled record',
+     tier:egress==='NEVER'?'DEVICE_ONLY':'ENCRYPTED_SYNC',
+     originalExcerpt,
+     sanitizedExcerpt:redacted.redacted,
+     removedFindings:redacted.findings,
+    });
+   }
+  }
+
+  for(const v of vaultItems){
+   const titleLower=v.title.normalize('NFC').toLocaleLowerCase('und');
+   const bodyLower=v.text.normalize('NFC').toLocaleLowerCase('und');
+   const kindSynonyms=KIND_SYNONYMS[v.kind]??[v.kind];
+   const termMatched=terms.some(term=>
+    titleLower.includes(term)||bodyLower.includes(term)||(explicitWorkspaceCue&&kindSynonyms.includes(term))
+   );
+   if(!termMatched&&!listIntent&&!vaultCue)continue;
+
+   const originalExcerpt=buildExcerpt(v.text||v.title);
+   const redacted=redactSensitiveText(originalExcerpt,extraOmissions);
+   protectedMatches.push({
+    id:v.id,
+    title:v.title||'Protected Vault record',
+    tier:'VAULT',
+    originalExcerpt,
+    sanitizedExcerpt:redacted.redacted,
+    removedFindings:redacted.findings,
+   });
+  }
+
+  if(!promptIsPublic){
+   const promptRedaction=redactSensitiveText(trimmedQuestion,extraOmissions);
+   protectedMatches.push({
+    id:'prompt:sensitive',
+    title:'Sensitive prompt content',
+    tier:'PROMPT_SENSITIVE',
+    originalExcerpt:buildExcerpt(trimmedQuestion),
+    sanitizedExcerpt:promptRedaction.redacted,
+    removedFindings:promptRedaction.findings.length>0?promptRedaction.findings:['sensitive-input'],
+   });
+  }
+
+  if(protectedMatches.length===0&&promptIsPublic){
+   return {
+    requiresConfirm:false,
+    reason:'none',
+    matchedApprovedCount,
+    protectedMatches:[],
+    sanitizedPrompt:trimmedQuestion,
+    removedSummary:[],
+    usedOnDeviceAI:false,
+   };
+  }
+
+  const reason:CloudSendGateResult['reason']=protectedMatches.some(m=>m.tier==='VAULT')
+   ?'vault-protected'
+   :protectedMatches.some(m=>m.tier==='DEVICE_ONLY'||m.tier==='ENCRYPTED_SYNC')
+    ?'private-record'
+    :'sensitive-prompt';
+
+  const removedSet=new Set<string>();
+  for(const finding of redactSensitiveText(trimmedQuestion,extraOmissions).findings){
+   removedSet.add(finding);
+  }
+  for(const match of protectedMatches){
+   for(const finding of match.removedFindings){
+    removedSet.add(finding);
+   }
+  }
+
+  const canUseDevice=Boolean(this.inference?.device.enabled&&this.inference.device.state==='ready'&&!this.onlineAllowed&&this.chatAIIdle);
+  const refined=canUseDevice&&this.inference
+   ?await this.withLocalAILease(signal??new AbortController().signal,combined=>
+    refineSanitizedPromptWithLocalAI({
+     question:trimmedQuestion,
+     matches:protectedMatches,
+     excludedIds:excludedSourceIds,
+     extraOmissions,
+     device:this.inference!.device,
+     runtime:this.online.inferenceRuntime(),
+     signal:combined,
+    })
+   ).catch(()=>({
+    sanitizedPrompt:buildSanitizedCloudPrompt(trimmedQuestion,protectedMatches,excludedSourceIds,extraOmissions),
+    usedOnDeviceAI:false,
+   }))
+   :{
+    sanitizedPrompt:buildSanitizedCloudPrompt(trimmedQuestion,protectedMatches,excludedSourceIds,extraOmissions),
+    usedOnDeviceAI:false,
+   };
+
+  return {
+   requiresConfirm:true,
+   reason,
+   matchedApprovedCount,
+   protectedMatches,
+   sanitizedPrompt:refined.sanitizedPrompt,
+   removedSummary:[...removedSet],
+   usedOnDeviceAI:refined.usedOnDeviceAI,
+  };
+ }
+ /** Sends a Cloud AI message directly when no protected/private gate confirmation is needed, or after confirmation. */
+ async sendDirectCloudChat(
+  thread:string,
+  expected:number,
+  question:string,
+  mode:ComposerMode,
+  signal:AbortSignal,
+  onChunk?:(value:string)=>void,
+  options?:{confirmedSanitized?:boolean;parentId?:string|null;regenerateUserId?:string},
+ ):Promise<ReceiptRow>{
+  if(!options?.confirmedSanitized){
+   const gate=await this.inspectCloudSendRequirement(question,thread,[],[],signal);
+   if(gate.requiresConfirm){
+    throw new Error('CONFIRM_REQUIRED');
+   }
+  }
+  const effectiveMode:ComposerMode=options?.confirmedSanitized&&mode==='sanitize-cloud'?'cloud-only':mode;
+  let sent=false;
+  try{
+   const preview=await this.prepareCloudAI(
+    thread,
+    expected,
+    question,
+    effectiveMode,
+    signal,
+    undefined,
+    undefined,
+    options?.parentId,
+    options?.regenerateUserId,
+   );
+   if(preview.kind!=='review'){
+    throw new Error('POLICY_DENIED');
+   }
+   if(preview.prepareRequired){
+    await this.preparePreferredAI();
+   }
+   const ok=await this.approveCloudAI(preview.value.id);
+   if(!ok){
+    throw new Error('POLICY_DENIED');
+   }
+   sent=true;
+   return await this.sendCloudAI(preview.value.id,onChunk);
+  }catch(error){
+   if(!sent){
+    await this.cancelCloudAI().catch(()=>{});
+   }
+   throw error;
+  }
+ }
  get modelDownloadAvailable(){return this.online.modelSetupAvailable;}
  async openModelSetup(signal:AbortSignal){
   return this.openOnline('inference',signal,combined=>this.online.openModelSetup(combined));

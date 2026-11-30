@@ -43,6 +43,7 @@ import {normalizedSourceText} from '../knowledge/provenance';
 import {parseResponsePresentation} from './response-presentation';
 import {bindResponseBlocks} from './response-evidence';
 import type {HostCapturedToolResult,HostRecordEvidence,HostSheetPreview} from './response-evidence';
+import type {UnlockedVaultRagItem} from '../knowledge/vault-workspace';
 
 export interface InferenceRelease{
  device:LocalModelRelease;
@@ -53,10 +54,10 @@ export interface InferenceRelease{
 }
 export type LocalAnswer=Readonly<{text:string;evidence:readonly Source[];epoch:number;partial:boolean;inference:boolean;proposal:MutationPreview|null;trace?:ExecutionTrace;blocks?:readonly BoundResponseBlock[];analyticsResults?:ReadonlyMap<string,AnalyticsResult>}>;
 type Proposal=Parameters<MutationReviewSession['prepare']>[0];
-type MatchedWorkspaceItem=Readonly<{source:Source;title:string;text:string;summaryText:string;metadata:NormalRecord['metadata'];normalizedText:string;dataset?:DatasetPreview;sheetPreview?:HostSheetPreview}>;
+type MatchedWorkspaceItem=Readonly<{source:Source;title:string;text:string;summaryText:string;metadata:NormalRecord['metadata']|null;normalizedText:string;dataset?:DatasetPreview;sheetPreview?:HostSheetPreview;vaultProtected?:boolean;vaultKind?:string}>;
 
 const SEARCHABLE_KINDS=['note','fact','contact','event','task','receipt','project','document','dataset','chat'] as const;
-const KIND_SYNONYMS:Readonly<Record<string,readonly string[]>>={
+export const KIND_SYNONYMS:Readonly<Record<string,readonly string[]>>={
  note:['note','notes','memo'],
  fact:['fact','facts','memory','memories'],
  contact:['contact','contacts','person','email','phone'],
@@ -67,6 +68,7 @@ const KIND_SYNONYMS:Readonly<Record<string,readonly string[]>>={
  document:['document','documents','doc','docs','pdf','file','files'],
  dataset:['dataset','datasets','csv','spreadsheet','spreadsheets','workbook','workbooks','table'],
  chat:['chat','chats','conversation','conversations','thread','threads'],
+ secret:['secret','secrets','password','passwords','credential','credentials','token','tokens','key','keys','vault','protected'],
 };
 const STOPWORDS=new Set([
  'what','which','who','whom','whose','when','where','why','how','is','are','was','were','be','been','being',
@@ -76,7 +78,7 @@ const STOPWORDS=new Set([
  'explain','please','this','that','these','those','there','here','it','its',
 ]);
 
-function extractSearchTerms(question:string):string[]{
+export function extractSearchTerms(question:string):string[]{
  const raw=question.normalize('NFC').toLocaleLowerCase('und').match(/[\p{L}\p{M}\p{N}_]+/gu)??[];
  const unique:string[]=[];
  for(const token of raw){
@@ -93,8 +95,8 @@ function extractSearchTerms(question:string):string[]{
  return unique;
 }
 
-function hasWorkspaceListIntent(question:string):boolean{
- return /\b(notes?|facts?|contacts?|events?|projects?|chats?|conversations?|memories|saved|datasets?|documents?|records?|files?|csv|spreadsheets?|workbooks?|receipts?|tasks?|workspace|everything|all)\b/i.test(question);
+export function hasWorkspaceListIntent(question:string):boolean{
+ return /\b(notes?|facts?|contacts?|events?|projects?|chats?|conversations?|memories|saved|datasets?|documents?|records?|files?|csv|spreadsheets?|workbooks?|receipts?|tasks?|secrets?|vault|protected|workspace|everything|all)\b/i.test(question);
 }
 
 function hasAnalyticsIntent(question:string):boolean{
@@ -344,7 +346,8 @@ function synthesizeExtractiveAnswer(
   }
   const bodyText=item.summaryText||item.normalizedText;
   const excerpt=rankExcerptSentences(bodyText,terms,3);
-  lines.push('',`**${item.title}**: ${excerpt||bodyText.slice(0,500)}`);
+  const displayTitle=item.vaultProtected?`[Protected Vault ${item.vaultKind??'record'}: ${item.title}]`:item.title;
+  lines.push('',`**${displayTitle}**: ${excerpt||bodyText.slice(0,500)}`);
  }
  return lines.join('\n');
 }
@@ -356,7 +359,8 @@ export class WorkspaceInference{
  #opening:AbortController|undefined;
  #review:{context:OperationContext;session:MutationReviewSession}|undefined;
  constructor(private readonly db:KnowledgeDb,private readonly runtime:PrivacyRuntime,private readonly release:InferenceRelease,
-  private readonly cleanup:MutationAuthority['cleanup']){
+  private readonly cleanup:MutationAuthority['cleanup'],
+  private readonly readProtectedVault?:(signal:AbortSignal)=>Promise<readonly import('../knowledge/vault-workspace').UnlockedVaultRagItem[]>){
   this.device=new DeviceHost(release.device,ctx=>this.current(ctx));
  }
  private async current(ctx:OperationContext,requireModel=true){
@@ -422,6 +426,7 @@ export class WorkspaceInference{
   const kinds=[...SEARCHABLE_KINDS];
   const excludeSet=new Set(excludeIds);
   const hitById=new Map<string,{id:string;revision:number;policyVersion:number;score:number}>();
+  const vaultHits=new Map<string,{item:UnlockedVaultRagItem;score:number}>();
   const collect=(hits:readonly {id:string;revision:number;policyVersion:number;score:number}[])=>{
    for(const hit of hits){
     if(excludeSet.has(hit.id))continue;
@@ -430,6 +435,7 @@ export class WorkspaceInference{
    }
   };
   try{
+   const vaultPromise=this.readProtectedVault?this.readProtectedVault(ctx.signal).catch(()=>[] as readonly UnlockedVaultRagItem[]):Promise.resolve([] as readonly UnlockedVaultRagItem[]);
    if(mergedTerms.length>0){
     const primary=await retrieveLocal(repo,ctx,{text:mergedTerms.join(' ').slice(0,512),kinds,limit:8,expandLinked:true});
     collect(primary.results);
@@ -447,7 +453,8 @@ export class WorkspaceInference{
     }
    }
    // Universal structured-field and FTS-fallback scoring across all active NORMAL records.
-   const scanned=await repo.scanLocal(ctx);
+   const [scanned,vaultItems]=await Promise.all([repo.scanLocal(ctx),vaultPromise]);
+   if(ctx.signal.aborted)throw new Error('CANCELLED');
    const listIntent=hasWorkspaceListIntent(question);
    const recentCandidates:Array<{id:string;revision:number;policyVersion:number;updatedAt:string}>=[];
    for(const row of scanned.records){
@@ -478,10 +485,32 @@ export class WorkspaceInference{
      hitById.set(meta.id,{id:meta.id,revision:meta.revision,policyVersion:meta.policy.version,score:nextScore});
     }
    }
-   if(hitById.size===0&&listIntent){
+   // Score unlocked Protected Vault items (note, chat, document, secret) in memory only.
+   const recentVault:UnlockedVaultRagItem[]=[];
+   for(const v of vaultItems){
+    if(excludeSet.has(v.id))continue;
+    recentVault.push(v);
+    if(mergedTerms.length===0)continue;
+    const titleLower=v.title.normalize('NFC').toLocaleLowerCase('und');
+    const bodyLower=v.text.normalize('NFC').toLocaleLowerCase('und');
+    const kindSynonyms=KIND_SYNONYMS[v.kind]??[v.kind];
+    let score=0;
+    for(const term of mergedTerms){
+     if(titleLower.includes(term))score+=4;
+     if(bodyLower.includes(term))score+=2;
+     if(kindSynonyms.some(syn=>syn===term)||term==='vault'||term==='protected')score+=1;
+    }
+    if(score>0){
+     vaultHits.set(v.id,{item:v,score});
+    }
+   }
+   if(hitById.size===0&&vaultHits.size===0&&listIntent){
     recentCandidates.sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)||a.id.localeCompare(b.id));
     for(const rec of recentCandidates.slice(0,5)){
      hitById.set(rec.id,{id:rec.id,revision:rec.revision,policyVersion:rec.policyVersion,score:1});
+    }
+    for(const v of recentVault.slice(0,5)){
+     vaultHits.set(v.id,{item:v,score:1});
     }
    }
    // Also score confirmed CSV / workbook dataset manifests against column labels and analytics intent.
@@ -515,10 +544,42 @@ export class WorkspaceInference{
    if(error instanceof Error&&['STALE_OPERATION','CANCELLED'].includes(error.message))throw error;
    return [];
   }
-  const ranked=[...hitById.values()].sort((a,b)=>b.score-a.score).slice(0,5);
+  type CombinedHit=
+   |{kind:'normal';hit:{id:string;revision:number;policyVersion:number;score:number};score:number}
+   |{kind:'vault';entry:{item:UnlockedVaultRagItem;score:number};score:number};
+  const combined:CombinedHit[]=[
+   ...[...hitById.values()].map(hit=>({kind:'normal' as const,hit,score:hit.score})),
+   ...[...vaultHits.values()].map(entry=>({kind:'vault' as const,entry,score:entry.score})),
+  ];
+  combined.sort((a,b)=>b.score-a.score);
+  const ranked=combined.slice(0,5);
   const store=new DatasetStore(this.db,repo);
   const items:MatchedWorkspaceItem[]=[];
-  for(const hit of ranked){
+  for(const candidate of ranked){
+   if(candidate.kind==='vault'){
+    const v=candidate.entry.item;
+    if(excludeSet.has(v.id))continue;
+    const ref:Source=cleanSource({
+     id:v.id,
+     profileId:ctx.profileId,
+     revision:v.revision,
+     policyVersion:v.policyVersion,
+     ...(v.text.length>0?{offsets:{start:0,end:v.text.length}}:{}),
+    });
+    const text=`[Protected Vault ${v.kind}: ${v.title}]\n${v.text}`.trim();
+    items.push({
+     source:ref,
+     title:v.title,
+     text,
+     summaryText:v.text,
+     metadata:null,
+     normalizedText:v.text,
+     vaultProtected:true,
+     vaultKind:v.kind,
+    });
+    continue;
+   }
+   const hit=candidate.hit;
    if(excludeSet.has(hit.id))continue;
    const row=await repo.read(ctx,hit.id);
    if(!row||row.metadata.revision!==hit.revision||row.metadata.policy.version!==hit.policyVersion||row.metadata.kind==='secret')continue;
@@ -624,6 +685,7 @@ export class WorkspaceInference{
    while(cursor){branch.unshift(cursor);const parent=cursor.parentId;cursor=parent?turns.find(t=>t.id===parent):undefined;}
    const useAgent=promptApiReady&&useTools&&this.release.device.structured();
    const matchedItems=useAgent?[]:await this.retrieveWorkspaceContext(ctx,repo,question,[],[threadId]);
+   const matchedById=new Map(matchedItems.map(item=>[item.source.id,item]));
    const evidenceItems:ContextEvidence[]=matchedItems.map(item=>({source:item.source,text:item.text,essential:false}));
    const selected=assembleLocalContext(branch,evidenceItems,{inputLimit:limit,outputReserve:2048,fixedOverhead:question.length+512,measure:s=>s.length});
    const keptTurns=[...selected.turns];
@@ -718,11 +780,12 @@ export class WorkspaceInference{
     }):await local(ctx,prompt,ctx.signal,timeout);
     if(result.observed!=='ON_DEVICE'||result.blocked||result.finish!=='STOP'||!result.text.trim())throw new Error('MODEL_UNAVAILABLE');
     text=result.text;
-    const matchedSources=keptEvidence.map(e=>e.source);
+    const matchedSources=keptEvidence.map(e=>e.source).filter(s=>!matchedById.get(s.id)?.vaultProtected);
     matchedSourcesForBlocks.push(...matchedSources);
     const combined=[...keptTurns.flatMap(t=>t.evidence),...matchedSources];
     sources=[...new Map(combined.map(s=>[JSON.stringify(s),s])).values()];
-    inference=sources.length===0;
+    const hasRetrievedEvidence=keptEvidence.length>0;
+    inference=sources.length===0&&!hasRetrievedEvidence;
     const allRefs=Array.from(new Set(sources.map(s=>s.id)));
     trace=executionTrace({
      requested:'device-only',
@@ -731,12 +794,12 @@ export class WorkspaceInference{
      firstChunkMs,
      elapsedMs:result.elapsedMs,
      synthesis:false,
-     routeReason:matchedSources.length>0
+     routeReason:hasRetrievedEvidence
       ?(trimmed?'On-device chat with workspace retrieval (context trimmed)':'On-device chat with workspace retrieval')
       :(trimmed?'On-device chat (context trimmed)':'On-device chat'),
      steps:[
       'Verified device-only epoch & policy',
-      matchedSources.length>0?`Retrieved ${matchedSources.length} matching workspace ${matchedSources.length===1?'record':'records'}`:'Checked local workspace (no matching records)',
+      hasRetrievedEvidence?`Retrieved ${keptEvidence.length} matching workspace ${keptEvidence.length===1?'record':'records'}`:'Checked local workspace (no matching records)',
       'Generated on-device Prompt API response',
      ],
      budgetStatus:budget.snapshot().dispatches>=7?'exhausted':'within-budget',
@@ -746,8 +809,8 @@ export class WorkspaceInference{
     });
    }else{
     const started=performance.now();
-    const matchedSources=keptEvidence.map(e=>e.source);
-    const keptItems=matchedItems.filter(item=>matchedSources.some(s=>matchesSource(s,item.source)));
+    const matchedSources=keptEvidence.map(e=>e.source).filter(s=>!matchedById.get(s.id)?.vaultProtected);
+    const keptItems=matchedItems.filter(item=>keptEvidence.some(e=>matchesSource(e.source,item.source)));
     const computedSummaries=new Map<string,string>();
     const mathResult=tryEvaluateLocalMath(question);
     let computedCount=0;
@@ -799,7 +862,7 @@ export class WorkspaceInference{
     const allRefs=Array.from(new Set(sources.map(s=>s.id)));
     const steps=[
      'Verified device-only epoch & policy',
-     matchedSources.length>0?`Retrieved ${matchedSources.length} matching workspace ${matchedSources.length===1?'record':'records'}`:'Searched local workspace (no matching records)',
+     keptItems.length>0?`Retrieved ${keptItems.length} matching workspace ${keptItems.length===1?'record':'records'}`:'Searched local workspace (no matching records)',
     ];
     if(computedCount>0)steps.push(`Computed ${computedCount} deterministic local dataset ${computedCount===1?'aggregation':'aggregations'}`);
     if(mathResult)steps.push('Evaluated exact decimal expression locally');
@@ -822,9 +885,8 @@ export class WorkspaceInference{
     });
    }
    // Bind history and retrieved provenance to exact canonical revisions.
-   sources=sources.map(cleanSource);
+   sources=sources.filter(s=>!matchedById.get(s.id)?.vaultProtected).map(cleanSource);
    const records=new Map<string,HostRecordEvidence>();
-   const matchedById=new Map(matchedItems.map(item=>[item.source.id,item]));
    for(const ref of sources){
     const row=await repo.read(ctx,ref.id);
     const normalizedText=row&&row.metadata.revision===ref.revision&&row.metadata.policy.version===ref.policyVersion?normalizedSourceText(row,ref):null;
