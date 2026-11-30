@@ -143,7 +143,10 @@ export function createExtensionWorkspaceRelease(
         current: () => onlineAllowedBySurface() && baseInference.cloud!.current(),
         // Enable Firebase AI Logic SDK PREFER_ON_DEVICE & PREFER_IN_CLOUD hybrid modes
         // even when Chrome's local Nano 4 weights are not yet installed on this machine.
-        fallbackVerified: () => onlineAllowedBySurface() && hybridFallbackVerified,
+        fallbackVerified: () =>
+          onlineAllowedBySurface() &&
+          (hybridFallbackVerified ||
+            (baseInference.cloud!.fallbackVerified?.('PREFER_ON_DEVICE') ?? true)),
         hybridSetupDestination:
           baseInference.cloud.hybridSetupDestination ?? baseRelease.target.setupDestination,
         ...(baseInference.cloud.live

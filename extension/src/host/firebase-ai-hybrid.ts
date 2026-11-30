@@ -146,9 +146,6 @@ export function cloudTextAdapter(
       payload.config.grounding !== 'none' ||
       payload.config.temperature !== config.temperature ||
       payload.config.maxOutputTokens !== config.maxOutputTokens ||
-      payload.system ||
-      payload.history.length ||
-      payload.snippets.length ||
       payload.attachments.length ||
       payload.tools.length ||
       payload.toolResults.length ||
@@ -157,7 +154,23 @@ export function cloudTextAdapter(
     ) {
       throw new Error('POLICY_DENIED');
     }
-    return payload.query;
+    const maxSnippets = 20;
+    const parts: string[] = [];
+    if (payload.system?.trim()) {
+      parts.push(`System: ${payload.system.trim()}`);
+    }
+    if (payload.snippets.length > 0) {
+      const approved = payload.snippets.slice(0, maxSnippets).map(s => s.trim()).filter(Boolean);
+      if (approved.length > 0) {
+        parts.push(`Context:\n${approved.join('\n---\n')}`);
+      }
+    }
+    if (payload.history.length > 0) {
+      const recent = payload.history.slice(-32).map(h => `${h.role}: ${h.text.slice(0, 32_768)}`);
+      parts.push(recent.join('\n'));
+    }
+    parts.push(payload.query);
+    return parts.join('\n\n');
   }
 
   return Object.freeze({

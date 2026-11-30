@@ -46,6 +46,36 @@
   display: none;
 }
 
+/* Match Web ChatGPT/NexusAI chat shell in narrow 360px Side Panel */
+[data-ext-surface="sidepanel"] .vl-shell,
+[data-ext-surface="sidepanel"] .vl-shell[data-active-section="chats"] {
+  height: auto;
+  max-height: none;
+  overflow: visible;
+}
+
+[data-ext-surface="sidepanel"] .vl-main--chat-full {
+  padding-inline: var(--space-2, 8px);
+}
+
+[data-ext-surface="sidepanel"] .vl-composer-dock {
+  padding: 6px 0 8px;
+}
+
+[data-ext-surface="sidepanel"] .vl-composer-shell {
+  max-width: 100%;
+}
+
+[data-ext-surface="sidepanel"] .vl-plus-popover,
+[data-ext-surface="sidepanel"] .vl-model-popover {
+  max-width: calc(100vw - 24px);
+  width: min(336px, calc(100vw - 24px));
+}
+
+[data-ext-surface="sidepanel"] .vl-starter-pills {
+  justify-content: flex-start;
+}
+
 [data-ext-surface="sidepanel"] .vl-shell__mobile-toggle {
   display: inline-flex;
   min-width: 44px;

@@ -11,6 +11,8 @@ import {
   type ChromeIdentityApi,
 } from './extension-auth';
 
+export const ONLINE_FIREBASE_APP_NAME = 'vaultlens-online';
+
 export type SelectionOutcome =
   | { status: 'selected'; identity: GoogleIdentity }
   | { status: 'cancelled' | 'collision' | 'unavailable' };
@@ -171,6 +173,64 @@ export async function prepareSessionServices() {
       return db;
     },
   };
+}
+
+const PERSISTED_AUTH_READY_TIMEOUT_MS = 2500;
+
+export function readGoogleProfileMetadata(user: User | null): {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  photoURL: string | null;
+} | null {
+  const identity = selectedGoogleIdentity(user);
+  if (!identity || !user) return null;
+  const googleProvider = user.providerData.find(p => p.providerId === 'google.com');
+  const clean = (v?: string | null) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  return Object.freeze({
+    uid: identity.uid,
+    email: clean(user.email) ?? clean(googleProvider?.email),
+    displayName: clean(user.displayName) ?? clean(googleProvider?.displayName),
+    photoURL: clean(user.photoURL) ?? clean(googleProvider?.photoURL),
+  });
+}
+
+export async function waitForPersistedGoogleUser(
+  auth: Auth,
+  signal?: AbortSignal,
+): Promise<{
+  identity: GoogleIdentity;
+  profile: { uid: string; email: string | null; displayName: string | null; photoURL: string | null };
+} | null> {
+  if (signal?.aborted) return null;
+  if (typeof auth.authStateReady === 'function') {
+    await new Promise<void>(resolve => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, PERSISTED_AUTH_READY_TIMEOUT_MS);
+      signal?.addEventListener('abort', finish, { once: true });
+      auth.authStateReady().then(finish, finish);
+    });
+  }
+  if (signal?.aborted) return null;
+  const user = auth.currentUser;
+  const identity = selectedGoogleIdentity(user);
+  if (!identity) return null;
+  const profile =
+    readGoogleProfileMetadata(user) ??
+    Object.freeze({
+      uid: identity.uid,
+      email: user?.email ?? null,
+      displayName: user?.displayName ?? null,
+      photoURL: user?.photoURL ?? null,
+    });
+  return { identity, profile };
 }
 
 export { getExtensionAuth };
