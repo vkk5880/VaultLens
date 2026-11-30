@@ -164,6 +164,8 @@ data class ChatTurnRequest(
     val singleTurnPublicNoTools: Boolean = false,
     val redactionApplied: Boolean = false,
     val targetModelOverride: String? = null,
+    val allowProtectedLocalAi: Boolean = false,
+    val thinkingMode: String = "AUTO",
 )
 
 /**
@@ -302,8 +304,18 @@ class HybridChatOrchestrator(
                             val trace = buildTrace(key, request.mode, null, ObservedInferenceSource.UNKNOWN, decision.reason, effectiveRedactionApplied, 0, null, startMs, TraceStatus.BLOCKED)
                             return@withContext publishTerminal(key, ChatRunEvent.Blocked(key, decision.reason, null, trace))
                         }
-                    sdkMode = selectedSdkMode
-                    runState.sdkMode = selectedSdkMode
+                    val isLocalWithoutCloudFallback =
+                        selectedSdkMode == RequestedSdkMode.ONLY_ON_DEVICE ||
+                            (selectedSdkMode == RequestedSdkMode.PREFER_ON_DEVICE &&
+                                (!modeAllowsCloud || effectiveChatLocalOnly || request.strictDeviceOnly || !request.cloudReady || request.cloudGrant == null))
+                    val allowProtectedLocalContext = request.allowProtectedLocalAi && isLocalWithoutCloudFallback
+                    val effectiveSdkMode = if (allowProtectedLocalContext) {
+                        RequestedSdkMode.ONLY_ON_DEVICE
+                    } else {
+                        selectedSdkMode
+                    }
+                    sdkMode = effectiveSdkMode
+                    runState.sdkMode = effectiveSdkMode
 
                     val ctx = OperationContext(
                         operationId = UUID.randomUUID().toString(),
@@ -315,7 +327,7 @@ class HybridChatOrchestrator(
                         deadlineElapsedMs = startMs + 30_000L,
                     )
                     ctxDeadlineElapsedMs = ctx.deadlineElapsedMs
-                    val retrievalScope = if (selectedSdkMode == RequestedSdkMode.ONLY_ON_DEVICE) {
+                    val retrievalScope = if (effectiveSdkMode == RequestedSdkMode.ONLY_ON_DEVICE || allowProtectedLocalContext) {
                         RetrievalScope.LOCAL_READ
                     } else {
                         RetrievalScope.CLOUD_ELIGIBLE
@@ -330,6 +342,34 @@ class HybridChatOrchestrator(
                         val table = EvidenceTable(request.profileId, epoch)
                         evidenceTable = table
                         withContext(Dispatchers.IO) {
+                            suspend fun executeRetrievalTool(toolName: String, args: Map<String, JsonPrimitive>) {
+                                if (allowProtectedLocalContext) {
+                                    try {
+                                        toolRegistry.execute(
+                                            ctx = ctx,
+                                            toolName = toolName,
+                                            args = args,
+                                            retrievalScope = retrievalScope,
+                                            evidenceTable = table,
+                                            vaultAccess = request.vaultAccess,
+                                        )
+                                    } catch (_: PolicyDeniedException) {
+                                        return
+                                    }
+                                } else {
+                                    toolRegistry.execute(
+                                        ctx = ctx,
+                                        toolName = toolName,
+                                        args = args,
+                                        retrievalScope = retrievalScope,
+                                        evidenceTable = table,
+                                        vaultAccess = request.vaultAccess,
+                                    )
+                                }
+                                toolCount++
+                                runState.toolCount = toolCount
+                            }
+
                             loadScopedRecordEvidence(
                                 profileId = request.profileId,
                                 expectedEpoch = epoch,
@@ -340,16 +380,10 @@ class HybridChatOrchestrator(
                             )
 
                             if (classification.searchTerms.isNotEmpty() && toolCount < MAX_TOOL_HOPS) {
-                                toolRegistry.execute(
-                                    ctx = ctx,
+                                executeRetrievalTool(
                                     toolName = "search_memory",
                                     args = mapOf("query" to JsonPrimitive(classification.searchTerms.joinToString(" "))),
-                                    retrievalScope = retrievalScope,
-                                    evidenceTable = table,
-                                    vaultAccess = request.vaultAccess,
                                 )
-                                toolCount++
-                                runState.toolCount = toolCount
                             }
 
                             // Multi-keyword fallback when implicit-AND FTS query found zero exact conjunction hits
@@ -359,16 +393,10 @@ class HybridChatOrchestrator(
                                     .take(MAX_TOOL_HOPS - toolCount)
                                 for (term in candidateTerms) {
                                     if (toolCount >= MAX_TOOL_HOPS) break
-                                    toolRegistry.execute(
-                                        ctx = ctx,
+                                    executeRetrievalTool(
                                         toolName = "search_memory",
                                         args = mapOf("query" to JsonPrimitive(term)),
-                                        retrievalScope = retrievalScope,
-                                        evidenceTable = table,
-                                        vaultAccess = request.vaultAccess,
                                     )
-                                    toolCount++
-                                    runState.toolCount = toolCount
                                 }
                             }
 
@@ -382,16 +410,10 @@ class HybridChatOrchestrator(
                                 } else {
                                     mapOf("limit" to JsonPrimitive(MAX_GROUNDED_EVIDENCE_ITEMS))
                                 }
-                                toolRegistry.execute(
-                                    ctx = ctx,
+                                executeRetrievalTool(
                                     toolName = "query_records",
                                     args = kindArg,
-                                    retrievalScope = retrievalScope,
-                                    evidenceTable = table,
-                                    vaultAccess = request.vaultAccess,
                                 )
-                                toolCount++
-                                runState.toolCount = toolCount
                             }
 
                             verifyCitations(
@@ -404,7 +426,7 @@ class HybridChatOrchestrator(
                         }
                     }
 
-                    val inputPolicy = if (selectedSdkMode == RequestedSdkMode.ONLY_ON_DEVICE) {
+                    val inputPolicy = if (effectiveSdkMode == RequestedSdkMode.ONLY_ON_DEVICE) {
                         RecordPolicy(
                             storage = if (request.vaultActive) StorageTier.VAULT else StorageTier.NORMAL,
                             egress = EgressPolicy.NEVER,
@@ -421,6 +443,7 @@ class HybridChatOrchestrator(
                         imageInput = request.imageInput,
                         richResponsesEnabled = request.richResponsesEnabled,
                         groundedEvidence = promptEvidence,
+                        thinkingMode = request.thinkingMode,
                     )
 
                     val effectiveModelId = request.targetModelOverride
@@ -431,7 +454,7 @@ class HybridChatOrchestrator(
                         }
                         ?: request.routingConfig.cloudModelId
 
-                    val effectiveGrant = if (modeAllowsCloud && selectedSdkMode != RequestedSdkMode.ONLY_ON_DEVICE) {
+                    val effectiveGrant = if (modeAllowsCloud && effectiveSdkMode != RequestedSdkMode.ONLY_ON_DEVICE) {
                         request.cloudGrant
                     } else {
                         null
@@ -440,7 +463,7 @@ class HybridChatOrchestrator(
                     adapter.stream(
                         request = HybridInferenceRequest(
                             context = ctx,
-                            requestedMode = selectedSdkMode,
+                            requestedMode = effectiveSdkMode,
                             modelId = effectiveModelId,
                             prompt = boundedPrompt,
                             inputPolicy = inputPolicy,
@@ -491,7 +514,7 @@ class HybridChatOrchestrator(
                         }
                     }
                     val finalText = previewBuilder.toString()
-                    val trace = buildTrace(key, request.mode, selectedSdkMode, observedSource, decision.reason, effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.COMPLETED)
+                    val trace = buildTrace(key, request.mode, effectiveSdkMode, observedSource, decision.reason, effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.COMPLETED)
                     publishTerminal(
                         key,
                         ChatRunEvent.Completed(
@@ -717,10 +740,21 @@ class HybridChatOrchestrator(
         imageInput: LocalImageInput?,
         richResponsesEnabled: Boolean = true,
         groundedEvidence: List<OpaqueEvidenceHandle> = emptyList(),
+        thinkingMode: String = "AUTO",
     ): String {
+        val staticInstructions = buildList {
+            if (richResponsesEnabled) {
+                add(RICH_RESPONSE_SCHEMA_GUIDE)
+            }
+            when (thinkingMode.trim().uppercase()) {
+                "FAST" -> add(THINKING_DIRECTIVE_FAST)
+                "DEEP" -> add(THINKING_DIRECTIVE_DEEP)
+            }
+        }.joinToString("\n\n")
+
         val recent = capHistoryBudget(history.takeLast(6), MAX_HISTORY_CHARS)
         val imgNote = imageInput?.let { "[Image:${it.mime} ${it.width}x${it.height}] " } ?: ""
-        val convoBody = if (recent.isBlank()) "$imgNote$prompt" else "$recent\nUser: $imgNote$prompt"
+        val currentTurn = if (recent.isBlank()) "$imgNote$prompt" else "User: $imgNote$prompt"
 
         val evidenceBlock = if (groundedEvidence.isEmpty()) {
             ""
@@ -746,15 +780,22 @@ class HybridChatOrchestrator(
                     append(safeSnippet)
                     append('\n')
                 }
-                append('\n')
-            }
+            }.trimEnd()
         }
 
-        val groundedConvo = "$evidenceBlock$convoBody"
-        return if (richResponsesEnabled) {
-            "$RICH_RESPONSE_SCHEMA_GUIDE\n\n$groundedConvo"
+        // Ordered for Gemini prefix caching in Cloud and accurate local grounding on Gemini Nano 4:
+        // 1) Static instructions, 2) Conversation history, 3) Grounded Local Evidence + current user prompt.
+        val tailBlock = when {
+            evidenceBlock.isNotBlank() && recent.isNotBlank() -> "$recent\n\n$evidenceBlock\n\n$currentTurn"
+            evidenceBlock.isNotBlank() -> "$evidenceBlock\n\n$currentTurn"
+            recent.isNotBlank() -> "$recent\n$currentTurn"
+            else -> currentTurn
+        }
+
+        return if (staticInstructions.isNotBlank()) {
+            "$staticInstructions\n\n$tailBlock"
         } else {
-            groundedConvo
+            tailBlock
         }
     }
 
@@ -985,6 +1026,12 @@ class HybridChatOrchestrator(
             "SAFETY_BLOCKED" -> "Gemini declined to generate a response due to safety policy."
             else -> "Unable to complete AI generation right now. Please try again."
         }
+
+        const val THINKING_DIRECTIVE_FAST =
+            "[Response Style: Fast]\nGive a direct, concise answer right away. Keep explanations brief and skip unnecessary preamble."
+
+        const val THINKING_DIRECTIVE_DEEP =
+            "[Response Style: Deep Analysis]\nThink step by step, verify edge cases and local evidence carefully, and provide a thorough, well-structured answer."
 
         const val RICH_RESPONSE_SCHEMA_GUIDE = """[VaultLens Rich Response Schema v1]
 Write clear, well-structured Markdown first (headings, bullet points, Markdown tables, and fenced code blocks) so prose streams smoothly.

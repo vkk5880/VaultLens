@@ -1,8 +1,5 @@
 package com.vaultlens.core.ai
 
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.GroundingMetadata
 import com.google.firebase.ai.type.Tool
 import com.vaultlens.core.contracts.EgressPolicy
@@ -13,6 +10,7 @@ import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.PublicQuestionGuard
 import com.vaultlens.core.policy.ScopedEffect
+import kotlinx.coroutines.delay
 
 data class GroundedSuggestion(
     val queryText: String,
@@ -59,29 +57,40 @@ object FirebaseGroundedSearchPort : GroundedSearchPort {
         publicPrompt: String,
         includeUrlContext: Boolean,
     ): GroundedQueryResult {
-        val ai = Firebase.ai(
-            backend = GenerativeBackend.googleAI(),
-            useLimitedUseAppCheckTokens = true,
-        )
+        val ai = FirebaseHybridTransportPort.firebaseAi()
+        val resolvedModelId = RemoteRoutingConfig.resolveSdkExecutableModelId(modelId)
         val tools = buildList {
             add(Tool.googleSearch())
             if (includeUrlContext) {
                 add(Tool.urlContext())
             }
         }
-        val response = try {
+        suspend fun execute(targetModel: String) =
             ai.generativeModel(
-                modelName = modelId,
+                modelName = targetModel,
                 tools = tools,
             ).generateContent(publicPrompt)
+
+        val response = try {
+            execute(resolvedModelId)
         } catch (t: Throwable) {
-            if (modelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
+            if (FirebaseHybridTransportPort.isTransientUnavailable(t)) {
+                delay(FirebaseHybridTransportPort.TRANSIENT_RETRY_BACKOFF_MS)
+                try {
+                    execute(resolvedModelId)
+                } catch (retryError: Throwable) {
+                    if (resolvedModelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
+                        FirebaseHybridTransportPort.isModelUnavailableForFallback(retryError)
+                    ) {
+                        execute(FirebaseHybridTransportPort.fallbackModelFor(resolvedModelId))
+                    } else {
+                        throw retryError
+                    }
+                }
+            } else if (resolvedModelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
                 FirebaseHybridTransportPort.isModelUnavailableForFallback(t)
             ) {
-                ai.generativeModel(
-                    modelName = RemoteRoutingConfig.DEFAULT_CLOUD_MODEL,
-                    tools = tools,
-                ).generateContent(publicPrompt)
+                execute(FirebaseHybridTransportPort.fallbackModelFor(resolvedModelId))
             } else {
                 throw t
             }

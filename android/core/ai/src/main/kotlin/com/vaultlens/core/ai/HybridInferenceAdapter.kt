@@ -5,6 +5,7 @@ package com.vaultlens.core.ai
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.google.firebase.Firebase
+import com.google.firebase.ai.FirebaseAI
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.InferenceMode
 import com.google.firebase.ai.InferenceSource
@@ -28,7 +29,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
@@ -78,6 +81,18 @@ interface HybridTransportPort {
 }
 
 object FirebaseHybridTransportPort : HybridTransportPort {
+    internal const val TRANSIENT_RETRY_BACKOFF_MS = 350L
+
+    @Volatile
+    private var cachedAi: FirebaseAI? = null
+
+    internal fun firebaseAi(): FirebaseAI = cachedAi ?: synchronized(this) {
+        cachedAi ?: Firebase.ai(
+            backend = GenerativeBackend.googleAI(),
+            useLimitedUseAppCheckTokens = true,
+        ).also { cachedAi = it }
+    }
+
     private fun toSdkMode(mode: RequestedSdkMode): InferenceMode = when (mode) {
         RequestedSdkMode.ONLY_ON_DEVICE -> InferenceMode.ONLY_ON_DEVICE
         RequestedSdkMode.ONLY_IN_CLOUD -> InferenceMode.ONLY_IN_CLOUD
@@ -92,12 +107,9 @@ object FirebaseHybridTransportPort : HybridTransportPort {
     }
 
     private fun buildModel(mode: RequestedSdkMode, modelId: String): GenerativeModel {
-        val ai = Firebase.ai(
-            backend = GenerativeBackend.googleAI(),
-            useLimitedUseAppCheckTokens = true,
-        )
-        return ai.generativeModel(
-            modelName = modelId,
+        val resolvedModelId = RemoteRoutingConfig.resolveSdkExecutableModelId(modelId)
+        return firebaseAi().generativeModel(
+            modelName = resolvedModelId,
             onDeviceConfig = OnDeviceConfig(mode = toSdkMode(mode)),
         )
     }
@@ -146,14 +158,116 @@ object FirebaseHybridTransportPort : HybridTransportPort {
         return false
     }
 
+    internal fun isTransientUnavailable(throwable: Throwable): Boolean {
+        if (throwable is CancellationException) return false
+        val chain = generateSequence(throwable) { it.cause }.take(6)
+        for (cause in chain) {
+            val msg = cause.message?.lowercase().orEmpty()
+            if (
+                msg.contains("unavailable") ||
+                msg.contains("service unavailable") ||
+                msg.contains("overloaded") ||
+                Regex("""\b503\b""").containsMatchIn(msg)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
     internal fun fallbackModelFor(modelId: String): String {
         val lower = modelId.lowercase()
         val preferred = if (lower.contains("carbon") || lower.contains("argon") || lower.contains("pro")) {
-            RemoteRoutingConfig.DEFAULT_CLOUD_ADVANCED_MODEL
+            RemoteRoutingConfig.resolveSdkExecutableModelId(RemoteRoutingConfig.DEFAULT_CLOUD_ADVANCED_MODEL)
         } else {
-            RemoteRoutingConfig.DEFAULT_CLOUD_MODEL
+            RemoteRoutingConfig.resolveSdkExecutableModelId(RemoteRoutingConfig.DEFAULT_CLOUD_MODEL)
         }
-        return if (preferred == modelId) RemoteRoutingConfig.DEFAULT_CLOUD_MODEL else preferred
+        val resolvedInput = RemoteRoutingConfig.resolveSdkExecutableModelId(modelId)
+        return if (preferred == resolvedInput) {
+            RemoteRoutingConfig.resolveSdkExecutableModelId(RemoteRoutingConfig.DEFAULT_CLOUD_MODEL)
+        } else {
+            preferred
+        }
+    }
+
+    private suspend fun <T> executeWithRetryAndFallback(
+        mode: RequestedSdkMode,
+        modelId: String,
+        call: suspend (String) -> T,
+    ): T {
+        val resolvedModelId = RemoteRoutingConfig.resolveSdkExecutableModelId(modelId)
+        val canRetryTransient = mode != RequestedSdkMode.ONLY_ON_DEVICE
+        return try {
+            call(resolvedModelId)
+        } catch (t: Throwable) {
+            if (canRetryTransient && isTransientUnavailable(t)) {
+                delay(TRANSIENT_RETRY_BACKOFF_MS)
+                try {
+                    call(resolvedModelId)
+                } catch (retryError: Throwable) {
+                    if (resolvedModelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL && isModelUnavailableForFallback(retryError)) {
+                        call(fallbackModelFor(resolvedModelId))
+                    } else {
+                        throw retryError
+                    }
+                }
+            } else if (resolvedModelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL && isModelUnavailableForFallback(t)) {
+                call(fallbackModelFor(resolvedModelId))
+            } else {
+                throw t
+            }
+        }
+    }
+
+    private suspend fun FlowCollector<HybridStreamChunk>.emitStreamWithRetryAndFallback(
+        mode: RequestedSdkMode,
+        modelId: String,
+        streamBlock: suspend (String, suspend (String, ObservedInferenceSource) -> Unit) -> Unit,
+    ) {
+        val resolvedModelId = RemoteRoutingConfig.resolveSdkExecutableModelId(modelId)
+        val canRetryTransient = mode != RequestedSdkMode.ONLY_ON_DEVICE
+        var emittedAny = false
+        val emitter: suspend (String, ObservedInferenceSource) -> Unit = { textDelta, source ->
+            emittedAny = true
+            emit(
+                HybridStreamChunk(
+                    textDelta = textDelta,
+                    observedSource = source,
+                    isFinal = false,
+                )
+            )
+        }
+        var fallbackModel: String? = null
+        try {
+            streamBlock(resolvedModelId, emitter)
+        } catch (t: Throwable) {
+            if (!emittedAny && canRetryTransient && isTransientUnavailable(t)) {
+                delay(TRANSIENT_RETRY_BACKOFF_MS)
+                try {
+                    streamBlock(resolvedModelId, emitter)
+                } catch (retryError: Throwable) {
+                    if (!emittedAny &&
+                        resolvedModelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
+                        isModelUnavailableForFallback(retryError)
+                    ) {
+                        fallbackModel = fallbackModelFor(resolvedModelId)
+                    } else {
+                        throw retryError
+                    }
+                }
+            } else if (!emittedAny &&
+                resolvedModelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
+                isModelUnavailableForFallback(t)
+            ) {
+                fallbackModel = fallbackModelFor(resolvedModelId)
+            } else {
+                throw t
+            }
+        }
+        val fallbackId = fallbackModel
+        if (fallbackId != null) {
+            streamBlock(fallbackId, emitter)
+        }
     }
 
     override suspend fun generate(
@@ -161,14 +275,8 @@ object FirebaseHybridTransportPort : HybridTransportPort {
         modelId: String,
         prompt: String,
     ): Pair<String, ObservedInferenceSource> {
-        val response = try {
-            buildModel(mode, modelId).generateContent(prompt)
-        } catch (t: Throwable) {
-            if (modelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL && isModelUnavailableForFallback(t)) {
-                buildModel(mode, fallbackModelFor(modelId)).generateContent(prompt)
-            } else {
-                throw t
-            }
+        val response = executeWithRetryAndFallback(mode, modelId) { targetModel ->
+            buildModel(mode, targetModel).generateContent(prompt)
         }
         return (response.text ?: "") to mapSource(response.inferenceSource)
     }
@@ -185,14 +293,8 @@ object FirebaseHybridTransportPort : HybridTransportPort {
                 image(bitmap)
                 text(prompt)
             }
-            val response = try {
-                buildModel(mode, modelId).generateContent(multimodalContent)
-            } catch (t: Throwable) {
-                if (modelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL && isModelUnavailableForFallback(t)) {
-                    buildModel(mode, fallbackModelFor(modelId)).generateContent(multimodalContent)
-                } else {
-                    throw t
-                }
+            val response = executeWithRetryAndFallback(mode, modelId) { targetModel ->
+                buildModel(mode, targetModel).generateContent(multimodalContent)
             }
             return (response.text ?: "") to mapSource(response.inferenceSource)
         } finally {
@@ -205,40 +307,9 @@ object FirebaseHybridTransportPort : HybridTransportPort {
         modelId: String,
         prompt: String,
     ): Flow<HybridStreamChunk> = flow {
-        var emittedAny = false
-        var retryFallbackModel: String? = null
-        try {
-            val model = buildModel(mode, modelId)
-            model.generateContentStream(prompt).collect { chunk ->
-                emittedAny = true
-                emit(
-                    HybridStreamChunk(
-                        textDelta = chunk.text ?: "",
-                        observedSource = mapSource(chunk.inferenceSource),
-                        isFinal = false,
-                    )
-                )
-            }
-        } catch (t: Throwable) {
-            if (!emittedAny &&
-                modelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
-                isModelUnavailableForFallback(t)
-            ) {
-                retryFallbackModel = fallbackModelFor(modelId)
-            } else {
-                throw t
-            }
-        }
-        val fallbackId = retryFallbackModel
-        if (fallbackId != null) {
-            buildModel(mode, fallbackId).generateContentStream(prompt).collect { chunk ->
-                emit(
-                    HybridStreamChunk(
-                        textDelta = chunk.text ?: "",
-                        observedSource = mapSource(chunk.inferenceSource),
-                        isFinal = false,
-                    )
-                )
+        emitStreamWithRetryAndFallback(mode, modelId) { targetModel, emitter ->
+            buildModel(mode, targetModel).generateContentStream(prompt).collect { chunk ->
+                emitter(chunk.text ?: "", mapSource(chunk.inferenceSource))
             }
         }
     }
@@ -255,40 +326,9 @@ object FirebaseHybridTransportPort : HybridTransportPort {
                 image(bitmap)
                 text(prompt)
             }
-            var emittedAny = false
-            var retryFallbackModel: String? = null
-            try {
-                val model = buildModel(mode, modelId)
-                model.generateContentStream(multimodalContent).collect { chunk ->
-                    emittedAny = true
-                    emit(
-                        HybridStreamChunk(
-                            textDelta = chunk.text ?: "",
-                            observedSource = mapSource(chunk.inferenceSource),
-                            isFinal = false,
-                        )
-                    )
-                }
-            } catch (t: Throwable) {
-                if (!emittedAny &&
-                    modelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
-                    isModelUnavailableForFallback(t)
-                ) {
-                    retryFallbackModel = fallbackModelFor(modelId)
-                } else {
-                    throw t
-                }
-            }
-            val fallbackId = retryFallbackModel
-            if (fallbackId != null) {
-                buildModel(mode, fallbackId).generateContentStream(multimodalContent).collect { chunk ->
-                    emit(
-                        HybridStreamChunk(
-                            textDelta = chunk.text ?: "",
-                            observedSource = mapSource(chunk.inferenceSource),
-                            isFinal = false,
-                        )
-                    )
+            emitStreamWithRetryAndFallback(mode, modelId) { targetModel, emitter ->
+                buildModel(mode, targetModel).generateContentStream(multimodalContent).collect { chunk ->
+                    emitter(chunk.text ?: "", mapSource(chunk.inferenceSource))
                 }
             }
         } finally {
