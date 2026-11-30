@@ -184,6 +184,7 @@ sealed interface BoundedReadOutcome {
         val bytes: ByteArray,
         val imageWidth: Int? = null,
         val imageHeight: Int? = null,
+        val thumbnailBytes: ByteArray? = null,
     ) : BoundedReadOutcome {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -192,7 +193,10 @@ sealed interface BoundedReadOutcome {
                 mimeType == other.mimeType &&
                 bytes.contentEquals(other.bytes) &&
                 imageWidth == other.imageWidth &&
-                imageHeight == other.imageHeight
+                imageHeight == other.imageHeight &&
+                (thumbnailBytes == null && other.thumbnailBytes == null ||
+                    thumbnailBytes != null && other.thumbnailBytes != null &&
+                    thumbnailBytes.contentEquals(other.thumbnailBytes))
         }
 
         override fun hashCode(): Int {
@@ -201,6 +205,7 @@ sealed interface BoundedReadOutcome {
             result = 31 * result + bytes.contentHashCode()
             result = 31 * result + (imageWidth ?: 0)
             result = 31 * result + (imageHeight ?: 0)
+            result = 31 * result + (thumbnailBytes?.contentHashCode() ?: 0)
             return result
         }
     }
@@ -325,6 +330,7 @@ class BoundedAttachmentReader(
                     bytes = bytes,
                 )
                 var finalBytes = bytes
+                var thumbnailBytes: ByteArray? = null
 
                 val bounds = if (decodeImageBounds) {
                     val decoded = imageBoundsDecoder.decodeBounds(bytes)
@@ -336,15 +342,20 @@ class BoundedAttachmentReader(
                         )
                         return@withContext BoundedReadOutcome.InvalidInput()
                     }
+                    val exifOrientation = readExifOrientation(bytes)
+                    val requiresExifRotation = exifOrientation != ExifInterface.ORIENTATION_NORMAL &&
+                        exifOrientation != ExifInterface.ORIENTATION_UNDEFINED
                     val decodedBytes = decoded.width.toLong() * decoded.height.toLong() * 4L
                     val withinLimits = decoded.width <= MAX_IMAGE_DIMENSION &&
                         decoded.height <= MAX_IMAGE_DIMENSION &&
                         decodedBytes <= MAX_DECODED_IMAGE_BYTES
                     val isFastPathJpegOrPng = withinLimits &&
+                        !requiresExifRotation &&
                         (safeMime == "image/jpeg" || safeMime == "image/png") &&
                         !hasNonJpegPngImageMagic(bytes)
 
                     if (isFastPathJpegOrPng) {
+                        thumbnailBytes = generateThumbnailFromBytes(bytes, decoded)
                         decoded
                     } else {
                         if (decoded.width > MAX_TRANSCODE_SOURCE_DIMENSION ||
@@ -363,11 +374,13 @@ class BoundedAttachmentReader(
                             sourceBounds = decoded,
                             sourceMime = safeMime,
                             maxOutputBytes = cap,
+                            exifOrientation = exifOrientation,
                         )
                         when (transcoded) {
                             is ImageNormalizationOutcome.Normalized -> {
                                 finalBytes = transcoded.bytes
                                 safeMime = transcoded.mimeType
+                                thumbnailBytes = transcoded.thumbnailBytes
                                 transcoded.bounds
                             }
                             ImageNormalizationOutcome.QuotaExceeded -> {
@@ -413,6 +426,7 @@ class BoundedAttachmentReader(
                     bytes = finalBytes,
                     imageWidth = bounds?.width,
                     imageHeight = bounds?.height,
+                    thumbnailBytes = thumbnailBytes,
                 )
             }
         } catch (_: CancellationException) {
@@ -520,6 +534,31 @@ class BoundedAttachmentReader(
         }
     }
 
+    suspend fun readMultipleUris(
+        uris: List<Uri>,
+        maxBytes: Int = MAX_IMPORT_BYTES,
+        decodeImageBounds: Boolean = false,
+        markIndexingOnSuccess: Boolean = false,
+    ): List<BoundedReadOutcome> {
+        if (uris.isEmpty()) return emptyList()
+        val outcomes = ArrayList<BoundedReadOutcome>(uris.size)
+        for (uri in uris) {
+            coroutineContext.ensureActive()
+            outcomes.add(
+                read(
+                    uri = uri,
+                    maxBytes = maxBytes,
+                    decodeImageBounds = decodeImageBounds,
+                    markIndexingOnSuccess = markIndexingOnSuccess,
+                )
+            )
+        }
+        return outcomes
+    }
+
+    fun createTempCameraCaptureUri(context: Context): Pair<Uri, File> =
+        Companion.createTempCameraCaptureUri(context)
+
     fun markReady() {
         updateStatus(AttachmentIngressStage.READY, null, "Attachment ready")
     }
@@ -553,23 +592,109 @@ class BoundedAttachmentReader(
             val bytes: ByteArray,
             val mimeType: String,
             val bounds: ImageBounds,
+            val thumbnailBytes: ByteArray? = null,
         ) : ImageNormalizationOutcome
 
         data object QuotaExceeded : ImageNormalizationOutcome
         data object DecodeFailed : ImageNormalizationOutcome
     }
 
+    private fun readExifOrientation(rawBytes: ByteArray): Int = runCatching {
+        ByteArrayInputStream(rawBytes).use { input ->
+            ExifInterface(input).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.setRotate(180f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        val transformed = runCatching {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        }.getOrNull() ?: return bitmap
+        if (transformed !== bitmap) {
+            bitmap.recycle()
+        }
+        return transformed
+    }
+
+    private fun generateThumbnailFromBitmap(bitmap: Bitmap): ByteArray? {
+        if (bitmap.width <= 0 || bitmap.height <= 0) return null
+        val maxEdge = maxOf(bitmap.width, bitmap.height)
+        val thumbBitmap = if (maxEdge > THUMBNAIL_MAX_EDGE) {
+            val scale = THUMBNAIL_MAX_EDGE.toDouble() / maxEdge.toDouble()
+            val targetW = (bitmap.width * scale).toInt().coerceIn(1, THUMBNAIL_MAX_EDGE)
+            val targetH = (bitmap.height * scale).toInt().coerceIn(1, THUMBNAIL_MAX_EDGE)
+            runCatching { Bitmap.createScaledBitmap(bitmap, targetW, targetH, true) }.getOrNull()
+                ?: return null
+        } else {
+            bitmap
+        }
+        return try {
+            compressBitmap(thumbBitmap, Bitmap.CompressFormat.JPEG, THUMBNAIL_JPEG_QUALITY)
+        } finally {
+            if (thumbBitmap !== bitmap && !thumbBitmap.isRecycled) {
+                thumbBitmap.recycle()
+            }
+        }
+    }
+
+    private fun generateThumbnailFromBytes(
+        bytes: ByteArray,
+        bounds: ImageBounds,
+    ): ByteArray? = runCatching {
+        var sampleSize = 1
+        while ((bounds.width / (sampleSize * 2)) >= THUMBNAIL_MAX_EDGE &&
+            (bounds.height / (sampleSize * 2)) >= THUMBNAIL_MAX_EDGE
+        ) {
+            sampleSize *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        try {
+            generateThumbnailFromBitmap(decoded)
+        } finally {
+            if (!decoded.isRecycled) {
+                decoded.recycle()
+            }
+        }
+    }.getOrNull()
+
     private suspend fun transcodeOrDownsampleImage(
         sourceBytes: ByteArray,
         sourceBounds: ImageBounds,
         sourceMime: String,
         maxOutputBytes: Int,
+        exifOrientation: Int = ExifInterface.ORIENTATION_NORMAL,
     ): ImageNormalizationOutcome {
         coroutineContext.ensureActive()
         var sampleSize = 1
         while (
-            (sourceBounds.width / sampleSize) > MAX_IMAGE_DIMENSION ||
-            (sourceBounds.height / sampleSize) > MAX_IMAGE_DIMENSION ||
+            (sourceBounds.width / sampleSize) > TARGET_DOWNSAMPLE_MAX_EDGE ||
+            (sourceBounds.height / sampleSize) > TARGET_DOWNSAMPLE_MAX_EDGE ||
             ((sourceBounds.width / sampleSize).toLong() * (sourceBounds.height / sampleSize).toLong() * 4L) > MAX_DECODED_IMAGE_BYTES
         ) {
             sampleSize *= 2
@@ -594,23 +719,27 @@ class BoundedAttachmentReader(
             val curW = workingBitmap.width
             val curH = workingBitmap.height
             val curMem = curW.toLong() * curH.toLong() * 4L
-            if (curW > MAX_IMAGE_DIMENSION || curH > MAX_IMAGE_DIMENSION || curMem > MAX_DECODED_IMAGE_BYTES) {
+            if (curW > TARGET_DOWNSAMPLE_MAX_EDGE || curH > TARGET_DOWNSAMPLE_MAX_EDGE || curMem > MAX_DECODED_IMAGE_BYTES) {
                 val dimScale = minOf(
-                    MAX_IMAGE_DIMENSION.toDouble() / curW.toDouble(),
-                    MAX_IMAGE_DIMENSION.toDouble() / curH.toDouble(),
+                    TARGET_DOWNSAMPLE_MAX_EDGE.toDouble() / curW.toDouble(),
+                    TARGET_DOWNSAMPLE_MAX_EDGE.toDouble() / curH.toDouble(),
                 )
                 val memScale = sqrt(
                     (MAX_DECODED_IMAGE_BYTES.toDouble() / 4.0) / (curW.toDouble() * curH.toDouble())
                 )
                 val scale = minOf(dimScale, memScale).coerceAtMost(1.0)
-                val targetW = (curW * scale).toInt().coerceIn(1, MAX_IMAGE_DIMENSION)
-                val targetH = (curH * scale).toInt().coerceIn(1, MAX_IMAGE_DIMENSION)
+                val targetW = (curW * scale).toInt().coerceIn(1, TARGET_DOWNSAMPLE_MAX_EDGE)
+                val targetH = (curH * scale).toInt().coerceIn(1, TARGET_DOWNSAMPLE_MAX_EDGE)
                 val scaled = Bitmap.createScaledBitmap(workingBitmap, targetW, targetH, true)
                 if (scaled !== workingBitmap) {
                     workingBitmap.recycle()
                     workingBitmap = scaled
                 }
             }
+
+            workingBitmap = applyExifOrientation(workingBitmap, exifOrientation)
+
+            val thumbnailBytes = generateThumbnailFromBitmap(workingBitmap)
 
             val preferPng = sourceMime == "image/png" ||
                 (sourceMime in setOf("image/webp", "image/gif") && workingBitmap.hasAlpha())
@@ -642,6 +771,7 @@ class BoundedAttachmentReader(
                 bytes = compressed,
                 mimeType = targetMime,
                 bounds = ImageBounds(width = workingBitmap.width, height = workingBitmap.height),
+                thumbnailBytes = thumbnailBytes,
             )
         } finally {
             if (!workingBitmap.isRecycled) {
@@ -670,13 +800,28 @@ class BoundedAttachmentReader(
         const val MAX_INITIAL_BUFFER_BYTES = 64 * 1024
         const val MAX_IMPORT_BYTES = AttachmentBlobStore.MAX_IMPORT_BYTES
         const val MAX_IMAGE_DIMENSION = 4096
+        const val TARGET_DOWNSAMPLE_MAX_EDGE = 2560
+        const val THUMBNAIL_MAX_EDGE = 96
+        const val THUMBNAIL_JPEG_QUALITY = 75
         const val MAX_DECODED_IMAGE_BYTES = 25L * 1024L * 1024L
         private const val MAX_TRANSCODE_SOURCE_DIMENSION = 16384
         private const val JPEG_TRANSCODE_QUALITY = 90
+        private const val CAMERA_CAPTURES_DIR = "camera_captures"
         private const val FALLBACK_FILENAME = "imported_file"
         private const val FALLBACK_MIME = "application/octet-stream"
         private const val MIME_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         private const val MIME_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+        fun createTempCameraCaptureUri(context: Context): Pair<Uri, File> {
+            val capturesDir = File(context.cacheDir, CAMERA_CAPTURES_DIR).apply { mkdirs() }
+            val photoFile = File.createTempFile("capture_", ".jpg", capturesDir)
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                photoFile,
+            )
+            return uri to photoFile
+        }
 
         fun sanitizeDisplayName(raw: String?): String {
             val trimmed = raw?.trim().orEmpty()
