@@ -95,7 +95,9 @@ public enum RoutePolicyEngine {
         onDeviceStatus: OnDeviceAiStatus = .localDeterministicFallback,
         targetModelOverride: String? = nil,
         classification: LocalPromptClassification? = nil,
-        groundedSearchRequested: Bool = false
+        groundedSearchRequested: Bool = false,
+        hasAttachedImage: Bool = false,
+        allowApprovedRedactedCloudSend: Bool = false
     ) -> ResolvedInferenceRoute {
         resolveDetailed(
             requestedMode: requestedMode,
@@ -106,7 +108,9 @@ public enum RoutePolicyEngine {
             onDeviceStatus: onDeviceStatus,
             targetModelOverride: targetModelOverride,
             classification: classification,
-            groundedSearchRequested: groundedSearchRequested
+            groundedSearchRequested: groundedSearchRequested,
+            hasAttachedImage: hasAttachedImage,
+            allowApprovedRedactedCloudSend: allowApprovedRedactedCloudSend
         ).route
     }
 
@@ -118,7 +122,9 @@ public enum RoutePolicyEngine {
         remoteSnapshot: CloudRoutingSnapshot = .defaultSnapshot,
         onDeviceStatus: OnDeviceAiStatus = .localDeterministicFallback,
         targetModelOverride: String? = nil,
-        classification: LocalPromptClassification? = nil
+        classification: LocalPromptClassification? = nil,
+        hasAttachedImage: Bool = false,
+        allowApprovedRedactedCloudSend: Bool = false
     ) -> ResolvedInferenceRoute {
         resolve(
             requestedMode: composerMode.sdkMode,
@@ -129,7 +135,9 @@ public enum RoutePolicyEngine {
             onDeviceStatus: onDeviceStatus,
             targetModelOverride: targetModelOverride,
             classification: classification,
-            groundedSearchRequested: composerMode.prefersGroundedSearch
+            groundedSearchRequested: composerMode.prefersGroundedSearch,
+            hasAttachedImage: hasAttachedImage,
+            allowApprovedRedactedCloudSend: allowApprovedRedactedCloudSend
         )
     }
 
@@ -142,11 +150,16 @@ public enum RoutePolicyEngine {
         onDeviceStatus: OnDeviceAiStatus = .localDeterministicFallback,
         targetModelOverride: String? = nil,
         classification: LocalPromptClassification? = nil,
-        groundedSearchRequested: Bool = false
+        groundedSearchRequested: Bool = false,
+        hasAttachedImage: Bool = false,
+        allowApprovedRedactedCloudSend: Bool = false
     ) -> RouteResolutionDetail {
         let effectiveDeviceOnly = isDeviceOnly || remoteSnapshot.emergencyLocalOnly
         let hasSecretSensitivity = classification?.sensitivity == .secretRestricted
         let vaultRestricted = vaultUnlocked || hasVaultEvidence || classification?.intent == .vaultSynthesis
+        let bypassVaultForApprovedRedacted = allowApprovedRedactedCloudSend
+            && !effectiveDeviceOnly
+            && remoteSnapshot.cloudEnabled
 
         // 1. Explicit on-device mode always executes locally (Apple Intelligence or deterministic local synthesis).
         if requestedMode == .onlyOnDevice && !groundedSearchRequested {
@@ -154,8 +167,10 @@ public enum RoutePolicyEngine {
             return RouteResolutionDetail(route: .onDeviceLocal, fallbackReason: fallback)
         }
 
-        // 2. Enforce Device-Only Shield, Remote Emergency Kill-Switch, Vault Isolation, and Secret Restriction.
-        if effectiveDeviceOnly || vaultRestricted || hasSecretSensitivity {
+        // 2. Enforce Device-Only Shield, Remote Emergency Kill-Switch, Vault Isolation, and Secret Restriction,
+        //    except when the user explicitly confirmed a locally redacted cloud payload (zero Vault records attached)
+        //    while Device-Only is inactive and Cloud AI is enabled.
+        if effectiveDeviceOnly || (!bypassVaultForApprovedRedacted && (vaultRestricted || hasSecretSensitivity)) {
             let blockReason: String
             if remoteSnapshot.emergencyLocalOnly {
                 blockReason = "Emergency Local-Only kill-switch is active; cloud inference is disabled."
@@ -233,6 +248,18 @@ public enum RoutePolicyEngine {
                 }
                 return RouteResolutionDetail(route: .groundedGoogleSearch(modelName: resolvedModel))
             }
+            if bypassVaultForApprovedRedacted {
+                return RouteResolutionDetail(
+                    route: .firebaseCloud(modelName: resolvedModel),
+                    fallbackReason: vaultRestricted ? "approved_redacted_cloud_send" : nil
+                )
+            }
+            if hasAttachedImage && remoteSnapshot.cloudEnabled {
+                return RouteResolutionDetail(
+                    route: .firebaseCloud(modelName: resolvedModel),
+                    fallbackReason: "multimodal_image_cloud_route"
+                )
+            }
             if wantsGroundedWeb && remoteSnapshot.searchEnabled {
                 return RouteResolutionDetail(
                     route: .groundedGoogleSearch(modelName: resolvedModel),
@@ -259,10 +286,13 @@ public enum RoutePolicyEngine {
                 }
                 return RouteResolutionDetail(route: .groundedGoogleSearch(modelName: resolvedModel))
             }
-            if wantsGroundedWeb && remoteSnapshot.searchEnabled {
+            if !bypassVaultForApprovedRedacted && wantsGroundedWeb && remoteSnapshot.searchEnabled {
                 return RouteResolutionDetail(route: .groundedGoogleSearch(modelName: resolvedModel))
             }
-            return RouteResolutionDetail(route: .firebaseCloud(modelName: resolvedModel))
+            return RouteResolutionDetail(
+                route: .firebaseCloud(modelName: resolvedModel),
+                fallbackReason: (bypassVaultForApprovedRedacted && vaultRestricted) ? "approved_redacted_cloud_send" : nil
+            )
 
         case .onlyInCloud:
             if groundedSearchRequested {
@@ -276,10 +306,13 @@ public enum RoutePolicyEngine {
                 }
                 return RouteResolutionDetail(route: .groundedGoogleSearch(modelName: resolvedModel))
             }
-            if wantsGroundedWeb && remoteSnapshot.searchEnabled {
+            if !bypassVaultForApprovedRedacted && wantsGroundedWeb && remoteSnapshot.searchEnabled {
                 return RouteResolutionDetail(route: .groundedGoogleSearch(modelName: resolvedModel))
             }
-            return RouteResolutionDetail(route: .firebaseCloud(modelName: resolvedModel))
+            return RouteResolutionDetail(
+                route: .firebaseCloud(modelName: resolvedModel),
+                fallbackReason: (bypassVaultForApprovedRedacted && vaultRestricted) ? "approved_redacted_cloud_send" : nil
+            )
         }
     }
 

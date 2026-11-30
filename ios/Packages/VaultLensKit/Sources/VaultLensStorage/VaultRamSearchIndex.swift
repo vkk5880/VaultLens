@@ -108,6 +108,31 @@ public final class VaultRamSearchIndex: @unchecked Sendable {
         lock.unlock()
     }
 
+    public func allItems(
+        profileId: String,
+        limit: Int = 20
+    ) -> [VaultUnlockedItem] {
+        let boundedLimit = max(1, min(limit, 100))
+        let snapshot: [VaultUnlockedItem] = {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries.values
+                .map(\.item)
+                .filter { $0.profileId == profileId && $0.kind != .secret }
+        }()
+        guard !snapshot.isEmpty else { return [] }
+        return Array(
+            snapshot
+                .sorted { lhs, rhs in
+                    if lhs.updatedAt != rhs.updatedAt {
+                        return lhs.updatedAt > rhs.updatedAt
+                    }
+                    return lhs.id < rhs.id
+                }
+                .prefix(boundedLimit)
+        )
+    }
+
     public func search(
         query: String,
         profileId: String,
