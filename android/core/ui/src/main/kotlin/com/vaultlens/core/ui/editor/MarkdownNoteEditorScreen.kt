@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -36,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,10 +72,17 @@ data class NoteEditorUiState(
     val allowEncryptedSync: Boolean = true,
 )
 
+private enum class EditorPaneMode {
+    EDIT,
+    SPLIT,
+    PREVIEW,
+}
+
 /**
- * Markdown note editor with segmented Edit/Preview switch, per-note Hybrid Cloud AI & Encrypted Sync
- * policy controls (plus 1-tap Local Only posture), unsaved-draft confirmation, revision-conflict
- * preservation, Vault zero-leak lock isolation, and safe preview rendering.
+ * Markdown note editor with segmented Edit/Preview switch (plus side-by-side Split View on wide
+ * foldable/tablet screens `>= 840.dp`), per-note Hybrid Cloud AI & Encrypted Sync policy controls
+ * (plus 1-tap Local Only posture), unsaved-draft confirmation, revision-conflict preservation,
+ * Vault zero-leak lock isolation, and safe preview rendering.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -97,6 +106,20 @@ fun MarkdownNoteEditorScreen(
     val uriHandler = LocalUriHandler.current
     var showDiscardDialog by remember(state.noteId) { mutableStateOf(false) }
     var privacyExpanded by remember(state.noteId) { mutableStateOf(false) }
+    var lastObservedPreviewMode by remember(state.noteId) { mutableStateOf(state.previewMode) }
+    var widePaneMode by remember(state.noteId) {
+        mutableStateOf(if (state.previewMode) EditorPaneMode.SPLIT else EditorPaneMode.EDIT)
+    }
+    LaunchedEffect(state.previewMode) {
+        if (state.previewMode != lastObservedPreviewMode) {
+            lastObservedPreviewMode = state.previewMode
+            widePaneMode = if (state.previewMode) {
+                if (widePaneMode == EditorPaneMode.PREVIEW) EditorPaneMode.PREVIEW else EditorPaneMode.SPLIT
+            } else {
+                EditorPaneMode.EDIT
+            }
+        }
+    }
     val isLocalOnlyNormal = !state.isVaultTier && !state.allowCloudAi && !state.allowEncryptedSync
 
     val badgeBg = when {
@@ -124,14 +147,24 @@ fun MarkdownNoteEditorScreen(
         else -> "NORMAL · Hybrid AI Note"
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(12.dp)
-            .testTag("markdown_note_editor"),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+    BoxWithConstraints(
+        modifier = modifier.fillMaxWidth(),
     ) {
+        val isWideScreen = maxWidth >= 840.dp
+        val activePaneMode = if (isWideScreen) {
+            widePaneMode
+        } else {
+            if (state.previewMode) EditorPaneMode.PREVIEW else EditorPaneMode.EDIT
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(12.dp)
+                .testTag("markdown_note_editor"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -400,20 +433,42 @@ fun MarkdownNoteEditorScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             SingleChoiceSegmentedButtonRow {
+                val segmentCount = if (isWideScreen) 3 else 2
                 SegmentedButton(
-                    selected = !state.previewMode,
-                    onClick = { onTogglePreview(false) },
-                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                    selected = activePaneMode == EditorPaneMode.EDIT,
+                    onClick = {
+                        widePaneMode = EditorPaneMode.EDIT
+                        onTogglePreview(false)
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = segmentCount),
                     modifier = Modifier
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("editor_mode_write_btn"),
                 ) {
                     Text("Edit")
                 }
+                if (isWideScreen) {
+                    SegmentedButton(
+                        selected = activePaneMode == EditorPaneMode.SPLIT,
+                        onClick = { widePaneMode = EditorPaneMode.SPLIT },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = segmentCount),
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("editor_mode_split_btn"),
+                    ) {
+                        Text("Split View")
+                    }
+                }
                 SegmentedButton(
-                    selected = state.previewMode,
-                    onClick = { onTogglePreview(true) },
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    selected = activePaneMode == EditorPaneMode.PREVIEW,
+                    onClick = {
+                        widePaneMode = EditorPaneMode.PREVIEW
+                        onTogglePreview(true)
+                    },
+                    shape = SegmentedButtonDefaults.itemShape(
+                        index = if (isWideScreen) 2 else 1,
+                        count = segmentCount,
+                    ),
                     modifier = Modifier
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("editor_mode_preview_btn"),
@@ -429,52 +484,55 @@ fun MarkdownNoteEditorScreen(
             )
         }
 
-        if (!state.previewMode) {
-            val snippets = listOf(
-                Triple("# ", "H1", "editor_snippet_h1"),
-                Triple("**bold**", "Bold", "editor_snippet_bold"),
-                Triple("- ", "List", "editor_snippet_list"),
-                Triple("`code`", "Code", "editor_snippet_code"),
-                Triple("> ", "Quote", "editor_snippet_quote"),
-            )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .testTag("editor_formatting_toolbar"),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                snippets.forEach { (snippet, label, tag) ->
-                    OutlinedButton(
-                        onClick = { onInsertSnippet(snippet) },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag(tag),
-                    ) { Text(label) }
+        when (activePaneMode) {
+            EditorPaneMode.EDIT -> {
+                NoteEditorInputPane(
+                    bodyMarkdown = state.bodyMarkdown,
+                    onBodyChange = onBodyChange,
+                    onInsertSnippet = onInsertSnippet,
+                    minLines = 8,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            EditorPaneMode.SPLIT -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("editor_split_container"),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    NoteEditorInputPane(
+                        bodyMarkdown = state.bodyMarkdown,
+                        onBodyChange = onBodyChange,
+                        onInsertSnippet = onInsertSnippet,
+                        minLines = 12,
+                        modifier = Modifier.weight(1f),
+                    )
+                    NoteEditorPreviewPane(
+                        markdown = state.bodyMarkdown,
+                        isDeviceOnly = state.isVaultTier || !state.allowCloudAi,
+                        onInternalCitationClick = onInternalCitationClick,
+                        onExternalLinkConfirmed = { url ->
+                            if (onExternalLinkConfirmed != null) {
+                                onExternalLinkConfirmed(url)
+                            } else {
+                                runCatching { uriHandler.openUri(url) }
+                            }
+                        },
+                        onCopyCodeBlock = { code ->
+                            if (onCopyCodeBlock != null) {
+                                onCopyCodeBlock(code)
+                            } else {
+                                clipboardManager.setText(AnnotatedString(code))
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
-
-            OutlinedTextField(
-                value = state.bodyMarkdown,
-                onValueChange = onBodyChange,
-                label = { Text("Markdown Body") },
-                shape = MaterialTheme.shapes.small,
-                minLines = 8,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("editor_body_input"),
-            )
-        } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(trust.surfaceContainerHigh, MaterialTheme.shapes.medium)
-                    .padding(12.dp)
-                    .testTag("editor_preview_pane"),
-            ) {
-                SafeMarkdownBlock(
+            EditorPaneMode.PREVIEW -> {
+                NoteEditorPreviewPane(
                     markdown = state.bodyMarkdown,
                     isDeviceOnly = state.isVaultTier || !state.allowCloudAi,
                     onInternalCitationClick = onInternalCitationClick,
@@ -492,6 +550,7 @@ fun MarkdownNoteEditorScreen(
                             clipboardManager.setText(AnnotatedString(code))
                         }
                     },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
@@ -502,6 +561,7 @@ fun MarkdownNoteEditorScreen(
                 style = MaterialTheme.typography.labelMedium,
                 color = trust.mutedMetadata,
             )
+        }
         }
     }
 
@@ -548,6 +608,83 @@ fun MarkdownNoteEditorScreen(
                 ) { Text("Discard") }
             },
             modifier = Modifier.testTag("editor_discard_dialog"),
+        )
+    }
+}
+
+@Composable
+private fun NoteEditorInputPane(
+    bodyMarkdown: String,
+    onBodyChange: (String) -> Unit,
+    onInsertSnippet: (String) -> Unit,
+    minLines: Int,
+    modifier: Modifier = Modifier,
+) {
+    val snippets = listOf(
+        Triple("# ", "H1", "editor_snippet_h1"),
+        Triple("**bold**", "Bold", "editor_snippet_bold"),
+        Triple("- ", "List", "editor_snippet_list"),
+        Triple("`code`", "Code", "editor_snippet_code"),
+        Triple("> ", "Quote", "editor_snippet_quote"),
+    )
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .testTag("editor_formatting_toolbar"),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            snippets.forEach { (snippet, label, tag) ->
+                OutlinedButton(
+                    onClick = { onInsertSnippet(snippet) },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag(tag),
+                ) { Text(label) }
+            }
+        }
+
+        OutlinedTextField(
+            value = bodyMarkdown,
+            onValueChange = onBodyChange,
+            label = { Text("Markdown Body") },
+            shape = MaterialTheme.shapes.small,
+            minLines = minLines,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("editor_body_input"),
+        )
+    }
+}
+
+@Composable
+private fun NoteEditorPreviewPane(
+    markdown: String,
+    isDeviceOnly: Boolean,
+    onInternalCitationClick: (String) -> Unit,
+    onExternalLinkConfirmed: (String) -> Unit,
+    onCopyCodeBlock: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val trust = LocalTrustColors.current
+    Column(
+        modifier = modifier
+            .background(trust.surfaceContainerHigh, MaterialTheme.shapes.medium)
+            .padding(12.dp)
+            .testTag("editor_preview_pane"),
+    ) {
+        SafeMarkdownBlock(
+            markdown = markdown,
+            isDeviceOnly = isDeviceOnly,
+            onInternalCitationClick = onInternalCitationClick,
+            onExternalLinkConfirmed = onExternalLinkConfirmed,
+            onCopyCodeBlock = onCopyCodeBlock,
         )
     }
 }
