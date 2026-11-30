@@ -220,9 +220,67 @@ public struct VaultLensAdaptiveShell: View {
                     }
                 )
             }
+            .sheet(isPresented: $viewModel.showProtectedLocalAiSheet) {
+                ProtectedLocalAiAccessSheet(
+                    isVaultSetupComplete: viewModel.isVaultSetupComplete,
+                    onUnlockAndEnable: { passphrase, duration, createVaultIfNeeded in
+                        try viewModel.enableProtectedLocalAiAccess(
+                            passphrase: passphrase,
+                            duration: duration,
+                            createVaultIfNeeded: createVaultIfNeeded
+                        )
+                    },
+                    onCancel: {
+                        viewModel.showProtectedLocalAiSheet = false
+                    }
+                )
+            }
+            .sheet(isPresented: $viewModel.showLiveVoiceSheet) {
+                LiveVoiceSheet(
+                    isDeviceOnly: viewModel.isDeviceOnly,
+                    isVaultUnlocked: viewModel.isVaultUnlocked,
+                    isProtectedLocalAiEnabled: viewModel.isProtectedLocalAiEnabled,
+                    isBuiltInAiAvailable: viewModel.onDeviceAiStatus.isFoundationModelAvailable,
+                    speechController: viewModel.speechController,
+                    isTtsSpeaking: viewModel.localTtsController.isSpeaking,
+                    onSendVoiceTurn: { transcript, forceLocalOnly in
+                        await viewModel.sendLiveVoiceTurn(
+                            transcript: transcript,
+                            forceLocalOnly: forceLocalOnly
+                        )
+                    },
+                    onSpeakReply: { replyMarkdown in
+                        viewModel.localTtsController.speak(
+                            turnId: "live-voice-\(UUID().uuidString.lowercased())",
+                            markdown: replyMarkdown
+                        )
+                    },
+                    onStopSpeaking: {
+                        viewModel.localTtsController.stop()
+                    },
+                    onClose: {
+                        viewModel.localTtsController.stop()
+                        viewModel.showLiveVoiceSheet = false
+                    }
+                )
+            }
+            .task(id: viewModel.isVaultUnlocked) {
+                guard viewModel.isVaultUnlocked else { return }
+                while !Task.isCancelled && viewModel.isVaultUnlocked {
+                    try? await Task.sleep(for: .seconds(5))
+                    if Task.isCancelled { break }
+                    viewModel.checkVaultIdleAutoLockIfNeeded()
+                }
+            }
+            .onChange(of: viewModel.selectedTab) { _, _ in
+                viewModel.vaultAutoLockController.recordActivity()
+            }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase != .active {
                     viewModel.lockVaultImmediatelyOnBackground()
+                } else {
+                    viewModel.vaultAutoLockController.recordActivity()
+                    viewModel.checkVaultIdleAutoLockIfNeeded()
                 }
             }
             .onOpenURL { url in
@@ -715,6 +773,29 @@ public struct VaultLensAdaptiveShell: View {
             },
             onAttachDocumentData: { data, fileName in
                 viewModel.attachDocumentForChat(data: data, fileName: fileName)
+            },
+            localTtsController: viewModel.localTtsController,
+            isVaultSetupComplete: viewModel.isVaultSetupComplete,
+            isProtectedLocalAiEnabled: viewModel.isProtectedLocalAiEnabled,
+            protectedLocalAiRemainingLabel: viewModel.protectedLocalAiRemainingLabel,
+            showProtectedLocalAiSheet: $viewModel.showProtectedLocalAiSheet,
+            showLiveVoiceSheet: $viewModel.showLiveVoiceSheet,
+            hostManagesAuxiliarySheets: true,
+            onEnableProtectedLocalAi: { passphrase, duration, createVaultIfNeeded in
+                try viewModel.enableProtectedLocalAiAccess(
+                    passphrase: passphrase,
+                    duration: duration,
+                    createVaultIfNeeded: createVaultIfNeeded
+                )
+            },
+            onDisableProtectedLocalAi: {
+                viewModel.disableProtectedLocalAiAccess()
+            },
+            onSendLiveVoiceTurn: { transcript, forceLocalOnly in
+                await viewModel.sendLiveVoiceTurn(
+                    transcript: transcript,
+                    forceLocalOnly: forceLocalOnly
+                )
             }
         )
     }
@@ -774,6 +855,11 @@ public struct VaultLensAdaptiveShell: View {
         if let blobHash = record.attachmentBlobHash,
            viewModel.container.blobStore.hasBlob(hash: blobHash),
            let raw = try? viewModel.container.blobStore.readBlob(hash: blobHash) {
+            if record.attachmentMimeType == OfficeDocumentExtractor.xlsxMimeType,
+               let xlsxCsv = try? OfficeDocumentExtractor.extractXlsxCsv(from: raw),
+               let parsedXlsx = try? CsvDatasetParser.parse(xlsxCsv, delimiter: ",") {
+                return parsedXlsx
+            }
             let isTsv = (record.attachmentMimeType == "text/tab-separated-values")
             if let parsed = try? CsvDatasetParser.parse(data: raw, delimiter: isTsv ? "\t" : nil) {
                 return parsed
@@ -879,6 +965,35 @@ public extension HybridChatScreen {
             },
             onAttachDocumentData: { data, fileName in
                 viewModel.attachDocumentForChat(data: data, fileName: fileName)
+            },
+            localTtsController: viewModel.localTtsController,
+            isVaultSetupComplete: viewModel.isVaultSetupComplete,
+            isProtectedLocalAiEnabled: viewModel.isProtectedLocalAiEnabled,
+            protectedLocalAiRemainingLabel: viewModel.protectedLocalAiRemainingLabel,
+            showProtectedLocalAiSheet: Binding(
+                get: { viewModel.showProtectedLocalAiSheet },
+                set: { viewModel.showProtectedLocalAiSheet = $0 }
+            ),
+            showLiveVoiceSheet: Binding(
+                get: { viewModel.showLiveVoiceSheet },
+                set: { viewModel.showLiveVoiceSheet = $0 }
+            ),
+            hostManagesAuxiliarySheets: !includeInternalSanitizeSheet,
+            onEnableProtectedLocalAi: { passphrase, duration, createVaultIfNeeded in
+                try viewModel.enableProtectedLocalAiAccess(
+                    passphrase: passphrase,
+                    duration: duration,
+                    createVaultIfNeeded: createVaultIfNeeded
+                )
+            },
+            onDisableProtectedLocalAi: {
+                viewModel.disableProtectedLocalAiAccess()
+            },
+            onSendLiveVoiceTurn: { transcript, forceLocalOnly in
+                await viewModel.sendLiveVoiceTurn(
+                    transcript: transcript,
+                    forceLocalOnly: forceLocalOnly
+                )
             }
         )
     }
@@ -1125,6 +1240,30 @@ public extension SettingsScreen {
             },
             onOpenSetupWizard: {
                 viewModel.openSetupWizard()
+            },
+            vaultIdleTimeout: viewModel.vaultIdleTimeout,
+            onSelectVaultIdleTimeout: { timeout in
+                viewModel.vaultIdleTimeout = timeout
+            },
+            urlContextEnabled: viewModel.urlContextEnabled,
+            onToggleUrlContext: { enabled in
+                viewModel.urlContextEnabled = enabled
+            },
+            isVaultSetupComplete: viewModel.isVaultSetupComplete,
+            isProtectedLocalAiEnabled: viewModel.isProtectedLocalAiEnabled,
+            protectedLocalAiRemainingLabel: viewModel.protectedLocalAiRemainingLabel,
+            onRequestEnableProtectedLocalAi: {
+                viewModel.showProtectedLocalAiSheet = true
+            },
+            onEnableProtectedLocalAi: { passphrase, duration, createVaultIfNeeded in
+                try viewModel.enableProtectedLocalAiAccess(
+                    passphrase: passphrase,
+                    duration: duration,
+                    createVaultIfNeeded: createVaultIfNeeded
+                )
+            },
+            onDisableProtectedLocalAi: {
+                viewModel.disableProtectedLocalAiAccess()
             }
         )
     }

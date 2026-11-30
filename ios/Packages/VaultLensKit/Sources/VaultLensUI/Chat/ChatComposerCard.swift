@@ -47,6 +47,7 @@ public struct ChatComposerCard: View {
     @State private var showModeSelectorSheet: Bool = false
     @State private var showMoreCloudModels: Bool = false
     @State private var showFileImporter: Bool = false
+    @State private var showCameraSheet: Bool = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isDictating: Bool = false
     @State private var speechFeedbackBanner: String?
@@ -325,16 +326,19 @@ public struct ChatComposerCard: View {
         !isGenerating && resolvedSendDisabledReason == nil
     }
 
-    private static var supportedIngestTypes: [UTType] {
+    public static var supportedIngestTypes: [UTType] {
         var types: [UTType] = [
             .commaSeparatedText,
             .tabSeparatedText,
+            .spreadsheet,
             .pdf,
             .plainText,
             .json,
         ]
-        if let md = UTType(filenameExtension: "md") {
-            types.append(md)
+        for ext in ["md", "docx", "xlsx"] {
+            if let utType = UTType(filenameExtension: ext), !types.contains(utType) {
+                types.append(utType)
+            }
         }
         return types
     }
@@ -443,6 +447,19 @@ public struct ChatComposerCard: View {
                 .accessibilityLabel("Attach photo")
 
                 Button {
+                    showCameraSheet = true
+                } label: {
+                    Image(systemName: "camera")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(trust.primaryInk)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(trust.surfaceElevated))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Take Photo")
+                .accessibilityIdentifier("composerTakePhotoButton")
+
+                Button {
                     showFileImporter = true
                 } label: {
                     Image(systemName: "doc.badge.plus")
@@ -452,7 +469,7 @@ public struct ChatComposerCard: View {
                         .background(Circle().fill(trust.surfaceElevated))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Attach or quick-ingest CSV, PDF, or Markdown file")
+                .accessibilityLabel("Attach or quick-ingest PDF, Word, Excel, CSV, or Markdown file")
 
                 Button {
                     Task { @MainActor in
@@ -523,6 +540,29 @@ public struct ChatComposerCard: View {
             allowsMultipleSelection: false
         ) { result in
             handleImportedFile(result)
+        }
+        .sheet(isPresented: $showCameraSheet) {
+            CameraCaptureSheet(
+                onCaptureImage: { capturedImage in
+                    if let jpegData = capturedImage.jpegData(compressionQuality: 0.85) {
+                        attachedImage = ComposerImageAttachment(
+                            label: "Camera Photo (\(Int(capturedImage.size.width))×\(Int(capturedImage.size.height)))",
+                            mimeType: "image/jpeg",
+                            data: jpegData
+                        )
+                    } else if let pngData = capturedImage.pngData() {
+                        attachedImage = ComposerImageAttachment(
+                            label: "Camera Photo (\(Int(capturedImage.size.width))×\(Int(capturedImage.size.height)))",
+                            mimeType: "image/png",
+                            data: pngData
+                        )
+                    }
+                    showCameraSheet = false
+                },
+                onCancel: {
+                    showCameraSheet = false
+                }
+            )
         }
         .sheet(isPresented: $showModeSelectorSheet) {
             modeSelectionSheet(trust: trust)

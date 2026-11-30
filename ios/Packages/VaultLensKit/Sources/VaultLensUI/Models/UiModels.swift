@@ -378,6 +378,7 @@ public struct ChatMessageUiModel: Sendable, Equatable, Identifiable, Hashable {
     public let requestedModeLabel: String?
     public let routeFallbackReason: String?
     public let attachedImageLabel: String?
+    public let attachedDocumentLabel: String?
     public let richArtifacts: [BoundRichArtifact]
     public let webCitations: [GroundedWebCitation]
     public let evidenceSnippets: [RetrievedEvidenceSnippet]
@@ -400,7 +401,8 @@ public struct ChatMessageUiModel: Sendable, Equatable, Identifiable, Hashable {
         evidenceSnippets: [RetrievedEvidenceSnippet] = [],
         trace: ExecutionTrace? = nil,
         createdAt: String = formatUtcInstant(),
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        attachedDocumentLabel: String? = nil
     ) {
         self.id = id
         self.chatId = chatId
@@ -411,6 +413,7 @@ public struct ChatMessageUiModel: Sendable, Equatable, Identifiable, Hashable {
         self.requestedModeLabel = requestedModeLabel
         self.routeFallbackReason = routeFallbackReason
         self.attachedImageLabel = attachedImageLabel
+        self.attachedDocumentLabel = attachedDocumentLabel
         self.richArtifacts = richArtifacts
         self.webCitations = webCitations
         self.evidenceSnippets = evidenceSnippets
@@ -500,12 +503,13 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
         isDeviceOnly: Bool,
         isVaultUnlocked: Bool,
         onDeviceStatus: OnDeviceAiStatus = .localDeterministicFallback,
-        routingSnapshot: CloudRoutingSnapshot = .defaultSnapshot
+        routingSnapshot: CloudRoutingSnapshot = .defaultSnapshot,
+        isProtectedLocalAiEnabled: Bool = false
     ) -> [ComposerModeOption] {
         let onDeviceSubtitle = onDeviceStatus == .available
             ? "Apple Intelligence FoundationModels + local FTS5 & Decimal math"
             : "Local FTS5 retrieval + exact Decimal CSV analytics (zero egress)"
-        let onlyOnDeviceAvailable = isDeviceOnly || onDeviceStatus.isFoundationModelAvailable
+        let onlyOnDeviceAvailable = isDeviceOnly || isProtectedLocalAiEnabled || onDeviceStatus.isFoundationModelAvailable
         let onlyOnDeviceUnavailableReason: String? = onlyOnDeviceAvailable
             ? nil
             : "Built-in iOS on-device AI is unavailable on this device"
@@ -516,8 +520,8 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
                 mode: .preferOnDevice,
                 targetModelOverride: nil,
                 title: "Prefer On-Device",
-                subtitle: isDeviceOnly
-                    ? "Strictly confined on-device while Device Only Shield is ON"
+                subtitle: (isDeviceOnly || isProtectedLocalAiEnabled)
+                    ? "Strictly confined on-device with zero cloud egress"
                     : "Runs locally first; falls back to approved cloud only when needed",
                 badgeLabel: "On-Device",
                 requiresCloud: false,
@@ -539,7 +543,7 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
             ),
         ]
 
-        let effectiveOffline = isDeviceOnly || isVaultUnlocked || routingSnapshot.emergencyLocalOnly
+        let effectiveOffline = isDeviceOnly || isVaultUnlocked || isProtectedLocalAiEnabled || routingSnapshot.emergencyLocalOnly
         guard !effectiveOffline else {
             return options
         }
@@ -625,12 +629,16 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
         isDeviceOnly: Bool,
         isVaultUnlocked: Bool = false,
         onDeviceStatus: OnDeviceAiStatus = .localDeterministicFallback,
-        routingSnapshot: CloudRoutingSnapshot = .defaultSnapshot
+        routingSnapshot: CloudRoutingSnapshot = .defaultSnapshot,
+        isProtectedLocalAiEnabled: Bool = false
     ) -> [ComposerModeOption] {
         let hasFoundationModel = onDeviceStatus.isFoundationModelAvailable
         let autoSubtitle: String = {
             if isDeviceOnly {
                 return "Strictly confined on-device while Device Only Shield is ON"
+            }
+            if isProtectedLocalAiEnabled || isVaultUnlocked {
+                return "Strictly confined on-device while Sealed Vault / Protected Local AI is active"
             }
             if hasFoundationModel {
                 return "Runs built-in iOS AI on-device first; falls back to approved Firebase Cloud when needed"
@@ -644,14 +652,14 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
             targetModelOverride: nil,
             title: "Auto",
             subtitle: autoSubtitle,
-            badgeLabel: hasFoundationModel ? "Auto" : "Auto Cloud",
+            badgeLabel: (hasFoundationModel || isProtectedLocalAiEnabled || isVaultUnlocked) ? "Auto" : "Auto Cloud",
             requiresCloud: false,
             isAvailable: true,
             unavailableReason: nil,
             usesGroundedSearch: false
         )
 
-        let onDeviceAvailable = isDeviceOnly ? true : hasFoundationModel
+        let onDeviceAvailable = (isDeviceOnly || isProtectedLocalAiEnabled) ? true : hasFoundationModel
         let onDeviceOption = ComposerModeOption(
             id: onlyOnDeviceId,
             mode: .onlyOnDevice,
@@ -659,8 +667,10 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
             title: "On-Device",
             subtitle: hasFoundationModel
                 ? "Strictly local Apple Intelligence FoundationModels (zero cloud bytes)"
-                : "Built-in Apple Intelligence FoundationModels hardware required",
-            badgeLabel: hasFoundationModel ? "On-Device" : "Disabled",
+                : (isProtectedLocalAiEnabled
+                    ? "Local on-device RAG & deterministic Vault synthesis (zero cloud bytes)"
+                    : "Built-in Apple Intelligence FoundationModels hardware required"),
+            badgeLabel: onDeviceAvailable ? "On-Device" : "Disabled",
             requiresCloud: false,
             isAvailable: onDeviceAvailable,
             unavailableReason: onDeviceAvailable ? nil : "Built-in on-device AI is not supported on this device",
@@ -671,8 +681,14 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
             return [autoOption, onDeviceOption]
         }
 
-        let cloudAllowed = routingSnapshot.cloudEnabled && !routingSnapshot.emergencyLocalOnly && !isVaultUnlocked
+        let cloudAllowed = routingSnapshot.cloudEnabled
+            && !routingSnapshot.emergencyLocalOnly
+            && !isVaultUnlocked
+            && !isProtectedLocalAiEnabled
         let cloudUnavailableReason: String? = {
+            if isProtectedLocalAiEnabled {
+                return "Cloud routing is disabled while Protected Local AI access is active."
+            }
             if isVaultUnlocked {
                 return "Cloud routing is disabled while Vault is unlocked."
             }

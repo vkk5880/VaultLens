@@ -217,6 +217,7 @@ public struct KnowledgeBrowserScreen: View {
             .pdf,
             .commaSeparatedText,
             .tabSeparatedText,
+            .spreadsheet,
             .plainText,
             .json,
             .png,
@@ -224,8 +225,10 @@ public struct KnowledgeBrowserScreen: View {
             .heic,
             .webP,
         ]
-        if let md = UTType(filenameExtension: "md") {
-            types.append(md)
+        for ext in ["md", "docx", "xlsx"] {
+            if let utType = UTType(filenameExtension: ext), !types.contains(utType) {
+                types.append(utType)
+            }
         }
         return types
     }
@@ -467,7 +470,7 @@ public struct KnowledgeBrowserScreen: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .accessibilityLabel("Import PDF, CSV, Markdown, or Image OCR")
+                .accessibilityLabel("Import PDF, Word, Excel, CSV, Markdown, or Image OCR")
 
                 Button {
                     onNewNote()
@@ -821,6 +824,11 @@ public struct KnowledgeBrowserScreen: View {
            let blobStore,
            blobStore.hasBlob(hash: hash),
            let rawData = try? blobStore.readBlob(hash: hash) {
+            if record.attachmentMimeType == OfficeDocumentExtractor.xlsxMimeType,
+               let xlsxCsv = try? OfficeDocumentExtractor.extractXlsxCsv(from: rawData),
+               let parsedXlsx = try? CsvDatasetParser.parse(xlsxCsv, delimiter: ",") {
+                return parsedXlsx
+            }
             let isTsv = (record.attachmentMimeType == "text/tab-separated-values")
             if let parsed = try? CsvDatasetParser.parse(data: rawData, delimiter: isTsv ? "\t" : nil) {
                 return parsed
