@@ -6,6 +6,13 @@ import { UiSelect } from './UiField';
 import { UiBanner } from './UiFeedback';
 import { UiStatusPill } from './UiStatus';
 import './ui-controls.css';
+import './chat.css';
+
+const DEFAULT_CLOUD_MODELS: readonly string[] = [
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-3.1-pro-preview',
+];
 
 export interface ComposerModeOption {
   readonly value: ComposerMode;
@@ -17,35 +24,35 @@ export interface ComposerModeOption {
 export const composerModes: ReadonlyArray<ComposerModeOption> = [
   {
     value: 'auto',
-    label: 'Auto — local first',
+    label: 'Auto',
     description:
       'Uses on-device model when ready; requires explicit review before any cloud fallback.',
     cloudCapable: false,
   },
   {
     value: 'prefer-device',
-    label: 'Prefer device',
+    label: 'Device only',
     description:
       'Prioritizes local execution; hybrid fallback still requires explicit cloud review.',
     cloudCapable: false,
   },
   {
     value: 'sanitize-cloud',
-    label: 'Sanitize & cloud',
+    label: 'Sanitize & Cloud',
     description:
       'Rewrites locally into a standalone public question for manual inspection before cloud review.',
     cloudCapable: true,
   },
   {
     value: 'prefer-cloud',
-    label: 'Prefer cloud',
+    label: 'Cloud (Hybrid)',
     description:
       'Prepares reviewed public cloud request with local fallback eligibility if verified.',
     cloudCapable: true,
   },
   {
     value: 'cloud-only',
-    label: 'Cloud only',
+    label: 'Cloud',
     description:
       'Explicit public cloud request (required for gated public media or reviewed aggregate commentary).',
     cloudCapable: true,
@@ -88,6 +95,10 @@ export interface ChatControlsProps {
   deviceReady?: boolean | undefined;
   onlineAllowed?: boolean | undefined;
   onVerifyDeviceOnly?: (() => Promise<void> | void) | undefined;
+  onlyDeviceMode?: boolean | undefined;
+  cloudModels?: readonly string[] | undefined;
+  selectedCloudModel?: string | undefined;
+  onCloudModelChange?: ((model: string) => void) | undefined;
 }
 
 export function ChatControls({
@@ -97,16 +108,38 @@ export function ChatControls({
   strictState = 'STRICT_READY',
   cloudAvailable = true,
   onVerifyDeviceOnly,
+  onlyDeviceMode = false,
+  cloudModels,
+  selectedCloudModel = '',
+  onCloudModelChange,
 }: ChatControlsProps) {
   const [verifying, setVerifying] = useState(false);
-  const lockedByPrivacy = !cloudAvailable || strictState === 'STRICT_PENDING';
-  const selected: ComposerMode = lockedByPrivacy ? 'auto' : mode;
+  const lockedByPrivacy = !onlyDeviceMode && (!cloudAvailable || strictState === 'STRICT_PENDING');
+  const visibleModes = onlyDeviceMode
+    ? composerModes.filter(choice => !choice.cloudCapable)
+    : composerModes;
+  const selected: ComposerMode = onlyDeviceMode
+    ? mode === 'auto'
+      ? 'auto'
+      : 'prefer-device'
+    : lockedByPrivacy
+      ? 'auto'
+      : mode;
   const activeMode =
-    composerModes.find(choice => choice.value === selected) ?? composerModes[0]!;
+    visibleModes.find(choice => choice.value === selected) ?? visibleModes[0]!;
   const lockedReason =
     strictState === 'STRICT_PENDING'
       ? 'Cloud routing modes disabled while Device Only verification is pending.'
       : 'Cloud routing modes disabled while Device Only has no verified online release.';
+
+  const showCloudModelPicker =
+    !onlyDeviceMode && !lockedByPrivacy && isCloudComposerMode(selected);
+  const baseCloudModels =
+    cloudModels && cloudModels.length > 0 ? cloudModels : DEFAULT_CLOUD_MODELS;
+  const resolvedCloudModels =
+    selectedCloudModel && !baseCloudModels.includes(selectedCloudModel)
+      ? [selectedCloudModel, ...baseCloudModels]
+      : baseCloudModels;
 
   async function handleVerifyDeviceOnly() {
     if (!onVerifyDeviceOnly || verifying) return;
@@ -128,12 +161,12 @@ export function ChatControls({
           fieldClassName="vl-mode-select__field"
           className="vl-mode-select__control"
           helperText={activeMode.description}
-          options={composerModes.map(choice => ({
+          options={visibleModes.map(choice => ({
             value: choice.value,
             label: choice.label,
           }))}
           onChange={event => {
-            const choice = composerModes.find(
+            const choice = visibleModes.find(
               item => item.value === event.target.value,
             );
             if (choice) {
@@ -141,7 +174,14 @@ export function ChatControls({
             }
           }}
         />
-        {!lockedByPrivacy && activeMode.cloudCapable ? (
+        {onlyDeviceMode ? (
+          <UiStatusPill
+            tone="privacy"
+            icon="shield"
+            label="Device only (Cloud hidden by setting)"
+            className="vl-mode-select__badge"
+          />
+        ) : !lockedByPrivacy && activeMode.cloudCapable ? (
           <UiStatusPill
             tone="cloud"
             icon="eye"
@@ -150,6 +190,28 @@ export function ChatControls({
           />
         ) : null}
       </div>
+
+      {showCloudModelPicker ? (
+        <div className="vl-mode-select__cloud-model">
+          <UiSelect
+            label="Cloud model"
+            value={selectedCloudModel}
+            disabled={disabled}
+            fieldClassName="vl-mode-select__cloud-model-field"
+            className="vl-mode-select__cloud-model-control"
+            options={[
+              { value: '', label: 'Default Cloud (Firebase AI Logic)' },
+              ...resolvedCloudModels.map(modelName => ({
+                value: modelName,
+                label: modelName,
+              })),
+            ]}
+            onChange={event => {
+              onCloudModelChange?.(event.target.value);
+            }}
+          />
+        </div>
+      ) : null}
 
       {lockedByPrivacy ? (
         <UiBanner
@@ -178,7 +240,7 @@ export function ChatControls({
           All routing modes
         </summary>
         <ul className="vl-mode-select__list">
-          {composerModes.map(choice => {
+          {visibleModes.map(choice => {
             const isActive = choice.value === selected;
             return (
               <li

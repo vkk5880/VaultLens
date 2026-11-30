@@ -26,7 +26,12 @@ import type { MutationPreview } from '../core/tools/mutation-review';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { deriveSmartTitleSync, isPlaceholderTitle } from '../core/ai/auto-title';
 import { publicQuestion, redactSensitiveText } from '../core/ai/redaction';
-import { readSetupPreferences } from './OnboardingWizard';
+import {
+  readSetupPreferences,
+  useSetupPreferences,
+  writeSetupPreferences,
+  type WorkspaceSetupPreferences,
+} from './OnboardingWizard';
 import {
   ProtectedCloudConfirmDialog,
   type ProtectedSourceMatch,
@@ -67,6 +72,46 @@ const STARTER_PROMPTS = [
     useTools: false,
   },
 ] as const;
+
+const MAIN_CHAT_TOOL_ACTIONS = [
+  {
+    id: 'graph',
+    label: 'Graph',
+    icon: 'chart' as UiIconName,
+    emptyPrompt:
+      'Create an interactive chart/graph summarizing key numbers and trends from my saved workspace data.',
+    appendHint: 'Visualize the findings as an interactive chart or graph.',
+  },
+  {
+    id: 'table',
+    label: 'Table',
+    icon: 'table' as UiIconName,
+    emptyPrompt:
+      'Organize the relevant facts and records from my saved workspace into a structured comparison table.',
+    appendHint: 'Present the results in a structured comparison table.',
+  },
+  {
+    id: 'workspace-rag',
+    label: 'Workspace RAG',
+    icon: 'search' as UiIconName,
+    emptyPrompt: 'Search my saved workspace notes and records for key facts about: ',
+    appendHint: '',
+  },
+  {
+    id: 'diagram',
+    label: 'Diagram',
+    icon: 'document' as UiIconName,
+    emptyPrompt:
+      'Create a clear Mermaid flow diagram based on my saved workspace notes and facts.',
+    appendHint: 'Include a Mermaid diagram to illustrate the relationships or flow.',
+  },
+] as const;
+
+type ExtendedSetupPreferences = WorkspaceSetupPreferences & {
+  onlyDeviceMode?: boolean | undefined;
+  preferredComposerMode?: ComposerMode | undefined;
+  preferredCloudModel?: string | undefined;
+};
 
 function parseAssistantTurnMeta(text: string): {
   partialEvidence: boolean;
@@ -184,6 +229,7 @@ interface DirectCloudSendOptions {
   readonly parentId?: string | null | undefined;
   readonly regenerateUserId?: string | undefined;
   readonly mode?: ComposerMode | undefined;
+  readonly preferredModel?: string | undefined;
 }
 
 interface PendingCloudConfirmState {
@@ -224,8 +270,9 @@ interface WorkspaceExtendedChatApi {
     id: string,
     revision: number,
     question: string,
+    mode: ComposerMode,
     signal: AbortSignal,
-    onDelta: (value: string) => void,
+    onDelta?: (value: string) => void,
     options?: DirectCloudSendOptions,
   ) => Promise<unknown>;
   checkVaultStatus?: () => Promise<VaultStatusSnapshot>;
@@ -432,9 +479,26 @@ export function LocalChat({
     cloudLease.current = value;
     setCloudActive(value);
   }, []);
+  const setupPrefs = useSetupPreferences() as ExtendedSetupPreferences;
+  const onlyDeviceMode = Boolean(setupPrefs.onlyDeviceMode);
+  const preferredComposerMode = setupPrefs.preferredComposerMode;
+  const selectedCloudModel =
+    typeof setupPrefs.preferredCloudModel === 'string' ? setupPrefs.preferredCloudModel : '';
+  const handleCloudModelChange = useCallback((nextModel: string) => {
+    writeSetupPreferences({
+      preferredCloudModel: nextModel,
+    } as Partial<WorkspaceSetupPreferences>);
+  }, []);
+
   const canStartLocalAction = () => !active.current && !localWrite.current && !cloudLease.current;
   const canStartCloud = () => canStartLocalAction() && workspace.chatAIIdle;
-  const [mode, setMode] = useState<ComposerMode>(() => initialMode ?? 'auto');
+  const modeTouchedRef = useRef(false);
+  const [mode, setMode] = useState<ComposerMode>(
+    () =>
+      initialMode ??
+      (readSetupPreferences() as ExtendedSetupPreferences).preferredComposerMode ??
+      'auto',
+  );
   const [fork, setFork] = useState<{ parentId: string | null; regenerateUserId?: string } | null>(null);
   const [branchTip, setBranchTip] = useState<string | null>(null);
   const [, setSyncTick] = useState(0);
@@ -551,7 +615,12 @@ export function LocalChat({
       if (propIsEphemeral) {
         draftDirtyForRev.current = Boolean(initialDraft);
         setDraft(initialDraft ?? '');
-        setMode(initialMode ?? 'auto');
+        modeTouchedRef.current = false;
+        setMode(
+          initialMode ??
+            (readSetupPreferences() as ExtendedSetupPreferences).preferredComposerMode ??
+            'auto',
+        );
         setPolicyChoice(defaultEgressPolicy ?? 'NEVER');
         policyTouchedRef.current = false;
         setFork(null);
@@ -719,14 +788,25 @@ export function LocalChat({
     setShowJumpToLatest(false);
   };
 
+  useEffect(() => {
+    if (!initialMode && !modeTouchedRef.current && preferredComposerMode) {
+      setMode(preferredComposerMode);
+    }
+  }, [initialMode, preferredComposerMode]);
+
   const blocked = busy || inspectingCloud || cloudActive || setup || !!proposal;
   const canAnswerLocally = workspace.aiAvailable || workspace.localSynthesisAvailable === true;
-  const effectiveMode: ComposerMode =
-    workspace.cloudAIAvailable && (strict !== 'STRICT_PENDING' || cloudActive) ? mode : 'auto';
+  const effectiveMode: ComposerMode = onlyDeviceMode
+    ? mode === 'auto'
+      ? 'auto'
+      : 'prefer-device'
+    : workspace.cloudAIAvailable && (strict !== 'STRICT_PENDING' || cloudActive)
+      ? mode
+      : 'auto';
   const localRoute = preferLocal(
     effectiveMode,
     deviceState === 'ready' || (effectiveMode === 'auto' && workspace.localSynthesisAvailable === true),
-    workspace.cloudAIAvailable,
+    !onlyDeviceMode && workspace.cloudAIAvailable,
   );
   const selectedParent = visible.at(-1)?.id ?? null;
   const localReady =
@@ -741,10 +821,16 @@ export function LocalChat({
     (deviceState === 'ready' || workspace.localSynthesisAvailable === true) &&
     strict !== 'ONLINE_ALLOWED' &&
     hostIdle;
-  const isCloudRoute = !localRoute && workspace.cloudAIAvailable && strict !== 'STRICT_PENDING';
-  const isDirectCloudMode =
-    isCloudRoute && (effectiveMode === 'cloud-only' || effectiveMode === 'prefer-cloud');
+  const isCloudRoute =
+    !onlyDeviceMode && !localRoute && workspace.cloudAIAvailable && strict !== 'STRICT_PENDING';
+  const isDirectCloudMode = isCloudRoute && isCloudComposerMode(effectiveMode);
   const readiness = workspace.deviceReadiness ?? deviceState;
+  const workspaceExtModels = workspace as unknown as {
+    verifiedCloudModels?: readonly string[] | undefined;
+    cloudModels?: readonly string[] | undefined;
+  };
+  const availableCloudModels =
+    workspaceExtModels.verifiedCloudModels ?? workspaceExtModels.cloudModels;
 
   const updateDraft = (value: string) => {
     draftDirtyForRev.current = true;
@@ -857,7 +943,7 @@ export function LocalChat({
       const task = (async (): Promise<MaterializedThreadOutcome> => {
         const { autoNameNotesAndChats } = readSetupPreferences();
         const smartTitle = autoNameNotesAndChats
-          ? deriveSmartChatTitle(firstPrompt)
+          ? deriveSmartTitleSync(firstPrompt, 'chat')
           : 'New chat';
         const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
         let created: NormalRecord;
@@ -1093,22 +1179,58 @@ export function LocalChat({
         if (current()) setPartial(old => appendChatPreview(old, value));
       };
 
+      const preferredModel = selectedCloudModel || undefined;
       if (typeof extWorkspace.sendDirectCloudChat === 'function') {
-        await extWorkspace.sendDirectCloudChat(
-          targetId,
-          targetRevision,
-          promptToSend,
-          controller.signal,
-          onDelta,
-          {
+        if (extWorkspace.sendDirectCloudChat.length === 6) {
+          await (
+            extWorkspace.sendDirectCloudChat as unknown as (
+              id: string,
+              revision: number,
+              question: string,
+              signal: AbortSignal,
+              onDelta: (value: string) => void,
+              options?: DirectCloudSendOptions,
+            ) => Promise<unknown>
+          )(targetId, targetRevision, promptToSend, controller.signal, onDelta, {
             confirmedSanitized: options.confirmedSanitized,
             parentId: options.parentId,
             regenerateUserId: options.regenerateUserId,
             mode: effectiveMode,
-          },
-        );
+            preferredModel,
+          });
+        } else {
+          await extWorkspace.sendDirectCloudChat(
+            targetId,
+            targetRevision,
+            promptToSend,
+            effectiveMode,
+            controller.signal,
+            onDelta,
+            {
+              confirmedSanitized: options.confirmedSanitized,
+              parentId: options.parentId,
+              regenerateUserId: options.regenerateUserId,
+              mode: effectiveMode,
+              preferredModel,
+            },
+          );
+        }
       } else {
-        const preview = await workspace.prepareCloudAI(
+        const preview = await (
+          workspace.prepareCloudAI as (
+            thread: string,
+            expected: number,
+            text: string,
+            mode: ComposerMode,
+            signal: AbortSignal,
+            media?: unknown,
+            aggregate?: unknown,
+            parentId?: string | null,
+            regenerateUserId?: string,
+            grounding?: unknown,
+            options?: { preferredModel?: string | undefined },
+          ) => ReturnType<LocalWorkspace['prepareCloudAI']>
+        )(
           targetId,
           targetRevision,
           promptToSend,
@@ -1118,6 +1240,8 @@ export function LocalChat({
           undefined,
           options.parentId,
           options.regenerateUserId,
+          undefined,
+          preferredModel ? { preferredModel } : undefined,
         );
         if (!current()) return;
         if (preview.kind !== 'review') {
@@ -1516,13 +1640,16 @@ export function LocalChat({
 
   const isLocalGenerating = busy && active.current !== null && !setup;
   const canVerifyDeviceOnly = typeof workspace.enforceDeviceOnly === 'function';
-  const isCloudModeSelected = isCloudComposerMode(effectiveMode);
+  const isCloudModeSelected = !onlyDeviceMode && isCloudComposerMode(effectiveMode);
   const isLiveCloudActive =
+    !onlyDeviceMode &&
     strict !== 'STRICT_PENDING' &&
     Boolean(workspace.cloudAIAvailable) &&
     (Boolean(workspace.onlineAllowed) || isCloudModeSelected);
-  const showCloudReadyBadge = Boolean(workspace.cloudAIAvailable) && deviceState !== 'ready';
+  const showCloudReadyBadge =
+    !onlyDeviceMode && Boolean(workspace.cloudAIAvailable) && deviceState !== 'ready';
   const showUseCloudNowButton =
+    !onlyDeviceMode &&
     strict !== 'STRICT_PENDING' &&
     deviceState !== 'ready' &&
     Boolean(workspace.cloudAIAvailable) &&
@@ -1534,16 +1661,36 @@ export function LocalChat({
       liveSnap.state === 'CONNECTING' ||
       liveSnap.state === 'ACTIVE' ||
       liveSnap.state === 'STOPPING');
-  const canUseInlineLive = Boolean(workspace.liveAvailable) && strict !== 'STRICT_PENDING';
+  const canUseInlineLive =
+    !onlyDeviceMode && Boolean(workspace.liveAvailable) && strict !== 'STRICT_PENDING';
   const showInlineLive = canUseInlineLive && (liveOpen || isLiveSessionActive);
 
   const handleUseCloudNow = () => {
-    if (blocked || strict === 'STRICT_PENDING' || !workspace.cloudAIAvailable) return;
+    if (onlyDeviceMode || blocked || strict === 'STRICT_PENDING' || !workspace.cloudAIAvailable) {
+      return;
+    }
     const nextMode = resolveCloudQuickMode(draft);
+    modeTouchedRef.current = true;
     setMode(nextMode);
     if (!draft.trim()) {
       composerTextareaRef.current?.focus();
     }
+  };
+
+  const handleMainToolAction = (action: (typeof MAIN_CHAT_TOOL_ACTIONS)[number]) => {
+    if (blocked || !ready) return;
+    if (workspace.aiAvailable && !tools) {
+      setTools(true);
+    }
+    if (!draft.trim()) {
+      updateDraft(action.emptyPrompt);
+    } else if (
+      action.appendHint &&
+      !draft.toLocaleLowerCase().includes(action.appendHint.toLocaleLowerCase())
+    ) {
+      updateDraft(`${draft.trimEnd()}\n\n${action.appendHint}`.slice(0, CHAT_DRAFT_LIMIT));
+    }
+    composerTextareaRef.current?.focus();
   };
 
   const handleToggleLiveChat = () => {
@@ -2121,6 +2268,32 @@ export function LocalChat({
             error={promptError}
           />
 
+          <div
+            className="vl-composer__tools-bar"
+            role="group"
+            aria-label="Main chat AI visual tools"
+          >
+            <span className="vl-composer__tools-label">AI tools</span>
+            <div className="vl-composer__tools-chips">
+              {MAIN_CHAT_TOOL_ACTIONS.map(action => (
+                <button
+                  key={action.id}
+                  type="button"
+                  className={
+                    action.id === 'workspace-rag' && tools
+                      ? 'vl-chip vl-selected vl-composer__tool-action'
+                      : 'vl-chip vl-composer__tool-action'
+                  }
+                  disabled={!ready || blocked}
+                  onClick={() => handleMainToolAction(action)}
+                >
+                  <UiIcon name={action.icon} size={14} />
+                  <span>{action.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="vl-composer__toolbar">
             <div className="vl-composer__left">
               <ChatControls
@@ -2130,7 +2303,14 @@ export function LocalChat({
                 cloudAvailable={workspace.cloudAIAvailable}
                 deviceReady={deviceState === 'ready'}
                 onlineAllowed={Boolean(workspace.onlineAllowed)}
-                onChange={setMode}
+                onlyDeviceMode={onlyDeviceMode}
+                cloudModels={availableCloudModels}
+                selectedCloudModel={selectedCloudModel}
+                onCloudModelChange={handleCloudModelChange}
+                onChange={nextMode => {
+                  modeTouchedRef.current = true;
+                  setMode(nextMode);
+                }}
                 onVerifyDeviceOnly={canVerifyDeviceOnly ? handleReturnToDeviceOnly : undefined}
               />
               {canUseInlineLive && (
@@ -2604,14 +2784,17 @@ export function LocalChat({
           </div>
         )}
 
-        {(!isDirectCloudMode || advancedCloudOpen || cloudActive) && (
+        {!onlyDeviceMode && (!isDirectCloudMode || advancedCloudOpen || cloudActive) && (
           <CloudComposer
             workspace={workspace}
             thread={id}
             revision={revision}
             question={draft}
             mode={effectiveMode}
-            onModeChange={setMode}
+            onModeChange={nextMode => {
+              modeTouchedRef.current = true;
+              setMode(nextMode);
+            }}
             onEnsureThread={async question => {
               const materialized = await materializeThread(question);
               return {

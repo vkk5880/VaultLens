@@ -12,7 +12,12 @@ import { RecordActions } from './RecordActions';
 import { VaultPanel, type VaultAskTarget } from './VaultPanel';
 import { Settings, type SettingsSectionId, type ThemeOption } from './Settings';
 import type { ComposerMode } from '../core/ai/route-policy';
-import { readSetupPreferences, useSetupPreferences } from './OnboardingWizard';
+import {
+  OnboardingWizard,
+  readSetupPreferences,
+  useSetupPreferences,
+  writeSetupPreferences,
+} from './OnboardingWizard';
 import {
   KnowledgeBrowser,
   browserQuery,
@@ -1943,6 +1948,48 @@ export function LocalKnowledge({
                 : 'Switching views will cancel the active local or cloud session and return to Device Only before unmounting.'}
             </p>
           </UiDialog>
+
+          {workspace ? (
+            <UiDialog
+              open={!setupPrefs.completed && !setupPrefs.dismissed}
+              size="wide"
+              title="Welcome to VaultLens — Quick Setup"
+              description="Configure appearance, privacy defaults, cloud sync, Vault security, and offline AI."
+              closeLabel="Dismiss quick setup"
+              onClose={() => {
+                writeSetupPreferences({ dismissed: true });
+              }}
+            >
+              <OnboardingWizard
+                workspace={workspace}
+                theme={theme}
+                onThemeChange={setTheme}
+                onOpenVault={() => {
+                  writeSetupPreferences({ dismissed: true });
+                  switchSection('vault');
+                }}
+                onPrepareModel={
+                  typeof workspace.prepareAI === 'function'
+                    ? () => {
+                        void workspace
+                          .prepareAI(AbortSignal.timeout(120000), pct => {
+                            setStatus(`Preparing on-device model: ${Math.round(pct * 100)}%`);
+                          })
+                          .then(() => setStatus('On-device model ready.'))
+                          .catch(() => setStatus('On-device model preparation unavailable.'));
+                      }
+                    : undefined
+                }
+                onComplete={() => {
+                  writeSetupPreferences({ completed: true, dismissed: false });
+                  setStatus('Workspace setup complete.');
+                }}
+                onDismiss={() => {
+                  writeSetupPreferences({ dismissed: true });
+                }}
+              />
+            </UiDialog>
+          ) : null}
         </section>
       </WorkspaceFrame>
     </SourceNavigationContext.Provider>
