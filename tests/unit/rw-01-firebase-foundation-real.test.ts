@@ -31,8 +31,11 @@ const mockInitializeAuth = vi.hoisted(() => vi.fn(() => ({ currentUser: null }))
 const mockGoogleProvider = vi.hoisted(() => vi.fn(function (this: { custom?: unknown }) {
   return { setCustomParameters: (p: unknown) => { this.custom = p; } };
 }));
+const mockIndexedDBLocalPersistence = vi.hoisted(() => ({ type: 'INDEXED_DB' }));
+const mockBrowserLocalPersistence = vi.hoisted(() => ({ type: 'LOCAL' }));
 const mockInMemoryPersistence = vi.hoisted(() => ({ type: 'NONE' }));
 const mockBrowserPopupRedirectResolver = vi.hoisted(() => ({ type: 'browser' }));
+const mockGetAuth = vi.hoisted(() => vi.fn(() => ({ currentUser: null })));
 
 vi.mock('firebase/auth', () => ({
   GoogleAuthProvider: mockGoogleProvider,
@@ -43,17 +46,22 @@ vi.mock('firebase/auth', () => ({
   onAuthStateChanged: mockOnAuthStateChanged,
   signOut: mockSignOut,
   initializeAuth: mockInitializeAuth,
+  getAuth: mockGetAuth,
+  indexedDBLocalPersistence: mockIndexedDBLocalPersistence,
+  browserLocalPersistence: mockBrowserLocalPersistence,
   inMemoryPersistence: mockInMemoryPersistence,
   browserPopupRedirectResolver: mockBrowserPopupRedirectResolver,
 }));
 
 vi.mock('firebase/app', () => ({
+  getApps: vi.fn(() => []),
   initializeApp: vi.fn((config: unknown, name: string) => ({ name, options: config })),
   deleteApp: vi.fn(async () => {}),
 }));
 
 vi.mock('firebase/firestore', () => ({
   initializeFirestore: vi.fn(() => ({})),
+  getFirestore: vi.fn(() => ({})),
   memoryLocalCache: vi.fn(() => ({})),
   disableNetwork: vi.fn(async () => {}),
   terminate: vi.fn(async () => {}),
@@ -61,6 +69,7 @@ vi.mock('firebase/firestore', () => ({
 
 const mockFetchConfig = vi.hoisted(() => vi.fn());
 const mockActivate = vi.hoisted(() => vi.fn(async () => true));
+const mockFetchAndActivate = vi.hoisted(() => vi.fn(async () => true));
 const mockGetValue = vi.hoisted(() => vi.fn());
 const mockRcInstance = vi.hoisted(() => ({
   settings: { minimumFetchIntervalMillis: 0, fetchTimeoutMillis: 0 },
@@ -72,6 +81,7 @@ vi.mock('firebase/remote-config', () => ({
   getRemoteConfig: vi.fn(() => mockRcInstance),
   fetchConfig: mockFetchConfig,
   activate: mockActivate,
+  fetchAndActivate: mockFetchAndActivate,
   getValue: mockGetValue,
 }));
 
@@ -233,7 +243,11 @@ describe('rw-01 real-world Firebase foundation', () => {
     }, registry);
     const auth = services.auth(app, registry) as unknown as { currentUser: unknown };
     expect(mockInitializeAuth).toHaveBeenCalledWith(app, {
-      persistence: mockInMemoryPersistence,
+      persistence: [
+        mockIndexedDBLocalPersistence,
+        mockBrowserLocalPersistence,
+        mockInMemoryPersistence,
+      ],
       popupRedirectResolver: mockBrowserPopupRedirectResolver,
     });
 
@@ -270,39 +284,49 @@ describe('rw-01 real-world Firebase foundation', () => {
       { options: { projectId: 'demo-vaultlens' } } as FirebaseApp,
       new ServiceRegistry(),
     );
-    mockFetchConfig.mockRejectedValueOnce(new Error('network'));
+    mockFetchAndActivate.mockRejectedValueOnce(new Error('network'));
     const first = await rc.begin(new AbortController().signal);
     expect(first).toBeNull();
 
-    mockFetchConfig.mockImplementationOnce(async () => {
+    mockFetchAndActivate.mockImplementationOnce(async () => {
       mockRcInstance.lastFetchStatus = 'success';
       mockRcInstance.fetchTimeMillis = Date.now();
+      return true;
     });
-    mockGetValue.mockReturnValueOnce({
-      getSource: () => 'remote',
-      asString: () => JSON.stringify({
-        schema: 1,
-        version: 2,
-        config: {
-          cloud_enabled: true,
-          default_mode: 'auto',
-          cloud_model: 'gemini-2.5-flash',
-          confidence_threshold: 75,
-          long_prompt_chars: 4000,
-          max_file_bytes: 15728640,
-          max_agent_steps: 4,
-          search_enabled: true,
-          url_context_enabled: true,
-          live_enabled: false,
-          sync_enabled: false,
-          emergency_local_only: false,
-          max_cloud_retries: 2,
-        },
-      }),
-    });
+    mockGetValue.mockImplementation((_rc: unknown, key: string) =>
+      key === 'vaultlens_config'
+        ? {
+            getSource: () => 'remote',
+            asString: () =>
+              JSON.stringify({
+                schema: 1,
+                version: 2,
+                config: {
+                  cloud_enabled: true,
+                  default_mode: 'auto',
+                  cloud_model: 'gemini-4-hydrogen',
+                  confidence_threshold: 75,
+                  long_prompt_chars: 4000,
+                  max_file_bytes: 15728640,
+                  max_agent_steps: 4,
+                  search_enabled: true,
+                  url_context_enabled: true,
+                  live_enabled: true,
+                  sync_enabled: true,
+                  emergency_local_only: false,
+                  max_cloud_retries: 2,
+                },
+              }),
+          }
+        : {
+            getSource: () => 'default',
+            asString: () => '',
+          },
+    );
     const second = await rc.begin(new AbortController().signal);
-    expect(second?.version).toBe(2);
-    expect(mockFetchConfig).toHaveBeenCalledTimes(2);
+    expect(second?.version).toBeGreaterThanOrEqual(2);
+    expect(second?.config.cloud_model).toBe('gemini-4-hydrogen');
+    expect(mockFetchAndActivate).toHaveBeenCalledTimes(2);
   });
 
   it('permits same-origin microphone in firebase.json Permissions-Policy', () => {

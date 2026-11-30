@@ -694,9 +694,29 @@ describe('ux-03 universal workspace RAG, privacy-tiered cloud RAG & auto-title',
     try {
       expect(workspace.syncAccountProfile).toBeNull();
 
-      // Invalid policy pair rejected cleanly
+      // Independent 2-axis privacy pairs allowed; malformed egress rejected cleanly
+      const localSyncedChat = await workspace.createChatWithOptions({
+        egress: 'NEVER',
+        sync: 'CIPHERTEXT_OPT_IN',
+      });
+      const localSyncedRecord = await workspace.read(localSyncedChat.id);
+      expect(localSyncedRecord?.metadata.policy).toMatchObject({
+        egress: 'CIPHERTEXT_ONLY',
+        sync: 'CIPHERTEXT_OPT_IN',
+      });
+
+      const cloudSyncedChat = await workspace.createChatWithOptions({
+        egress: 'APPROVED_CLOUD',
+        sync: 'CIPHERTEXT_OPT_IN',
+      });
+      const cloudSyncedRecord = await workspace.read(cloudSyncedChat.id);
+      expect(cloudSyncedRecord?.metadata.policy).toMatchObject({
+        egress: 'APPROVED_CLOUD',
+        sync: 'CIPHERTEXT_OPT_IN',
+      });
+
       await expect(
-        workspace.createChatWithOptions({ egress: 'NEVER', sync: 'CIPHERTEXT_OPT_IN' }),
+        workspace.createChatWithOptions({ egress: 'INVALID_EGRESS' as never }),
       ).rejects.toThrow('POLICY_DENIED');
 
       // Smart title + APPROVED_CLOUD policy

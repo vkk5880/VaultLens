@@ -430,8 +430,12 @@ describe('UI-19.06 local answer integration', () => {
         true,
       );
 
-      expect(answer.blocks?.map(b => b.kind)).toEqual(['chart', 'reference-preview']);
-      expect(answer.blocks).toHaveLength(2);
+      expect(answer.blocks?.map(b => b.kind)).toEqual([
+        'chart',
+        'reference-preview',
+        'metric-strip',
+      ]);
+      expect(answer.blocks).toHaveLength(3);
       expect(answer.blocks?.[0]).toMatchObject({
         kind: 'chart',
         observed: 'ON_DEVICE',
@@ -445,6 +449,10 @@ describe('UI-19.06 local answer integration', () => {
         observed: 'ON_DEVICE',
         grounding: 'cited-source',
         source: { id: noteId },
+      });
+      expect(answer.blocks?.[2]).toMatchObject({
+        kind: 'metric-strip',
+        observed: 'ON_DEVICE',
       });
 
       const persisted = await workspace.read(threadId);
@@ -471,7 +479,8 @@ describe('UI-19.06 local answer integration', () => {
     });
     const workspace = await openReadyWorkspace(delegate);
     try {
-      const { threadId } = await seedViaWorkspace(workspace);
+      const { id: threadId } = await workspace.newChat('Finance Analysis');
+      await new Promise(resolve => setTimeout(resolve, 20));
       const streamedChunks: string[] = [];
       const seenPrompts: string[] = [];
 
