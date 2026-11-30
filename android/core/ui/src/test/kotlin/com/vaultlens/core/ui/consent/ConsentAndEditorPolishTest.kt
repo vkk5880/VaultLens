@@ -1,8 +1,18 @@
 package com.vaultlens.core.ui.consent
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.View
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -11,10 +21,20 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.ui.editor.MarkdownNoteEditorScreen
 import com.vaultlens.core.ui.editor.NoteEditorUiState
+import com.vaultlens.core.ui.inspector.ExecutionInspectorSheet
+import com.vaultlens.core.ui.inspector.ExecutionTraceUi
+import com.vaultlens.core.ui.inspector.formatRouteReasonLabel
+import com.vaultlens.core.ui.inspector.formatTraceStatusLabel
+import com.vaultlens.core.ui.theme.AppearanceMode
 import com.vaultlens.core.ui.theme.VaultLensTheme
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -268,4 +288,168 @@ class ConsentAndEditorPolishTest {
         assertTrue(editorState.allowCloudAi)
         assertTrue(editorState.allowEncryptedSync)
     }
+
+    @Test
+    fun `VaultLensTheme synchronizes status bar and navigation bar icon appearance with dark and light themes`() {
+        var mode by mutableStateOf(AppearanceMode.DARK)
+        var capturedView: View? = null
+
+        composeRule.setContent {
+            VaultLensTheme(appearanceMode = mode) {
+                capturedView = LocalView.current
+                Text("SystemBarCheck")
+            }
+        }
+
+        composeRule.waitForIdle()
+        val view = capturedView
+        assertNotNull(view)
+        val activity = view!!.context.unwrapActivityForTest()
+        assertNotNull(activity)
+
+        val darkController = WindowCompat.getInsetsController(activity!!.window, view)
+        assertFalse(darkController.isAppearanceLightStatusBars)
+        assertFalse(darkController.isAppearanceLightNavigationBars)
+
+        mode = AppearanceMode.LIGHT
+        composeRule.waitForIdle()
+        val lightController = WindowCompat.getInsetsController(activity.window, view)
+        assertTrue(lightController.isAppearanceLightStatusBars)
+        assertTrue(lightController.isAppearanceLightNavigationBars)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w360dp-h800dp-xxhdpi")
+    fun `SanitizeConsentSheet pins unclipped Approve & Send to Gemini CTA on 1080x2400 compact phone`() {
+        var approveClicked = false
+        val longOriginal = buildString {
+            repeat(12) { idx ->
+                append("Paragraph $idx reviewing confidential project-omega-$idx budget line items and vendor terms. ")
+            }
+        }
+        val longSanitized = buildString {
+            repeat(12) { idx ->
+                append("Paragraph $idx reviewing confidential [REDACTED_$idx] budget line items and vendor terms. ")
+            }
+        }
+        val redactions = (0 until 6).map { idx ->
+            RedactionTokenUi(
+                placeholder = "[REDACTED_$idx]",
+                category = "PROJECT",
+                replacementPreview = "project-omega-$idx",
+                exactOriginalText = "project-omega-$idx",
+            )
+        }
+
+        composeRule.setContent {
+            VaultLensTheme {
+                Box(modifier = Modifier.size(width = 360.dp, height = 720.dp)) {
+                    SanitizeConsentSheet(
+                        state = SanitizeConsentUiState(
+                            isOpen = true,
+                            originalQuestion = longOriginal,
+                            sanitizedDraft = longSanitized,
+                            isPublicQuestionValid = true,
+                            validationError = null,
+                            redactions = redactions,
+                            canConfirmApprove = true,
+                            attachedImageLabel = "invoice_scan.jpg",
+                            attachmentCount = 1,
+                        ),
+                        onPublicQuestionChange = {},
+                        onApproveAndSend = { approveClicked = true },
+                        onCancel = {},
+                        windowWidthDpOverride = 360,
+                    )
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("sanitize_diff_stacked").assertIsDisplayed()
+        composeRule.onNodeWithTag("cancel_sanitize_btn")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+        val approveInteraction = composeRule.onNodeWithTag("approve_sanitize_send_btn")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+            .assertHeightIsAtLeast(48.dp)
+        composeRule.onNodeWithText("Approve & Send to Gemini").assertIsDisplayed()
+
+        val sheetNode = composeRule.onNodeWithTag("sanitize_consent_sheet").fetchSemanticsNode()
+        val approveNode = approveInteraction.fetchSemanticsNode()
+        // Clipped bounds height must match measured layout height (zero vertical slicing)
+        assertTrue(
+            "Expected unclipped CTA height (${approveNode.size.height}px), got ${approveNode.boundsInRoot.height}px",
+            approveNode.boundsInRoot.height >= approveNode.size.height - 1f,
+        )
+        assertTrue(
+            "Expected CTA bottom (${approveNode.boundsInRoot.bottom}) within sheet bottom (${sheetNode.boundsInRoot.bottom})",
+            approveNode.boundsInRoot.bottom <= sheetNode.boundsInRoot.bottom + 1f,
+        )
+
+        approveInteraction.performClick()
+        assertTrue(approveClicked)
+    }
+
+    @Test
+    fun `ExecutionInspectorSheet formats route reason and status labels into human-friendly text alongside raw codes`() {
+        assertEquals("Local FTS5 + Exact CSV Math", formatRouteReasonLabel("local-fts-deterministic"))
+        assertEquals("Approved Cloud", formatRouteReasonLabel("approved"))
+        assertEquals("Blocked by Device Only Shield", formatRouteReasonLabel("cloud-locked-device-only"))
+        assertEquals("Completed", formatTraceStatusLabel("COMPLETED"))
+        assertEquals("Blocked by Policy", formatTraceStatusLabel("BLOCKED"))
+
+        composeRule.setContent {
+            VaultLensTheme {
+                ExecutionInspectorSheet(
+                    traces = listOf(
+                        ExecutionTraceUi(
+                            traceId = "tr_det_1",
+                            policyEpoch = 4L,
+                            requestedMode = "AUTO",
+                            effectiveSdkMode = "ONLY_ON_DEVICE",
+                            observedSource = ObservedInferenceSource.ON_DEVICE,
+                            routeReason = "local-fts-deterministic",
+                            redactionApplied = false,
+                            toolCallCount = 2,
+                            firstTokenDurationMs = 18L,
+                            totalDurationMs = 45L,
+                            status = "COMPLETED",
+                        ),
+                        ExecutionTraceUi(
+                            traceId = "tr_cloud_ok",
+                            policyEpoch = 5L,
+                            requestedMode = "SANITIZE_CLOUD",
+                            effectiveSdkMode = "ONLY_IN_CLOUD",
+                            observedSource = ObservedInferenceSource.IN_CLOUD,
+                            routeReason = "approved",
+                            redactionApplied = true,
+                            toolCallCount = 0,
+                            firstTokenDurationMs = 120L,
+                            totalDurationMs = 380L,
+                            status = "BLOCKED",
+                        ),
+                    ),
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("execution_trace_card_tr_det_1").assertIsDisplayed()
+        composeRule.onNodeWithTag("execution_trace_card_tr_cloud_ok").assertIsDisplayed()
+        composeRule.onNodeWithText("Local FTS5 + Exact CSV Math", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("local-fts-deterministic", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Approved Cloud", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("(approved)", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Completed · COMPLETED").assertIsDisplayed()
+        composeRule.onNodeWithText("Blocked by Policy · BLOCKED").assertIsDisplayed()
+    }
+}
+
+private tailrec fun Context.unwrapActivityForTest(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.unwrapActivityForTest()
+    else -> null
 }

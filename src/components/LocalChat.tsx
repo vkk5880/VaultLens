@@ -657,11 +657,6 @@ export function LocalChat({
     typeof setupPrefs.preferredCloudModel === 'string' && setupPrefs.preferredCloudModel.trim()
       ? setupPrefs.preferredCloudModel.trim()
       : serverModels.defaultModel;
-  const handleCloudModelChange = useCallback((nextModel: string) => {
-    writeSetupPreferences({
-      preferredCloudModel: nextModel,
-    } as Partial<WorkspaceSetupPreferences>);
-  }, []);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
@@ -676,8 +671,16 @@ export function LocalChat({
     }
   }, [hasNano4, docScanMode]);
 
+  const hasDirectCloudApi =
+    typeof (workspace as unknown as WorkspaceExtendedChatApi).sendDirectCloudChat === 'function';
+  const canPreemptOnline =
+    hasDirectCloudApi &&
+    Boolean((workspace as unknown as { canPreemptIdleOnline?: boolean }).canPreemptIdleOnline);
   const canStartLocalAction = () => !active.current && !localWrite.current && !cloudLease.current;
-  const canStartCloud = () => canStartLocalAction() && workspace.chatAIIdle;
+  const canStartCloud = () =>
+    canStartLocalAction() &&
+    (workspace.chatAIIdle ||
+      Boolean((workspace as unknown as { canPreemptIdleOnline?: boolean }).canPreemptIdleOnline));
   const modeTouchedRef = useRef(false);
   const [mode, setMode] = useState<ComposerMode>(
     () =>
@@ -685,12 +688,30 @@ export function LocalChat({
       (readSetupPreferences() as ExtendedSetupPreferences).preferredComposerMode ??
       'auto',
   );
+  const handleCloudModelChange = useCallback(
+    (nextModel: string) => {
+      setUnavailableSendNotice(false);
+      if (mode === 'auto' || mode === 'prefer-device') {
+        modeTouchedRef.current = true;
+        setMode('prefer-cloud');
+      }
+      writeSetupPreferences({
+        preferredCloudModel: nextModel,
+        ...(onlyDeviceMode ? { onlyDeviceMode: false } : {}),
+        ...(setupPrefs.preferredComposerMode === 'prefer-device'
+          ? { preferredComposerMode: 'prefer-cloud' }
+          : {}),
+      } as Partial<WorkspaceSetupPreferences>);
+    },
+    [mode, onlyDeviceMode, setupPrefs.preferredComposerMode],
+  );
   const [fork, setFork] = useState<{ parentId: string | null; regenerateUserId?: string } | null>(null);
   const [branchTip, setBranchTip] = useState<string | null>(null);
   const [, setSyncTick] = useState(0);
   const strict = workspace.strictState;
   const deviceState = workspace.aiState;
   const hostIdle = workspace.chatAIIdle;
+  const cloudHostReady = hostIdle || canPreemptOnline;
 
   const wsSyncSnapRef = useRef('');
   useEffect(() => {
@@ -701,6 +722,8 @@ export function LocalChat({
         cloudAIAvailable?: boolean | undefined;
         localSpeechAvailable?: boolean | undefined;
         localSynthesisAvailable?: boolean | undefined;
+        nativeAiReady?: boolean | undefined;
+        canPreemptIdleOnline?: boolean | undefined;
       };
       return [
         workspace.strictState,
@@ -715,17 +738,26 @@ export function LocalChat({
         Boolean(extWs.localSpeechAvailable),
         Boolean(extWs.vaultUnlocked),
         Boolean(extWs.syncConnected),
+        String(extWs.nativeAiReady ?? ''),
+        Boolean(extWs.canPreemptIdleOnline),
       ].join('|');
     };
-    wsSyncSnapRef.current = computeSnapshot();
-    const timer = window.setInterval(() => {
+    const checkSnap = () => {
       const nextSnap = computeSnapshot();
       if (nextSnap !== wsSyncSnapRef.current) {
         wsSyncSnapRef.current = nextSnap;
         setSyncTick(n => (n + 1) % 1_000_000);
       }
-    }, 250);
-    return () => window.clearInterval(timer);
+    };
+    wsSyncSnapRef.current = computeSnapshot();
+    const fast1 = window.setTimeout(checkSnap, 25);
+    const fast2 = window.setTimeout(checkSnap, 100);
+    const timer = window.setInterval(checkSnap, 250);
+    return () => {
+      window.clearTimeout(fast1);
+      window.clearTimeout(fast2);
+      window.clearInterval(timer);
+    };
   }, [workspace]);
 
   useEffect(
@@ -1043,14 +1075,19 @@ export function LocalChat({
     setShowJumpToLatest(false);
   };
 
+  const prevPreferredComposerModeRef = useRef(preferredComposerMode);
   useEffect(() => {
-    if (!initialMode && !modeTouchedRef.current && preferredComposerMode) {
+    const prefChanged = prevPreferredComposerModeRef.current !== preferredComposerMode;
+    prevPreferredComposerModeRef.current = preferredComposerMode;
+    if (!initialMode && preferredComposerMode && (!modeTouchedRef.current || prefChanged)) {
+      if (prefChanged) modeTouchedRef.current = false;
       setMode(preferredComposerMode);
     }
   }, [initialMode, preferredComposerMode]);
 
   const blocked = busy || inspectingCloud || cloudActive || setup || !!proposal;
-  const nano4Ready = hasNano4 && deviceState === 'ready';
+  const extNativeReady = (workspace as unknown as { nativeAiReady?: boolean }).nativeAiReady;
+  const nano4Ready = hasNano4 && deviceState === 'ready' && (extNativeReady ?? true);
   const localSynthesisFallbackReady =
     workspace.localSynthesisAvailable === true &&
     (onlyDeviceMode || !workspace.cloudAIAvailable || strict === 'STRICT_PENDING');
@@ -1107,8 +1144,6 @@ export function LocalChat({
     (nano4Ready || workspace.localSynthesisAvailable === true) &&
     canSwitchToDevice &&
     hostIdle;
-  const hasDirectCloudApi =
-    typeof (workspace as unknown as WorkspaceExtendedChatApi).sendDirectCloudChat === 'function';
   const isCloudRoute =
     !onlyDeviceMode &&
     !localRoute &&
@@ -1688,21 +1723,7 @@ export function LocalChat({
         }
       } else {
         const fallbackMode: ComposerMode = sendMode === 'auto' ? 'prefer-cloud' : sendMode;
-        const preview = await (
-          workspace.prepareCloudAI as (
-            thread: string,
-            expected: number,
-            text: string,
-            mode: ComposerMode,
-            signal: AbortSignal,
-            media?: unknown,
-            aggregate?: unknown,
-            parentId?: string | null,
-            regenerateUserId?: string,
-            grounding?: unknown,
-            options?: { preferredModel?: string | undefined },
-          ) => ReturnType<LocalWorkspace['prepareCloudAI']>
-        )(
+        const preview = await workspace.prepareCloudAI(
           targetId,
           targetRevision,
           promptToSend,
@@ -1713,11 +1734,19 @@ export function LocalChat({
           options.parentId,
           options.regenerateUserId,
           undefined,
-          preferredModel ? { preferredModel } : undefined,
+          preferredModel || undefined,
+          {
+            useWorkspaceData: tools,
+            visualTools,
+          },
         );
         if (!current()) return;
         if (preview.kind !== 'review') {
           throw new Error('CLOUD_REVIEW_REQUIRED');
+        }
+        if (preview.prepareRequired && typeof workspace.preparePreferredAI === 'function') {
+          await workspace.preparePreferredAI();
+          if (!current()) return;
         }
         const approved = await workspace.approveCloudAI(preview.value.id);
         if (!current()) return;
@@ -2315,7 +2344,7 @@ export function LocalChat({
       if (
         blocked ||
         !ready ||
-        !hostIdle ||
+        !cloudHostReady ||
         !hasSendableInput ||
         effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
       ) {
@@ -3372,7 +3401,12 @@ export function LocalChat({
                   onlyDeviceMode={onlyDeviceMode}
                   cloudModels={availableCloudModels}
                   selectedCloudModel={selectedCloudModel}
-                  onCloudModelChange={handleCloudModelChange}
+                  onCloudModelChange={nextModel => {
+                    handleCloudModelChange(nextModel);
+                    if (activeChatTwoAxis.aiAccess === 'NANO_ONLY') {
+                      void handleTwoAxisPolicyChange('ANY_MODEL', activeChatTwoAxis.syncMode);
+                    }
+                  }}
                   onChange={nextMode => {
                     modeTouchedRef.current = true;
                     setUnavailableSendNotice(false);
@@ -3540,7 +3574,7 @@ export function LocalChat({
                     disabled={
                       blocked ||
                       !ready ||
-                      !hostIdle ||
+                      !cloudHostReady ||
                       !hasSendableInput ||
                       inspectingCloud ||
                       overPromptLimit ||

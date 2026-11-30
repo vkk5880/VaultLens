@@ -344,6 +344,11 @@ class Pass2LifecycleJourneyTest {
 
     @Test
     fun `sanitize consent reveals local original, strips photo attachment, and serializes Device Only toggles`() = runBlocking {
+        // Device Only starts with zero cloud-capable options and sendDisabledReason active when Nano 4 is unavailable
+        assertTrue(vm.state.value.chat.isDeviceOnly)
+        assertTrue(vm.state.value.chat.composerModes.none { it.isCloudCapable })
+        assertNotNull(vm.state.value.chat.sendDisabledReason)
+
         // Rapid back-to-back toggles serialize cleanly via mutex to final target state
         val epochBeforeToggles = container.epochStore.epoch.value
         vm.onToggleDeviceOnly(false)
@@ -354,17 +359,32 @@ class Pass2LifecycleJourneyTest {
                 container.deviceOnlyStore.state.value == StrictState.ONLINE_ALLOWED &&
                 !vm.state.value.chat.isDeviceOnly
         }
+        assertNull(vm.state.value.chat.sendDisabledReason)
 
+        // 1. Direct-send SANITIZE_CLOUD auto-redacts PII locally and records exact sanitized payload in sentPayloads
         vm.onSelectComposerMode(ComposerMode.SANITIZE_CLOUD.name)
+        vm.onChatDraftChanged("Email tech@example.com about transformer tap")
+        vm.onSendChat()
+        waitUntil {
+            !vm.state.value.chat.isGenerating &&
+                vm.state.value.chat.sentPayloads.isNotEmpty()
+        }
+        assertFalse("Direct-send must not block on modal consent sheet", vm.state.value.pendingConsent.isOpen)
+        val sentPayload = vm.state.value.chat.sentPayloads.first()
+        assertTrue(sentPayload.sentToModelText.contains("[EMAIL_1]"))
+        assertFalse(sentPayload.sentToModelText.contains("tech@example.com"))
+        assertEquals(1, sentPayload.redactionCount)
+
+        // 2. Explicit SanitizeConsentSheet flow reveals local original, strips photo attachment, and closes on Device Only
         vm.onAttachImage("breaker.jpg", "image/jpeg", validJpegBytes(), 200, 150)
         vm.onChatDraftChanged("Contact alice@example.com about breaker panel")
-        vm.onSendChat()
+        vm.openSanitizeConsentPreview()
 
         waitUntil { vm.state.value.pendingConsent.isOpen }
         val consent = vm.state.value.pendingConsent
         assertEquals("Contact alice@example.com about breaker panel", consent.originalQuestion)
         assertFalse("Sanitized draft must mask email", consent.sanitizedDraft.contains("alice@example.com"))
-        assertEquals("Attached photo (200x150)", consent.attachedImageLabel)
+        assertEquals("breaker.jpg (200x150)", consent.attachedImageLabel)
 
         vm.onStripSanitizeAttachment()
         assertNull("Stripping photo removes attachedImageLabel", vm.state.value.pendingConsent.attachedImageLabel)
@@ -375,6 +395,8 @@ class Pass2LifecycleJourneyTest {
                 vm.state.value.chat.isDeviceOnly &&
                 !vm.state.value.pendingConsent.isOpen
         }
+        assertTrue(vm.state.value.chat.composerModes.none { it.isCloudCapable })
+        assertNotNull(vm.state.value.chat.sendDisabledReason)
     }
 
     @Test

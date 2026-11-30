@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.ViewModelProvider
 import com.vaultlens.android.ui.VaultLensWorkspaceViewModel
@@ -25,6 +26,7 @@ import com.vaultlens.core.contracts.StorageTier
 import com.vaultlens.core.storage.RetrievedEvidence
 import com.vaultlens.core.tools.EvidenceTable
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -125,6 +127,8 @@ class MainActivityLaunchTest {
             runBlocking {
                 val noteRow = app.container.db.normalRecordDao().listByProfile(app.container.profileId)
                     .first { it.title == "Studio Inline Note" }
+                assertEquals("NEVER", noteRow.egressPolicy)
+                assertEquals("NEVER", noteRow.syncPolicy)
                 val epoch = app.container.epochStore.epoch.value
                 val chatId = vm.state.value.chat.activeChatId.ifBlank { "11111111-1111-4111-8111-111111111111" }
                 vm.onSelectChatThread(chatId)
@@ -168,8 +172,10 @@ class MainActivityLaunchTest {
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("artifact_open_workspace_src-note-1").performClick()
-        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("artifact_open_workspace_src-note-1").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            composeRule.onAllNodesWithTag("artifact_workspace_panel").fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithTag("artifact_workspace_panel").assertIsDisplayed()
         composeRule.onNodeWithTag("artifact_workspace_tab_NOTE").performClick()
         composeRule.waitUntil(timeoutMillis = 10_000L) {

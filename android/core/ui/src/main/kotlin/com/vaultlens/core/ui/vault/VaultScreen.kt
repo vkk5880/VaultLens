@@ -24,6 +24,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,6 +49,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -97,11 +100,14 @@ data class VaultUiState(
     val secrets: List<VaultSecretItemUi> = emptyList(),
     val isVaultInitialized: Boolean = true,
     val isVaultStatusLoaded: Boolean = true,
+    val localAiProtectedAccessEnabled: Boolean = false,
+    val localAiProtectedExpiresLabel: String? = null,
 )
 
 /**
  * Sealed Vault management screen: zero-leakage gate when sealed and FLAG_SECURE + panic lock +
- * 4-stage transition stepper + timed Secret reveal + Secret/Note creation when unlocked.
+ * 4-stage transition stepper + Local AI Protected Access + instant search + timed Secret reveal +
+ * Secret/Note creation when unlocked.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -119,6 +125,9 @@ fun VaultScreen(
     onCreateVaultNote: (() -> Unit)? = null,
     onOpenVaultPackage: ((String) -> Unit)? = null,
     onDeleteVaultItem: ((String) -> Unit)? = null,
+    onEnableProtectedLocalAi: (passphrase: String, durationMinutes: Int) -> Unit = { _, _ -> },
+    onDisableProtectedLocalAi: () -> Unit = {},
+    onCopySecretValue: ((String) -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
     val haptics = LocalHapticFeedback.current
@@ -131,6 +140,10 @@ fun VaultScreen(
     var newSecretValue by remember { mutableStateOf("") }
     var showNewSecretValue by remember { mutableStateOf(false) }
     var pendingDeleteItem by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var vaultSearchQuery by remember { mutableStateOf("") }
+    var selectedProtectedAiMinutes by remember { mutableIntStateOf(15) }
+    var protectedAiPassphrase by remember { mutableStateOf("") }
+    var showProtectedAiPassphrase by remember { mutableStateOf(false) }
 
     fun clearSensitiveDrafts() {
         passphrase = ""
@@ -141,6 +154,8 @@ fun VaultScreen(
         newSecretValue = ""
         showNewSecretValue = false
         pendingDeleteItem = null
+        protectedAiPassphrase = ""
+        showProtectedAiPassphrase = false
     }
 
     LaunchedEffect(state.isUnlocked) {
@@ -290,13 +305,19 @@ fun VaultScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .padding(16.dp)
             .testTag("vault_screen"),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentAlignment = Alignment.TopCenter,
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 960.dp)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
         Text("Sealed Vault", style = MaterialTheme.typography.headlineMedium, color = trust.primaryInk)
 
         if (!state.isUnlocked && !state.isVaultStatusLoaded) {
@@ -589,6 +610,25 @@ fun VaultScreen(
                 ) { Text("Lock Now") }
             }
 
+            val normalizedQuery = vaultSearchQuery.trim()
+            val filteredSecrets = remember(state.secrets, normalizedQuery) {
+                if (normalizedQuery.isEmpty()) {
+                    state.secrets
+                } else {
+                    state.secrets.filter { it.label.contains(normalizedQuery, ignoreCase = true) }
+                }
+            }
+            val filteredPackages = remember(state.packages, normalizedQuery) {
+                if (normalizedQuery.isEmpty()) {
+                    state.packages
+                } else {
+                    state.packages.filter {
+                        it.label.contains(normalizedQuery, ignoreCase = true) ||
+                            it.tierLabel.contains(normalizedQuery, ignoreCase = true)
+                    }
+                }
+            }
+
             LazyColumn(
                 modifier = Modifier
                     .weight(1f, fill = false)
@@ -655,6 +695,74 @@ fun VaultScreen(
                         ) { Text("Import Package") }
                     }
                 }
+
+                item(key = "vault_local_ai_protected_access") {
+                    LocalAiProtectedAccessCard(
+                        enabled = state.localAiProtectedAccessEnabled,
+                        expiresLabel = state.localAiProtectedExpiresLabel,
+                        isBusy = state.isBusy,
+                        selectedDurationMinutes = selectedProtectedAiMinutes,
+                        onSelectDurationMinutes = { selectedProtectedAiMinutes = it },
+                        passphrase = protectedAiPassphrase,
+                        onPassphraseChange = { protectedAiPassphrase = it },
+                        showPassphrase = showProtectedAiPassphrase,
+                        onToggleShowPassphrase = { showProtectedAiPassphrase = !showProtectedAiPassphrase },
+                        onEnable = {
+                            val entered = protectedAiPassphrase
+                            protectedAiPassphrase = ""
+                            showProtectedAiPassphrase = false
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onEnableProtectedLocalAi(entered, selectedProtectedAiMinutes)
+                        },
+                        onDisable = {
+                            protectedAiPassphrase = ""
+                            showProtectedAiPassphrase = false
+                            onDisableProtectedLocalAi()
+                        },
+                    )
+                }
+
+                item(key = "vault_search_bar") {
+                    OutlinedTextField(
+                        value = vaultSearchQuery,
+                        onValueChange = { vaultSearchQuery = it },
+                        label = { Text("Search Vault") },
+                        placeholder = { Text("Filter secrets, notes & packages...") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = VaultIcons.Search,
+                                contentDescription = null,
+                                tint = trust.mutedMetadata,
+                            )
+                        },
+                        trailingIcon = if (vaultSearchQuery.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { vaultSearchQuery = "" },
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("vault_clear_search_btn"),
+                                ) {
+                                    Icon(
+                                        imageVector = VaultIcons.Close,
+                                        contentDescription = "Clear search",
+                                        tint = trust.mutedMetadata,
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 56.dp)
+                            .testTag("vault_search_input"),
+                    )
+                }
+
                 if (state.secrets.isEmpty() && state.packages.isEmpty()) {
                     item(key = "vault_empty") {
                         Card(
@@ -673,13 +781,43 @@ fun VaultScreen(
                             )
                         }
                     }
+                } else if (filteredSecrets.isEmpty() && filteredPackages.isEmpty()) {
+                    item(key = "vault_no_search_matches") {
+                        Card(
+                            shape = MaterialTheme.shapes.medium,
+                            colors = CardDefaults.cardColors(containerColor = trust.surfaceContainer),
+                            border = BorderStroke(1.dp, trust.outlineSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("vault_no_matches_state"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "No Vault items matched \"$normalizedQuery\".",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = trust.mutedMetadata,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = { vaultSearchQuery = "" },
+                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                ) { Text("Clear") }
+                            }
+                        }
+                    }
                 }
 
-                if (state.secrets.isNotEmpty()) {
+                if (filteredSecrets.isNotEmpty()) {
                     item(key = "secrets_header") {
                         Text("Protected Secrets", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
                     }
-                    items(state.secrets, key = { "sec_${it.secretId}" }) { secret ->
+                    items(filteredSecrets, key = { "sec_${it.secretId}" }) { secret ->
                         Card(
                             shape = MaterialTheme.shapes.medium,
                             colors = CardDefaults.cardColors(containerColor = trust.surfaceContainerHigh),
@@ -723,13 +861,14 @@ fun VaultScreen(
                                         }
                                     }
                                 }
+                                val revealedValue = secret.revealedValue
                                 Text(
-                                    text = secret.revealedValue ?: secret.maskedValuePreview,
+                                    text = revealedValue ?: secret.maskedValuePreview,
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = if (secret.revealedValue != null) trust.primaryInk else trust.mutedMetadata,
+                                    color = if (revealedValue != null) trust.primaryInk else trust.mutedMetadata,
                                     modifier = Modifier.testTag("vault_secret_value_${secret.secretId}"),
                                 )
-                                if (secret.revealedValue == null) {
+                                if (revealedValue == null) {
                                     OutlinedButton(
                                         onClick = { onRevealSecret(secret.secretId) },
                                         modifier = Modifier
@@ -737,23 +876,36 @@ fun VaultScreen(
                                             .testTag("vault_reveal_secret_${secret.secretId}"),
                                     ) { Text("Reveal (15s)") }
                                 } else {
-                                    TextButton(
-                                        onClick = { onHideSecret(secret.secretId) },
-                                        modifier = Modifier
-                                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                            .testTag("vault_hide_secret_${secret.secretId}"),
-                                    ) { Text("Hide") }
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        TextButton(
+                                            onClick = { onHideSecret(secret.secretId) },
+                                            modifier = Modifier
+                                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                .testTag("vault_hide_secret_${secret.secretId}"),
+                                        ) { Text("Hide") }
+                                        if (onCopySecretValue != null) {
+                                            OutlinedButton(
+                                                onClick = { onCopySecretValue(revealedValue) },
+                                                modifier = Modifier
+                                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                    .testTag("vault_copy_secret_${secret.secretId}"),
+                                            ) { Text("Copy (Auto-clears)") }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                if (state.packages.isNotEmpty()) {
+                if (filteredPackages.isNotEmpty()) {
                     item(key = "packages_header") {
                         Text("Vault Notes & Packages", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
                     }
-                    items(state.packages, key = { it.packageId }) { pkg ->
+                    items(filteredPackages, key = { it.packageId }) { pkg ->
                         Card(
                             shape = MaterialTheme.shapes.medium,
                             colors = CardDefaults.cardColors(containerColor = trust.responseSurface),
@@ -808,6 +960,183 @@ fun VaultScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LocalAiProtectedAccessCard(
+    enabled: Boolean,
+    expiresLabel: String?,
+    isBusy: Boolean,
+    selectedDurationMinutes: Int,
+    onSelectDurationMinutes: (Int) -> Unit,
+    passphrase: String,
+    onPassphraseChange: (String) -> Unit,
+    showPassphrase: Boolean,
+    onToggleShowPassphrase: () -> Unit,
+    onEnable: () -> Unit,
+    onDisable: () -> Unit,
+) {
+    val trust = LocalTrustColors.current
+    val durations = listOf(
+        Triple(0, "This Session", "vault_local_ai_duration_session"),
+        Triple(15, "15 min", "vault_local_ai_duration_15m"),
+        Triple(60, "60 min", "vault_local_ai_duration_60m"),
+    )
+
+    Card(
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(
+            containerColor = if (enabled) trust.onDeviceContainer else trust.surfaceContainer,
+        ),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (enabled) trust.onDeviceBorder else trust.vaultBorder,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("vault_local_ai_card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = VaultIcons.Shield,
+                        contentDescription = null,
+                        tint = if (enabled) trust.onDeviceTeal else trust.vaultIndigo,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = "Local AI Protected Access",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = trust.primaryInk,
+                    )
+                }
+
+                Surface(
+                    shape = CircleShape,
+                    color = if (enabled) trust.canvasBackground else trust.vaultContainer,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (enabled) trust.onDeviceBorder else trust.vaultBorder,
+                    ),
+                ) {
+                    Text(
+                        text = if (enabled) {
+                            expiresLabel?.takeIf { it.isNotBlank() } ?: "Active"
+                        } else {
+                            "Off · Zero AI Access"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (enabled) trust.onDeviceTeal else trust.vaultIndigo,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            if (enabled) {
+                Text(
+                    text = "On-device Gemini Nano can answer questions over unlocked Vault records. Data stays 100% local and never leaves this device.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = trust.primaryInk,
+                )
+                OutlinedButton(
+                    onClick = onDisable,
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("vault_local_ai_disable_btn"),
+                ) {
+                    Text("Turn Off Protected Local AI")
+                }
+            } else {
+                Text(
+                    text = "Confirm your Vault passphrase to grant on-device Local AI temporary read access to unlocked Vault items.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = trust.mutedMetadata,
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    durations.forEach { (minutes, label, tag) ->
+                        val selected = selectedDurationMinutes == minutes
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectDurationMinutes(minutes) },
+                            leadingIcon = if (selected) {
+                                {
+                                    Icon(
+                                        imageVector = VaultIcons.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            label = { Text(label) },
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag(tag),
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = onPassphraseChange,
+                    label = { Text("Confirm Vault Passphrase") },
+                    singleLine = true,
+                    shape = MaterialTheme.shapes.small,
+                    visualTransformation = if (showPassphrase) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        autoCorrectEnabled = false,
+                    ),
+                    trailingIcon = {
+                        IconButton(
+                            onClick = onToggleShowPassphrase,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("vault_local_ai_passphrase_visibility_toggle"),
+                        ) {
+                            Icon(
+                                imageVector = if (showPassphrase) VaultIcons.EyeOff else VaultIcons.Eye,
+                                contentDescription = if (showPassphrase) "Hide passphrase" else "Show passphrase",
+                                tint = trust.mutedMetadata,
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("vault_local_ai_passphrase_input"),
+                )
+
+                Button(
+                    onClick = onEnable,
+                    enabled = !isBusy && passphrase.isNotBlank(),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("vault_local_ai_enable_btn"),
+                ) {
+                    Text("Enable Protected Local AI")
                 }
             }
         }

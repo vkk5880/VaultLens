@@ -42,6 +42,7 @@ class ScopedRetrieval(
         policyEpoch: Long,
         vaultAccess: VaultAccessScope? = null,
         limit: Int = 20,
+        allowProtectedSecrets: Boolean = false,
     ): List<RetrievedEvidence> = withContext(Dispatchers.IO) {
         if (NormalFtsIndex.isHostileFtsSyntax(query)) return@withContext emptyList()
         val boundedLimit = limit.coerceAtLeast(1)
@@ -54,7 +55,82 @@ class ScopedRetrieval(
         )
 
         val resultsByRecordId = LinkedHashMap<String, RetrievedEvidence>()
-        for (hit in ftsHits) {
+        appendNormalHits(profileId, ftsHits, cloudOnly, resultsByRecordId)
+
+        val vaultActiveForProfile = scope == RetrievalScope.LOCAL_READ &&
+            vaultAccess != null &&
+            vaultAccess.profileId == profileId &&
+            vaultSession.isCurrent(vaultAccess, policyEpoch)
+
+        if (vaultActiveForProfile) {
+            val vaultMatches = searchVaultWithNaturalLanguageFallback(
+                access = vaultAccess!!,
+                policyEpoch = policyEpoch,
+                rawQuery = query,
+                limit = boundedLimit,
+                includeSecrets = allowProtectedSecrets,
+            )
+            for ((v, score) in vaultMatches) {
+                resultsByRecordId[v.recordId] = RetrievedEvidence(
+                    recordId = v.recordId,
+                    revision = v.revision,
+                    policyVersion = v.policyVersion,
+                    storageTier = StorageTier.VAULT,
+                    title = v.title,
+                    snippet = v.body.take(240),
+                    score = score,
+                )
+            }
+        }
+
+        if (scope == RetrievalScope.LOCAL_READ &&
+            (resultsByRecordId.isEmpty() ||
+                (ftsHits.isEmpty() && VaultRamSearchIndex.isBroadConversationalQueryText(query)))
+        ) {
+            if (ftsHits.isEmpty()) {
+                val recentNormalHits = normalFtsIndex.listRecentIndexed(
+                    profileId = profileId,
+                    cloudEligibleOnly = false,
+                    limit = boundedLimit,
+                )
+                appendNormalHits(profileId, recentNormalHits, cloudOnly = false, resultsByRecordId)
+            }
+            if (vaultActiveForProfile && resultsByRecordId.values.none { it.storageTier == StorageTier.VAULT }) {
+                val recentVault = vaultRamIndex.listAll(
+                    access = vaultAccess!!,
+                    policyEpoch = policyEpoch,
+                    includeSecrets = allowProtectedSecrets,
+                    limit = boundedLimit,
+                )
+                for (v in recentVault) {
+                    resultsByRecordId.putIfAbsent(
+                        v.recordId,
+                        RetrievedEvidence(
+                            recordId = v.recordId,
+                            revision = v.revision,
+                            policyVersion = v.policyVersion,
+                            storageTier = StorageTier.VAULT,
+                            title = v.title,
+                            snippet = v.body.take(240),
+                            score = 0.05,
+                        ),
+                    )
+                }
+            }
+        }
+
+        resultsByRecordId.values
+            .sortedByDescending { it.score }
+            .take(boundedLimit)
+    }
+
+    private suspend fun appendNormalHits(
+        profileId: String,
+        hits: List<FtsSearchHit>,
+        cloudOnly: Boolean,
+        resultsByRecordId: LinkedHashMap<String, RetrievedEvidence>,
+    ) {
+        for (hit in hits) {
             val row = db.normalRecordDao().getById(profileId, hit.recordId) ?: continue
             if (row.storageTier != "NORMAL") continue
             if (cloudOnly && row.egressPolicy != "APPROVED_CLOUD") continue
@@ -73,34 +149,6 @@ class ScopedRetrieval(
                 resultsByRecordId[row.id] = candidate
             }
         }
-
-        if (scope == RetrievalScope.LOCAL_READ &&
-            vaultAccess != null &&
-            vaultAccess.profileId == profileId &&
-            vaultSession.isCurrent(vaultAccess, policyEpoch)
-        ) {
-            val vaultMatches = searchVaultWithNaturalLanguageFallback(
-                access = vaultAccess,
-                policyEpoch = policyEpoch,
-                rawQuery = query,
-                limit = boundedLimit,
-            )
-            for ((v, score) in vaultMatches) {
-                resultsByRecordId[v.recordId] = RetrievedEvidence(
-                    recordId = v.recordId,
-                    revision = v.revision,
-                    policyVersion = v.policyVersion,
-                    storageTier = StorageTier.VAULT,
-                    title = v.title,
-                    snippet = v.body.take(240),
-                    score = score,
-                )
-            }
-        }
-
-        resultsByRecordId.values
-            .sortedByDescending { it.score }
-            .take(boundedLimit)
     }
 
     private fun searchVaultWithNaturalLanguageFallback(
@@ -108,8 +156,15 @@ class ScopedRetrieval(
         policyEpoch: Long,
         rawQuery: String,
         limit: Int,
+        includeSecrets: Boolean,
     ): List<Pair<VaultRamEntry, Double>> {
-        val direct = vaultRamIndex.search(access, policyEpoch, rawQuery, limit)
+        val direct = vaultRamIndex.search(
+            access = access,
+            policyEpoch = policyEpoch,
+            rawQuery = rawQuery,
+            limit = limit,
+            includeSecrets = includeSecrets,
+        )
         if (direct.isNotEmpty()) {
             return direct.map { it to 1.0 }
         }
@@ -118,7 +173,13 @@ class ScopedRetrieval(
 
         val joinedKeywords = keywords.joinToString(" ")
         if (!joinedKeywords.equals(rawQuery.trim(), ignoreCase = true)) {
-            val allKwHits = vaultRamIndex.search(access, policyEpoch, joinedKeywords, limit)
+            val allKwHits = vaultRamIndex.search(
+                access = access,
+                policyEpoch = policyEpoch,
+                rawQuery = joinedKeywords,
+                limit = limit,
+                includeSecrets = includeSecrets,
+            )
             if (allKwHits.isNotEmpty()) {
                 return allKwHits.map { it to 1.0 }
             }
@@ -131,7 +192,15 @@ class ScopedRetrieval(
         val matchCountById = LinkedHashMap<String, Int>()
         for (kw in keywords) {
             if (!NormalFtsIndex.isIndexableKeyword(kw)) continue
-            for (hit in vaultRamIndex.search(access, policyEpoch, kw, perKeywordLimit)) {
+            for (
+                hit in vaultRamIndex.search(
+                    access = access,
+                    policyEpoch = policyEpoch,
+                    rawQuery = kw,
+                    limit = perKeywordLimit,
+                    includeSecrets = includeSecrets,
+                )
+            ) {
                 entryById.putIfAbsent(hit.recordId, hit)
                 matchCountById[hit.recordId] = (matchCountById[hit.recordId] ?: 0) + 1
             }

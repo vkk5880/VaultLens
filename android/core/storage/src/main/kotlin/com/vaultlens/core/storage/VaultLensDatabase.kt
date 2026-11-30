@@ -206,8 +206,14 @@ interface ChatDao {
     @Query("SELECT * FROM chat_threads WHERE profileId = :profileId AND chatId = :chatId LIMIT 1")
     suspend fun getThread(profileId: String, chatId: String): ChatThreadEntity?
 
-    @Query("SELECT * FROM chat_threads WHERE profileId = :profileId ORDER BY updatedAt DESC, createdAt DESC")
+    @Query("SELECT * FROM chat_threads WHERE profileId = :profileId ORDER BY isPinned DESC, updatedAt DESC, createdAt DESC")
     suspend fun listThreadsByProfile(profileId: String): List<ChatThreadEntity>
+
+    @Query("UPDATE chat_threads SET isPinned = :pinned WHERE profileId = :profileId AND chatId = :chatId")
+    suspend fun setThreadPinned(profileId: String, chatId: String, pinned: Boolean)
+
+    @Query("SELECT DISTINCT chatId FROM chat_turns WHERE profileId = :profileId AND markdownBody LIKE '%' || :query || '%' LIMIT :limit")
+    suspend fun searchChatIdsByBody(profileId: String, query: String, limit: Int = 50): List<String>
 
     @Query("DELETE FROM chat_threads WHERE profileId = :profileId AND chatId = :chatId")
     suspend fun deleteThreadRow(profileId: String, chatId: String): Int
@@ -269,7 +275,7 @@ interface ChatDao {
         ChatThreadEntity::class,
         ChatTurnEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class VaultLensDatabase : RoomDatabase() {
@@ -338,6 +344,17 @@ abstract class VaultLensDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Adds `isPinned` column to `chat_threads` for pinned thread ordering.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `chat_threads` ADD COLUMN `isPinned` INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
         fun build(
             context: Context,
             databaseName: String = "vaultlens.db",
@@ -347,7 +364,7 @@ abstract class VaultLensDatabase : RoomDatabase() {
                 VaultLensDatabase::class.java,
                 databaseName,
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                 .build()
     }

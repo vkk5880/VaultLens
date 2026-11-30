@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -43,8 +45,19 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.vaultlens.core.contracts.DiagramKind
+import com.vaultlens.core.contracts.ObservedInferenceSource
+import com.vaultlens.core.contracts.RichProposalCaps
+import com.vaultlens.core.ui.artifact.ArtifactGroundingKind
+import com.vaultlens.core.ui.artifact.ArtifactProvenanceFooterUi
+import com.vaultlens.core.ui.artifact.ArtifactWorkspaceTabKind
+import com.vaultlens.core.ui.artifact.DiagramEdgeUi
+import com.vaultlens.core.ui.artifact.DiagramNodeUi
+import com.vaultlens.core.ui.artifact.ResponseDiagramCard
+import com.vaultlens.core.ui.artifact.RichArtifactBlockUi
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import java.net.URLDecoder
 
@@ -57,9 +70,22 @@ private val HEX_ENTITY = Regex("""&#x([0-9a-fA-F]+);?""")
 private val DEC_ENTITY = Regex("""&#([0-9]+);?""")
 private val TABLE_SEPARATOR_ROW = Regex("""^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$""")
 private val NUMBERED_LIST_ITEM = Regex("""^\s*(\d+)\.\s+(.*)$""")
+private val TASK_LIST_ITEM = Regex("""^[-*]\s+\[([ xX])\]\s+(.*)$""")
 private val HEADING_LINE = Regex("""^(#{1,6})\s+(.*)$""")
 private val HORIZONTAL_RULE = Regex("""^\s*(?:---+|\*\*\*+|___+)\s*$""")
 private val INLINE_TOKEN_REGEX = Regex("""(`[^`]+`|\*\*[^*]+\*\*|(?<!\*)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\*))""")
+private val BR_TAG_REGEX = Regex("""(?i)<br\s*/?>""")
+private val FLOWCHART_HEADER_REGEX = Regex("""^(?i)(?:flowchart|graph)(?:\s+(TD|TB|BT|LR|RL))?\s*$""")
+private val SEQUENCE_HEADER_REGEX = Regex("""^(?i)sequenceDiagram\s*$""")
+private val FLOWCHART_DIRECTION_LINE = Regex("""^(?i)direction\s+(TD|TB|BT|LR|RL)\s*$""")
+private val FLOWCHART_IGNORED_DIRECTIVE = Regex("""^(?i)(?:subgraph\b.*|end|style\s+.*|classDef\s+.*|class\s+.*|linkStyle\s+.*|click\s+.*|accDescr\s*:.*)$""")
+private val DIAGRAM_TITLE_DIRECTIVE = Regex("""^(?i)(?:title\s*:?\s+|accTitle\s*:\s*)(.+)$""")
+private val NODE_CLASS_SUFFIX = Regex("""^(.*?):::([A-Za-z0-9_-]+)$""")
+private val NODE_ID_PREFIX = Regex("""^([A-Za-z0-9_.-]+)\s*(.*)$""")
+private val SEQUENCE_PARTICIPANT_LINE = Regex("""^(?i)(?:participant|actor)\s+("[^"]+"|'[^']+'|[^\s]+)(?:\s+as\s+(.+))?$""")
+private val SEQUENCE_IGNORED_LINE = Regex("""^(?i)(?:autonumber|activate\s+.*|deactivate\s+.*|note\s+(?:left\s+of|right\s+of|over)\s+.*|loop\b.*|alt\b.*|else\b.*|opt\b.*|par\b.*|and\b.*|critical\b.*|option\b.*|break\b.*|rect\b.*|box\b.*|end)$""")
+private val SEQUENCE_MESSAGE_LINE = Regex("""^("[^"]+"|'[^']+'|[A-Za-z0-9_.-]+)\s*(<--?>>?|--?>>|--?>|--?[xX)])\s*[+-]?\s*("[^"]+"|'[^']+'|[A-Za-z0-9_.-]+)\s*(?::\s*(.*))?$""")
+private val RESERVED_FLOWCHART_IDS = setOf("flowchart", "graph", "subgraph", "end", "direction", "sequencediagram")
 
 data class SafeUiLink(
     val label: String,
@@ -258,7 +284,6 @@ fun SafeMarkdownBlock(
 ) {
     val trust = LocalTrustColors.current
     var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
-    var clipboardNotice by remember { mutableStateOf<String?>(null) }
 
     pendingExternalUrl?.let { targetUrl ->
         AlertDialog(
@@ -290,71 +315,53 @@ fun SafeMarkdownBlock(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         var idx = 0
+        var diagramBlockCount = 0
+        var codeBlockCount = 0
         while (idx < lines.size) {
             val line = lines[idx]
             val trimmed = line.trimStart()
 
             if (trimmed.startsWith("```")) {
+                val fenceSpec = trimmed.removePrefix("```").trim()
+                val fenceLang = fenceSpec.substringBefore(' ').trim().lowercase()
+                val fenceTitleHint = fenceSpec.substringAfter(' ', "").trim().takeIf { it.isNotEmpty() }
                 val codeLines = mutableListOf<String>()
                 idx++
                 while (idx < lines.size && !lines[idx].trimStart().startsWith("```")) {
                     codeLines.add(lines[idx])
                     idx++
                 }
+                val hasClosingFence = idx < lines.size && lines[idx].trimStart().startsWith("```")
                 val codeBody = codeLines.joinToString("\n")
-                Surface(
-                    shape = MaterialTheme.shapes.extraSmall,
-                    color = trust.surfaceContainer,
-                    border = BorderStroke(1.dp, trust.outlineSubtle),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = codeBody,
-                            fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = trust.primaryInk,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
+                val inlineDiagram = if (hasClosingFence && (fenceLang == "mermaid" || fenceLang == "diagram")) {
+                    val candidateBlockId = "md_mermaid_$diagramBlockCount"
+                    remember(codeBody, fenceLang, candidateBlockId, fenceTitleHint) {
+                        parseBoundedMermaidDiagram(
+                            rawBody = codeBody,
+                            fenceLang = fenceLang,
+                            blockId = candidateBlockId,
+                            titleHint = fenceTitleHint,
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = clipboardNotice ?: "OS clipboard retains copied text",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = trust.mutedMetadata,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = {
-                                    val decision = evaluateClipboardPolicy?.invoke()
-                                        ?: SafeClipboardPolicyDecision(allowed = true, osClipboardRetentionWarning = true)
-                                    if (decision.allowed) {
-                                        onCopyCodeBlock(codeBody)
-                                        clipboardNotice = if (decision.osClipboardRetentionWarning) {
-                                            "Copied — OS clipboard retains copied text"
-                                        } else {
-                                            "Copied"
-                                        }
-                                    } else {
-                                        clipboardNotice = "Copy blocked (${decision.deniedReason ?: "POLICY_DENIED"})"
-                                    }
-                                },
-                                modifier = Modifier
-                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                    .testTag("md_code_copy_btn"),
-                            ) {
-                                Text("Copy")
-                            }
-                        }
                     }
+                } else {
+                    null
+                }
+                if (inlineDiagram != null) {
+                    diagramBlockCount++
+                    ResponseDiagramCard(
+                        block = inlineDiagram,
+                        showProvenanceFooter = false,
+                        isCompactPreview = true,
+                    )
+                } else {
+                    val currentCodeBlockIdx = codeBlockCount++
+                    FencedCodeBlockCard(
+                        blockKey = "code_${currentCodeBlockIdx}_${codeBody.hashCode()}",
+                        language = fenceLang,
+                        codeBody = codeBody,
+                        onCopyCodeBlock = onCopyCodeBlock,
+                        evaluateClipboardPolicy = evaluateClipboardPolicy,
+                    )
                 }
                 idx++
                 continue
@@ -416,10 +423,22 @@ fun SafeMarkdownBlock(
                 val level = headingMatch.groupValues[1].length
                 val heading = headingMatch.groupValues[2].trim()
                 val (cleanHeading, links) = parseSafeUiLinks(heading, isDeviceOnly, evaluateUrlPolicy)
+                val headingStyle = when (level) {
+                    1 -> MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
+                    2 -> MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
+                    3 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium)
+                }
+                val headingTopPadding = when (level) {
+                    1 -> 4.dp
+                    2 -> 2.dp
+                    else -> 0.dp
+                }
                 Text(
                     text = buildInlineMarkdownString(cleanHeading, trust.surfaceContainerHighest, trust.primaryInk),
-                    style = if (level <= 1) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
+                    style = headingStyle,
                     color = trust.primaryInk,
+                    modifier = Modifier.padding(top = headingTopPadding),
                 )
                 RenderExtractedLinks(
                     links = links,
@@ -432,26 +451,96 @@ fun SafeMarkdownBlock(
                     thickness = 1.dp,
                     modifier = Modifier.padding(vertical = 4.dp),
                 )
-            } else if (trimmed.startsWith("> ")) {
-                val quoteBody = trimmed.removePrefix("> ").trimStart()
-                val (cleanQuote, links) = parseSafeUiLinks(quoteBody, isDeviceOnly, evaluateUrlPolicy)
+            } else if (trimmed.startsWith("> ") || trimmed == ">") {
+                val groupedQuotes = mutableListOf<String>()
+                val groupedLinks = mutableListOf<SafeUiLink>()
+                while (idx < lines.size) {
+                    val candidateTrimmed = lines[idx].trimStart()
+                    if (!candidateTrimmed.startsWith("> ") && candidateTrimmed != ">") break
+                    val quoteBody = if (candidateTrimmed == ">") "" else candidateTrimmed.removePrefix("> ").trimStart()
+                    val (cleanQuote, links) = parseSafeUiLinks(quoteBody, isDeviceOnly, evaluateUrlPolicy)
+                    groupedQuotes.add(cleanQuote)
+                    groupedLinks.addAll(links)
+                    idx++
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(IntrinsicSize.Min)
-                        .background(trust.surfaceContainerLow, MaterialTheme.shapes.extraSmall),
+                        .background(trust.surfaceContainerLow, MaterialTheme.shapes.extraSmall)
+                        .testTag("md_blockquote_group"),
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(2.dp)
+                            .width(3.dp)
                             .fillMaxHeight()
                             .background(trust.onDeviceTeal),
                     )
-                    Text(
-                        text = buildInlineMarkdownString(cleanQuote, trust.surfaceContainerHighest, trust.primaryInk),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = trust.secondaryInk,
+                    Column(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        groupedQuotes.forEach { cleanQuote ->
+                            if (cleanQuote.isNotEmpty()) {
+                                Text(
+                                    text = buildInlineMarkdownString(cleanQuote, trust.surfaceContainerHighest, trust.primaryInk),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = trust.secondaryInk,
+                                )
+                            }
+                        }
+                    }
+                }
+                RenderExtractedLinks(
+                    links = groupedLinks,
+                    onInternalCitationClick = onInternalCitationClick,
+                    onRequestExternalConfirm = { pendingExternalUrl = it },
+                )
+                continue
+            } else if (TASK_LIST_ITEM.matches(trimmed)) {
+                val taskMatch = TASK_LIST_ITEM.matchEntire(trimmed)!!
+                val isChecked = taskMatch.groupValues[1].equals("x", ignoreCase = true)
+                val taskText = taskMatch.groupValues[2].trimStart()
+                val (cleanItem, links) = parseSafeUiLinks(taskText, isDeviceOnly, evaluateUrlPolicy)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 4.dp)
+                        .testTag("md_task_item_${if (isChecked) "checked" else "unchecked"}"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .padding(top = 3.dp)
+                            .size(18.dp)
+                            .background(
+                                color = if (isChecked) trust.onDeviceContainer else Color.Transparent,
+                                shape = RoundedCornerShape(4.dp),
+                            )
+                            .border(
+                                width = 1.5.dp,
+                                color = if (isChecked) trust.onDeviceTeal else trust.outlineStrong,
+                                shape = RoundedCornerShape(4.dp),
+                            ),
+                    ) {
+                        if (isChecked) {
+                            Text(
+                                text = "✓",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = trust.onDeviceTeal,
+                            )
+                        }
+                    }
+                    Text(
+                        text = buildInlineMarkdownString(cleanItem, trust.surfaceContainerHighest, trust.primaryInk),
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            textDecoration = if (isChecked) TextDecoration.LineThrough else TextDecoration.None,
+                        ),
+                        color = if (isChecked) trust.mutedMetadata else trust.primaryInk,
+                        modifier = Modifier.weight(1f),
                     )
                 }
                 RenderExtractedLinks(
@@ -525,6 +614,102 @@ fun SafeMarkdownBlock(
 }
 
 @Composable
+private fun FencedCodeBlockCard(
+    blockKey: String,
+    language: String,
+    codeBody: String,
+    onCopyCodeBlock: (String) -> Unit,
+    evaluateClipboardPolicy: (() -> SafeClipboardPolicyDecision)?,
+) {
+    val trust = LocalTrustColors.current
+    var clipboardNotice by remember(blockKey) { mutableStateOf<String?>(null) }
+    var isCopied by remember(blockKey) { mutableStateOf(false) }
+    val langBadge = language.trim().ifBlank { "CODE" }.uppercase()
+
+    Surface(
+        shape = MaterialTheme.shapes.extraSmall,
+        color = trust.surfaceContainer,
+        border = BorderStroke(1.dp, trust.outlineSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(trust.surfaceContainerHigh)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = trust.surfaceContainerHighest,
+                    border = BorderStroke(1.dp, trust.outlineSubtle),
+                    modifier = Modifier.testTag("md_code_lang_badge"),
+                ) {
+                    Text(
+                        text = langBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = trust.onDeviceTeal,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        val decision = evaluateClipboardPolicy?.invoke()
+                            ?: SafeClipboardPolicyDecision(allowed = true, osClipboardRetentionWarning = true)
+                        if (decision.allowed) {
+                            onCopyCodeBlock(codeBody)
+                            isCopied = true
+                            clipboardNotice = if (decision.osClipboardRetentionWarning) {
+                                "Copied — OS clipboard retains copied text"
+                            } else {
+                                "Copied"
+                            }
+                        } else {
+                            isCopied = false
+                            clipboardNotice = "Copy blocked (${decision.deniedReason ?: "POLICY_DENIED"})"
+                        }
+                    },
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("md_code_copy_btn"),
+                ) {
+                    Text(
+                        text = if (isCopied) "Copied" else "Copy",
+                        color = if (isCopied) trust.onDeviceTeal else trust.primaryInk,
+                    )
+                }
+            }
+            HorizontalDivider(color = trust.outlineSubtle, thickness = 1.dp)
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = codeBody,
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = trust.primaryInk,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                )
+                Text(
+                    text = clipboardNotice ?: "OS clipboard retains copied text",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = trust.mutedMetadata,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun RenderExtractedLinks(
     links: List<SafeUiLink>,
     onInternalCitationClick: (String) -> Unit,
@@ -561,4 +746,639 @@ private fun RenderExtractedLinks(
             )
         }
     }
+}
+
+private data class MutableDiagramNode(
+    val id: String,
+    var label: String,
+    var hasExplicitLabel: Boolean,
+    var statusTag: String? = null,
+)
+
+private data class ParsedFlowchartNodeToken(
+    val id: String,
+    val explicitLabel: String?,
+    val statusTag: String?,
+)
+
+private data class FlowchartArrowSpan(
+    val start: Int,
+    val end: Int,
+    val label: String?,
+    val directed: Boolean,
+)
+
+internal fun parseBoundedMermaidDiagram(
+    rawBody: String,
+    fenceLang: String = "mermaid",
+    blockId: String = "md_mermaid_0",
+    titleHint: String? = null,
+): RichArtifactBlockUi.DiagramBlockUi? {
+    if (rawBody.isBlank() || rawBody.length > RichProposalCaps.MAX_PROPOSAL_JSON_BYTES) return null
+
+    val rawLines = rawBody.lines()
+    var lineIdx = 0
+    var extractedTitle = titleHint?.let(::sanitizeMermaidText)?.takeIf { it.isNotEmpty() }
+
+    // Optional YAML frontmatter (--- ... ---)
+    while (lineIdx < rawLines.size && rawLines[lineIdx].isBlank()) lineIdx++
+    if (lineIdx < rawLines.size && rawLines[lineIdx].trim() == "---") {
+        var closeFrontmatter = lineIdx + 1
+        while (closeFrontmatter < rawLines.size && rawLines[closeFrontmatter].trim() != "---") {
+            val fmLine = rawLines[closeFrontmatter].trim()
+            if (fmLine.startsWith("title:", ignoreCase = true)) {
+                val candidate = sanitizeMermaidText(
+                    unquoteMermaidText(fmLine.substringAfter(':').trim()),
+                )
+                if (candidate.isNotEmpty()) extractedTitle = candidate
+            }
+            closeFrontmatter++
+        }
+        if (closeFrontmatter >= rawLines.size) return null
+        lineIdx = closeFrontmatter + 1
+    }
+
+    val statements = mutableListOf<String>()
+    while (lineIdx < rawLines.size) {
+        val rawLine = rawLines[lineIdx].trim()
+        lineIdx++
+        if (rawLine.isEmpty() || rawLine.startsWith("%%")) continue
+        splitMermaidStatements(rawLine).forEach { part ->
+            val cleanPart = part.trim()
+            if (cleanPart.isNotEmpty() && !cleanPart.startsWith("%%")) {
+                statements.add(cleanPart)
+            }
+        }
+    }
+    if (statements.isEmpty()) return null
+
+    var stmtIdx = 0
+    while (stmtIdx < statements.size) {
+        val titleMatch = DIAGRAM_TITLE_DIRECTIVE.matchEntire(statements[stmtIdx]) ?: break
+        val candidate = sanitizeMermaidText(unquoteMermaidText(titleMatch.groupValues[1].trim()))
+        if (candidate.isNotEmpty()) extractedTitle = candidate
+        stmtIdx++
+    }
+    if (stmtIdx >= statements.size) return null
+
+    val firstStmt = statements[stmtIdx]
+    val flowchartHeader = FLOWCHART_HEADER_REGEX.matchEntire(firstStmt)
+    val sequenceHeader = SEQUENCE_HEADER_REGEX.matchEntire(firstStmt)
+
+    val kind: DiagramKind
+    var direction = "TD"
+    if (flowchartHeader != null) {
+        kind = DiagramKind.FLOWCHART
+        direction = flowchartHeader.groupValues[1].uppercase().ifBlank { "TD" }
+        stmtIdx++
+    } else if (sequenceHeader != null) {
+        kind = DiagramKind.SEQUENCE
+        stmtIdx++
+    } else if (fenceLang == "diagram") {
+        kind = DiagramKind.FLOWCHART
+    } else {
+        return null
+    }
+
+    val nodes = LinkedHashMap<String, MutableDiagramNode>()
+    val edges = mutableListOf<DiagramEdgeUi>()
+
+    fun registerNode(id: String, explicitLabel: String?, statusTag: String? = null): Boolean {
+        val cleanId = id.trim().take(RichProposalCaps.MAX_ID_CHARS)
+        if (cleanId.isEmpty()) return false
+        val cleanExplicit = explicitLabel?.let(::sanitizeMermaidText)?.takeIf { it.isNotEmpty() }
+        val existing = nodes[cleanId]
+        if (existing != null) {
+            if (cleanExplicit != null) {
+                existing.label = cleanExplicit
+                existing.hasExplicitLabel = true
+            }
+            if (statusTag != null) {
+                existing.statusTag = statusTag
+            }
+            return true
+        }
+        if (nodes.size >= RichProposalCaps.MAX_DIAGRAM_NODES) return false
+        nodes[cleanId] = MutableDiagramNode(
+            id = cleanId,
+            label = cleanExplicit ?: sanitizeMermaidText(cleanId).ifEmpty { cleanId },
+            hasExplicitLabel = cleanExplicit != null,
+            statusTag = statusTag,
+        )
+        return true
+    }
+
+    fun registerEdge(fromId: String, toId: String, rawLabel: String?, directed: Boolean): Boolean {
+        if (edges.size >= RichProposalCaps.MAX_DIAGRAM_EDGES) return false
+        val cleanLabel = rawLabel?.let(::sanitizeMermaidText)?.takeIf { it.isNotEmpty() }
+        edges.add(
+            DiagramEdgeUi(
+                fromNodeId = fromId.take(RichProposalCaps.MAX_ID_CHARS),
+                toNodeId = toId.take(RichProposalCaps.MAX_ID_CHARS),
+                label = cleanLabel,
+                directed = directed,
+            ),
+        )
+        return true
+    }
+
+    while (stmtIdx < statements.size) {
+        val stmt = statements[stmtIdx]
+        stmtIdx++
+
+        val titleMatch = DIAGRAM_TITLE_DIRECTIVE.matchEntire(stmt)
+        if (titleMatch != null) {
+            val candidate = sanitizeMermaidText(unquoteMermaidText(titleMatch.groupValues[1].trim()))
+            if (candidate.isNotEmpty()) extractedTitle = candidate
+            continue
+        }
+
+        if (kind == DiagramKind.SEQUENCE) {
+            if (SEQUENCE_IGNORED_LINE.matches(stmt)) continue
+
+            val participantMatch = SEQUENCE_PARTICIPANT_LINE.matchEntire(stmt)
+            if (participantMatch != null) {
+                val rawId = unquoteMermaidText(participantMatch.groupValues[1].trim())
+                val rawAlias = participantMatch.groupValues[2].trim()
+                    .takeIf { it.isNotEmpty() }
+                    ?.let(::unquoteMermaidText)
+                if (!registerNode(rawId, rawAlias)) return null
+                continue
+            }
+
+            val messageMatch = SEQUENCE_MESSAGE_LINE.matchEntire(stmt) ?: return null
+            val fromId = unquoteMermaidText(messageMatch.groupValues[1].trim())
+            val arrow = messageMatch.groupValues[2]
+            val toId = unquoteMermaidText(messageMatch.groupValues[3].trim())
+            val msgLabel = messageMatch.groupValues[4].trim().takeIf { it.isNotEmpty() }
+            if (!registerNode(fromId, null)) return null
+            if (!registerNode(toId, null)) return null
+            if (!registerEdge(fromId, toId, msgLabel, directed = !arrow.startsWith("<"))) return null
+        } else {
+            val dirMatch = FLOWCHART_DIRECTION_LINE.matchEntire(stmt)
+            if (dirMatch != null) {
+                direction = dirMatch.groupValues[1].uppercase()
+                continue
+            }
+            if (FLOWCHART_IGNORED_DIRECTIVE.matches(stmt)) continue
+
+            val arrowSpans = findFlowchartArrows(stmt) ?: return null
+            if (arrowSpans.isEmpty()) {
+                val soloToken = parseFlowchartNodeToken(stmt) ?: return null
+                if (!registerNode(soloToken.id, soloToken.explicitLabel, soloToken.statusTag)) return null
+            } else {
+                val segments = mutableListOf<List<ParsedFlowchartNodeToken>>()
+                var segStart = 0
+                for (span in arrowSpans) {
+                    val segText = stmt.substring(segStart, span.start).trim()
+                    val parsedGroup = parseFlowchartAmpersandGroup(segText) ?: return null
+                    segments.add(parsedGroup)
+                    segStart = span.end
+                }
+                val trailingText = stmt.substring(segStart).trim()
+                val trailingGroup = parseFlowchartAmpersandGroup(trailingText) ?: return null
+                segments.add(trailingGroup)
+
+                segments.flatten().forEach { token ->
+                    if (!registerNode(token.id, token.explicitLabel, token.statusTag)) return null
+                }
+                for (i in arrowSpans.indices) {
+                    val span = arrowSpans[i]
+                    val leftGroup = segments[i]
+                    val rightGroup = segments[i + 1]
+                    for (leftNode in leftGroup) {
+                        for (rightNode in rightGroup) {
+                            if (!registerEdge(leftNode.id, rightNode.id, span.label, span.directed)) {
+                                return null
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (nodes.size < 2 || edges.isEmpty()) return null
+
+    val orderedNodes = nodes.values.toList()
+    val diagramNodes = if (kind == DiagramKind.FLOWCHART && (direction == "LR" || direction == "RL")) {
+        buildHorizontalFlowchartNodes(orderedNodes, edges, reverseHorizontal = direction == "RL")
+    } else {
+        orderedNodes.map { node ->
+            DiagramNodeUi(
+                nodeId = node.id,
+                label = node.label,
+                statusTag = node.statusTag,
+            )
+        }
+    }
+
+    val resolvedTitle = extractedTitle ?: when {
+        kind == DiagramKind.SEQUENCE -> "Sequence Diagram"
+        fenceLang == "diagram" -> "Inline Diagram"
+        else -> "Mermaid Diagram"
+    }
+
+    return RichArtifactBlockUi.DiagramBlockUi(
+        blockId = blockId,
+        title = resolvedTitle,
+        diagramKind = kind,
+        nodes = diagramNodes,
+        edges = edges,
+        provenance = ArtifactProvenanceFooterUi(
+            observedSource = ObservedInferenceSource.UNKNOWN,
+            groundingKind = ArtifactGroundingKind.ILLUSTRATIVE_NON_COMPUTED,
+        ),
+        availableTabs = listOf(ArtifactWorkspaceTabKind.DIAGRAM, ArtifactWorkspaceTabKind.OUTLINE),
+    )
+}
+
+private fun buildHorizontalFlowchartNodes(
+    nodes: List<MutableDiagramNode>,
+    edges: List<DiagramEdgeUi>,
+    reverseHorizontal: Boolean,
+): List<DiagramNodeUi> {
+    val adj = HashMap<String, MutableList<String>>(nodes.size)
+    nodes.forEach { adj[it.id] = mutableListOf() }
+    edges.forEach { edge ->
+        if (edge.directed) adj[edge.fromNodeId]?.add(edge.toNodeId)
+    }
+    val visit = HashMap<String, Int>(nodes.size)
+    fun hasCycle(id: String): Boolean {
+        visit[id] = 1
+        for (next in adj[id].orEmpty()) {
+            val state = visit[next] ?: 0
+            if (state == 1) return true
+            if (state == 0 && hasCycle(next)) return true
+        }
+        visit[id] = 2
+        return false
+    }
+    if (nodes.any { (visit[it.id] ?: 0) == 0 && hasCycle(it.id) }) {
+        return nodes.map { DiagramNodeUi(nodeId = it.id, label = it.label, statusTag = it.statusTag) }
+    }
+
+    val depths = HashMap<String, Int>(nodes.size)
+    nodes.forEach { depths[it.id] = 0 }
+    repeat(nodes.size) {
+        var updated = false
+        for (edge in edges) {
+            if (!edge.directed) continue
+            val fromDepth = depths[edge.fromNodeId] ?: continue
+            val toDepth = depths[edge.toNodeId] ?: continue
+            if (fromDepth + 1 > toDepth) {
+                depths[edge.toNodeId] = fromDepth + 1
+                updated = true
+            }
+        }
+        if (!updated) return@repeat
+    }
+    val maxDepth = depths.values.maxOrNull() ?: 0
+    val rowCounters = HashMap<Int, Int>()
+    return nodes.map { node ->
+        val rawCol = depths[node.id] ?: 0
+        val col = if (reverseHorizontal) (maxDepth - rawCol).coerceAtLeast(0) else rawCol
+        val row = rowCounters.getOrDefault(col, 0)
+        rowCounters[col] = row + 1
+        DiagramNodeUi(
+            nodeId = node.id,
+            label = node.label,
+            statusTag = node.statusTag,
+            rank = row,
+            lane = col,
+        )
+    }
+}
+
+private fun splitMermaidStatements(line: String): List<String> {
+    val parts = mutableListOf<String>()
+    var start = 0
+    var inDouble = false
+    var inSingle = false
+    var square = 0
+    var round = 0
+    var curly = 0
+    var i = 0
+    while (i < line.length) {
+        val ch = line[i]
+        when {
+            ch == '"' && !inSingle -> inDouble = !inDouble
+            ch == '\'' && !inDouble -> inSingle = !inSingle
+            !inDouble && !inSingle -> when (ch) {
+                '[' -> square++
+                ']' -> square = (square - 1).coerceAtLeast(0)
+                '(' -> round++
+                ')' -> round = (round - 1).coerceAtLeast(0)
+                '{' -> curly++
+                '}' -> curly = (curly - 1).coerceAtLeast(0)
+                '%' -> if (i + 1 < line.length && line[i + 1] == '%') {
+                    parts.add(line.substring(start, i))
+                    return parts
+                }
+                ';' -> if (square == 0 && round == 0 && curly == 0) {
+                    parts.add(line.substring(start, i))
+                    start = i + 1
+                }
+            }
+        }
+        i++
+    }
+    if (start <= line.length) {
+        parts.add(line.substring(start))
+    }
+    return parts
+}
+
+private fun findFlowchartArrows(stmt: String): List<FlowchartArrowSpan>? {
+    val spans = mutableListOf<FlowchartArrowSpan>()
+    var inDouble = false
+    var inSingle = false
+    var square = 0
+    var round = 0
+    var curly = 0
+    var i = 0
+
+    fun findTopLevelClosing(fromIdx: Int, candidates: List<String>): Pair<Int, String>? {
+        var dQuote = false
+        var sQuote = false
+        var k = fromIdx
+        while (k < stmt.length) {
+            val c = stmt[k]
+            if (c == '"' && !sQuote) {
+                dQuote = !dQuote
+            } else if (c == '\'' && !dQuote) {
+                sQuote = !sQuote
+            } else if (!dQuote && !sQuote) {
+                for (cand in candidates) {
+                    if (stmt.startsWith(cand, k)) return k to cand
+                }
+            }
+            k++
+        }
+        return null
+    }
+
+    fun consumeOptionalPipeLabel(afterArrowIdx: Int): Pair<Int, String?>? {
+        var k = afterArrowIdx
+        while (k < stmt.length && stmt[k] == ' ') k++
+        if (k < stmt.length && stmt[k] == '|') {
+            val closePipe = stmt.indexOf('|', k + 1)
+            if (closePipe < 0) return null
+            val pipeLabel = stmt.substring(k + 1, closePipe).trim().ifBlank { null }
+            return (closePipe + 1) to pipeLabel
+        }
+        return afterArrowIdx to null
+    }
+
+    val standardArrows = listOf(
+        "<-.->" to false,
+        "<-->" to false,
+        "<==>" to false,
+        "-.->" to true,
+        "--->" to true,
+        "===>" to true,
+        "-->" to true,
+        "==>" to true,
+        "---" to false,
+        "-.-" to false,
+        "===" to false,
+        "->" to true,
+    )
+
+    while (i < stmt.length) {
+        val ch = stmt[i]
+        when {
+            ch == '"' && !inSingle -> {
+                inDouble = !inDouble
+                i++
+            }
+            ch == '\'' && !inDouble -> {
+                inSingle = !inSingle
+                i++
+            }
+            !inDouble && !inSingle -> {
+                when (ch) {
+                    '[' -> {
+                        square++
+                        i++
+                    }
+                    ']' -> {
+                        if (square > 0) square--
+                        i++
+                    }
+                    '(' -> {
+                        round++
+                        i++
+                    }
+                    ')' -> {
+                        if (round > 0) round--
+                        i++
+                    }
+                    '{' -> {
+                        curly++
+                        i++
+                    }
+                    '}' -> {
+                        if (curly > 0) curly--
+                        i++
+                    }
+                    else -> {
+                        if (square == 0 && round == 0 && curly == 0) {
+                            var matchedArrow: Pair<String, Boolean>? = null
+                            for (candidate in standardArrows) {
+                                if (stmt.startsWith(candidate.first, i)) {
+                                    matchedArrow = candidate
+                                    break
+                                }
+                            }
+                            if (matchedArrow != null) {
+                                val afterArrow = i + matchedArrow.first.length
+                                val (opEnd, pipeLabel) = consumeOptionalPipeLabel(afterArrow) ?: return null
+                                spans.add(
+                                    FlowchartArrowSpan(
+                                        start = i,
+                                        end = opEnd,
+                                        label = pipeLabel,
+                                        directed = matchedArrow.second,
+                                    ),
+                                )
+                                i = opEnd
+                                continue
+                            }
+
+                            if (stmt.startsWith("--", i) && i > 0 && stmt[i - 1].isWhitespace()) {
+                                val closing = findTopLevelClosing(i + 2, listOf("-->", "---"))
+                                if (closing != null) {
+                                    val inlineLabel = stmt.substring(i + 2, closing.first).trim().ifBlank { null }
+                                    val opEnd = closing.first + closing.second.length
+                                    spans.add(
+                                        FlowchartArrowSpan(
+                                            start = i,
+                                            end = opEnd,
+                                            label = inlineLabel,
+                                            directed = closing.second == "-->",
+                                        ),
+                                    )
+                                    i = opEnd
+                                    continue
+                                }
+                            }
+
+                            if (stmt.startsWith("-.", i) && i > 0 && stmt[i - 1].isWhitespace()) {
+                                val closing = findTopLevelClosing(i + 2, listOf(".->", ".-"))
+                                if (closing != null) {
+                                    val inlineLabel = stmt.substring(i + 2, closing.first).trim().ifBlank { null }
+                                    val opEnd = closing.first + closing.second.length
+                                    spans.add(
+                                        FlowchartArrowSpan(
+                                            start = i,
+                                            end = opEnd,
+                                            label = inlineLabel,
+                                            directed = closing.second == ".->",
+                                        ),
+                                    )
+                                    i = opEnd
+                                    continue
+                                }
+                            }
+
+                            if (stmt.startsWith("==", i) && i > 0 && stmt[i - 1].isWhitespace()) {
+                                val closing = findTopLevelClosing(i + 2, listOf("==>", "==="))
+                                if (closing != null) {
+                                    val inlineLabel = stmt.substring(i + 2, closing.first).trim().ifBlank { null }
+                                    val opEnd = closing.first + closing.second.length
+                                    spans.add(
+                                        FlowchartArrowSpan(
+                                            start = i,
+                                            end = opEnd,
+                                            label = inlineLabel,
+                                            directed = closing.second == "==>",
+                                        ),
+                                    )
+                                    i = opEnd
+                                    continue
+                                }
+                            }
+                        }
+                        i++
+                    }
+                }
+            }
+        }
+    }
+
+    if (inDouble || inSingle || square != 0 || round != 0 || curly != 0) return null
+    return spans
+}
+
+private fun parseFlowchartAmpersandGroup(segment: String): List<ParsedFlowchartNodeToken>? {
+    if (segment.isBlank()) return null
+    val rawParts = mutableListOf<String>()
+    var start = 0
+    var inDouble = false
+    var inSingle = false
+    var square = 0
+    var round = 0
+    var curly = 0
+    for (i in segment.indices) {
+        val ch = segment[i]
+        when {
+            ch == '"' && !inSingle -> inDouble = !inDouble
+            ch == '\'' && !inDouble -> inSingle = !inSingle
+            !inDouble && !inSingle -> when (ch) {
+                '[' -> square++
+                ']' -> if (square > 0) square--
+                '(' -> round++
+                ')' -> if (round > 0) round--
+                '{' -> curly++
+                '}' -> if (curly > 0) curly--
+                '&' -> if (square == 0 && round == 0 && curly == 0) {
+                    rawParts.add(segment.substring(start, i))
+                    start = i + 1
+                }
+            }
+        }
+    }
+    rawParts.add(segment.substring(start))
+    val parsed = rawParts.map { parseFlowchartNodeToken(it) ?: return null }
+    return parsed.takeIf { it.isNotEmpty() }
+}
+
+private fun parseFlowchartNodeToken(raw: String): ParsedFlowchartNodeToken? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+
+    var working = trimmed
+    var statusTag: String? = null
+    val classMatch = NODE_CLASS_SUFFIX.matchEntire(working)
+    if (classMatch != null) {
+        working = classMatch.groupValues[1].trim()
+        statusTag = classMatch.groupValues[2].trim().takeIf { it.isNotEmpty() }
+    }
+
+    val idMatch = NODE_ID_PREFIX.matchEntire(working) ?: return null
+    val id = idMatch.groupValues[1].trim()
+    val shapeSpec = idMatch.groupValues[2].trim()
+    if (id.isEmpty()) return null
+    if (shapeSpec.isEmpty()) {
+        if (id.lowercase() in RESERVED_FLOWCHART_IDS) return null
+        return ParsedFlowchartNodeToken(id = id, explicitLabel = null, statusTag = statusTag)
+    }
+
+    val inner = unwrapMermaidNodeShape(shapeSpec) ?: return null
+    val cleanInner = unquoteMermaidText(inner.trim())
+    return ParsedFlowchartNodeToken(
+        id = id,
+        explicitLabel = cleanInner.ifBlank { id },
+        statusTag = statusTag,
+    )
+}
+
+private fun unwrapMermaidNodeShape(shapeSpec: String): String? {
+    val doublePairs = listOf(
+        "[[" to "]]",
+        "[(" to ")]",
+        "([" to "])",
+        "((" to "))",
+        "{{" to "}}",
+        "[/" to "/]",
+        "[\\" to "\\]",
+    )
+    for ((open, close) in doublePairs) {
+        if (shapeSpec.startsWith(open) && shapeSpec.endsWith(close) && shapeSpec.length >= open.length + close.length) {
+            return shapeSpec.substring(open.length, shapeSpec.length - close.length)
+        }
+    }
+    val singlePairs = listOf(
+        '[' to ']',
+        '(' to ')',
+        '{' to '}',
+        '>' to ']',
+    )
+    for ((open, close) in singlePairs) {
+        if (shapeSpec.first() == open && shapeSpec.last() == close && shapeSpec.length >= 2) {
+            return shapeSpec.substring(1, shapeSpec.length - 1)
+        }
+    }
+    return null
+}
+
+private fun unquoteMermaidText(raw: String): String {
+    val t = raw.trim()
+    return if (t.length >= 2 && ((t.startsWith("\"") && t.endsWith("\"")) || (t.startsWith("'") && t.endsWith("'")))) {
+        t.substring(1, t.length - 1)
+    } else {
+        t
+    }
+}
+
+private fun sanitizeMermaidText(raw: String): String {
+    val withoutBr = BR_TAG_REGEX.replace(raw, " ")
+    val withoutHtml = HTML_TAG_OR_SCRIPT.replace(withoutBr, "")
+    val withoutEvents = EVENT_ATTR.replace(withoutHtml, "")
+    return withoutEvents
+        .replace(Regex("[\\p{Cntrl}&&[^\t ]]"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .take(RichProposalCaps.MAX_DIAGRAM_LABEL_CHARS)
 }

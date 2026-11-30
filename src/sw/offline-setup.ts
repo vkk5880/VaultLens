@@ -129,11 +129,15 @@ export class WorkspaceOnlineRuntime{
  get configRefreshAvailable(){return this.cloudAvailable;}
  async refreshRoutingConfig(signal:AbortSignal){
   const target=this.release?.target;
-  if(!target||!this.configRefreshAvailable||this.#closed||this.busy||this.onlineAllowed||
+  if(!target||!this.configRefreshAvailable||this.#closed||this.busy||
    signal.aborted)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#inferenceLease=lease;
   const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(30000)]);
   try{
+   if(this.onlineAllowed){
+    this.sync.invalidateTransient();
+    if(await this.#runtime.enterStrict(AbortSignal.any([combined,AbortSignal.timeout(12000)]))==='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+   }
    await this.#runtime.selectInferenceChat(null,true,1,combined);
    await this.#runtime.boot(combined);
    if(combined.aborted||await this.#runtime.allowOnline(true,combined)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
@@ -154,11 +158,15 @@ export class WorkspaceOnlineRuntime{
   if(grounding&&(!release?.web||mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
   const web=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
   if(aggregate&&!this.cloudAggregateAvailable)throw new Error('POLICY_DENIED');
-  if(!target||!release||!this.cloudAvailable||this.#closed||this.busy||this.onlineAllowed||
+  if(!target||!release||!this.cloudAvailable||this.#closed||this.busy||
    signal.aborted||release.project!==target.project.projectId)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#inferenceLease=lease;
   const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(120000)]);
   try{
+   if(this.onlineAllowed){
+    this.sync.invalidateTransient();
+    if(await this.#runtime.enterStrict(AbortSignal.any([combined,AbortSignal.timeout(12000)]))==='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+   }
    const config=await loadConfigSnapshot(this.db,release.project);
    if(combined.aborted)throw new Error('CANCELLED');
    const killed=await configKilled(this.db);

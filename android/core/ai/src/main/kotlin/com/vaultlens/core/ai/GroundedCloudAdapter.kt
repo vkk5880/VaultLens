@@ -1,8 +1,5 @@
 package com.vaultlens.core.ai
 
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.GroundingMetadata
 import com.google.firebase.ai.type.Tool
 import com.vaultlens.core.contracts.EgressPolicy
@@ -13,6 +10,7 @@ import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.PublicQuestionGuard
 import com.vaultlens.core.policy.ScopedEffect
+import kotlinx.coroutines.delay
 
 data class GroundedSuggestion(
     val queryText: String,
@@ -31,10 +29,16 @@ data class GroundedQueryResult(
 
 interface GroundedSearchPort {
     suspend fun queryWithGrounding(modelId: String, publicPrompt: String): GroundedQueryResult
+
+    suspend fun queryWithGrounding(
+        modelId: String,
+        publicPrompt: String,
+        includeUrlContext: Boolean,
+    ): GroundedQueryResult = queryWithGrounding(modelId, publicPrompt)
 }
 
 /**
- * Production Firebase AI Logic Google Search grounding port.
+ * Production Firebase AI Logic Google Search & URL Context grounding port.
  * Uses limited-use App Check tokens and extracts sanitized HTTP/HTTPS attribution metadata
  * from `response.candidates.firstOrNull()?.groundingMetadata`.
  */
@@ -42,16 +46,55 @@ object FirebaseGroundedSearchPort : GroundedSearchPort {
     override suspend fun queryWithGrounding(
         modelId: String,
         publicPrompt: String,
+    ): GroundedQueryResult = queryWithGrounding(
+        modelId = modelId,
+        publicPrompt = publicPrompt,
+        includeUrlContext = false,
+    )
+
+    override suspend fun queryWithGrounding(
+        modelId: String,
+        publicPrompt: String,
+        includeUrlContext: Boolean,
     ): GroundedQueryResult {
-        val ai = Firebase.ai(
-            backend = GenerativeBackend.googleAI(),
-            useLimitedUseAppCheckTokens = true,
-        )
-        val model = ai.generativeModel(
-            modelName = modelId,
-            tools = listOf(Tool.googleSearch()),
-        )
-        val response = model.generateContent(publicPrompt)
+        val ai = FirebaseHybridTransportPort.firebaseAi()
+        val resolvedModelId = RemoteRoutingConfig.resolveSdkExecutableModelId(modelId)
+        val tools = buildList {
+            add(Tool.googleSearch())
+            if (includeUrlContext) {
+                add(Tool.urlContext())
+            }
+        }
+        suspend fun execute(targetModel: String) =
+            ai.generativeModel(
+                modelName = targetModel,
+                tools = tools,
+            ).generateContent(publicPrompt)
+
+        val response = try {
+            execute(resolvedModelId)
+        } catch (t: Throwable) {
+            if (FirebaseHybridTransportPort.isTransientUnavailable(t)) {
+                delay(FirebaseHybridTransportPort.TRANSIENT_RETRY_BACKOFF_MS)
+                try {
+                    execute(resolvedModelId)
+                } catch (retryError: Throwable) {
+                    if (resolvedModelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
+                        FirebaseHybridTransportPort.isModelUnavailableForFallback(retryError)
+                    ) {
+                        execute(FirebaseHybridTransportPort.fallbackModelFor(resolvedModelId))
+                    } else {
+                        throw retryError
+                    }
+                }
+            } else if (resolvedModelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
+                FirebaseHybridTransportPort.isModelUnavailableForFallback(t)
+            ) {
+                execute(FirebaseHybridTransportPort.fallbackModelFor(resolvedModelId))
+            } else {
+                throw t
+            }
+        }
         val metadata = response.candidates.firstOrNull()?.groundingMetadata
         return extractGroundedResult(
             answerText = response.text.orEmpty(),
@@ -130,37 +173,50 @@ object FirebaseGroundedSearchPort : GroundedSearchPort {
 
 /**
  * P1 Grounded Search / URL Context adapter.
- * Strictly gated by `groundingGateEnabled` (`false` by default), `PublicQuestionGuard`,
- * and `NetworkAdmissionBroker`.
+ * Gated by `groundingGateEnabled` / `urlContextGateEnabled` (`true` by default),
+ * `PublicQuestionGuard`, and `NetworkAdmissionBroker`.
  * Blocks local rehydration, FTS indexing, and Vault/private inputs.
  */
 class GroundedCloudAdapter(
     private val broker: NetworkAdmissionBroker,
     private val port: GroundedSearchPort = FirebaseGroundedSearchPort,
-    val groundingGateEnabled: Boolean = false,
+    @field:Volatile var groundingGateEnabled: Boolean = true,
+    @field:Volatile var urlContextGateEnabled: Boolean = groundingGateEnabled,
 ) {
     suspend fun query(
         modelId: String,
         publicPrompt: String,
         policy: RecordPolicy,
         grant: EffectRequest,
+        includeUrlContext: Boolean = urlContextGateEnabled,
     ): GroundedQueryResult {
-        if (!groundingGateEnabled) {
+        val effectiveUrlContext = includeUrlContext && urlContextGateEnabled
+        if (!groundingGateEnabled && !effectiveUrlContext) {
             throw PolicyDeniedException("CAPABILITY_UNAVAILABLE")
         }
         if (policy.storage == StorageTier.VAULT || policy.egress != EgressPolicy.APPROVED_CLOUD) {
             throw PolicyDeniedException("POLICY_DENIED")
         }
-        if (modelId !in HybridInferenceAdapter.ALLOWED_CLOUD_MODELS) {
+        if (!HybridInferenceAdapter.isValidCloudModelId(modelId)) {
             throw PolicyDeniedException("INVALID_INPUT")
         }
-        if (!PublicQuestionGuard.isPublicQuestionValid(publicPrompt)) {
+        if (
+            !PublicQuestionGuard.isPublicQuestionValid(
+                value = publicPrompt,
+                maxUtf8Bytes = PublicQuestionGuard.MAX_CHAT_PROMPT_UTF8_BYTES,
+                allowPublicHttpsUrls = true,
+            )
+        ) {
             throw PolicyDeniedException("INVALID_INPUT")
         }
         val normalizedPrompt = publicPrompt.trim()
         val effect = ScopedEffect.CloudAi(modelId = modelId, payloadJson = normalizedPrompt)
         val raw = broker.executeEffect(grant, effect) {
-            port.queryWithGrounding(modelId, normalizedPrompt)
+            port.queryWithGrounding(
+                modelId = modelId,
+                publicPrompt = normalizedPrompt,
+                includeUrlContext = effectiveUrlContext,
+            )
         }
         // Strictly block local model rehydration / search indexing unless separate terms allow it
         return raw.copy(allowLocalRehydrationOrIndexing = false)

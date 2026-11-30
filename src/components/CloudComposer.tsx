@@ -12,6 +12,7 @@ import {
 import type { GroundedDisplay } from '../core/ai/grounding';
 import type { ComposerMode } from '../core/ai/route-policy';
 import { ChatControls, preferLocal } from './ChatControls';
+import { readSetupPreferences } from './OnboardingWizard';
 import { SafeMarkdown } from './SafeMarkdown';
 import { AggregateSelection } from './AggregateSelection';
 import { AggregateReview } from './AggregateReview';
@@ -94,15 +95,26 @@ export function CloudComposer({
     parentId,
     regenerateUserId,
   });
+  const extNativeReady = (workspace as unknown as { nativeAiReady?: boolean }).nativeAiReady;
   const deviceNanoReady =
-    Boolean(workspace.deviceSupported) && workspace.aiState === 'ready';
+    Boolean(workspace.deviceSupported) &&
+    workspace.aiState === 'ready' &&
+    (extNativeReady ?? true);
+  const canPreemptOnline = Boolean(
+    (workspace as unknown as { canPreemptIdleOnline?: boolean }).canPreemptIdleOnline,
+  );
+  const cloudHostReady = workspace.chatAIIdle || canPreemptOnline;
   const [routeReady, setRouteReady] = useState(deviceNanoReady);
 
   useEffect(() => {
-    const syncRouteReady = () =>
+    const syncRouteReady = () => {
+      const nextNativeReady = (workspace as unknown as { nativeAiReady?: boolean }).nativeAiReady;
       setRouteReady(
-        Boolean(workspace.deviceSupported) && workspace.aiState === 'ready',
+        Boolean(workspace.deviceSupported) &&
+          workspace.aiState === 'ready' &&
+          (nextNativeReady ?? true),
       );
+    };
     syncRouteReady();
     const timer = window.setInterval(syncRouteReady, 250);
     return () => window.clearInterval(timer);
@@ -255,14 +267,14 @@ export function CloudComposer({
     const targetMode = modeOverride ?? mode;
     const targetLocalPreferred = preferLocal(
       targetMode,
-      Boolean(workspace.deviceSupported) && workspace.aiState === 'ready',
+      deviceNanoReady,
       workspace.cloudAIAvailable,
     );
     if (
       disabled ||
       busy ||
       action.current ||
-      !workspace.chatAIIdle ||
+      !cloudHostReady ||
       canStart?.() === false ||
       !question.trim() ||
       question.length > CHAT_PROMPT_LIMIT ||
@@ -346,6 +358,7 @@ export function CloudComposer({
         targetThread = ensured.id;
         targetRevision = ensured.revision;
       }
+      const preferredModel = readSetupPreferences().preferredCloudModel.trim();
       const value = await workspace.prepareCloudAI(
         targetThread,
         targetRevision,
@@ -361,6 +374,7 @@ export function CloudComposer({
         parentId,
         regenerateUserId,
         groundingSelection,
+        ...(preferredModel ? [preferredModel] : []),
       );
       if (ticket !== generation.current || lease.signal.aborted) return;
       setPreview(value);
@@ -642,7 +656,7 @@ export function CloudComposer({
   }
 
   const onlineSessionLocked =
-    !workspace.chatAIIdle &&
+    !cloudHostReady &&
     workspace.strictState === 'ONLINE_ALLOWED' &&
     !preview &&
     !busy;
@@ -650,7 +664,7 @@ export function CloudComposer({
     ? ''
     : onlineSessionLocked
       ? 'An online session is already open. Return to Device Only to start a new review.'
-      : !workspace.chatAIIdle || canStart?.() === false
+      : !cloudHostReady || canStart?.() === false
         ? 'Finish the active operation before opening online review.'
         : !question.trim()
           ? 'Enter a question in the draft above to open explicit online review.'
@@ -900,7 +914,7 @@ export function CloudComposer({
                 disabled ||
                 busy ||
                 action.current ||
-                !workspace.chatAIIdle ||
+                !cloudHostReady ||
                 canStart?.() === false ||
                 !question.trim() ||
                 question.length > CHAT_PROMPT_LIMIT ||

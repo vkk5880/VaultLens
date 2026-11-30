@@ -61,6 +61,7 @@ class SyncEngine(
         operationId: String,
         grant: EffectRequest,
         nowMs: Long = System.currentTimeMillis(),
+        writeGrantBuilder: (() -> EffectRequest)? = null,
     ): SyncDispatchOutcome {
         if (!syncReleaseEnabled) {
             return SyncDispatchOutcome.Rejected("SYNC_FLAG_DISABLED")
@@ -71,7 +72,14 @@ class SyncEngine(
         val digest = SyncWireCodec.operationDigest(row.wireJson)
 
         if (row.state == DurableSyncOutbox.STATE_UNCERTAIN) {
-            return reconcileUncertain(profileId, op, digest, grant)
+            return reconcileUncertain(
+                profileId = profileId,
+                op = op,
+                expectedDigest = digest,
+                grant = grant,
+                writeGrantBuilder = writeGrantBuilder,
+                nowMs = nowMs,
+            )
         }
         if (row.state != DurableSyncOutbox.STATE_PENDING) {
             return SyncDispatchOutcome.Rejected("POLICY_DENIED")
@@ -116,16 +124,22 @@ class SyncEngine(
     suspend fun dispatchAllPending(
         profileId: String,
         grantBuilder: () -> EffectRequest,
+        nowMs: Long = System.currentTimeMillis(),
+        respectBackoff: Boolean = false,
     ): SyncBatchSummary = dispatchAllPending(
         profileId = profileId,
         writeGrantBuilder = grantBuilder,
         inspectGrantBuilder = grantBuilder,
+        nowMs = nowMs,
+        respectBackoff = respectBackoff,
     )
 
     suspend fun dispatchAllPending(
         profileId: String,
         writeGrantBuilder: () -> EffectRequest,
         inspectGrantBuilder: () -> EffectRequest,
+        nowMs: Long = System.currentTimeMillis(),
+        respectBackoff: Boolean = false,
     ): SyncBatchSummary {
         if (!syncReleaseEnabled) {
             return SyncBatchSummary(
@@ -137,6 +151,10 @@ class SyncEngine(
             )
         }
         val rows = outbox.listPendingAndUncertain(profileId)
+            .filterNot {
+                val retryAtMs = it.retryAtMs
+                respectBackoff && retryAtMs != null && retryAtMs > nowMs
+            }
             .withIndex()
             .sortedWith(
                 compareBy<IndexedValue<com.vaultlens.core.storage.OutboxEntity>>(
@@ -156,13 +174,20 @@ class SyncEngine(
         val outcomes = mutableListOf<Pair<String, SyncDispatchOutcome>>()
 
         for (row in rows) {
-            val grant = if (row.state == DurableSyncOutbox.STATE_UNCERTAIN) {
+            val isUncertain = row.state == DurableSyncOutbox.STATE_UNCERTAIN
+            val grant = if (isUncertain) {
                 inspectGrantBuilder()
             } else {
                 writeGrantBuilder()
             }
             val outcome = try {
-                dispatchNext(profileId, row.operationId, grant)
+                dispatchNext(
+                    profileId = profileId,
+                    operationId = row.operationId,
+                    grant = grant,
+                    nowMs = nowMs,
+                    writeGrantBuilder = if (isUncertain) writeGrantBuilder else null,
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -309,6 +334,8 @@ class SyncEngine(
         op: SyncOperation,
         expectedDigest: String,
         grant: EffectRequest,
+        writeGrantBuilder: (() -> EffectRequest)? = null,
+        nowMs: Long = System.currentTimeMillis(),
     ): SyncDispatchOutcome {
         if (!syncReleaseEnabled) {
             return SyncDispatchOutcome.Rejected("SYNC_FLAG_DISABLED")
@@ -316,7 +343,22 @@ class SyncEngine(
         val effect = ScopedEffect.SyncInspect(uid = op.uid)
         val receipt = broker.executeEffect(grant, effect) {
             gateway.lookupReceiptServerOnly(op.uid, op.operationId)
-        } ?: return SyncDispatchOutcome.Rejected("UNCERTAIN_NO_RECEIPT")
+        }
+        if (receipt == null) {
+            if (writeGrantBuilder != null) {
+                val existingRow = outbox.list(profileId).firstOrNull { it.operationId == op.operationId }
+                if (existingRow?.state == DurableSyncOutbox.STATE_UNCERTAIN) {
+                    outbox.restorePendingFromUncertain(profileId, op.operationId)
+                }
+                return dispatchNext(
+                    profileId = profileId,
+                    operationId = op.operationId,
+                    grant = writeGrantBuilder(),
+                    nowMs = nowMs,
+                )
+            }
+            return SyncDispatchOutcome.Rejected("UNCERTAIN_NO_RECEIPT")
+        }
 
         return if (receipt.digestHex == expectedDigest) {
             if (receipt.result == "conflict") {

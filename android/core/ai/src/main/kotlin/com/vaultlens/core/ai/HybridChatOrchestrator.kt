@@ -109,6 +109,7 @@ sealed class ChatRunEvent {
         override val key: ChatRunKey,
         val previewText: String,
         val observedSource: ObservedInferenceSource,
+        val sentPromptText: String = "",
     ) : ChatRunEvent()
 
     data class Completed(
@@ -116,6 +117,7 @@ sealed class ChatRunEvent {
         val finalText: String,
         val citations: List<OpaqueEvidenceHandle>,
         val trace: ExecutionTrace,
+        val sentPromptText: String = "",
     ) : ChatRunEvent()
 
     data class Cancelled(
@@ -151,7 +153,7 @@ data class ChatTurnRequest(
     val vaultActive: Boolean,
     val publicEligible: Boolean,
     val exactApproval: Boolean,
-    val fallbackVerified: Boolean,
+    val fallbackVerified: Boolean = true,
     val cloudReady: Boolean,
     val routingConfig: RemoteRoutingConfig = RemoteRoutingConfig(),
     val imageInput: LocalImageInput? = null,
@@ -161,6 +163,9 @@ data class ChatTurnRequest(
     val scopedRecordId: String? = null,
     val singleTurnPublicNoTools: Boolean = false,
     val redactionApplied: Boolean = false,
+    val targetModelOverride: String? = null,
+    val allowProtectedLocalAi: Boolean = false,
+    val thinkingMode: String = "AUTO",
 )
 
 /**
@@ -251,6 +256,8 @@ class HybridChatOrchestrator(
 
                     emitIfCurrent(key, ChatRunEvent.Planning(key))
 
+                    val modeAllowsCloud = allowsCloudEgress(request.mode)
+                    val effectiveChatLocalOnly = request.chatLocalOnly || !modeAllowsCloud
                     val effectivePublicEligible = request.publicEligible && (request.imageInput?.isPrivateOrVault != true)
                     val classification = LocalRequestClassifier.classify(
                         prompt = request.prompt,
@@ -262,7 +269,7 @@ class HybridChatOrchestrator(
                             mode = request.mode,
                             kind = classification.intent,
                             strictDeviceOnly = request.strictDeviceOnly,
-                            chatLocalOnly = request.chatLocalOnly,
+                            chatLocalOnly = effectiveChatLocalOnly,
                             vaultActive = request.vaultActive,
                             publicEligible = effectivePublicEligible,
                             exactApproval = request.exactApproval,
@@ -276,7 +283,7 @@ class HybridChatOrchestrator(
                     if (decision.nextAction == RouteNextAction.LOCAL_ALTERNATIVE ||
                         decision.nextAction == RouteNextAction.BLOCKED
                     ) {
-                        val draftId = if (request.strictDeviceOnly && request.mode == ComposerMode.CLOUD_ONLY) {
+                        val draftId = if (shouldSaveOfflineCloudDraft(request.mode, request.strictDeviceOnly)) {
                             saveOfflineCloudDraft(request.profileId, request.chatId, epoch, request.prompt)
                         } else {
                             null
@@ -297,8 +304,18 @@ class HybridChatOrchestrator(
                             val trace = buildTrace(key, request.mode, null, ObservedInferenceSource.UNKNOWN, decision.reason, effectiveRedactionApplied, 0, null, startMs, TraceStatus.BLOCKED)
                             return@withContext publishTerminal(key, ChatRunEvent.Blocked(key, decision.reason, null, trace))
                         }
-                    sdkMode = selectedSdkMode
-                    runState.sdkMode = selectedSdkMode
+                    val isLocalWithoutCloudFallback =
+                        selectedSdkMode == RequestedSdkMode.ONLY_ON_DEVICE ||
+                            (selectedSdkMode == RequestedSdkMode.PREFER_ON_DEVICE &&
+                                (!modeAllowsCloud || effectiveChatLocalOnly || request.strictDeviceOnly || !request.cloudReady || request.cloudGrant == null))
+                    val allowProtectedLocalContext = request.allowProtectedLocalAi && isLocalWithoutCloudFallback
+                    val effectiveSdkMode = if (allowProtectedLocalContext) {
+                        RequestedSdkMode.ONLY_ON_DEVICE
+                    } else {
+                        selectedSdkMode
+                    }
+                    sdkMode = effectiveSdkMode
+                    runState.sdkMode = effectiveSdkMode
 
                     val ctx = OperationContext(
                         operationId = UUID.randomUUID().toString(),
@@ -310,7 +327,7 @@ class HybridChatOrchestrator(
                         deadlineElapsedMs = startMs + 30_000L,
                     )
                     ctxDeadlineElapsedMs = ctx.deadlineElapsedMs
-                    val retrievalScope = if (selectedSdkMode == RequestedSdkMode.ONLY_ON_DEVICE) {
+                    val retrievalScope = if (effectiveSdkMode == RequestedSdkMode.ONLY_ON_DEVICE || allowProtectedLocalContext) {
                         RetrievalScope.LOCAL_READ
                     } else {
                         RetrievalScope.CLOUD_ELIGIBLE
@@ -325,6 +342,34 @@ class HybridChatOrchestrator(
                         val table = EvidenceTable(request.profileId, epoch)
                         evidenceTable = table
                         withContext(Dispatchers.IO) {
+                            suspend fun executeRetrievalTool(toolName: String, args: Map<String, JsonPrimitive>) {
+                                if (allowProtectedLocalContext) {
+                                    try {
+                                        toolRegistry.execute(
+                                            ctx = ctx,
+                                            toolName = toolName,
+                                            args = args,
+                                            retrievalScope = retrievalScope,
+                                            evidenceTable = table,
+                                            vaultAccess = request.vaultAccess,
+                                        )
+                                    } catch (_: PolicyDeniedException) {
+                                        return
+                                    }
+                                } else {
+                                    toolRegistry.execute(
+                                        ctx = ctx,
+                                        toolName = toolName,
+                                        args = args,
+                                        retrievalScope = retrievalScope,
+                                        evidenceTable = table,
+                                        vaultAccess = request.vaultAccess,
+                                    )
+                                }
+                                toolCount++
+                                runState.toolCount = toolCount
+                            }
+
                             loadScopedRecordEvidence(
                                 profileId = request.profileId,
                                 expectedEpoch = epoch,
@@ -335,16 +380,10 @@ class HybridChatOrchestrator(
                             )
 
                             if (classification.searchTerms.isNotEmpty() && toolCount < MAX_TOOL_HOPS) {
-                                toolRegistry.execute(
-                                    ctx = ctx,
+                                executeRetrievalTool(
                                     toolName = "search_memory",
                                     args = mapOf("query" to JsonPrimitive(classification.searchTerms.joinToString(" "))),
-                                    retrievalScope = retrievalScope,
-                                    evidenceTable = table,
-                                    vaultAccess = request.vaultAccess,
                                 )
-                                toolCount++
-                                runState.toolCount = toolCount
                             }
 
                             // Multi-keyword fallback when implicit-AND FTS query found zero exact conjunction hits
@@ -354,16 +393,10 @@ class HybridChatOrchestrator(
                                     .take(MAX_TOOL_HOPS - toolCount)
                                 for (term in candidateTerms) {
                                     if (toolCount >= MAX_TOOL_HOPS) break
-                                    toolRegistry.execute(
-                                        ctx = ctx,
+                                    executeRetrievalTool(
                                         toolName = "search_memory",
                                         args = mapOf("query" to JsonPrimitive(term)),
-                                        retrievalScope = retrievalScope,
-                                        evidenceTable = table,
-                                        vaultAccess = request.vaultAccess,
                                     )
-                                    toolCount++
-                                    runState.toolCount = toolCount
                                 }
                             }
 
@@ -377,16 +410,10 @@ class HybridChatOrchestrator(
                                 } else {
                                     mapOf("limit" to JsonPrimitive(MAX_GROUNDED_EVIDENCE_ITEMS))
                                 }
-                                toolRegistry.execute(
-                                    ctx = ctx,
+                                executeRetrievalTool(
                                     toolName = "query_records",
                                     args = kindArg,
-                                    retrievalScope = retrievalScope,
-                                    evidenceTable = table,
-                                    vaultAccess = request.vaultAccess,
                                 )
-                                toolCount++
-                                runState.toolCount = toolCount
                             }
 
                             verifyCitations(
@@ -399,7 +426,7 @@ class HybridChatOrchestrator(
                         }
                     }
 
-                    val inputPolicy = if (selectedSdkMode == RequestedSdkMode.ONLY_ON_DEVICE) {
+                    val inputPolicy = if (effectiveSdkMode == RequestedSdkMode.ONLY_ON_DEVICE) {
                         RecordPolicy(
                             storage = if (request.vaultActive) StorageTier.VAULT else StorageTier.NORMAL,
                             egress = EgressPolicy.NEVER,
@@ -416,19 +443,34 @@ class HybridChatOrchestrator(
                         imageInput = request.imageInput,
                         richResponsesEnabled = request.richResponsesEnabled,
                         groundedEvidence = promptEvidence,
+                        thinkingMode = request.thinkingMode,
                     )
+
+                    val effectiveModelId = request.targetModelOverride
+                        ?.trim()
+                        ?.takeIf {
+                            it.isNotEmpty() &&
+                                (it in HybridInferenceAdapter.ALLOWED_CLOUD_MODELS || it.startsWith("gemini-"))
+                        }
+                        ?: request.routingConfig.cloudModelId
+
+                    val effectiveGrant = if (modeAllowsCloud && effectiveSdkMode != RequestedSdkMode.ONLY_ON_DEVICE) {
+                        request.cloudGrant
+                    } else {
+                        null
+                    }
 
                     adapter.stream(
                         request = HybridInferenceRequest(
                             context = ctx,
-                            requestedMode = selectedSdkMode,
-                            modelId = request.routingConfig.cloudModelId,
+                            requestedMode = effectiveSdkMode,
+                            modelId = effectiveModelId,
                             prompt = boundedPrompt,
                             inputPolicy = inputPolicy,
                             isSecret = false,
                             imageInput = request.imageInput,
                         ),
-                        grant = request.cloudGrant,
+                        grant = effectiveGrant,
                     ).collect { chunk ->
                         if (!isActiveAttempt(key, runJob)) {
                             throw CancellationException("Stopped or superseded")
@@ -442,7 +484,15 @@ class HybridChatOrchestrator(
                         previewUtf8Bytes = appendBoundedPreview(previewBuilder, previewUtf8Bytes, chunk.textDelta)
                         val previewText = previewBuilder.toString()
                         runState.preview = previewText
-                        emitIfCurrent(key, ChatRunEvent.Generating(key, previewText, observedSource))
+                        emitIfCurrent(
+                            key,
+                            ChatRunEvent.Generating(
+                                key = key,
+                                previewText = previewText,
+                                observedSource = observedSource,
+                                sentPromptText = boundedPrompt,
+                            ),
+                        )
                     }
 
                     if (!isActiveAttempt(key, runJob)) {
@@ -464,8 +514,17 @@ class HybridChatOrchestrator(
                         }
                     }
                     val finalText = previewBuilder.toString()
-                    val trace = buildTrace(key, request.mode, selectedSdkMode, observedSource, decision.reason, effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.COMPLETED)
-                    publishTerminal(key, ChatRunEvent.Completed(key, finalText, verifiedCitations, trace))
+                    val trace = buildTrace(key, request.mode, effectiveSdkMode, observedSource, decision.reason, effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.COMPLETED)
+                    publishTerminal(
+                        key,
+                        ChatRunEvent.Completed(
+                            key = key,
+                            finalText = finalText,
+                            citations = verifiedCitations,
+                            trace = trace,
+                            sentPromptText = boundedPrompt,
+                        ),
+                    )
                 }
             } catch (_: TimeoutCancellationException) {
                 val trace = buildTrace(key, request.mode, sdkMode, observedSource, "inference-timeout", effectiveRedactionApplied, toolCount, firstTokenMs, startMs, TraceStatus.FAILED)
@@ -681,10 +740,21 @@ class HybridChatOrchestrator(
         imageInput: LocalImageInput?,
         richResponsesEnabled: Boolean = true,
         groundedEvidence: List<OpaqueEvidenceHandle> = emptyList(),
+        thinkingMode: String = "AUTO",
     ): String {
+        val staticInstructions = buildList {
+            if (richResponsesEnabled) {
+                add(RICH_RESPONSE_SCHEMA_GUIDE)
+            }
+            when (thinkingMode.trim().uppercase()) {
+                "FAST" -> add(THINKING_DIRECTIVE_FAST)
+                "DEEP" -> add(THINKING_DIRECTIVE_DEEP)
+            }
+        }.joinToString("\n\n")
+
         val recent = capHistoryBudget(history.takeLast(6), MAX_HISTORY_CHARS)
         val imgNote = imageInput?.let { "[Image:${it.mime} ${it.width}x${it.height}] " } ?: ""
-        val convoBody = if (recent.isBlank()) "$imgNote$prompt" else "$recent\nUser: $imgNote$prompt"
+        val currentTurn = if (recent.isBlank()) "$imgNote$prompt" else "User: $imgNote$prompt"
 
         val evidenceBlock = if (groundedEvidence.isEmpty()) {
             ""
@@ -710,15 +780,22 @@ class HybridChatOrchestrator(
                     append(safeSnippet)
                     append('\n')
                 }
-                append('\n')
-            }
+            }.trimEnd()
         }
 
-        val groundedConvo = "$evidenceBlock$convoBody"
-        return if (richResponsesEnabled) {
-            "$RICH_RESPONSE_SCHEMA_GUIDE\n\n$groundedConvo"
+        // Ordered for Gemini prefix caching in Cloud and accurate local grounding on Gemini Nano 4:
+        // 1) Static instructions, 2) Conversation history, 3) Grounded Local Evidence + current user prompt.
+        val tailBlock = when {
+            evidenceBlock.isNotBlank() && recent.isNotBlank() -> "$recent\n\n$evidenceBlock\n\n$currentTurn"
+            evidenceBlock.isNotBlank() -> "$evidenceBlock\n\n$currentTurn"
+            recent.isNotBlank() -> "$recent\n$currentTurn"
+            else -> currentTurn
+        }
+
+        return if (staticInstructions.isNotBlank()) {
+            "$staticInstructions\n\n$tailBlock"
         } else {
-            groundedConvo
+            tailBlock
         }
     }
 
@@ -817,6 +894,24 @@ class HybridChatOrchestrator(
 
         private val EVIDENCE_BRACKET_NEWLINE_REGEX = Regex("""[\r\n\[\]]+""")
         private val WHITESPACE_REGEX = Regex("""\s+""")
+
+        internal fun allowsCloudEgress(mode: ComposerMode): Boolean = when (mode) {
+            ComposerMode.ONLY_DEVICE -> false
+            ComposerMode.AUTO,
+            ComposerMode.PREFER_DEVICE,
+            ComposerMode.SANITIZE_CLOUD,
+            ComposerMode.PREFER_CLOUD,
+            ComposerMode.CLOUD_ONLY -> true
+        }
+
+        internal fun shouldSaveOfflineCloudDraft(mode: ComposerMode, strictDeviceOnly: Boolean): Boolean = when (mode) {
+            ComposerMode.CLOUD_ONLY -> strictDeviceOnly
+            ComposerMode.ONLY_DEVICE,
+            ComposerMode.AUTO,
+            ComposerMode.PREFER_DEVICE,
+            ComposerMode.SANITIZE_CLOUD,
+            ComposerMode.PREFER_CLOUD -> false
+        }
 
         /**
          * Maps runtime exceptions from Firebase AI Logic, AICore, and Android network stacks to
@@ -932,17 +1027,24 @@ class HybridChatOrchestrator(
             else -> "Unable to complete AI generation right now. Please try again."
         }
 
+        const val THINKING_DIRECTIVE_FAST =
+            "[Response Style: Fast]\nGive a direct, concise answer right away. Keep explanations brief and skip unnecessary preamble."
+
+        const val THINKING_DIRECTIVE_DEEP =
+            "[Response Style: Deep Analysis]\nThink step by step, verify edge cases and local evidence carefully, and provide a thorough, well-structured answer."
+
         const val RICH_RESPONSE_SCHEMA_GUIDE = """[VaultLens Rich Response Schema v1]
-Write clear Markdown prose first. When the answer benefits from a workflow/architecture diagram, side-by-side comparison, structured table, chart, or KPI summary, append ONE fenced JSON block at the very end using ```vaultlens-rich-v1:
+Write clear, well-structured Markdown first (headings, bullet points, Markdown tables, and fenced code blocks) so prose streams smoothly.
+Whenever the user asks for a diagram, flowchart, workflow, sequence, hierarchy, architecture, chart, graph, comparison, KPI metrics, or structured table — or when visual structure clarifies the answer — append ONE fenced JSON block at the very end using ```vaultlens-rich-v1 with `"groundingMode":"ILLUSTRATIVE"`:
 ```vaultlens-rich-v1
 {"schemaVersion":1,"blocks":[...]}
 ```
-Rules: strict JSON object only; use only the keys shown below; IDs match [A-Za-z0-9_-]{1,64}; finite decimal strings for numbers; plain text only (no HTML tags, URLs, SQL, or leading =/+/-/@ formulas).
+Rules: strict single JSON object only (no text after closing fence); use `"groundingMode":"ILLUSTRATIVE"` for `DIAGRAM`, `CHART`, `KPI_METRICS`, `COMPARISON_CALLOUT`, and `DATA_TABLE`; use only the keys shown below; IDs match [A-Za-z0-9_-]{1,64}; finite decimal strings for numbers; plain text only (no HTML tags, URLs, SQL, or leading =/+/-/@ formulas).
 Block shapes:
-- {"kind":"DIAGRAM","blockId":"diag_1","title":"...","diagramKind":"FLOWCHART","groundingMode":"ILLUSTRATIVE","nodes":[{"nodeId":"n1","label":"Step 1"},{"nodeId":"n2","label":"Step 2"}],"edges":[{"fromNodeId":"n1","toNodeId":"n2","label":"next","directed":true}]} (diagramKind: FLOWCHART|SEQUENCE|HIERARCHY|COMPARISON)
-- {"kind":"COMPARISON_CALLOUT","blockId":"cmp_1","title":"...","leftHeader":"Option A","rightHeader":"Option B","groundingMode":"ILLUSTRATIVE","rows":[{"criterion":"Factor","leftValue":"...","rightValue":"..."}]}
-- {"kind":"DATA_TABLE","blockId":"tbl_1","title":"...","groundingMode":"ILLUSTRATIVE","columns":[{"name":"Col","typeHint":"TEXT"}],"illustrativeRows":[["Val"]]} (typeHint: TEXT|INTEGER|DECIMAL|MONEY|DATE_ONLY|BOOLEAN)
-- {"kind":"CHART","blockId":"chart_1","title":"...","geometry":"HORIZONTAL_BAR","groundingMode":"ILLUSTRATIVE","series":[{"seriesName":"Series","points":[{"label":"Item","illustrativeValue":"10.5"}]}]} (geometry: HORIZONTAL_BAR|VERTICAL_BAR|LINE|AREA_TREND|VALIDATED_DONUT)
-- {"kind":"KPI_METRICS","blockId":"kpi_1","title":"...","groundingMode":"ILLUSTRATIVE","tiles":[{"label":"Metric","illustrativeValue":"42","unitOrCurrency":"ms"}]}"""
+- {"kind":"DIAGRAM","blockId":"diag_1","title":"...","diagramKind":"FLOWCHART","groundingMode":"ILLUSTRATIVE","nodes":[{"nodeId":"n1","label":"Step 1"},{"nodeId":"n2","label":"Step 2"}],"edges":[{"fromNodeId":"n1","toNodeId":"n2","label":"next","directed":true}]} (diagramKind: FLOWCHART|SEQUENCE|HIERARCHY|COMPARISON; up to 24 nodes, 48 edges, 80-char node labels)
+- {"kind":"CHART","blockId":"chart_1","title":"...","geometry":"HORIZONTAL_BAR","groundingMode":"ILLUSTRATIVE","xAxisLabel":"Category","yAxisLabel":"Value","series":[{"seriesName":"Series","unitOrCurrency":"USD","points":[{"label":"Item","illustrativeValue":"10.5"}]}]} (geometry: HORIZONTAL_BAR|VERTICAL_BAR|GROUPED_BAR|LINE|AREA_TREND|SCATTER|VALIDATED_DONUT)
+- {"kind":"KPI_METRICS","blockId":"kpi_1","title":"...","groundingMode":"ILLUSTRATIVE","tiles":[{"label":"Metric","illustrativeValue":"42","unitOrCurrency":"ms","deltaLabel":"target met"}]} (1..6 tiles)
+- {"kind":"COMPARISON_CALLOUT","blockId":"cmp_1","title":"...","leftHeader":"Option A","rightHeader":"Option B","groundingMode":"ILLUSTRATIVE","rows":[{"criterion":"Factor","leftValue":"...","rightValue":"..."}]} (1..8 rows)
+- {"kind":"DATA_TABLE","blockId":"tbl_1","title":"...","groundingMode":"ILLUSTRATIVE","columns":[{"name":"Col","typeHint":"TEXT"}],"illustrativeRows":[["Val"]]} (typeHint: TEXT|INTEGER|DECIMAL|MONEY|DATE_ONLY|BOOLEAN; row width must match columns)"""
     }
 }

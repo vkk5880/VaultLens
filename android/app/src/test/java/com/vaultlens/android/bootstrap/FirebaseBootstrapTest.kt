@@ -5,10 +5,13 @@ import android.app.Application
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.Looper
 import androidx.room.Room
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
+import com.google.firebase.remoteconfig.FirebaseRemoteConfig
 import com.vaultlens.android.VaultLensApplication
+import com.vaultlens.core.ai.FirebaseRemoteConfigPort
 import com.vaultlens.core.ai.RemoteConfigPort
 import com.vaultlens.core.ai.RemoteRoutingConfig
 import com.vaultlens.core.ai.RemoteRoutingConfigManager
@@ -31,6 +34,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.File
 import java.util.UUID
@@ -194,12 +198,24 @@ class FirebaseBootstrapTest {
     }
 
     @Test
-    fun `RemoteRoutingConfig allows Gemini 3+ models only and RemoteRoutingConfigManager obeys broker`() = runBlocking {
+    fun `RemoteRoutingConfig allows Gemini 3+ and 4 models only and RemoteRoutingConfigManager obeys broker`() = runBlocking {
+        val defaultCfg = RemoteRoutingConfig()
+        assertEquals("gemini-3-flash-preview", defaultCfg.cloudModelId)
+        assertEquals("gemini-3-flash-preview", defaultCfg.cloudDefaultModelId)
+        assertEquals("gemini-4-hydrogen", defaultCfg.cloudLightweightModelId)
+        assertEquals("gemini-4-carbon", defaultCfg.cloudAdvancedModelId)
+        assertEquals(60L, FirebaseRemoteConfigPort.DEFAULT_FETCH_INTERVAL_SECONDS)
+
         for (allowed in listOf(
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
             "gemini-3-flash-preview",
             "gemini-3.1-pro-preview",
             "gemini-3.1-flash-lite-preview",
-            "gemini-3.5-flash-lite",
         )) {
             val cfg = RemoteRoutingConfig.fromRawSnapshot(rawModelId = allowed)
             assertEquals(allowed, cfg.cloudModelId)
@@ -209,7 +225,68 @@ class FirebaseBootstrapTest {
             assertEquals(RemoteRoutingConfig.DEFAULT_CLOUD_MODEL, cfg.cloudModelId)
         }
 
+        fun applyDefaultsSync(rc: FirebaseRemoteConfig, defaults: Map<String, Any>) {
+            val task = rc.setDefaultsAsync(defaults)
+            var spins = 0
+            while (!task.isComplete && spins < 200) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(5)
+                spins++
+            }
+            assertTrue("setDefaultsAsync must complete cleanly", task.isComplete && task.isSuccessful)
+        }
+
         val context = RuntimeEnvironment.getApplication()
+        val rcApp1 = FirebaseApp.initializeApp(
+            context,
+            FirebaseOptions.Builder()
+                .setProjectId("vaultlens-dev")
+                .setApplicationId("1:1234567890:android:rc1")
+                .setApiKey("AIzaSyTestPublicKeyOnly123456")
+                .build(),
+            "rc-fallback-default",
+        )
+        val rc1 = FirebaseRemoteConfig.getInstance(rcApp1)
+        applyDefaultsSync(
+            rc1,
+            mapOf(
+                "cloud_default_model" to "gemini-4-neon",
+                "cloud_lightweight_model" to "gemini-4-hydrogen",
+                "cloud_advanced_model" to "gemini-4-carbon",
+                "google_search_enabled" to true,
+            ),
+        )
+        val parsedFromDefaultFallback = FirebaseRemoteConfigPort(remoteConfigProvider = { rc1 }).readCurrentConfig()
+        assertEquals("gemini-4-neon", parsedFromDefaultFallback.cloudModelId)
+        assertEquals("gemini-4-neon", parsedFromDefaultFallback.cloudDefaultModelId)
+        assertEquals("gemini-4-hydrogen", parsedFromDefaultFallback.cloudLightweightModelId)
+        assertEquals("gemini-4-carbon", parsedFromDefaultFallback.cloudAdvancedModelId)
+        assertTrue(parsedFromDefaultFallback.searchGroundingEnabled)
+
+        val rcApp2 = FirebaseApp.initializeApp(
+            context,
+            FirebaseOptions.Builder()
+                .setProjectId("vaultlens-dev")
+                .setApplicationId("1:1234567890:android:rc2")
+                .setApiKey("AIzaSyTestPublicKeyOnly123456")
+                .build(),
+            "rc-fallback-lightweight",
+        )
+        val rc2 = FirebaseRemoteConfig.getInstance(rcApp2)
+        applyDefaultsSync(
+            rc2,
+            mapOf(
+                "cloud_lightweight_model" to "gemini-4-hydrogen",
+                "cloud_advanced_model" to "gemini-2.0-flash",
+            ),
+        )
+        val parsedFromLightweightFallback = FirebaseRemoteConfigPort(remoteConfigProvider = { rc2 }).readCurrentConfig()
+        assertEquals("gemini-4-hydrogen", parsedFromLightweightFallback.cloudModelId)
+        assertEquals("gemini-4-neon", parsedFromLightweightFallback.cloudDefaultModelId)
+        assertEquals("gemini-4-hydrogen", parsedFromLightweightFallback.cloudLightweightModelId)
+        assertEquals("gemini-4-carbon", parsedFromLightweightFallback.cloudAdvancedModelId)
+        assertFalse(parsedFromLightweightFallback.searchGroundingEnabled)
+
         val db = Room.inMemoryDatabaseBuilder(context, VaultLensDatabase::class.java)
             .allowMainThreadQueries()
             .build()

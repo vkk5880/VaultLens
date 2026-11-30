@@ -283,7 +283,7 @@ class UiEnhancementJourneyTest {
                                     onToggleDeviceOnly = vm::onToggleDeviceOnly,
                                     onSend = vm::onSendChat,
                                     onStop = vm::onStopGeneration,
-                                    onRegenerate = { vm.onRegenerateTurn() },
+                                    onRegenerate = vm::onRegenerateTurn,
                                     onEditAndResend = vm::onEditAndResendTurn,
                                     onSaveAsNote = vm::onSaveTurnAsNote,
                                     onCitationClick = vm::onCitationClick,
@@ -306,14 +306,17 @@ class UiEnhancementJourneyTest {
             }
             composeRule.waitForIdle()
 
-            // 1. Welcome Zero-State -> 2-row composer
+            // 1. Welcome Zero-State -> 2-row composer (Device Only + Nano unavailable gates Send until local dataset/scope attached)
             composeRule.onNodeWithTag("chat_welcome_headline").assertIsDisplayed()
             composeRule.onNodeWithTag("quick_action_ask_local").assertHeightIsAtLeast(48.dp)
             composeRule.onNodeWithTag("quick_action_analyze_csv").assertHeightIsAtLeast(48.dp)
+            assertNotNull(vm.state.value.chat.sendDisabledReason)
+            composeRule.onNodeWithTag("composer_send_disabled_reason").assertIsDisplayed()
             composeRule.onNodeWithTag("send_generation_btn").assertIsNotEnabled()
             composeRule.onNodeWithTag("chat_composer_input").performTextReplacement("Summarize Q3 ledger")
             composeRule.waitForIdle()
-            composeRule.onNodeWithTag("send_generation_btn").assertIsEnabled()
+            assertNotNull(vm.state.value.chat.sendDisabledReason)
+            composeRule.onNodeWithTag("send_generation_btn").assertIsNotEnabled()
 
             // 2. Seed deterministic CSV dataset (> 8 rows, signed negative, zero, and null values)
             val recId = "bbbb1018-0000-4000-8000-000000000002"
@@ -501,6 +504,8 @@ class UiEnhancementJourneyTest {
             composeRule.onNodeWithTag("artifact_ask_about_view_btn").performClick()
             composeRule.waitForIdle()
             assertNotNull(vm.state.value.chat.scopedContext)
+            assertNull(vm.state.value.chat.sendDisabledReason)
+            composeRule.onNodeWithTag("send_generation_btn").assertIsEnabled()
             assertEquals(turnsBefore, vm.state.value.chat.turns.size)
             composeRule.onNodeWithText("Scoped: Audit Flow", substring = true).assertIsDisplayed()
             assertEquals(0, composeRule.onAllNodesWithText("Scoped: Scoped:", substring = true).fetchSemanticsNodes().size)

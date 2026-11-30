@@ -87,7 +87,10 @@ class BoundedToolRegistry(
     private val activeEpochProvider: () -> Long,
     private val datasetLoader: (suspend (recordId: String, profileId: String) -> CsvParsedTable?)? = null,
     private val nowElapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    @Volatile var allowProtectedForLocalAi: Boolean = false,
 ) {
+    private fun isSecretBlocked(scope: RetrievalScope): Boolean =
+        scope == RetrievalScope.CLOUD_ELIGIBLE || !allowProtectedForLocalAi
     suspend fun execute(
         ctx: OperationContext,
         toolName: String,
@@ -166,7 +169,9 @@ class BoundedToolRegistry(
         if (resolved.evidence.storageTier == StorageTier.NORMAL) {
             val currentRow = db.normalRecordDao().getById(ctx.profileId, resolved.recordId)
                 ?: return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
-            if (currentRow.revision != resolved.revision || currentRow.kind.equals("secret", ignoreCase = true)) {
+            if (currentRow.revision != resolved.revision ||
+                (currentRow.kind.equals("secret", ignoreCase = true) && isSecretBlocked(scope))
+            ) {
                 return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
             }
             if (scope == RetrievalScope.CLOUD_ELIGIBLE && currentRow.egressPolicy != "APPROVED_CLOUD") {
@@ -200,7 +205,9 @@ class BoundedToolRegistry(
         if (resolved.evidence.storageTier == StorageTier.NORMAL) {
             val currentRow = db.normalRecordDao().getById(ctx.profileId, resolved.recordId)
                 ?: return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
-            if (currentRow.revision != resolved.revision || currentRow.kind.equals("secret", ignoreCase = true)) {
+            if (currentRow.revision != resolved.revision ||
+                (currentRow.kind.equals("secret", ignoreCase = true) && isSecretBlocked(scope))
+            ) {
                 return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
             }
             if (scope == RetrievalScope.CLOUD_ELIGIBLE && currentRow.egressPolicy != "APPROVED_CLOUD") {
@@ -229,7 +236,10 @@ class BoundedToolRegistry(
         val limit = ((args["limit"] as? JsonPrimitive)?.intOrNull ?: 20).coerceIn(1, 50)
         val rows = db.normalRecordDao().listByProfile(ctx.profileId)
             .asSequence()
-            .filter { it.storageTier == "NORMAL" && !it.kind.equals("secret", ignoreCase = true) }
+            .filter {
+                it.storageTier == "NORMAL" &&
+                    (!it.kind.equals("secret", ignoreCase = true) || !isSecretBlocked(scope))
+            }
             .filter { scope != RetrievalScope.CLOUD_ELIGIBLE || it.egressPolicy == "APPROVED_CLOUD" }
             .filter { kindFilter == null || it.kind == kindFilter }
             .take(limit)
@@ -263,6 +273,8 @@ class BoundedToolRegistry(
             ?: return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
         val opStr = (args["operation"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: "SUM"
         val groupBy = (args["groupByColumn"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val filterColumn = (args["filterColumn"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+        val filterEquals = (args["filterEquals"] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
         val resolved = evidenceTable.resolve(handleStr, ctx.profileId, currentEpoch)
             ?: return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
@@ -282,7 +294,9 @@ class BoundedToolRegistry(
         val canonicalNormalRow = if (resolved.evidence.storageTier == StorageTier.NORMAL) {
             val row = db.normalRecordDao().getById(ctx.profileId, resolved.recordId)
             if (row != null) {
-                if (row.revision != resolved.revision || row.kind.equals("secret", ignoreCase = true)) {
+                if (row.revision != resolved.revision ||
+                    (row.kind.equals("secret", ignoreCase = true) && isSecretBlocked(scope))
+                ) {
                     return ToolExecutionResult.DeniedOrInvalid("POLICY_DENIED")
                 }
                 if (scope == RetrievalScope.CLOUD_ELIGIBLE && row.egressPolicy != "APPROVED_CLOUD") {
@@ -307,6 +321,11 @@ class BoundedToolRegistry(
         val op = runCatching { AggregateOp.valueOf(opStr.trim().uppercase()) }.getOrElse {
             return ToolExecutionResult.DeniedOrInvalid("INVALID_INPUT")
         }
+        val filters = if (filterColumn != null && filterEquals != null) {
+            listOf(AnalyticsFilter.Equals(filterColumn, filterEquals))
+        } else {
+            emptyList()
+        }
 
         return try {
             val result = DeterministicAnalyticsEngine.evaluate(
@@ -316,6 +335,7 @@ class BoundedToolRegistry(
                     metricColumn = metricColumn,
                     operation = op,
                     groupByColumn = groupBy,
+                    filters = filters,
                 ),
             )
             ToolExecutionResult.Success(

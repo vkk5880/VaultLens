@@ -342,4 +342,58 @@ class ChatTranscriptAndMarkdownUiTest {
         composeRule.waitForIdle()
         assertEquals("vaultlens-source:ev_0_1", clickedCitation)
     }
+
+    @Test
+    fun `fenced mermaid flowchart and sequenceDiagram blocks render native ResponseDiagramCard while incomplete stream degrades to monospace card`() {
+        var markdownText by mutableStateOf(
+            """
+            ```mermaid
+            flowchart TD
+                A[Capture Prompt] --> B{Policy Gate}
+                B -->|Device Only| C(Gemini Nano)
+                B -- Sanitized --> D[Gemini Cloud]
+            ```
+
+            ```mermaid
+            sequenceDiagram
+                participant U as User
+                participant N as Nano
+                U->>N: Summarize locally
+            ```
+            """.trimIndent(),
+        )
+
+        composeRule.setContent {
+            VaultLensTheme {
+                SafeMarkdownBlock(
+                    markdown = markdownText,
+                    isDeviceOnly = true,
+                    onInternalCitationClick = {},
+                    onExternalLinkConfirmed = {},
+                    onCopyCodeBlock = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("diagram_card_md_mermaid_0").assertIsDisplayed()
+        composeRule.onNodeWithText("4 nodes · 3 edges").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagram_zoom_in_md_mermaid_0").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("125%").assertIsDisplayed()
+        composeRule.onNodeWithTag("diagram_zoom_fit_md_mermaid_0").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("diagram_mode_outline_md_mermaid_0").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("diagram_outline_list_md_mermaid_0").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("diagram_card_md_mermaid_1").assertIsDisplayed()
+        composeRule.onNodeWithText("2 nodes · 1 edges").assertIsDisplayed()
+
+        // Mid-stream unclosed fence or unsupported Mermaid syntax falls back cleanly to monospace code block
+        markdownText = "```mermaid\nflowchart LR\n    A[Start] --> B[End]"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("diagram_card_md_mermaid_0").assertDoesNotExist()
+        composeRule.onNodeWithTag("md_code_copy_btn").assertIsDisplayed()
+    }
 }

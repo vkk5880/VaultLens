@@ -109,13 +109,15 @@ export class LocalWorkspace {
  private strictTask:ReturnType<WorkspaceOnlineRuntime['enforceDeviceOnly']>|undefined;
  private get inferenceBusy(){return !!this.localAILease||!!this.onlineOpening||!!this.strictTask||!!this.inference?.busy||!!this.inference?.device.busy;}
  get chatAIIdle(){return !this.lifetime.signal.aborted&&!this.inferenceBusy&&!this.online.busy&&!this.onlineAllowed&&!this.preparingOffline&&!this.vaultOpening&&!this.vault?.busy;}
+ get canPreemptIdleOnline(){return !this.lifetime.signal.aborted&&!this.inferenceBusy&&!this.online.busy&&this.onlineAllowed&&!this.preparingOffline&&!this.vaultOpening&&!this.vault?.busy;}
+ get nativeAiReady(){return this.inference?((this.inference.device.nativeReady??(this.inference.device.state==='ready'))&&this.inference.device.state==='ready'):false;}
  private setupTask:Promise<void>|undefined;
  private readonly active=new Map<string,OperationContext>();
  private starting=0;
  private onlineOpening:{kind:'inference'|'sync'|'backup'|'live'|'export';lease:AbortController;settled:Promise<void>}|undefined;
  private get localWorkBusy(){return this.starting>0||this.active.size>0;}
  private async openOnline<T>(kind:'inference'|'sync'|'backup'|'live'|'export',signal:AbortSignal,work:(signal:AbortSignal)=>Promise<T>):Promise<T>{
-  if(signal.aborted||this.lifetime.signal.aborted||this.inferenceBusy||this.online.busy||this.online.onlineAllowed||this.preparingOffline||this.vaultOpening||this.vault?.busy)throw new Error('BUSY');
+  if(signal.aborted||this.lifetime.signal.aborted||this.inferenceBusy||this.online.busy||(this.online.onlineAllowed&&kind!=='inference')||this.preparingOffline||this.vaultOpening||this.vault?.busy)throw new Error('BUSY');
   const lease=new AbortController();
    let settle!:()=>void;
    const settled=new Promise<void>(resolve=>{settle=resolve;});
@@ -857,7 +859,7 @@ export class LocalWorkspace {
    }
   }
 
-  const canUseDevice=Boolean(this.inference?.device.enabled&&this.inference.device.state==='ready'&&!this.onlineAllowed&&this.chatAIIdle);
+  const canUseDevice=Boolean(this.inference?.device.enabled&&this.nativeAiReady&&!this.onlineAllowed&&this.chatAIIdle);
   const refined=canUseDevice&&this.inference
    ?await this.withLocalAILease(signal??new AbortController().signal,combined=>
     refineSanitizedPromptWithLocalAI({
@@ -942,7 +944,7 @@ export class LocalWorkspace {
      scannedSections.push(`[Attached Document: ${doc.name}]\n${docRedacted.redacted}`);
     }
     const deterministicCombined=[questionRedacted.redacted,...scannedSections].filter(Boolean).join('\n\n');
-    if(this.aiState==='ready'&&this.inference?.device.enabled&&!this.onlineAllowed&&this.chatAIIdle){
+    if(this.nativeAiReady&&this.inference?.device.enabled&&!this.onlineAllowed&&this.chatAIIdle){
      try{
       const refined=await this.withLocalAILease(signal,combined=>
        refineSanitizedPromptWithLocalAI({
@@ -1236,7 +1238,7 @@ export class LocalWorkspace {
   if(this.lifetime.signal.aborted||signal?.aborted||!sourceText.trim())return fallback;
   let nextTitle=deriveSmartTitleSync(sourceText,normalizedKind);
   const inference=this.inference;
-  if(inference&&this.aiState==='ready'&&!this.onlineAllowed&&this.chatAIIdle){
+  if(inference&&this.nativeAiReady&&!this.onlineAllowed&&this.chatAIIdle){
    try{
     const opSignal=signal??new AbortController().signal;
     const refined=await this.withLocalAILease(opSignal,async combined=>{

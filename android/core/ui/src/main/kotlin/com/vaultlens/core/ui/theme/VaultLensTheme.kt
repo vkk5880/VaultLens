@@ -1,6 +1,8 @@
 package com.vaultlens.core.ui.theme
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.provider.Settings
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.Spring
@@ -16,6 +18,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
@@ -25,11 +28,13 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 
 @Immutable
 enum class AppearanceMode {
@@ -163,10 +168,24 @@ fun VaultLensTheme(
     appearanceMode: AppearanceMode? = null,
     content: @Composable () -> Unit,
 ) {
-    val resolvedDark = if (appearanceMode != null) {
+    val useDark = if (appearanceMode != null) {
         resolveDarkTheme(appearanceMode, isSystemInDarkTheme())
     } else {
         darkTheme
+    }
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            runCatching {
+                val activity = view.context.findActivity()
+                if (activity != null) {
+                    WindowCompat.getInsetsController(activity.window, view).apply {
+                        isAppearanceLightStatusBars = !useDark
+                        isAppearanceLightNavigationBars = !useDark
+                    }
+                }
+            }
+        }
     }
     val context = LocalContext.current
     val resolvedReducedMotion = resolveReducedMotion(
@@ -174,8 +193,8 @@ fun VaultLensTheme(
         animatorDurationScale = readOsAnimatorDurationScale(context),
     )
 
-    val trust = if (resolvedDark) DarkTrustColors else LightTrustColors
-    val colorScheme = if (resolvedDark) {
+    val trust = if (useDark) DarkTrustColors else LightTrustColors
+    val colorScheme = if (useDark) {
         darkColorScheme(
             primary = trust.onDeviceTeal,
             onPrimary = trust.canvasBackground,
@@ -231,6 +250,12 @@ fun VaultLensTheme(
             content = content,
         )
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 /**

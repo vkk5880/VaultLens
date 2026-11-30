@@ -490,6 +490,7 @@ export class DeviceAdapter{
   }
  }
  get state(){return this.#state;}
+ get nativeReady(){return this.#state==='ready'&&this.#engine!=='local-extractive';}
  async prepare(signal:AbortSignal,progress:(value:number)=>void){
   if(signal.aborted||!navigator.userActivation?.isActive||!this.authority.prepareAllowed())throw new Error('POLICY_DENIED');
   if(this.#state==='downloading')throw new Error('CONFLICT');

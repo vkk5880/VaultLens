@@ -14,7 +14,7 @@ const encoder=new TextEncoder();
 export async function prepareCloudMedia(base:Payload,files:readonly {bytes:Uint8Array;mime:CloudMediaMime}[],
  capability:CloudMediaCapability,signal:AbortSignal,publicConfirmed:boolean,maxBytes=262144){
  if(!publicConfirmed||signal.aborted||base.config.mode!=='ONLY_IN_CLOUD'||base.purpose!=='inference'||
-  base.attachments.length||base.snippets.length||base.history.length||base.tools.length||base.toolResults.length||base.urls.length||
+  base.attachments.length||base.snippets.length>20||base.history.length>32||base.tools.length||base.toolResults.length||base.urls.length||
   base.config.grounding!=='none'||!files.length||files.length>8)throw new Error('POLICY_DENIED');
  const attachments:Payload['attachments']=[];let total=0;
  for(const file of files){
