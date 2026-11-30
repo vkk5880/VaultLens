@@ -1,0 +1,106 @@
+{
+  "parameters": {
+    "cloud_default_model": {
+      "defaultValue": {
+        "value": "gemini-4-hydrogen"
+      },
+      "valueType": "STRING"
+    },
+    "cloud_model": {
+      "defaultValue": {
+        "value": "gemini-4-hydrogen"
+      },
+      "valueType": "STRING"
+    },
+    "cloud_models": {
+      "defaultValue": {
+        "value": "[\"gemini-4-hydrogen\",\"gemini-4-carbon\",\"gemini-4-neon\",\"gemini-3.8-flash\"]"
+      },
+      "valueType": "JSON"
+    },
+    "cloud_advanced_model": {
+      "defaultValue": {
+        "value": "gemini-4-carbon"
+      },
+      "valueType": "STRING"
+    },
+    "cloud_balanced_model": {
+      "defaultValue": {
+        "value": "gemini-4-neon"
+      },
+      "valueType": "STRING"
+    },
+    "cloud_lightweight_model": {
+      "defaultValue": {
+        "value": "gemini-3.8-flash"
+      },
+      "valueType": "STRING"
+    },
+    "vaultlens_config": {
+      "defaultValue": {
+        "value": "{\"schema\":1,\"version\":4,\"config\":{\"cloud_enabled\":true,\"default_mode\":\"auto\",\"cloud_model\":\"gemini-4-hydrogen\",\"cloud_models\":[\"gemini-4-hydrogen\",\"gemini-4-carbon\",\"gemini-4-neon\",\"gemini-3.8-flash\"],\"confidence_threshold\":75,\"long_prompt_chars\":4000,\"max_file_bytes\":15728640,\"max_agent_steps\":4,\"search_enabled\":true,\"url_context_enabled\":true,\"live_enabled\":true,\"sync_enabled\":true,\"emergency_local_only\":false,\"max_cloud_retries\":2}}"
+      },
+      "valueType": "JSON"
+    },
+    "cloud_default_thinking": {
+      "defaultValue": {
+        "value": "MEDIUM"
+      },
+      "valueType": "STRING"
+    },
+    "cloud_advanced_thinking": {
+      "defaultValue": {
+        "value": "HIGH"
+      },
+      "valueType": "STRING"
+    },
+    "cloud_max_output_tokens": {
+      "defaultValue": {
+        "value": "8192"
+      },
+      "valueType": "NUMBER"
+    },
+    "cloud_advanced_max_output_tokens": {
+      "defaultValue": {
+        "value": "16384"
+      },
+      "valueType": "NUMBER"
+    },
+    "cloud_enabled": {
+      "defaultValue": {
+        "value": "true"
+      },
+      "valueType": "BOOLEAN"
+    },
+    "google_search_enabled": {
+      "defaultValue": {
+        "value": "true"
+      },
+      "valueType": "BOOLEAN"
+    },
+    "url_context_enabled": {
+      "defaultValue": {
+        "value": "true"
+      },
+      "valueType": "BOOLEAN"
+    },
+    "live_voice_enabled": {
+      "defaultValue": {
+        "value": "true"
+      },
+      "valueType": "BOOLEAN"
+    },
+    "cloud_monitoring_enabled": {
+      "defaultValue": {
+        "value": "true"
+      },
+      "valueType": "BOOLEAN"
+    },
+    "sync_enabled": {
+      "defaultValue": {
+        "value": "true"
+      },
+      "valueType": "BOOLEAN"
+    }
+  }
+}

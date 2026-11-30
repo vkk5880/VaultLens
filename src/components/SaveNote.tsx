@@ -2,6 +2,8 @@ import { useContext, useEffect, useRef, useState, type FormEvent } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { Turn } from '../core/storage/schema';
 import { LocalDraftActions } from './LocalDraftActions';
+import { isBlankOrDefaultNoteTitle, resolveAutoNoteTitle } from './LocalRecordEditor';
+import { readSetupPreferences } from './OnboardingWizard';
 import { MarkdownEditor } from './MarkdownEditor';
 import { SourceNavigationContext } from './SourceViewer';
 import { UiButton } from './UiButton';
@@ -46,6 +48,7 @@ export function SaveNote({
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
+  const [autoNaming, setAutoNaming] = useState(false);
   const [confirmMode, setConfirmMode] = useState<'save' | 'export' | null>(null);
   const [sessionKey, setSessionKey] = useState(0);
   const [savedNoteId, setSavedNoteId] = useState<string | null>(null);
@@ -54,12 +57,14 @@ export function SaveNote({
   const active = useRef<AbortController | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const restoreFocusPending = useRef(false);
+  const sessionRef = useRef(0);
 
   useEffect(
     () => () => {
       active.current?.abort();
       active.current = null;
       restoreFocusPending.current = false;
+      sessionRef.current += 1;
       setOpen(false);
       setConfirmMode(null);
       setText('');
@@ -67,6 +72,7 @@ export function SaveNote({
       setError('');
       setStatus('');
       setBusy(false);
+      setAutoNaming(false);
       setSavedNoteId(null);
       setSavedNotice(false);
       setSessionKey(current => current + 1);
@@ -85,6 +91,7 @@ export function SaveNote({
     active.current?.abort();
     active.current = null;
     restoreFocusPending.current = restoreFocus;
+    sessionRef.current += 1;
     setConfirmMode(null);
     setOpen(false);
     setText('');
@@ -92,14 +99,17 @@ export function SaveNote({
     setError('');
     setStatus('');
     setBusy(false);
+    setAutoNaming(false);
     setSessionKey(current => current + 1);
   }
 
   function handleOpen() {
+    sessionRef.current += 1;
     setTitle('Note from chat');
     setText(turn.text);
     setError('');
     setStatus('');
+    setAutoNaming(false);
     setSavedNotice(false);
     setSavedNoteId(null);
     setConfirmMode(null);
@@ -107,16 +117,34 @@ export function SaveNote({
     setOpen(true);
   }
 
+  async function handleAutoName() {
+    if (disabled || busy || autoNaming || !text.trim()) return;
+    const ticket = sessionRef.current;
+    setAutoNaming(true);
+    setError('');
+    setStatus('');
+    try {
+      const suggested = await resolveAutoNoteTitle(workspace, text, 'note', 'Note from chat');
+      if (sessionRef.current !== ticket) return;
+      setTitle(suggested);
+      setStatus('Note title generated from content.');
+    } finally {
+      if (sessionRef.current === ticket) {
+        setAutoNaming(false);
+      }
+    }
+  }
+
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (disabled || busy || active.current || !title.trim() || !text.trim()) {
+    if (disabled || busy || autoNaming || active.current || !text.trim()) {
       return;
     }
     setConfirmMode('save');
   }
 
   async function confirmSaveNote() {
-    if (disabled || busy || active.current || !title.trim() || !text.trim()) {
+    if (disabled || busy || autoNaming || active.current || !text.trim()) {
       return;
     }
     const lease = new AbortController();
@@ -125,11 +153,18 @@ export function SaveNote({
     setError('');
     setStatus('');
     try {
+      const { autoNameNotesAndChats } = readSetupPreferences();
+      const resolvedTitle = isBlankOrDefaultNoteTitle(title, true)
+        ? autoNameNotesAndChats
+          ? await resolveAutoNoteTitle(workspace, text, 'note', 'Note from chat')
+          : title.trim() || 'Note from chat'
+        : title.trim();
+      if (lease.signal.aborted) return;
       const saved = await workspace.saveCompletedNote(
         thread,
         revision,
         turn.id,
-        title,
+        resolvedTitle,
         text,
         true,
         lease.signal,
@@ -218,6 +253,7 @@ export function SaveNote({
         <form
           className="vl-dialog vl-save-note"
           aria-label="Save completed response"
+          noValidate
           onSubmit={handleSubmit}
         >
           <div className="vl-save-note__header">
@@ -235,14 +271,27 @@ export function SaveNote({
             </p>
           </div>
 
-          <UiTextInput
-            label="Note title"
-            value={title}
-            maxLength={256}
-            required
-            disabled={busy || disabled}
-            onChange={event => setTitle(event.target.value)}
-          />
+          <div style={{ display: 'flex', alignItems: 'flex-end', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+            <div style={{ flex: '1 1 14rem', minWidth: 0 }}>
+              <UiTextInput
+                label="Note title"
+                value={title}
+                maxLength={256}
+                placeholder="Leave blank to auto-name from note content"
+                disabled={busy || disabled || autoNaming}
+                onChange={event => setTitle(event.target.value)}
+              />
+            </div>
+            <UiButton
+              type="button"
+              variant="outline"
+              busy={autoNaming}
+              disabled={busy || disabled || autoNaming || !text.trim()}
+              onClick={() => void handleAutoName()}
+            >
+              Auto-name
+            </UiButton>
+          </div>
 
           <MarkdownEditor
             value={text}
@@ -269,7 +318,7 @@ export function SaveNote({
               variant="primary"
               icon="check"
               busy={busy}
-              disabled={busy || disabled || !text.trim() || !title.trim()}
+              disabled={busy || disabled || autoNaming || !text.trim()}
             >
               Save reviewed note
             </UiButton>
@@ -311,7 +360,7 @@ export function SaveNote({
                   variant="primary"
                   icon="check"
                   busy={busy}
-                  disabled={busy || disabled || !text.trim() || !title.trim()}
+                  disabled={busy || disabled || !text.trim()}
                   onClick={() => void confirmSaveNote()}
                 >
                   Confirm save note

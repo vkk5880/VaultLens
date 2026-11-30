@@ -452,6 +452,9 @@ export function WorkspaceSync({ workspace, selected, lockEpoch, onChanged }: Wor
         enabled={workspace.syncEnabled}
         selected={workspace.syncSelected}
         accountLabel={workspace.syncAccountLabel ?? null}
+        displayName={workspace.syncAccountProfile?.displayName ?? null}
+        email={workspace.syncAccountProfile?.email ?? null}
+        uid={workspace.syncAccountProfile?.uid ?? null}
         pending={busy}
         outcome={outcome}
         onSelect={() =>

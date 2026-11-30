@@ -109,7 +109,13 @@ describe('Group 04 — Hybrid Inference Routing Matrix', () => {
   it('parses DEFAULT_CONFIG cloud_model with dot version and routes all five composer modes accurately', () => {
     const cfg = makeConfig();
     expect(cfg.cloud).toBe(true);
-    expect(cfg.config.cloud_model).toBe('gemini-3.5-flash-lite');
+    expect(cfg.config.cloud_model).toBe('gemini-4-hydrogen');
+    expect(cfg.config.cloud_models).toEqual([
+      'gemini-4-hydrogen',
+      'gemini-4-carbon',
+      'gemini-4-neon',
+      'gemini-3.8-flash',
+    ]);
 
     const allReady = () => true;
     const onlyCloudReady = (f: string) => f === 'cloudText' || f === 'search' || f === 'urlContext';

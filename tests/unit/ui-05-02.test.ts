@@ -214,8 +214,8 @@ describe('UI-05.02 chat composer and send/stop controls', () => {
         setTextareaValue(textarea, 'Long running prompt');
       });
 
-      const sendBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-        btn.textContent?.includes('Send privately'),
+      const sendBtn = Array.from(host.querySelectorAll('button')).find(
+        btn => btn.textContent?.trim() === 'Send',
       );
       expect(sendBtn).toBeDefined();
 
@@ -299,8 +299,8 @@ describe('UI-05.02 chat composer and send/stop controls', () => {
         setTextareaValue(textarea, oversized);
       });
 
-      const sendBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-        btn.textContent?.includes('Send privately'),
+      const sendBtn = Array.from(host.querySelectorAll('button')).find(
+        btn => btn.textContent?.trim() === 'Send',
       ) as HTMLButtonElement | undefined;
       expect(sendBtn).toBeDefined();
       expect(sendBtn!.disabled).toBe(true);

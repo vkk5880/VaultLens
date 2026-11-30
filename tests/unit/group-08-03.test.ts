@@ -22,7 +22,11 @@ describe('atomic config',()=>{
   expect(effectiveConfig(snapshot,'other',now,verified,false,false).cloud).toBe(false);
   expect(effectiveConfig(snapshot,project,now,verified,false,false,now+1).cloud).toBe(false);
   expect(effectiveConfig(snapshot,project,now,{...verified,models:[]},false,false).cloud).toBe(false);
-  expect(effectiveConfig(snapshot,project,now,verified,false,false).live).toBe(false);
+  expect(effectiveConfig(snapshot,project,now,verified,false,false).live).toBe(true);
+  expect(effectiveConfig(snapshot,project,now,{...verified,live:false},false,false).live).toBe(false);
+  const emergencySnap=parseConfig({...wire,config:{...DEFAULT_CONFIG,emergency_local_only:true}},project,now,now);
+  expect(effectiveConfig(emergencySnap,project,now,verified,false,false).cloud).toBe(false);
+  expect(effectiveConfig(emergencySnap,project,now,verified,false,false).live).toBe(false);
  });
  it('detects route and version changes',()=>{
   const snapshot=parseConfig(wire,project,now,now)!;

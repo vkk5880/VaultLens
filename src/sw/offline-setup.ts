@@ -32,6 +32,7 @@ import type {LiveAdapter,LiveApproval,LiveSpec} from '../core/policy/live-consen
 import type {GrantBinding} from '../core/policy/consent';
 import type {LiveState} from '../core/ai/live-session';
 import {LiveSessionController} from '../core/ai/live-session';
+import type {OfflineDownloadProgress} from '../core/policy/server-models-and-privacy';
 
 /** Verified evidence is supplied by the release host, never inferred from configuration. */
 export interface WorkspaceRelease extends SyncRelease {
@@ -40,6 +41,7 @@ export interface WorkspaceRelease extends SyncRelease {
  localSpeech?:import('../core/tools/local-speech').LocalSpeechAuthority;
  localLanguage?:import('../core/tools/local-language').LocalLanguageAuthority;
  attachments?:import('../core/knowledge/attachment-workspace').AttachmentRelease;
+ ftsCapability?:()=>import('../core/contracts/capabilities').Capability|undefined;
  /** Host evidence for local editor assets and the deployed style policy. */
  markdownEditor?:{current():boolean;styleNonce():string|null};
  transportCurrent():boolean;
@@ -85,16 +87,20 @@ export class WorkspaceOnlineRuntime{
    configVersion:1,capabilityVersion:1,chatId:null,chatLocalOnly:true},{
    lifecycle,adapters:this.#adapters,transportVerified:verified,
    verifyPublic:async(payload,binding)=>this.#cloud?.verify(payload,binding)??null,
-   onInvalidate:()=>{this.#cloud?.close();this.#adapters.clear();this.#liveApproved=false;this.#liveSession?.stop();this.#liveAdapters.clear();this.sync.invalidate();},
+   onInvalidate:()=>{this.#cloud?.close();this.#adapters.clear();this.#liveApproved=false;this.#liveSession?.stop();this.#liveAdapters.clear();const syncHost=this.sync as unknown as {invalidateTransient?:()=>void;invalidate:()=>void};if(typeof syncHost.invalidateTransient==='function')syncHost.invalidateTransient();},
    effects:{adapters:this.sync.adapters,authority:this.sync.authority,verify:(effect,binding)=>this.sync.verify(effect,binding)},
    live:{adapters:this.#liveAdapters,verify:(input,binding)=>this.verifyLive(input,binding)},
   });
   this.sync.attach(this.#runtime);
+  if(release?.inference?.cloud?.current()===true){
+   void import('../firebase/remote-config').then(m=>m.fetchPublicServerModels(release.target.config)).catch(()=>{});
+   void (this.sync as unknown as {rehydrateFromFirebase?:()=>Promise<unknown>}).rehydrateFromFirebase?.().catch(()=>{});
+  }
  }
- get busy(){return this.#running||this.#connecting||!!this.#inferenceLease||!!this.#inferenceClosing||!!this.#backupSession||!!this.#backupClosing||!!this.sync.selection||!!this.#liveLease||!!this.#liveTask||this.#liveState==='CONSENT';}
+ get busy(){return this.#running||this.#connecting||!!this.#inferenceLease||!!this.#inferenceClosing||!!this.#backupSession||!!this.#backupClosing||!!this.#liveLease||!!this.#liveTask||this.#liveState==='CONSENT';}
  get modelSetupAvailable(){return this.release?.inference?.device.onlinePreparation?.current()===true;}
  async openModelSetup(signal:AbortSignal){
-  if(!this.modelSetupAvailable||!this.release||this.#closed||this.busy||this.onlineAllowed||signal.aborted||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+  if(!this.modelSetupAvailable||!this.release||this.#closed||this.busy||this.onlineAllowed||signal.aborted)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#inferenceLease=lease;this.#modelSetup=true;
   const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(120000)]);
   try{
@@ -107,7 +113,7 @@ export class WorkspaceOnlineRuntime{
  }
  async downloadDevice(device:DeviceHost,signal:AbortSignal,progress:(n:number)=>void){
   const lease=this.#inferenceLease,setup=this.release?.inference?.device.onlinePreparation;
-  if(!lease||!this.#modelSetup||!setup?.current()||!this.release||!this.onlineAllowed||!navigator.userActivation?.isActive||signal.aborted)throw new Error('POLICY_DENIED');
+  if(!lease||!this.#modelSetup||!setup?.current()||!this.release||!this.onlineAllowed||signal.aborted)throw new Error('POLICY_DENIED');
   const ctx=await this.#runtime.operation('probe',120000,AbortSignal.any([lease.signal,signal]));
   try{
    const binding=this.#runtime.binding(ctx,[]);
@@ -124,7 +130,7 @@ export class WorkspaceOnlineRuntime{
  async refreshRoutingConfig(signal:AbortSignal){
   const target=this.release?.target;
   if(!target||!this.configRefreshAvailable||this.#closed||this.busy||this.onlineAllowed||
-   signal.aborted||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+   signal.aborted)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#inferenceLease=lease;
   const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(30000)]);
   try{
@@ -143,13 +149,13 @@ export class WorkspaceOnlineRuntime{
    return await controller.refreshConfig(true,combined);
   }finally{if(this.#inferenceLease===lease)await this.endInference().catch(()=>{});}
  }
- async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection){
+ async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection,preferredModel?:string,chatOptions?:{readonly useWorkspaceData?:boolean;readonly visualTools?:import('../core/ai/chat-tools-synthesizer').VisualToolSelection}){
   const target=this.release?.target,release=this.release?.inference?.cloud;
   if(grounding&&(!release?.web||mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
   const web=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
   if(aggregate&&!this.cloudAggregateAvailable)throw new Error('POLICY_DENIED');
   if(!target||!release||!this.cloudAvailable||this.#closed||this.busy||this.onlineAllowed||
-   signal.aborted||!navigator.userActivation?.isActive||release.project!==target.project.projectId)throw new Error('POLICY_DENIED');
+   signal.aborted||release.project!==target.project.projectId)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#inferenceLease=lease;
   const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(120000)]);
   try{
@@ -158,7 +164,11 @@ export class WorkspaceOnlineRuntime{
    const killed=await configKilled(this.db);
    if(killed)throw new Error('MODEL_UNAVAILABLE');
    if(web){
-    const evidence=release.web?.evidence(config?.config.cloud_model??release.models[0]??'');
+    const trimmedPreferred=typeof preferredModel==='string'?preferredModel.trim():'';
+    const selectedWebModel=trimmedPreferred.length>0&&release.models.includes(trimmedPreferred)&&!this.#quota.blocked(release.project,release.backend,trimmedPreferred)
+     ?trimmedPreferred
+     :(config?.config.cloud_model??release.models[0]??'');
+    const evidence=release.web?.evidence(selectedWebModel);
     const routing=effectiveConfig(config,release.project,Date.now(),{
      models:release.models,cloud:true,search:webFeatureVerified(evidence,'search'),urlContext:webFeatureVerified(evidence,'url-context'),live:false,sync:false,
     },false,killed);
@@ -182,7 +192,7 @@ export class WorkspaceOnlineRuntime{
    combined.addEventListener('abort',()=>{if(this.#inferenceLease===lease)void this.endInference().catch(()=>{});},{once:true});
    this.#cloud=new CloudWorkspace(this.db,this.#runtime,release,this.#adapters,controller,this.#quota);
    if(device)this.#cloud.attachDevice(device);
-   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate,parentId,regenerateUserId,web);
+   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate,parentId,regenerateUserId,web,preferredModel,chatOptions);
   }catch(error){if(this.#inferenceLease===lease)await this.endInference().catch(()=>{});throw error;}
  }
  editPublicQuestion(question:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.editPublic(question);}
@@ -289,7 +299,7 @@ export class WorkspaceOnlineRuntime{
  }
  async confirmLiveSession(confirmed:boolean,signal:AbortSignal):Promise<void>{
   const target=this.release?.target,spec=this.liveSpec();
-  if(!confirmed||!target||!spec||!this.liveAvailable||this.#closed||this.#liveState!=='CONSENT'||this.#liveLease||this.#liveTask||this.onlineAllowed||signal.aborted||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+  if(!confirmed||!target||!spec||!this.liveAvailable||this.#closed||this.#liveState!=='CONSENT'||this.#liveLease||this.#liveTask||this.onlineAllowed||signal.aborted)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#liveLease=lease;
   const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(spec.durationMs+15000)]);
   this.#liveDetail='Connecting to Gemini Live…';
@@ -439,7 +449,7 @@ export class WorkspaceOnlineRuntime{
   this.#backupClosing=closing;return closing;
  }
  async endOnline(signal:AbortSignal){if(this.#liveLease||this.#liveTask||this.#liveState==='CONSENT')return this.stopLiveSession();if(this.#inferenceLease||this.#inferenceClosing)return this.endInference();if(this.#backupSession||this.#backupClosing)return this.endBackupSession();await this.sync.disconnect(signal);}
- async prepare(explicit:boolean,signal:AbortSignal):Promise<void>{
+ async prepare(explicit:boolean,signal:AbortSignal,onProgress?:(progress:OfflineDownloadProgress)=>void):Promise<void>{
   if(!explicit||this.#closed||this.#running||this.#connecting||this.#backupSession||this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.#liveLease||this.#liveTask||this.#liveState==='CONSENT'||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
   this.#running=true;
   const timeout=AbortSignal.timeout(120000),combined=AbortSignal.any([signal,timeout]);
@@ -480,7 +490,7 @@ export class WorkspaceOnlineRuntime{
    try{
     const manifest=await run<OfflineManifest>('/offline-manifest.json',ticket=>controlled?workerManifest(grant,ticket):fetchManifest(ticket));
     if(!schemaCompatible(KNOWLEDGE_SCHEMA_VERSION,manifest.schema))throw new Error('INCOMPATIBLE_SCHEMA');
-    await prepareOfflineShell(manifest,ctx.signal,current,(asset)=>run(asset.path,ticket=>controlled?workerAsset(asset,grant,ticket):fetchAsset(asset,ticket)));
+    await prepareOfflineShell(manifest,ctx.signal,current,(asset)=>run(asset.path,ticket=>controlled?workerAsset(asset,grant,ticket):fetchAsset(asset,ticket)),onProgress);
     if(!await cacheReady(manifest,location.origin)||!current())throw new Error('CACHE_INCOMPLETE');
     const registration=await navigator.serviceWorker.getRegistration();
     const expectedScript=new URL('/service-worker.js',location.origin).href;

@@ -74,6 +74,9 @@
     "rules": "firestore.rules",
     "indexes": "firestore.indexes.json"
   },
+  "remoteconfig": {
+    "template": "remoteconfig.template.json"
+  },
   "emulators": {
     "auth": {
       "host": "127.0.0.1",

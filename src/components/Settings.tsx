@@ -1,18 +1,60 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import {
+  formatCloudModelOptionLabel,
+  formatServerModelName,
+  policyFromTwoAxis,
+  readServerCloudModels,
+  subscribeServerCloudModels,
+  twoAxisFromPolicy,
+  type AiAccessMode,
+  type CloudSyncMode,
+} from '../core/policy/server-models-and-privacy';
 import { ConfigStatus } from './ConfigStatus';
 import { DeviceStatus, type DeviceReadiness } from './DeviceStatus';
 import { LiveConsent } from './LiveConsent';
 import { LivePanel } from './LivePanel';
 import { OfflineSetup } from './OfflineSetup';
+import {
+  FIREBASE_ALL_CLOUD_MODEL_GROUPS,
+  OnboardingWizard,
+  SETUP_COMPOSER_MODE_OPTIONS,
+  isCloudComposerMode,
+  useSetupPreferences,
+  writeSetupPreferences,
+  type FirebaseCloudModelGroup,
+  type PreferredComposerMode,
+} from './OnboardingWizard';
 import { PrivacyActivity } from './PrivacyActivity';
 import { UiButton, type UiIconName } from './UiButton';
-import { UiSelect } from './UiField';
-import { UiStatusPill, UiTabs, type UiTabItem } from './UiStatus';
+import { UiSelect, UiTextInput } from './UiField';
+import { UiStatusPill, UiSwitch, UiTabs, type UiTabItem } from './UiStatus';
 import { WorkspaceStorage } from './WorkspaceStorage';
 import { WorkspaceSync } from './WorkspaceSync';
 import './settings.css';
+
+const DEFAULT_CLOUD_SYNC_OPTIONS: ReadonlyArray<{ value: CloudSyncMode; label: string }> = [
+  {
+    value: 'LOCAL_ONLY',
+    label: 'Local only — stay on this device',
+  },
+  {
+    value: 'ENCRYPTED_CLOUD',
+    label: 'Sync on Cloud — encrypted by default (per-note opt-out available)',
+  },
+];
+
+const DEFAULT_AI_ACCESS_OPTIONS: ReadonlyArray<{ value: AiAccessMode; label: string }> = [
+  {
+    value: 'NANO_ONLY',
+    label: 'Only Nano 4 / Device AI — never send to Cloud models',
+  },
+  {
+    value: 'ANY_MODEL',
+    label: 'Allow Any Model — Nano 4 always sees + Cloud AI allowed',
+  },
+];
 
 export type SettingsSectionId =
   | 'general'
@@ -53,6 +95,8 @@ export interface SettingsProps {
   onOpenProductOverview?: (() => void) | undefined;
   theme?: ThemeOption | undefined;
   onThemeChange?: ((next: ThemeOption) => void) | undefined;
+  initialSection?: SettingsSectionId | undefined;
+  onOpenVault?: (() => void) | undefined;
 }
 
 function resolveSettingsDeviceReadiness(workspace: LocalWorkspace): DeviceReadiness {
@@ -82,9 +126,20 @@ export function Settings({
   onOpenProductOverview,
   theme: controlledTheme,
   onThemeChange,
+  initialSection,
+  onOpenVault,
 }: SettingsProps) {
   const baseId = useId();
-  const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>(
+    initialSection ?? 'general',
+  );
+  const [guidedSetupOpen, setGuidedSetupOpen] = useState(false);
+  const setupPrefs = useSetupPreferences();
+  const serverModels = useSyncExternalStore(
+    subscribeServerCloudModels,
+    readServerCloudModels,
+    readServerCloudModels,
+  );
   const [state, setState] = useState(workspace.strictState);
   const [busy, setBusy] = useState(false);
   const [config, setConfig] = useState<
@@ -96,6 +151,8 @@ export function Settings({
   const [prepareStatus, setPrepareStatus] = useState<'idle' | 'downloading' | 'error'>('idle');
   const [prepareProgress, setPrepareProgress] = useState<number | undefined>(undefined);
   const prepareAbortRef = useRef<AbortController | null>(null);
+  const [customCloudModelInput, setCustomCloudModelInput] = useState('');
+  const [customCloudModelError, setCustomCloudModelError] = useState('');
   const [liveBusy, setLiveBusy] = useState(false);
   const [liveStatusMsg, setLiveStatusMsg] = useState('');
   const liveAbortRef = useRef<AbortController | null>(null);
@@ -131,6 +188,12 @@ export function Settings({
       await onChanged();
     }
   }, [onChanged]);
+
+  useEffect(() => {
+    if (initialSection !== undefined) {
+      setActiveSection(initialSection);
+    }
+  }, [initialSection]);
 
   useEffect(() => {
     setState(workspace.strictState);
@@ -220,8 +283,130 @@ export function Settings({
       : prepareStatus === 'error'
         ? { state: 'error' }
         : baseReadiness;
+  const hasNano4 = Boolean(workspace.deviceSupported);
+  const effectiveOnlyDevice = hasNano4 ? setupPrefs.onlyDeviceMode : false;
+  const effectivePreferredMode: PreferredComposerMode =
+    !hasNano4 && setupPrefs.preferredComposerMode === 'prefer-device'
+      ? 'auto'
+      : setupPrefs.preferredComposerMode;
+  const showSettingsCloudModel =
+    !effectiveOnlyDevice &&
+    (isCloudComposerMode(effectivePreferredMode) || effectivePreferredMode === 'auto');
+  const primaryServerModels = serverModels.models.slice(0, 4);
+  const selectedCloudModel =
+    setupPrefs.preferredCloudModel.trim() || serverModels.defaultModel;
+  const primaryCloudModelOptions = [
+    ...primaryServerModels.map(modelId => ({
+      value: modelId,
+      label: formatCloudModelOptionLabel(modelId, serverModels.defaultModel),
+    })),
+    ...(primaryServerModels.includes(selectedCloudModel)
+      ? []
+      : [
+          {
+            value: selectedCloudModel,
+            label: `${formatServerModelName(selectedCloudModel)} (${selectedCloudModel})`,
+          },
+        ]),
+  ];
+  const baseCatalogModelSet = new Set<string>(
+    FIREBASE_ALL_CLOUD_MODEL_GROUPS.flatMap(grp => grp.models.map(item => item.value)),
+  );
+  const serverCatalogModels = serverModels.models.filter(
+    modelId => !baseCatalogModelSet.has(modelId),
+  );
+  const serverModelGroup: readonly FirebaseCloudModelGroup[] =
+    serverCatalogModels.length > 0
+      ? [
+          {
+            id: 'server-configured-cloud',
+            group: 'Server-Configured Cloud Models',
+            label: 'Server-Configured Cloud Models',
+            description:
+              'Dynamic Gemini 4 & Firebase AI Logic models configured by Remote Config for this workspace.',
+            models: serverCatalogModels.map(modelId => ({
+              value: modelId,
+              label: formatServerModelName(modelId),
+              badge: modelId === serverModels.defaultModel ? 'Default' : 'Server',
+              description:
+                modelId === serverModels.defaultModel
+                  ? 'Default Firebase AI Logic Cloud model configured for Auto fallback and Cloud routing.'
+                  : 'Server-configured Firebase AI Logic Cloud model.',
+            })),
+          },
+        ]
+      : [];
+  const combinedCatalogModelSet = new Set<string>([
+    ...baseCatalogModelSet,
+    ...serverModels.models,
+  ]);
+  const extraVerifiedCloudModels = (workspace.verifiedCloudModels ?? [])
+    .map(modelId => modelId.trim())
+    .filter(modelId => Boolean(modelId) && !combinedCatalogModelSet.has(modelId));
+  const allDeepCloudModelGroups: readonly FirebaseCloudModelGroup[] = [
+    ...serverModelGroup,
+    ...FIREBASE_ALL_CLOUD_MODEL_GROUPS,
+    ...(extraVerifiedCloudModels.length > 0
+      ? [
+          {
+            id: 'workspace-verified-extra',
+            group: 'Additional Verified Workspace Models',
+            label: 'Additional Verified Workspace Models',
+            description: 'Additional Firebase AI Logic models enabled in this workspace release.',
+            models: extraVerifiedCloudModels.map(modelId => ({
+              value: modelId,
+              label: formatServerModelName(modelId),
+              badge: 'Verified',
+              description: 'Configured Firebase AI Logic model in current workspace release.',
+            })),
+          },
+        ]
+      : []),
+  ];
+
+  const handleApplyCustomCloudModel = () => {
+    const trimmed = customCloudModelInput.trim();
+    if (!trimmed) {
+      setCustomCloudModelError('Enter a Firebase AI Logic model ID to apply.');
+      return;
+    }
+    if (trimmed.length > 128 || !/^[a-zA-Z0-9._:-]+$/.test(trimmed)) {
+      setCustomCloudModelError(
+        'Model ID may only contain letters, numbers, hyphens, underscores, dots, or colons.',
+      );
+    } else {
+      setCustomCloudModelError('');
+      writeSetupPreferences({ preferredCloudModel: trimmed });
+    }
+  };
   const browserLocale =
     typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US';
+  const defaultTwoAxis = twoAxisFromPolicy({
+    egress: setupPrefs.defaultEgress,
+    sync: setupPrefs.defaultSync,
+  });
+  const syncHelperText =
+    defaultTwoAxis.syncMode === 'ENCRYPTED_CLOUD'
+      ? 'New notes and chats sync end-to-end encrypted to Cloud by default; individual notes and chats can still opt out.'
+      : 'New notes and chats remain strictly on this device unless explicitly enabled for Cloud Sync.';
+  const aiAccessHelperText =
+    defaultTwoAxis.aiAccess === 'ANY_MODEL'
+      ? 'Gemini Nano 4 on-device AI always sees your notes and chats, and Cloud AI models are allowed when Cloud routing is active.'
+      : 'Only Gemini Nano 4 / on-device AI can access new notes and chats; plaintext is never sent to Cloud models.';
+
+  const handleDefaultCloudSyncChange = (rawValue: string) => {
+    if (rawValue !== 'LOCAL_ONLY' && rawValue !== 'ENCRYPTED_CLOUD') return;
+    const nextSyncMode: CloudSyncMode = rawValue;
+    const { egress, sync } = policyFromTwoAxis(defaultTwoAxis.aiAccess, nextSyncMode);
+    writeSetupPreferences({ defaultEgress: egress, defaultSync: sync });
+  };
+
+  const handleDefaultAiAccessChange = (rawValue: string) => {
+    if (rawValue !== 'NANO_ONLY' && rawValue !== 'ANY_MODEL') return;
+    const nextAiAccess: AiAccessMode = rawValue;
+    const { egress, sync } = policyFromTwoAxis(nextAiAccess, defaultTwoAxis.syncMode);
+    writeSetupPreferences({ defaultEgress: egress, defaultSync: sync });
+  };
 
   const handlePrepareDeviceModel =
     typeof workspace.prepareAI === 'function'
@@ -261,7 +446,38 @@ export function Settings({
     <section aria-label="Privacy and appearance settings" className="vl-settings">
       <div className="vl-settings__header">
         <h2 className="vl-heading-page">Settings</h2>
+        <div className="vl-settings__header-actions">
+          <UiButton
+            variant={guidedSetupOpen ? 'secondary' : 'outline'}
+            icon="shield"
+            aria-expanded={guidedSetupOpen}
+            onClick={() => {
+              if (!guidedSetupOpen) {
+                writeSetupPreferences({ dismissed: false, currentStep: 1 });
+                setGuidedSetupOpen(true);
+              } else {
+                setGuidedSetupOpen(false);
+              }
+            }}
+          >
+            Guided setup
+          </UiButton>
+        </div>
       </div>
+
+      {guidedSetupOpen ? (
+        <OnboardingWizard
+          workspace={workspace}
+          theme={theme}
+          onThemeChange={setTheme}
+          deviceReadiness={deviceReadiness}
+          onPrepareModel={handlePrepareDeviceModel}
+          onOpenVault={onOpenVault}
+          mode="settings"
+          onComplete={() => setGuidedSetupOpen(false)}
+          onDismiss={() => setGuidedSetupOpen(false)}
+        />
+      ) : null}
 
       <div className="vl-settings__layout">
         <div className="vl-settings__nav">
@@ -295,6 +511,46 @@ export function Settings({
                   { value: 'dark', label: 'Dark' },
                 ]}
               />
+              <div className="vl-settings__defaults">
+                <UiSwitch
+                  label="Only Device mode"
+                  description={
+                    hasNano4
+                      ? 'Keep all AI strictly on this device and hide Cloud AI modes and Cloud model selection everywhere.'
+                      : 'Unavailable on this device — Gemini Nano 4 is not supported by this browser/device. Auto mode automatically uses Firebase AI Logic Cloud.'
+                  }
+                  disabled={!hasNano4}
+                  checked={hasNano4 ? setupPrefs.onlyDeviceMode : false}
+                  onCheckedChange={checked => {
+                    if (!hasNano4) return;
+                    writeSetupPreferences({ onlyDeviceMode: checked });
+                  }}
+                />
+                <UiSwitch
+                  label="Auto-name notes & chats with AI"
+                  description="Automatically generate concise titles for newly captured notes and chat threads."
+                  checked={setupPrefs.autoNameNotesAndChats}
+                  onCheckedChange={checked => {
+                    writeSetupPreferences({ autoNameNotesAndChats: checked });
+                  }}
+                />
+                <div className="vl-settings__two-axis">
+                  <UiSelect
+                    label="Default Cloud Sync"
+                    value={defaultTwoAxis.syncMode}
+                    helperText={syncHelperText}
+                    onChange={event => handleDefaultCloudSyncChange(event.target.value)}
+                    options={[...DEFAULT_CLOUD_SYNC_OPTIONS]}
+                  />
+                  <UiSelect
+                    label="Default Note/Data AI Access"
+                    value={defaultTwoAxis.aiAccess}
+                    helperText={aiAccessHelperText}
+                    onChange={event => handleDefaultAiAccessChange(event.target.value)}
+                    options={[...DEFAULT_AI_ACCESS_OPTIONS]}
+                  />
+                </div>
+              </div>
               <dl className="vl-settings__facts">
                 <div className="vl-settings__fact-row">
                   <dt>Language</dt>
@@ -398,6 +654,33 @@ export function Settings({
                 independent. Free quota: not verified here.
               </p>
 
+              <div className="vl-settings__defaults">
+                <div className="vl-settings__two-axis">
+                  <UiSelect
+                    label="Default Cloud Sync"
+                    value={defaultTwoAxis.syncMode}
+                    helperText={syncHelperText}
+                    onChange={event => handleDefaultCloudSyncChange(event.target.value)}
+                    options={[...DEFAULT_CLOUD_SYNC_OPTIONS]}
+                  />
+                  <UiSelect
+                    label="Default Note/Data AI Access"
+                    value={defaultTwoAxis.aiAccess}
+                    helperText={aiAccessHelperText}
+                    onChange={event => handleDefaultAiAccessChange(event.target.value)}
+                    options={[...DEFAULT_AI_ACCESS_OPTIONS]}
+                  />
+                </div>
+                <UiSwitch
+                  label="Auto-name notes & chats with AI"
+                  description="Automatically generate concise titles for newly captured notes and chat threads."
+                  checked={setupPrefs.autoNameNotesAndChats}
+                  onCheckedChange={checked => {
+                    writeSetupPreferences({ autoNameNotesAndChats: checked });
+                  }}
+                />
+              </div>
+
               <dl className="vl-settings__facts">
                 <div className="vl-settings__fact-row">
                   <dt>Vault protection</dt>
@@ -429,9 +712,275 @@ export function Settings({
 
           {activeSection === 'ai' && (
             <div className="vl-settings__panel">
+              <section
+                aria-label="AI mode and Firebase AI Logic model"
+                className="vl-card vl-settings__card"
+              >
+                <div className="vl-settings__card-header">
+                  <h3 className="vl-heading-section">AI mode &amp; Firebase AI Logic</h3>
+                  <UiStatusPill
+                    label={
+                      effectiveOnlyDevice
+                        ? 'Only Device mode'
+                        : isCloudComposerMode(effectivePreferredMode)
+                          ? 'Cloud routing'
+                          : effectivePreferredMode === 'prefer-device'
+                            ? 'Device only routing'
+                            : 'Auto routing'
+                    }
+                    tone={
+                      !effectiveOnlyDevice && isCloudComposerMode(effectivePreferredMode)
+                        ? 'cloud'
+                        : 'privacy'
+                    }
+                    icon={
+                      !effectiveOnlyDevice && isCloudComposerMode(effectivePreferredMode)
+                        ? 'cloud'
+                        : 'shield'
+                    }
+                  />
+                </div>
+
+                <UiSwitch
+                  label="Only Device mode"
+                  description={
+                    hasNano4
+                      ? 'Keep all AI strictly on this device. When enabled, Cloud AI modes and Cloud model selection are hidden everywhere.'
+                      : 'Unavailable on this device — Gemini Nano 4 is not supported by this browser/device. Auto mode automatically uses Firebase AI Logic Cloud.'
+                  }
+                  disabled={!hasNano4}
+                  checked={hasNano4 ? setupPrefs.onlyDeviceMode : false}
+                  onCheckedChange={checked => {
+                    if (!hasNano4) return;
+                    writeSetupPreferences({ onlyDeviceMode: checked });
+                  }}
+                />
+
+                {!effectiveOnlyDevice ? (
+                  <>
+                    <div
+                      className="vl-onboarding__choice-list"
+                      role="radiogroup"
+                      aria-label="Default AI routing mode"
+                    >
+                      {SETUP_COMPOSER_MODE_OPTIONS.map(option => {
+                        const optionDisabled = option.value === 'prefer-device' && !hasNano4;
+                        const checked =
+                          !optionDisabled &&
+                          (option.value === 'prefer-cloud'
+                            ? isCloudComposerMode(effectivePreferredMode)
+                            : effectivePreferredMode === option.value);
+                        const radioId = `${baseId}-settings-composer-${option.value}`;
+
+                        return (
+                          <div
+                            key={option.value}
+                            className={
+                              checked
+                                ? 'vl-onboarding__choice-group vl-onboarding__choice-group--selected'
+                                : 'vl-onboarding__choice-group'
+                            }
+                            style={optionDisabled ? { opacity: 0.62 } : undefined}
+                          >
+                            <label
+                              htmlFor={radioId}
+                              aria-disabled={optionDisabled || undefined}
+                              className={
+                                checked
+                                  ? 'vl-onboarding__choice vl-onboarding__choice--selected'
+                                  : 'vl-onboarding__choice'
+                              }
+                              style={optionDisabled ? { cursor: 'not-allowed' } : undefined}
+                            >
+                              <input
+                                id={radioId}
+                                type="radio"
+                                name={`${baseId}-settings-preferred-composer-mode`}
+                                value={option.value}
+                                checked={checked}
+                                disabled={optionDisabled}
+                                onChange={() => {
+                                  if (optionDisabled) return;
+                                  writeSetupPreferences({ preferredComposerMode: option.value });
+                                }}
+                                className="vl-onboarding__choice-radio"
+                              />
+                              <span className="vl-onboarding__choice-body">
+                                <span className="vl-onboarding__choice-top">
+                                  <span className="vl-onboarding__choice-title">{option.label}</span>
+                                  <UiStatusPill
+                                    label={optionDisabled ? 'No Nano 4 on device' : option.pillLabel}
+                                    tone={optionDisabled ? 'neutral' : option.pillTone}
+                                  />
+                                </span>
+                                <span className="vl-onboarding__choice-desc">
+                                  {optionDisabled
+                                    ? 'Unavailable on this device — Gemini Nano 4 is not supported by this browser/device.'
+                                    : option.description}
+                                </span>
+                              </span>
+                            </label>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {showSettingsCloudModel ? (
+                      <div className="vl-onboarding__nested-field">
+                        <UiSelect
+                          label="Firebase AI Logic Cloud model"
+                          value={selectedCloudModel}
+                          helperText={`Select which Gemini model Firebase AI Logic uses for Cloud responses and Auto fallback (default: ${formatServerModelName(serverModels.defaultModel)}).`}
+                          onChange={event => {
+                            setCustomCloudModelError('');
+                            writeSetupPreferences({
+                              preferredCloudModel: event.target.value,
+                            });
+                          }}
+                          options={primaryCloudModelOptions}
+                        />
+
+                        <details
+                          className="vl-settings__deep-models"
+                          style={{ marginTop: 'var(--space-3)' }}
+                        >
+                          <summary
+                            className="vl-settings__deep-models-summary"
+                            style={{ cursor: 'pointer', fontWeight: 600 }}
+                          >
+                            All available Cloud models (deep selection)
+                          </summary>
+
+                          <div
+                            className="vl-settings__deep-models-body"
+                            style={{
+                              display: 'grid',
+                              gap: 'var(--space-4)',
+                              marginTop: 'var(--space-3)',
+                            }}
+                          >
+                            {allDeepCloudModelGroups.map(group => (
+                              <div
+                                key={group.id}
+                                className="vl-settings__deep-model-group"
+                                style={{ display: 'grid', gap: 'var(--space-2)' }}
+                              >
+                                <div>
+                                  <h4
+                                    className="vl-heading-card"
+                                    style={{ margin: 0, fontSize: '0.95rem' }}
+                                  >
+                                    {group.label}
+                                  </h4>
+                                  <p className="vl-text-meta" style={{ margin: '0.2rem 0 0' }}>
+                                    {group.description}
+                                  </p>
+                                </div>
+
+                                <div
+                                  className="vl-onboarding__choice-list"
+                                  role="group"
+                                  aria-label={group.label}
+                                >
+                                  {group.models.map(model => {
+                                    const isSelected = selectedCloudModel === model.value;
+                                    return (
+                                      <button
+                                        key={model.value}
+                                        type="button"
+                                        aria-pressed={isSelected}
+                                        data-model-id={model.value}
+                                        onClick={() => {
+                                          setCustomCloudModelError('');
+                                          writeSetupPreferences({
+                                            preferredCloudModel: model.value,
+                                          });
+                                        }}
+                                        className={
+                                          isSelected
+                                            ? 'vl-onboarding__choice vl-onboarding__choice--selected'
+                                            : 'vl-onboarding__choice'
+                                        }
+                                        style={{ width: '100%', textAlign: 'left' }}
+                                      >
+                                        <span className="vl-onboarding__choice-body">
+                                          <span className="vl-onboarding__choice-top">
+                                            <span className="vl-onboarding__choice-title">
+                                              {model.label}{' '}
+                                              <code className="vl-text-meta">({model.value})</code>
+                                            </span>
+                                            <UiStatusPill
+                                              label={isSelected ? 'Active' : model.badge}
+                                              tone={isSelected ? 'cloud' : 'neutral'}
+                                            />
+                                          </span>
+                                          <span className="vl-onboarding__choice-desc">
+                                            {model.description}
+                                          </span>
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ))}
+
+                            <div
+                              className="vl-settings__custom-model"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'flex-end',
+                                gap: 'var(--space-2)',
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <div style={{ flex: '1 1 16rem', minWidth: 0 }}>
+                                <UiTextInput
+                                  label="Custom Firebase AI Logic model ID"
+                                  placeholder={`e.g. ${serverModels.defaultModel}`}
+                                  maxLength={128}
+                                  value={customCloudModelInput}
+                                  error={customCloudModelError || undefined}
+                                  helperText="Enter any newly released Gemini model ID supported by Firebase AI Logic."
+                                  onChange={event => {
+                                    setCustomCloudModelInput(event.target.value);
+                                    if (customCloudModelError) setCustomCloudModelError('');
+                                  }}
+                                  onKeyDown={event => {
+                                    if (event.key === 'Enter') {
+                                      event.preventDefault();
+                                      handleApplyCustomCloudModel();
+                                    }
+                                  }}
+                                />
+                              </div>
+                              <UiButton
+                                type="button"
+                                variant="secondary"
+                                onClick={handleApplyCustomCloudModel}
+                              >
+                                Apply
+                              </UiButton>
+                            </div>
+                          </div>
+                        </details>
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
+                  <p className="vl-settings__lead">
+                    Only Device mode is enabled. Cloud AI routing modes and Firebase AI Logic model
+                    selection are hidden across the workspace.
+                  </p>
+                )}
+              </section>
+
               <DeviceStatus
                 readiness={deviceReadiness}
-                deviceOnly={state !== 'ONLINE_ALLOWED' && !workspace.aiAvailable}
+                deviceOnly={
+                  effectiveOnlyDevice ||
+                  (state !== 'ONLINE_ALLOWED' && !workspace.aiAvailable)
+                }
                 onPrepare={handlePrepareDeviceModel}
               />
               {config && (

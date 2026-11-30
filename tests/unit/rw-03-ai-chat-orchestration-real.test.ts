@@ -390,9 +390,10 @@ describe('RW-03 AI chat orchestration real-life verification', () => {
       const persistedThread = await workspace.read(thread.id);
       const toolAnswer = await workspace.answerChat(thread.id, persistedThread!.metadata.revision, 'Break down Q4 spend by department', new AbortController().signal, true);
       expect(toolAnswer.partial).toBe(false);
-      expect(toolAnswer.blocks?.map(b => b.kind)).toEqual(['table', 'chart']);
+      expect(toolAnswer.blocks?.map(b => b.kind)).toEqual(['table', 'chart', 'metric-strip']);
       expect(toolAnswer.blocks?.[0]).toMatchObject({ kind: 'table', grounding: 'exact-computed', observed: 'ON_DEVICE' });
       expect(toolAnswer.blocks?.[1]).toMatchObject({ kind: 'chart', grounding: 'exact-computed', observed: 'ON_DEVICE' });
+      expect(toolAnswer.blocks?.[2]).toMatchObject({ kind: 'metric-strip', observed: 'ON_DEVICE' });
     } finally {
       workspace.close();
     }

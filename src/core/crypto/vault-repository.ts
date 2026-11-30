@@ -4,6 +4,7 @@ import type {KnowledgeDb} from '../storage/db';
 import {cloudIntentSchema} from '../knowledge/cloud-drafts';
 import type {CloudDraft} from '../knowledge/cloud-drafts';
 import {readEpoch,bumpEpoch} from '../storage/transactions';
+import {documentFields,threadSchema} from '../storage/schema';
 import {withWriter,notifyPolicyEpoch} from '../storage/writer-lock';
 import {VaultCipher} from './envelope';
 import type {VaultAccess,VaultSession} from './vault-session';
@@ -18,6 +19,38 @@ import type {VaultRecord,VaultPackage} from './vault-package';
 
 export {vaultRecord,vaultPackage,recordPointer,sealPackage,openPackage,reserveVaultBytes};
 export type {VaultRecord,VaultPackage};
+
+const MAX_LOCAL_AI_ATTACHMENT_BYTES=64*1024;
+const MAX_LOCAL_AI_ATTACHMENT_ENCODED_BYTES=128*1024;
+
+export type UnlockedVaultRagItem=Readonly<{
+  id:string;
+  profileId:string;
+  revision:number;
+  policyVersion:number;
+  kind:'note'|'chat'|'document'|'secret';
+  title:string;
+  text:string;
+  tags:readonly string[];
+  updatedAt:string;
+}>;
+
+function isPreviewableTextMime(mime:string|null):boolean{
+  if(mime===null)return false;
+  const base=mime.split(';')[0]?.trim().toLowerCase()??'';
+  return base.startsWith('text/')||base==='application/json'||base==='application/xml';
+}
+
+function extractChatText(fields:VaultRecord['payload']['fields']):string{
+  const parsed=threadSchema.safeParse(fields);
+  if(parsed.success&&parsed.data.turns.length>0){
+    return parsed.data.turns
+      .map(turn=>`${turn.role==='user'?'User':'Assistant'}: ${turn.text}`)
+      .join('\n');
+  }
+  return fields.text;
+}
+
 export class VaultRepository{
   readonly cipher:VaultCipher;
   constructor(private readonly db:KnowledgeDb,private readonly session:VaultSession,
@@ -94,7 +127,10 @@ export class VaultRepository{
   }
   private async readPackage(ctx:OperationContext,id:string,intent:'manual'|'local-model',confirmed=false):Promise<VaultPackage>{
     identity.parse(id);
-    if(intent!=='manual'||ctx.purpose!=='retrieve')throw new Error('POLICY_DENIED');
+    const allowedPurpose=intent==='manual'
+      ? ctx.purpose==='retrieve'
+      : intent==='local-model'&&(ctx.purpose==='retrieve'||ctx.purpose==='infer');
+    if(!allowedPurpose)throw new Error('POLICY_DENIED');
     const access=await this.session.access();this.check(ctx,access);
     const snapshot=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[
       this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
@@ -108,7 +144,7 @@ export class VaultRepository{
     }));
     const result=await openPackage(access,id,snapshot.revision,snapshot.ciphertext);
     await this.checkLineage(ctx,access,result.value);
-    if(result.value.metadata.kind==='secret'&&(intent!=='manual'||!confirmed))throw new Error('POLICY_DENIED');
+    if(result.value.metadata.kind==='secret'&&intent==='manual'&&!confirmed)throw new Error('POLICY_DENIED');
     return result;
   }
   private async checkLineage(ctx:OperationContext,access:VaultAccess,value:VaultRecord){
@@ -138,11 +174,10 @@ export class VaultRepository{
     }));
     this.check(ctx,access);
   }
-  async list(ctx:OperationContext,backupOnly=false){
-    if(ctx.purpose!=='retrieve')throw new Error('POLICY_DENIED');
-    const access=await this.session.access();this.check(ctx,access);
-    const rows=await withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[
+  private async listActiveEnvelopes(ctx:OperationContext,access:VaultAccess){
+    return withWriter(ctx.profileId,ctx.signal,()=>this.db.transaction('r',[
       this.db.settings,this.db.vaultEnvelopes,this.db.mutationJournal],async()=>{
+      this.check(ctx,access);
       if(await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');
       const rows=await this.db.vaultEnvelopes.where('profileId').equals(ctx.profileId).limit(1001).toArray();
       if(rows.length>1000)throw new Error('QUOTA');
@@ -153,6 +188,71 @@ export class VaultRepository{
       }
       this.check(ctx,access);return result;
     }));
+  }
+  private async extractDocumentText(ctx:OperationContext,access:VaultAccess,id:string,rev:number,pack:VaultPackage):Promise<string>{
+    const {value,attachments}=pack;
+    const parts:string[]=[];
+    if(value.payload.fields.text.length>0)parts.push(value.payload.fields.text);
+    if(isPreviewableTextMime(value.payload.mime)&&attachments?.length){
+      const docFields=documentFields.safeParse(value.payload.fields);
+      const activeIds=docFields.success?docFields.data.attachmentIds:[];
+      for(const pointer of attachments){
+        if(!activeIds.includes(pointer.sourceId))continue;
+        const manifest=await this.db.blobManifest.get([access.profileId,pointer.id]);
+        if(manifest&&manifest.bytes>MAX_LOCAL_AI_ATTACHMENT_ENCODED_BYTES)continue;
+        const bytes=await readVaultBlob(this.db,access,id,pointer);
+        try{
+          await this.recheck(ctx,access,id,rev);
+          if(bytes.length<=MAX_LOCAL_AI_ATTACHMENT_BYTES){
+            try{
+              const decoded=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+              if(decoded.length>0)parts.push(decoded);
+            }catch{/* Non-UTF-8 attachment content is skipped for Local AI text RAG. */}
+          }
+        }finally{bytes.fill(0);}
+      }
+    }
+    return parts.join('\n');
+  }
+  /** Reads unlocked Vault records strictly in memory for on-device Local AI RAG without persisting plaintext. */
+  async listUnlockedForLocalAI(ctx:OperationContext):Promise<readonly UnlockedVaultRagItem[]>{
+    if(ctx.purpose!=='retrieve'&&ctx.purpose!=='infer')throw new Error('POLICY_DENIED');
+    const access=await this.session.access();this.check(ctx,access);
+    const rows=await this.listActiveEnvelopes(ctx,access);
+    const result:UnlockedVaultRagItem[]=[];
+    let size=0;
+    for(const row of rows){
+      size+=row.ciphertext.length;if(size>16*1024*1024)throw new Error('QUOTA');
+      const pack=await openPackage(access,row.id,row.revision,row.ciphertext);
+      const {value}=pack;
+      try{await this.checkLineage(ctx,access,value);}catch{this.check(ctx,access);if(await readEpoch(this.db)!==ctx.policyEpoch)throw new Error('STALE_OPERATION');continue;}
+      const kind=value.metadata.kind;
+      if(kind!=='note'&&kind!=='chat'&&kind!=='document'&&kind!=='secret')continue;
+      const title=kind==='secret'?(value.payload.title||'Protected secret'):value.payload.title;
+      const text=kind==='chat'
+        ? extractChatText(value.payload.fields)
+        : kind==='document'
+          ? await this.extractDocumentText(ctx,access,row.id,row.revision,pack)
+          : value.payload.fields.text;
+      result.push(Object.freeze({
+        id:value.metadata.id,
+        profileId:value.metadata.profileId,
+        revision:value.metadata.revision,
+        policyVersion:value.metadata.policy.version,
+        kind,
+        title,
+        text,
+        tags:Object.freeze([...value.payload.tags]),
+        updatedAt:value.metadata.updatedAt,
+      }));
+    }
+    await this.session.assertCurrent(access);this.check(ctx,access);
+    return Object.freeze(result);
+  }
+  async list(ctx:OperationContext,backupOnly=false){
+    if(ctx.purpose!=='retrieve')throw new Error('POLICY_DENIED');
+    const access=await this.session.access();this.check(ctx,access);
+    const rows=await this.listActiveEnvelopes(ctx,access);
     const result:{id:string;revision:number;kind:string;title:string}[]=[];
     let size=0;
     for(const row of rows){

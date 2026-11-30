@@ -13,7 +13,8 @@ describe('foundation', () => {
     const main = doc.querySelector('main');
     expect(main?.getAttribute('aria-label')).toBe('VaultLens workspace');
     expect(doc.querySelector('h1')?.textContent).toBe('VaultLens');
-    expect(main?.textContent).toContain('Device Only is on by default');
+    expect(main?.querySelector('[aria-label="Local storage readiness"]')).not.toBeNull();
+    expect(main?.textContent).toContain('Preparing local storage…');
     const status = doc.querySelector('[role=status]')?.textContent ?? '';
     expect(status.length).toBeGreaterThan(0);
     expect(status).not.toMatch(/assistant|model reply|gemini ready/i);

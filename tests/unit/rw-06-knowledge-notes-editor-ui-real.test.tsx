@@ -233,12 +233,16 @@ describe('rw-06 real-life workspace, Notes Studio, Knowledge filters, and citati
     }
   });
 
-  it('creates a new note in 1 click, preserves unsaved edits when switching notes, and displays Saved feedback on save', async () => {
+  it('opens a lazy draft editor for New note until save, preserves unsaved edits when switching saved notes, and displays Saved feedback on save', async () => {
     const noteA = makeRecord('11111111-1111-4111-8111-111111111111', 'note', 'Alpha Note', {
       text: 'Alpha body',
       tags: ['alpha'],
     });
-    const harness = createWorkspaceHarness([noteA]);
+    const noteB = makeRecord('22222222-2222-4222-8222-222222222222', 'note', 'Beta Note', {
+      text: 'Beta body',
+      tags: ['beta'],
+    });
+    const harness = createWorkspaceHarness([noteA, noteB]);
     vi.spyOn(LocalWorkspace, 'open').mockResolvedValue(harness.workspace);
 
     const view = renderIntoBody(createElement(LocalKnowledge));
@@ -255,7 +259,7 @@ describe('rw-06 real-life workspace, Notes Studio, Knowledge filters, and citati
         notesNav.click();
       });
 
-      // 1-click New note creates and opens editor immediately
+      // Clicking New note opens an unsaved draft editor without persisting an empty Untitled note
       const newNoteBtn = Array.from(
         view.host.querySelectorAll<HTMLButtonElement>('[aria-label="Notes workspace"] button'),
       ).find(b => b.textContent?.trim() === 'New note')!;
@@ -264,15 +268,34 @@ describe('rw-06 real-life workspace, Notes Studio, Knowledge filters, and citati
         await Promise.resolve();
         await Promise.resolve();
       });
+      expect(harness.capture).not.toHaveBeenCalled();
+      const createForm = view.host.querySelector('form[aria-label="Create local note"]');
+      expect(createForm).not.toBeNull();
+
+      act(() => {
+        setControlValue(getControlByLabel<HTMLTextAreaElement>(view.host, 'Content'), 'Created lazy note body');
+      });
+      await act(async () => {
+        createForm!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
       expect(harness.capture).toHaveBeenCalledWith({
         kind: 'note',
-        title: 'Untitled note',
+        title: 'Created lazy note body',
         tags: [],
-        fields: { text: '' },
+        fields: { text: 'Created lazy note body' },
+      });
+
+      // Open Beta Note and edit title + content without saving yet
+      const betaCardBtn = Array.from(
+        view.host.querySelectorAll<HTMLButtonElement>('[aria-label="Saved notes"] button'),
+      ).find(b => b.textContent?.includes('Beta Note'))!;
+      await act(async () => {
+        betaCardBtn.click();
       });
       expect(view.host.querySelector('form[aria-label="Edit local record"]')).not.toBeNull();
 
-      // Edit title + content without saving yet
       act(() => {
         setControlValue(getControlByLabel<HTMLInputElement>(view.host, 'Title'), 'Unsaved Draft Note');
         setControlValue(getControlByLabel<HTMLTextAreaElement>(view.host, 'Content'), '# Draft in progress');
@@ -290,7 +313,7 @@ describe('rw-06 real-life workspace, Notes Studio, Knowledge filters, and citati
 
       const draftCardBtn = Array.from(
         view.host.querySelectorAll<HTMLButtonElement>('[aria-label="Saved notes"] button'),
-      ).find(b => b.textContent?.includes('Untitled note'))!;
+      ).find(b => b.textContent?.includes('Beta Note'))!;
       expect(draftCardBtn.textContent).toContain('Unsaved draft');
       await act(async () => {
         draftCardBtn.click();

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LocalKnowledge } from '../../src/components/LocalKnowledge';
 import { LocalWorkspace } from '../../src/core/knowledge/local-workspace';
 import type { NormalRecord } from '../../src/core/storage/schema';
@@ -162,8 +162,16 @@ function renderIntoBody(node: ReturnType<typeof createElement>) {
 }
 
 describe('UI-03.05 cross-view lifecycle and guarded navigation', () => {
+  beforeEach(() => {
+    window.localStorage.setItem(
+      'vaultlens:setup-preferences:v1',
+      JSON.stringify({ completed: true, dismissed: false }),
+    );
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
+    window.localStorage.clear();
     document.body.replaceChildren();
   });
 

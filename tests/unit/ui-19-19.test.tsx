@@ -262,6 +262,10 @@ describe('UI-19.19 artifact lifecycle and protected Vault compatibility', () => 
       close: vi.fn(),
     } as unknown as LocalWorkspace;
 
+    window.localStorage.setItem(
+      'vaultlens:setup-preferences:v1',
+      JSON.stringify({ completed: true, dismissed: false }),
+    );
     vi.spyOn(LocalWorkspace, 'open').mockResolvedValue(fakeWorkspace);
 
     const view = renderIntoBody(createElement(LocalKnowledge));
@@ -397,19 +401,14 @@ describe('UI-19.19 artifact lifecycle and protected Vault compatibility', () => 
       const moveBtn = Array.from(view.host.querySelectorAll<HTMLButtonElement>('button')).find(
         b => b.textContent?.includes('Move to Vault'),
       )!;
-      act(() => {
-        moveBtn.click();
-      });
-      const confirmMoveBtn = Array.from(
-        document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
-      ).find(b => b.textContent?.includes('Confirm move to Vault'))!;
-      expect(confirmMoveBtn).toBeDefined();
       await act(async () => {
-        confirmMoveBtn.click();
+        moveBtn.click();
         await Promise.resolve();
       });
+      expect(fakeWorkspace.moveToVault).toHaveBeenCalledTimes(1);
       expect(view.host.querySelector('.vl-artifact-studio')).toBeNull();
     } finally {
+      window.localStorage.removeItem('vaultlens:setup-preferences:v1');
       view.unmount();
     }
   });

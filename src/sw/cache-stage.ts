@@ -1,5 +1,6 @@
 import { cacheName,READY_PATH,STRICT_CSP,mimeAllowed,sha256 } from './cache-manifest';
 import type { OfflineManifest,AssetEntry } from './cache-manifest';
+import type { OfflineDownloadProgress } from '../core/policy/server-models-and-privacy';
 
 export async function cacheReady(manifest:OfflineManifest,origin:string):Promise<boolean>{
  try{
@@ -60,15 +61,29 @@ async function hasVerifiedCachedAsset(cache:Cache,asset:AssetEntry,origin:string
  * This module does not fetch, grant consent, download browser models or queue requests.
  */
 export async function stageCache(manifest:OfflineManifest,origin:string,signal:AbortSignal,
- current:()=>boolean,load:(asset:AssetEntry,signal:AbortSignal)=>Promise<Response>):Promise<void>{
+ current:()=>boolean,load:(asset:AssetEntry,signal:AbortSignal)=>Promise<Response>,
+ onProgress?:(progress:OfflineDownloadProgress)=>void):Promise<void>{
  if(!navigator.locks||signal.aborted||!current()||origin!==location.origin)throw new Error('POLICY_DENIED');
  await navigator.locks.request('vaultlens:static-cache:'+manifest.buildId,{mode:'exclusive',signal},async()=>{
   if(signal.aborted||!current())throw new Error('CANCELLED');
-  if(await cacheReady(manifest,origin))return;
+  const total=manifest.assets.length;
+  const totalBytes=manifest.assets.reduce((sum,a)=>sum+a.bytes,0);
+  if(await cacheReady(manifest,origin)){
+   onProgress?.({staged:total,total,bytes:totalBytes,totalBytes,ratio:1});
+   return;
+  }
   const name=cacheName(manifest),existed=await caches.has(name),cache=await caches.open(name);
   let stagedCount=0;
+  let stagedBytes=0;
+  const reportAssetStaged=(asset:AssetEntry)=>{
+   stagedCount++;
+   stagedBytes+=asset.bytes;
+   const ratio=totalBytes>0?Math.min(1,stagedBytes/totalBytes):total>0?Math.min(1,stagedCount/total):1;
+   onProgress?.({staged:stagedCount,total,bytes:stagedBytes,totalBytes,ratio});
+  };
   try{
    await cache.delete(origin+READY_PATH);
+   onProgress?.({staged:0,total,bytes:0,totalBytes,ratio:0});
    const workerAbort=new AbortController();
    const combined=AbortSignal.any([signal,workerAbort.signal]);
    let nextIndex=0;
@@ -79,13 +94,13 @@ export async function stageCache(manifest:OfflineManifest,origin:string,signal:A
      const asset=manifest.assets[nextIndex++];
      if(!asset)return;
      if(await hasVerifiedCachedAsset(cache,asset,origin,combined)){
-      stagedCount++;
+      reportAssetStaged(asset);
       continue;
      }
      const response=await checkedAsset(await load(asset,combined),asset,origin,combined);
      if(combined.aborted||!current())throw new Error('CANCELLED');
      await cache.put(origin+asset.path,response);
-     stagedCount++;
+     reportAssetStaged(asset);
     }
    };
    const workers=Array.from({length:Math.min(STAGE_CONCURRENCY,manifest.assets.length)},()=>
@@ -98,6 +113,7 @@ export async function stageCache(manifest:OfflineManifest,origin:string,signal:A
    if(signal.aborted||!current())throw new Error('CANCELLED');
    await cache.put(origin+READY_PATH,new Response(manifest.buildId));
    if(!await cacheReady(manifest,origin))throw new Error('CACHE_INCOMPLETE');
+   onProgress?.({staged:total,total,bytes:totalBytes,totalBytes,ratio:1});
   }catch(error){
    await cache.delete(origin+READY_PATH);
    if(!existed&&stagedCount===0)await caches.delete(name);

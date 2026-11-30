@@ -185,10 +185,18 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
     }
 
     // OfflineSetup pending state -> warning pill, never privacy/green or claiming ready
+    const reloadSpy = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadSpy },
+    });
+
     Object.defineProperty(navigator, 'serviceWorker', {
       configurable: true,
       value: {
         controller: null,
+        ready: Promise.resolve({}),
         getRegistration: vi.fn(async () => ({
           installing: {},
           waiting: null,
@@ -224,8 +232,23 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
       expect(section!.querySelector('.vl-pill--privacy')).toBeNull();
       expect(section!.querySelector('.vl-pill--warning')).not.toBeNull();
       expect(workspace.prepareOffline).not.toHaveBeenCalled();
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      const reloadBtn = Array.from(section!.querySelectorAll('button')).find(b =>
+        b.textContent?.includes('Reload to activate offline mode'),
+      ) as HTMLButtonElement;
+      expect(reloadBtn).toBeDefined();
+      await act(async () => {
+        reloadBtn.click();
+        await Promise.resolve();
+      });
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
     } finally {
       offlineView.unmount();
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
     }
   });
 
@@ -292,8 +315,6 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
       updateReport: vi.fn(),
     } as unknown as LocalWorkspace;
 
-    const confirmSpy = vi.spyOn(window, 'confirm');
-
     const offlineView = renderIntoBody(createElement(OfflineSetup, { workspace }));
     try {
       await act(async () => {
@@ -301,22 +322,14 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
         await Promise.resolve();
       });
 
+      // Read-only mount probe must NOT trigger prepareOffline without explicit user click
       expect(prepareOffline).not.toHaveBeenCalled();
       const prepOfflineBtn = Array.from(offlineView.host.querySelectorAll('button')).find(b =>
         b.textContent?.includes('Prepare offline application'),
       ) as HTMLButtonElement;
       expect(prepOfflineBtn).toBeDefined();
 
-      // Declining confirmation does not start prepareOffline
-      confirmSpy.mockReturnValueOnce(false);
-      await act(async () => {
-        prepOfflineBtn.click();
-        await Promise.resolve();
-      });
-      expect(prepareOffline).not.toHaveBeenCalled();
-
-      // Accepting confirmation starts setup and exposes indeterminate progress + Cancel setup
-      confirmSpy.mockReturnValueOnce(true);
+      // Explicit click starts setup and exposes indeterminate progress + Cancel setup
       await act(async () => {
         prepOfflineBtn.click();
         await Promise.resolve();
@@ -340,7 +353,6 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
 
       // Surfacing specific content-free diagnostic on INVALID_ASSET (e.g., dev server)
       prepareOffline.mockRejectedValueOnce(new Error('INVALID_ASSET'));
-      confirmSpy.mockReturnValueOnce(true);
       const retryOfflineBtn = Array.from(offlineView.host.querySelectorAll('button')).find(b =>
         b.textContent?.includes('Prepare offline application'),
       ) as HTMLButtonElement;

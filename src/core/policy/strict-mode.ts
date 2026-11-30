@@ -1,3 +1,4 @@
+import {DEVICE_ONLY} from '../storage/db';
 import type {KnowledgeDb} from '../storage/db';
 import {payloadSourcesCurrent} from './eligible-retrieval';
 import {disclosureReserved} from './disclosure-history';
@@ -70,7 +71,17 @@ export class StrictMode implements AdmissionCoordinator {
   const generation=this.#generation,controller=new AbortController();this.#reconcileAbort=controller;
   const timer=setTimeout(()=>controller.abort(),10000);
   try{
-   const pref=await this.run(controller.signal,()=>this.db.transaction('r',this.db.settings,async()=>this.#tabs.read()));
+   const pref=await this.run(controller.signal,async()=>{
+    const existing=(await this.db.settings.get(DEVICE_ONLY))?.value;
+    if(typeof existing!=='boolean'){
+     await this.db.transaction('rw',this.db.settings,async()=>{
+      if(typeof (await this.db.settings.get(DEVICE_ONLY))?.value!=='boolean'){
+       await this.db.settings.put({key:DEVICE_ONLY,value:true});
+      }
+     });
+    }
+    return this.db.transaction('r',this.db.settings,async()=>this.#tabs.read());
+   });
    if(this.#disposed||this.#generation!==generation)return;
    this.#requested=pref.deviceOnly;
    const receipt=await abortable(this.lifecycle.teardown(pref.epoch,controller.signal),controller.signal);
@@ -95,6 +106,7 @@ export class StrictMode implements AdmissionCoordinator {
    window.addEventListener('offline',this.#changed);
    document.addEventListener('visibilitychange',this.#wake);
   }
+  void this.reconcile();
  }
  get staticSetupLease():string|null{return this.staticSetupActive?this.#setupLease:null;}
  get staticSetupActive():boolean{return !this.#disposed&&this.#staticSetup&&this.#tabs.supported&&staticSetupLeaseRemaining(this.#setupLease)>0;}
