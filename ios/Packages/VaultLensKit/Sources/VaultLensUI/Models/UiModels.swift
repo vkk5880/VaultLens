@@ -483,6 +483,8 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
 
     public static let preferOnDeviceId = "PREFER_ON_DEVICE"
     public static let onlyOnDeviceId = "ONLY_ON_DEVICE"
+    public static let preferInCloudId = "PREFER_IN_CLOUD"
+    public static let cloudProviderId = "CLOUD_PROVIDER"
     public static let cloudAutoId = "GEMINI_CLOUD_AUTO"
     public static let gemini4NeonId = "GEMINI_4_NEON"
     public static let gemini4CarbonId = "GEMINI_4_CARBON"
@@ -490,7 +492,8 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
     public static let groundedGoogleSearchId = "GROUNDED_GOOGLE_SEARCH"
 
     /// Builds the privacy-filtered list of composer route options:
-    /// - Always includes `Prefer On-Device` and `Only On-Device`.
+    /// - Always includes `Prefer On-Device` and `Only On-Device` (disabling `Only On-Device` when `!isDeviceOnly`
+    ///   and the device lacks built-in `FoundationModels` AI).
     /// - Includes `Gemini Cloud (Auto)`, `Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 3 Flash`,
     ///   and `Grounded Google Search` ONLY when `isDeviceOnly == false` and `isVaultUnlocked == false`.
     public static func privacyFilteredOptions(
@@ -502,6 +505,10 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
         let onDeviceSubtitle = onDeviceStatus == .available
             ? "Apple Intelligence FoundationModels + local FTS5 & Decimal math"
             : "Local FTS5 retrieval + exact Decimal CSV analytics (zero egress)"
+        let onlyOnDeviceAvailable = isDeviceOnly || onDeviceStatus.isFoundationModelAvailable
+        let onlyOnDeviceUnavailableReason: String? = onlyOnDeviceAvailable
+            ? nil
+            : "Built-in iOS on-device AI is unavailable on this device"
 
         var options: [ComposerModeOption] = [
             ComposerModeOption(
@@ -524,10 +531,10 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
                 targetModelOverride: nil,
                 title: "Only On-Device",
                 subtitle: onDeviceSubtitle,
-                badgeLabel: "Zero Cloud",
+                badgeLabel: onlyOnDeviceAvailable ? "Zero Cloud" : "Disabled",
                 requiresCloud: false,
-                isAvailable: true,
-                unavailableReason: nil,
+                isAvailable: onlyOnDeviceAvailable,
+                unavailableReason: onlyOnDeviceUnavailableReason,
                 usesGroundedSearch: false
             ),
         ]
@@ -610,6 +617,289 @@ public struct ComposerModeOption: Sendable, Equatable, Identifiable, Hashable {
         ])
 
         return options
+    }
+
+    /// Builds the 4 top-level composer routing choices (`Auto`, `On-Device`, `Prefer Cloud`, `Cloud`)
+    /// when `!isDeviceOnly`, disabling `On-Device` on hardware without built-in `FoundationModels`.
+    public static func mainFourSelectionOptions(
+        isDeviceOnly: Bool,
+        isVaultUnlocked: Bool = false,
+        onDeviceStatus: OnDeviceAiStatus = .localDeterministicFallback,
+        routingSnapshot: CloudRoutingSnapshot = .defaultSnapshot
+    ) -> [ComposerModeOption] {
+        let hasFoundationModel = onDeviceStatus.isFoundationModelAvailable
+        let autoSubtitle: String = {
+            if isDeviceOnly {
+                return "Strictly confined on-device while Device Only Shield is ON"
+            }
+            if hasFoundationModel {
+                return "Runs built-in iOS AI on-device first; falls back to approved Firebase Cloud when needed"
+            }
+            return "Automatic direct Firebase Cloud (\(routingSnapshot.defaultCloudModel)) when built-in on-device AI is unavailable"
+        }()
+
+        let autoOption = ComposerModeOption(
+            id: preferOnDeviceId,
+            mode: .preferOnDevice,
+            targetModelOverride: nil,
+            title: "Auto",
+            subtitle: autoSubtitle,
+            badgeLabel: hasFoundationModel ? "Auto" : "Auto Cloud",
+            requiresCloud: false,
+            isAvailable: true,
+            unavailableReason: nil,
+            usesGroundedSearch: false
+        )
+
+        let onDeviceAvailable = isDeviceOnly ? true : hasFoundationModel
+        let onDeviceOption = ComposerModeOption(
+            id: onlyOnDeviceId,
+            mode: .onlyOnDevice,
+            targetModelOverride: nil,
+            title: "On-Device",
+            subtitle: hasFoundationModel
+                ? "Strictly local Apple Intelligence FoundationModels (zero cloud bytes)"
+                : "Built-in Apple Intelligence FoundationModels hardware required",
+            badgeLabel: hasFoundationModel ? "On-Device" : "Disabled",
+            requiresCloud: false,
+            isAvailable: onDeviceAvailable,
+            unavailableReason: onDeviceAvailable ? nil : "Built-in on-device AI is not supported on this device",
+            usesGroundedSearch: false
+        )
+
+        guard !isDeviceOnly else {
+            return [autoOption, onDeviceOption]
+        }
+
+        let cloudAllowed = routingSnapshot.cloudEnabled && !routingSnapshot.emergencyLocalOnly && !isVaultUnlocked
+        let cloudUnavailableReason: String? = {
+            if isVaultUnlocked {
+                return "Cloud routing is disabled while Vault is unlocked."
+            }
+            if routingSnapshot.emergencyLocalOnly {
+                return "Cloud routing is disabled by Emergency Local-Only mode."
+            }
+            if !routingSnapshot.cloudEnabled {
+                return "Cloud AI is disabled by remote configuration."
+            }
+            return nil
+        }()
+
+        let preferCloudOption = ComposerModeOption(
+            id: preferInCloudId,
+            mode: .preferInCloud,
+            targetModelOverride: nil,
+            title: "Prefer Cloud",
+            subtitle: "Default Firebase Cloud (\(routingSnapshot.defaultCloudModel)) with 3-pass PII redaction gate",
+            badgeLabel: cloudAllowed ? "Prefer Cloud" : "Disabled",
+            requiresCloud: true,
+            isAvailable: cloudAllowed,
+            unavailableReason: cloudUnavailableReason,
+            usesGroundedSearch: false
+        )
+
+        let cloudOption = ComposerModeOption(
+            id: cloudProviderId,
+            mode: .onlyInCloud,
+            targetModelOverride: nil,
+            title: "Cloud",
+            subtitle: "Select specific Gemini 3 / Gemini 4 cloud models",
+            badgeLabel: cloudAllowed ? "Cloud" : "Disabled",
+            requiresCloud: true,
+            isAvailable: cloudAllowed,
+            unavailableReason: cloudUnavailableReason,
+            usesGroundedSearch: false
+        )
+
+        return [autoOption, onDeviceOption, preferCloudOption, cloudOption]
+    }
+}
+
+/// Selectable cloud model catalog entry rendered inside the nested `Cloud` section of `ChatComposerCard`.
+public struct CloudModelChoiceItem: Sendable, Equatable, Identifiable, Hashable {
+    public static let defaultCloudId = "DEFAULT_CLOUD"
+
+    public let id: String
+    public let modelId: String?
+    public let title: String
+    public let subtitle: String
+    public let family: String
+    public let badge: String
+    public let isQuickPick: Bool
+
+    public init(
+        id: String,
+        modelId: String?,
+        title: String,
+        subtitle: String,
+        family: String,
+        badge: String,
+        isQuickPick: Bool = false
+    ) {
+        self.id = id
+        self.modelId = modelId
+        self.title = title
+        self.subtitle = subtitle
+        self.family = family
+        self.badge = badge
+        self.isQuickPick = isQuickPick
+    }
+
+    /// Returns `"Default Cloud"` followed by all 9 `CloudModelAllowlist.allowedModels`.
+    public static func allModelsCatalog(
+        routingSnapshot: CloudRoutingSnapshot = .defaultSnapshot
+    ) -> [CloudModelChoiceItem] {
+        [
+            CloudModelChoiceItem(
+                id: defaultCloudId,
+                modelId: nil,
+                title: "Default Cloud (\(routingSnapshot.defaultCloudModel))",
+                subtitle: "Automatic Firebase Remote Config default model",
+                family: "Recommended Default",
+                badge: "Default",
+                isQuickPick: true
+            ),
+            CloudModelChoiceItem(
+                id: "gemini-4-neon",
+                modelId: "gemini-4-neon",
+                title: "Gemini 4 Neon",
+                subtitle: "Balanced multimodal cloud reasoning & structured rich artifacts",
+                family: "Gemini 4 Series",
+                badge: "Balanced",
+                isQuickPick: true
+            ),
+            CloudModelChoiceItem(
+                id: "gemini-4-carbon",
+                modelId: "gemini-4-carbon",
+                title: "Gemini 4 Carbon",
+                subtitle: "Deep analytical synthesis & multi-source reasoning",
+                family: "Gemini 4 Series",
+                badge: "Pro",
+                isQuickPick: true
+            ),
+            CloudModelChoiceItem(
+                id: "gemini-4-hydrogen",
+                modelId: "gemini-4-hydrogen",
+                title: "Gemini 4 Hydrogen",
+                subtitle: "Fast lightweight Gemini 4 cloud responses",
+                family: "Gemini 4 Series",
+                badge: "Fast",
+                isQuickPick: true
+            ),
+            CloudModelChoiceItem(
+                id: "gemini-4-argon",
+                modelId: "gemini-4-argon",
+                title: "Gemini 4 Argon",
+                subtitle: "Extended deep-context analysis across workspace datasets",
+                family: "Gemini 4 Series",
+                badge: "Deep Context",
+                isQuickPick: false
+            ),
+            CloudModelChoiceItem(
+                id: "gemini-3.8-flash",
+                modelId: "gemini-3.8-flash",
+                title: "Gemini 3.8 Flash",
+                subtitle: "High-speed Gemini 3.8 Flash cloud generation",
+                family: "Gemini 3.8 & 3.5 Series",
+                badge: "Fast",
+                isQuickPick: false
+            ),
+            CloudModelChoiceItem(
+                id: "gemini-3.5-flash-lite",
+                modelId: "gemini-3.5-flash-lite",
+                title: "Gemini 3.5 Flash Lite",
+                subtitle: "Compact low-latency Gemini 3.5 Flash Lite responses",
+                family: "Gemini 3.8 & 3.5 Series",
+                badge: "Lite",
+                isQuickPick: false
+            ),
+            CloudModelChoiceItem(
+                id: "gemini-3-flash-preview",
+                modelId: "gemini-3-flash-preview",
+                title: "Gemini 3 Flash Preview",
+                subtitle: "Reliable low-latency fallback preview model",
+                family: "Gemini 3 Preview Series",
+                badge: "Fallback",
+                isQuickPick: true
+            ),
+            CloudModelChoiceItem(
+                id: "gemini-3.1-pro-preview",
+                modelId: "gemini-3.1-pro-preview",
+                title: "Gemini 3.1 Pro Preview",
+                subtitle: "Preview Pro reasoning model via Firebase AI Logic",
+                family: "Gemini 3 Preview Series",
+                badge: "Preview Pro",
+                isQuickPick: false
+            ),
+            CloudModelChoiceItem(
+                id: "gemini-3.1-flash-lite-preview",
+                modelId: "gemini-3.1-flash-lite-preview",
+                title: "Gemini 3.1 Flash Lite Preview",
+                subtitle: "Preview Lite model for rapid everyday queries",
+                family: "Gemini 3 Preview Series",
+                badge: "Preview Lite",
+                isQuickPick: false
+            ),
+        ]
+    }
+}
+
+/// User-selected document attachment handling mode when sending an attached document in `ChatComposerCard`.
+public enum DocumentSendScanMode: String, Codable, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
+    case sendWithoutScan = "SEND_WITHOUT_SCAN"
+    case scanLocallyFirst = "SCAN_LOCALLY_FIRST"
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .sendWithoutScan:
+            return "Send Direct"
+        case .scanLocallyFirst:
+            return "Scan First"
+        }
+    }
+
+    public var chipLabel: String {
+        switch self {
+        case .sendWithoutScan:
+            return "Send Direct"
+        case .scanLocallyFirst:
+            return "Scan Locally"
+        }
+    }
+}
+
+/// Document attachment staged in `ChatComposerCard` with optional local scan vs direct-send posture.
+public struct ComposerDocumentAttachment: Sendable, Equatable, Identifiable, Hashable {
+    public let id: String
+    public let fileName: String
+    public let mimeType: String
+    public let data: Data
+    public let extractedText: String
+    public var scanMode: DocumentSendScanMode
+    public let autoDirectToCloudNoLocalAi: Bool
+
+    public var sizeSummary: String {
+        ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+    }
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        fileName: String,
+        mimeType: String = "text/plain",
+        data: Data,
+        extractedText: String = "",
+        scanMode: DocumentSendScanMode = .sendWithoutScan,
+        autoDirectToCloudNoLocalAi: Bool = false
+    ) {
+        self.id = id
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.data = data
+        self.extractedText = extractedText
+        self.scanMode = scanMode
+        self.autoDirectToCloudNoLocalAi = autoDirectToCloudNoLocalAi
     }
 }
 
