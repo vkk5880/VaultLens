@@ -122,7 +122,12 @@ describe('EXT03.01 privacy-first selection & article Markdown extractor', () => 
             <textarea>Secret user draft notes</textarea>
             <select><option selected>Private Account 999</option></select>
             <div contenteditable="true">Editable user secret</div>
+            <div role="textbox">AriaTextboxSecret</div>
+            <div inert>InertDialogSecret</div>
+            <dialog>UnopenedDialogSecret</dialog>
+            <div autocomplete="current-password">AutocompletePwSecret</div>
           </form>
+          <p><a href="https://docs.example.com/item?token=leak123&page=2">Clean Link</a></p>
           <script>const apiSecret = "sk_live_999";</script>
           <style>.secret { color: red; }</style>
           <noscript>NoScriptSecret</noscript>
@@ -145,6 +150,7 @@ describe('EXT03.01 privacy-first selection & article Markdown extractor', () => 
     const md = result.payload.content;
     expect(md).toContain('# Login & Billing');
     expect(md).toContain('Visible public text.');
+    expect(md).toContain('[Clean Link](https://docs.example.com/item?page=2)');
 
     for (const secret of [
       'hunter2-secret-pass',
@@ -153,6 +159,11 @@ describe('EXT03.01 privacy-first selection & article Markdown extractor', () => 
       'Secret user draft notes',
       'Private Account 999',
       'Editable user secret',
+      'AriaTextboxSecret',
+      'InertDialogSecret',
+      'UnopenedDialogSecret',
+      'AutocompletePwSecret',
+      'leak123',
       'sk_live_999',
       '.secret',
       'NoScriptSecret',

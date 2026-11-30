@@ -35,11 +35,13 @@ export const AUTO_LOCK_LEASE_MINUTES = 15 as const;
 export const IDLE_DETECTION_INTERVAL_SECONDS = 300 as const;
 export const CONTENT_CLIPPER_SCRIPT_FILE = 'content-clipper.js' as const;
 const SESSION_BOOTED_KEY = 'vaultlens:ext:session-booted' as const;
+const POLICY_INVALIDATED_CHANNEL_NAME = 'vaultlens:policy-invalidated' as const;
 
 export interface BackgroundTabInfo {
   readonly id?: number | undefined;
   readonly windowId?: number | undefined;
   readonly url?: string | undefined;
+  readonly pendingUrl?: string | undefined;
 }
 
 export interface BackgroundEventSource<TArgs extends readonly unknown[]> {
@@ -260,6 +262,24 @@ export function initBackgroundServiceWorker(
 
   const lockVaultNow = (): CrossViewSnapshot => {
     clearAutoLockAlarm();
+    const policyChannel = options?.createBroadcastChannel
+      ? options.createBroadcastChannel(POLICY_INVALIDATED_CHANNEL_NAME)
+      : typeof BroadcastChannel === 'function'
+        ? new BroadcastChannel(POLICY_INVALIDATED_CHANNEL_NAME)
+        : null;
+    if (policyChannel) {
+      try {
+        policyChannel.postMessage({ type: 'invalidate', senderId: 'ext-service-worker' });
+      } catch {
+        // Ignore closed BroadcastChannel errors.
+      } finally {
+        try {
+          policyChannel.close();
+        } catch {
+          // Ignore close errors.
+        }
+      }
+    }
     return coordinator.broadcastVaultLock();
   };
 
@@ -361,7 +381,10 @@ export function initBackgroundServiceWorker(
     }
   };
 
-  const stageAndBroadcastClip = async (payload: ClipPayload): Promise<ClipPayload> => {
+  const stageAndBroadcastClip = async (
+    payload: ClipPayload,
+    targetSurface?: 'sidepanel' | 'workspace',
+  ): Promise<ClipPayload> => {
     const staged = await enqueueClip(payload, {
       storage: chromeApi.storage?.session,
     });
@@ -371,6 +394,7 @@ export function initBackgroundServiceWorker(
       clipId: staged.id,
       kind: staged.kind,
       intent: staged.intent,
+      ...(targetSurface ? { targetSurface } : {}),
       emittedAtMs: Date.now(),
       sourceSurface: 'background',
     });
@@ -390,7 +414,8 @@ export function initBackgroundServiceWorker(
       return { ok: false, errorCode: 'NO_ACTIVE_TAB' };
     }
 
-    if (targetTab.url !== undefined && sanitizeClipSourceUrl(targetTab.url) === null) {
+    const tabUrl = targetTab.url ?? targetTab.pendingUrl;
+    if (tabUrl !== undefined && sanitizeClipSourceUrl(tabUrl) === null) {
       return { ok: false, errorCode: 'RESTRICTED_ORIGIN' };
     }
 
@@ -449,7 +474,11 @@ export function initBackgroundServiceWorker(
       return { ok: false, errorCode: parsedPayload.errorCode };
     }
 
-    const staged = await stageAndBroadcastClip(parsedPayload.payload);
+    const targetSurface =
+      params.openSurface === 'workspace' || params.openSurface === 'sidepanel'
+        ? params.openSurface
+        : undefined;
+    const staged = await stageAndBroadcastClip(parsedPayload.payload, targetSurface);
 
     if (params.openSurface === 'workspace') {
       const studioResult = await openStudioTab('analytics', staged.id);

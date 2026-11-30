@@ -11,6 +11,7 @@ export interface ExtensionSurfaceBarProps {
   readonly statusMessage?: string | null | undefined;
   readonly statusTone?: ExtensionStatusTone | undefined;
   readonly busy?: boolean | undefined;
+  readonly clipDisabled?: boolean | undefined;
   readonly onToggleDeviceOnly?: ((nextDeviceOnly: boolean) => void) | undefined;
   readonly onClipPage?: (() => void) | undefined;
   readonly onClipTable?: (() => void) | undefined;
@@ -27,6 +28,7 @@ export function ExtensionSurfaceBar({
   statusMessage,
   statusTone = 'neutral',
   busy = false,
+  clipDisabled = false,
   onToggleDeviceOnly,
   onClipPage,
   onClipTable,
@@ -78,6 +80,11 @@ export function ExtensionSurfaceBar({
               ? 'Privacy posture: Device Only active. Activate to switch to Hybrid Ready.'
               : 'Privacy posture: Hybrid Ready active. Activate to enforce Device Only.'
           }
+          title={
+            deviceOnly
+              ? 'Device Only active (zero network egress). Click to switch to Hybrid Ready.'
+              : 'Hybrid Ready active (online opt-in unlocked). Click to enforce Device Only.'
+          }
           disabled={busy}
           onClick={() => onToggleDeviceOnly?.(!deviceOnly)}
         >
@@ -93,7 +100,7 @@ export function ExtensionSurfaceBar({
               type="button"
               data-testid="ext-clip-page-btn"
               className="vl-ext-action-btn"
-              disabled={busy}
+              disabled={busy || clipDisabled}
               onClick={() => onClipPage?.()}
             >
               <UiIcon name="document" size={14} />
@@ -103,7 +110,7 @@ export function ExtensionSurfaceBar({
               type="button"
               data-testid="ext-clip-table-btn"
               className="vl-ext-action-btn"
-              disabled={busy}
+              disabled={busy || clipDisabled}
               onClick={() => onClipTable?.()}
             >
               <UiIcon name="table" size={14} />

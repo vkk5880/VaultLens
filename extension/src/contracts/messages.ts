@@ -156,6 +156,7 @@ export const ClipStagedEventSchema = z.object({
   clipId: ClipIdSchema,
   kind: ClipKindSchema,
   intent: ClipIntentSchema,
+  targetSurface: ExtensionSurfaceIdSchema.optional(),
   ...BusMetadataFields,
 });
 

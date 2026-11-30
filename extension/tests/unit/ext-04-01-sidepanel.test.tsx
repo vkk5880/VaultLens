@@ -201,9 +201,35 @@ describe('EXT04.01 — Chrome Side Panel Companion Surface (sidepanel.html + Sid
       db.close();
     }
 
-    // Stage an ask-chat clip and broadcast CLIP_STAGED over the extension bus
+    // Stage a workspace-targeted clip and verify SidePanelApp skips stealing it; then stage ask-chat and table-csv
     const busSender = new BroadcastChannel(EXTENSION_BUS_CHANNEL_NAME);
     try {
+      await enqueueClip({
+        id: 'live-workspace-csv-skip',
+        kind: 'table-csv',
+        intent: 'analyze-csv',
+        sourceTitle: 'Studio Only Table',
+        sourceUrl: 'https://billing.example.com/studio',
+        capturedAtMs: Date.UTC(2026, 10, 30, 6, 44, 0),
+        content: 'col1,col2\n1,2',
+        rowCount: 1,
+        columnCount: 2,
+      });
+      await act(async () => {
+        busSender.postMessage({
+          schemaVersion: 1,
+          type: 'CLIP_STAGED',
+          clipId: 'live-workspace-csv-skip',
+          kind: 'table-csv',
+          intent: 'analyze-csv',
+          targetSurface: 'workspace',
+          sourceSurface: 'background',
+        });
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(container.querySelector('[data-testid="ext-clip-handoff-banner"]')).toBeNull();
+      await clearAllStagedClips();
+
       await enqueueClip({
         id: 'live-chat-clip-2',
         kind: 'selection',
@@ -451,6 +477,32 @@ describe('EXT04.01 — Chrome Side Panel Companion Surface (sidepanel.html + Sid
           expect(document.body.innerHTML).toContain(secretTitle);
         });
 
+        // Stage a handoff banner before lock to verify Vault lock wipes staged banner DOM too
+        await enqueueClip({
+          id: 'pre-lock-handoff-banner',
+          kind: 'selection',
+          intent: 'ask-chat',
+          sourceTitle: 'SENSITIVE_CLIP_BANNER_TITLE',
+          sourceUrl: 'https://docs.example.com/private',
+          capturedAtMs: Date.UTC(2026, 10, 30, 6, 55, 0),
+          content: 'SENSITIVE_CLIP_BANNER_BODY',
+        });
+        const busSender = new BroadcastChannel(EXTENSION_BUS_CHANNEL_NAME);
+        await act(async () => {
+          busSender.postMessage({
+            schemaVersion: 1,
+            type: 'CLIP_STAGED',
+            clipId: 'pre-lock-handoff-banner',
+            kind: 'selection',
+            intent: 'ask-chat',
+            sourceSurface: 'popup',
+          });
+        });
+        await vi.waitFor(() => {
+          expect(container.querySelector('[data-testid="ext-clip-handoff-banner"]')).not.toBeNull();
+        });
+        busSender.close();
+
         // Now trigger cross-surface Vault lock from Popup!
         await act(async () => {
           popupCoordinator.broadcastVaultLock();
@@ -459,6 +511,8 @@ describe('EXT04.01 — Chrome Side Panel Companion Surface (sidepanel.html + Sid
         await vi.waitFor(() => {
           expect(document.body.innerHTML).not.toContain(secretTitle);
           expect(document.body.innerHTML).not.toContain(secretBody);
+          expect(document.body.innerHTML).not.toContain('SENSITIVE_CLIP_BANNER_TITLE');
+          expect(container.querySelector('[data-testid="ext-clip-handoff-banner"]')).toBeNull();
           expect(container.querySelector('[data-testid="ext-lock-vault-btn"]')).toBeNull();
         });
 

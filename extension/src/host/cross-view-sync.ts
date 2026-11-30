@@ -56,6 +56,7 @@ export interface CrossViewCoordinator {
   broadcastTheme(theme: ThemeOption): CrossViewSnapshot;
   subscribe(listener: CrossViewListener): () => void;
   getSnapshot(): CrossViewSnapshot;
+  isDisposed(): boolean;
   dispose(): void;
 }
 
@@ -248,9 +249,13 @@ export function createCrossViewCoordinator(
 
   const initialFromWeb = readHydratedWebStorage(webStorage, storageKey);
   let currentSnapshot: CrossViewSnapshot = initialFromWeb ?? COLD_BOOT_SNAPSHOT;
-  let localMutated = false;
+  let dirtyVaultLocked = false;
+  let dirtyDeviceOnly = false;
+  let dirtyThemePreference = false;
   let hydrationComplete = !storageArea;
   let localLockPendingHydration = false;
+  let localDeviceOnlyPendingHydration = false;
+  let pendingDeviceOnlyValue = true;
   let disposed = false;
 
   const listeners = new Set<CrossViewListener>();
@@ -266,6 +271,23 @@ export function createCrossViewCoordinator(
     }
   };
 
+  const writeWebStorageSnapshot = (snapshot: CrossViewSnapshot): void => {
+    if (!webStorage) return;
+    try {
+      webStorage.setItem(
+        storageKey,
+        JSON.stringify({
+          lockEpoch: snapshot.lockEpoch,
+          vaultLocked: snapshot.vaultLocked,
+          deviceOnly: snapshot.deviceOnly,
+          themePreference: snapshot.themePreference,
+        }),
+      );
+    } catch {
+      // Ignore storage quota or sandbox restrictions.
+    }
+  };
+
   const persistSnapshot = (snapshot: CrossViewSnapshot): void => {
     const cleanPayload = {
       lockEpoch: snapshot.lockEpoch,
@@ -274,13 +296,7 @@ export function createCrossViewCoordinator(
       themePreference: snapshot.themePreference,
     };
 
-    if (webStorage) {
-      try {
-        webStorage.setItem(storageKey, JSON.stringify(cleanPayload));
-      } catch {
-        // Ignore storage quota or sandbox restrictions.
-      }
-    }
+    writeWebStorageSnapshot(snapshot);
 
     if (storageArea) {
       try {
@@ -328,7 +344,7 @@ export function createCrossViewCoordinator(
         return;
       }
 
-      localMutated = true;
+      dirtyVaultLocked = true;
       commitSnapshot(
         {
           lockEpoch: msg.lockEpoch,
@@ -342,10 +358,10 @@ export function createCrossViewCoordinator(
     }
 
     if (msg.type === 'DEVICE_ONLY_CHANGED') {
-      if (msg.lockEpoch !== undefined && msg.lockEpoch < currentSnapshot.lockEpoch) {
+      if (!msg.deviceOnly && msg.lockEpoch !== undefined && msg.lockEpoch < currentSnapshot.lockEpoch) {
         return;
       }
-      localMutated = true;
+      dirtyDeviceOnly = true;
       commitSnapshot(
         {
           ...currentSnapshot,
@@ -372,7 +388,7 @@ export function createCrossViewCoordinator(
       if (msg.lockEpoch !== undefined && msg.lockEpoch < currentSnapshot.lockEpoch) {
         return;
       }
-      localMutated = true;
+      dirtyThemePreference = true;
       commitSnapshot(
         {
           ...currentSnapshot,
@@ -409,47 +425,87 @@ export function createCrossViewCoordinator(
       hydrationComplete = true;
       const hadPendingLock = localLockPendingHydration;
       localLockPendingHydration = false;
+      const hadPendingDeviceOnly = localDeviceOnlyPendingHydration;
+      localDeviceOnlyPendingHydration = false;
       if (disposed || !stored) return;
 
-      if (hadPendingLock && stored.lockEpoch >= currentSnapshot.lockEpoch) {
+      const resolvedTheme = dirtyThemePreference
+        ? currentSnapshot.themePreference
+        : stored.themePreference;
+
+      if (hadPendingLock || hadPendingDeviceOnly) {
+        const nextEpoch =
+          hadPendingLock && stored.lockEpoch >= currentSnapshot.lockEpoch
+            ? stored.lockEpoch + 1
+            : Math.max(currentSnapshot.lockEpoch, stored.lockEpoch);
+        const nextDeviceOnly = hadPendingDeviceOnly
+          ? pendingDeviceOnlyValue
+          : dirtyDeviceOnly
+            ? currentSnapshot.deviceOnly
+            : stored.deviceOnly;
+        const nextVaultLocked = hadPendingLock
+          ? true
+          : dirtyVaultLocked
+            ? currentSnapshot.vaultLocked
+            : stored.lockEpoch > currentSnapshot.lockEpoch
+              ? stored.vaultLocked
+              : currentSnapshot.vaultLocked;
+
         const next = commitSnapshot(
           {
-            ...currentSnapshot,
-            lockEpoch: stored.lockEpoch + 1,
-            vaultLocked: true,
+            lockEpoch: nextEpoch,
+            vaultLocked: nextVaultLocked,
+            deviceOnly: nextDeviceOnly,
+            themePreference: resolvedTheme,
           },
           true,
         );
-        sendOverTransports({
-          schemaVersion: 1,
-          type: 'VAULT_STATE_CHANGED',
-          senderId: instanceId,
-          surface,
-          sourceSurface: surface,
-          lockEpoch: next.lockEpoch,
-          vaultLocked: true,
-          locked: true,
-          deviceOnly: next.deviceOnly,
-          themePreference: next.themePreference,
-          emittedAtMs: Date.now(),
-        });
+        if (hadPendingLock) {
+          sendOverTransports({
+            schemaVersion: 1,
+            type: 'VAULT_STATE_CHANGED',
+            senderId: instanceId,
+            surface,
+            sourceSurface: surface,
+            lockEpoch: next.lockEpoch,
+            vaultLocked: next.vaultLocked,
+            locked: next.vaultLocked,
+            deviceOnly: next.deviceOnly,
+            themePreference: next.themePreference,
+            emittedAtMs: Date.now(),
+          });
+        }
+        if (hadPendingDeviceOnly) {
+          sendOverTransports({
+            schemaVersion: 1,
+            type: 'DEVICE_ONLY_CHANGED',
+            senderId: instanceId,
+            surface,
+            sourceSurface: surface,
+            lockEpoch: next.lockEpoch,
+            deviceOnly: next.deviceOnly,
+            emittedAtMs: Date.now(),
+          });
+        }
         return;
       }
 
       if (stored.lockEpoch < currentSnapshot.lockEpoch) return;
 
-      const merged: CrossViewSnapshot = localMutated
+      const anyDirty = dirtyVaultLocked || dirtyDeviceOnly || dirtyThemePreference;
+      const merged: CrossViewSnapshot = anyDirty
         ? {
             lockEpoch: Math.max(currentSnapshot.lockEpoch, stored.lockEpoch),
             vaultLocked:
-              stored.lockEpoch > currentSnapshot.lockEpoch
-                ? stored.vaultLocked
-                : currentSnapshot.vaultLocked,
-            deviceOnly: currentSnapshot.deviceOnly,
-            themePreference: currentSnapshot.themePreference,
+              dirtyVaultLocked && stored.lockEpoch <= currentSnapshot.lockEpoch
+                ? currentSnapshot.vaultLocked
+                : stored.vaultLocked,
+            deviceOnly: dirtyDeviceOnly ? currentSnapshot.deviceOnly : stored.deviceOnly,
+            themePreference: resolvedTheme,
           }
         : stored;
-      commitSnapshot(merged, false);
+      const committed = commitSnapshot(merged, false);
+      writeWebStorageSnapshot(committed);
     });
   }
 
@@ -481,7 +537,7 @@ export function createCrossViewCoordinator(
   return {
     broadcastVaultLock(): CrossViewSnapshot {
       if (disposed) return currentSnapshot;
-      localMutated = true;
+      dirtyVaultLocked = true;
       if (!hydrationComplete) {
         localLockPendingHydration = true;
       }
@@ -511,7 +567,7 @@ export function createCrossViewCoordinator(
 
     broadcastVaultUnlocked(): CrossViewSnapshot {
       if (disposed) return currentSnapshot;
-      localMutated = true;
+      dirtyVaultLocked = true;
       localLockPendingHydration = false;
       const next = commitSnapshot(
         {
@@ -538,8 +594,13 @@ export function createCrossViewCoordinator(
 
     broadcastDeviceOnly(deviceOnly: boolean): CrossViewSnapshot {
       if (disposed) return currentSnapshot;
-      localMutated = true;
+      dirtyDeviceOnly = true;
       const normalized = Boolean(deviceOnly);
+      if (!hydrationComplete) {
+        localDeviceOnlyPendingHydration = true;
+        pendingDeviceOnlyValue = normalized;
+      }
+      const unchangedBeforeHydration = !hydrationComplete && currentSnapshot.deviceOnly === normalized;
       const next = commitSnapshot(
         {
           ...currentSnapshot,
@@ -547,6 +608,9 @@ export function createCrossViewCoordinator(
         },
         true,
       );
+      if (unchangedBeforeHydration) {
+        persistSnapshot(next);
+      }
       sendOverTransports({
         schemaVersion: 1,
         type: 'DEVICE_ONLY_CHANGED',
@@ -564,7 +628,7 @@ export function createCrossViewCoordinator(
       if (disposed) return currentSnapshot;
       const parsedTheme = themePreferenceSchema.safeParse(theme);
       if (!parsedTheme.success) return currentSnapshot;
-      localMutated = true;
+      dirtyThemePreference = true;
       const next = commitSnapshot(
         {
           ...currentSnapshot,
@@ -598,6 +662,10 @@ export function createCrossViewCoordinator(
 
     getSnapshot(): CrossViewSnapshot {
       return currentSnapshot;
+    },
+
+    isDisposed(): boolean {
+      return disposed;
     },
 
     dispose(): void {

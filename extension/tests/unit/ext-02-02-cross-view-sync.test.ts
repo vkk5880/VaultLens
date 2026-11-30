@@ -363,4 +363,95 @@ describe('EXT02.02 — Cross-Surface BroadcastChannel + chrome.runtime Vault Coo
       coordinator.dispose();
     }
   });
+
+  it('tracks per-field dirty flags and cold-boot Device Only enforcement across delayed storage hydration', async () => {
+    globalThis.localStorage.setItem(
+      CROSS_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        lockEpoch: 3,
+        vaultLocked: false,
+        deviceOnly: false,
+        themePreference: 'light',
+      }),
+    );
+
+    let resolveStorage!: (items: Record<string, unknown>) => void;
+    const setSpy = vi.fn(async () => undefined);
+    const delayedStorage = {
+      get: vi.fn(
+        () =>
+          new Promise<Record<string, unknown>>(resolve => {
+            resolveStorage = resolve;
+          }),
+      ),
+      set: setSpy,
+    };
+
+    const viewCoordinator = createCrossViewCoordinator({
+      surface: 'sidepanel',
+      storageArea: delayedStorage,
+      createBroadcastChannel: () => null,
+    });
+
+    // Mutate only theme before chrome.storage.local resolves; stale localStorage deviceOnly/vaultLocked must not override stored cold-boot posture
+    viewCoordinator.broadcastTheme('dark');
+    resolveStorage({
+      [CROSS_VIEW_STORAGE_KEY]: {
+        lockEpoch: 4,
+        vaultLocked: true,
+        deviceOnly: true,
+        themePreference: 'light',
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(viewCoordinator.getSnapshot()).toEqual({
+        lockEpoch: 4,
+        vaultLocked: true,
+        deviceOnly: true,
+        themePreference: 'dark',
+      });
+    });
+    viewCoordinator.dispose();
+
+    // Service worker pre-hydration broadcastDeviceOnly(true) still persists to storageArea
+    let resolveSwStorage!: (items: Record<string, unknown>) => void;
+    const swSetSpy = vi.fn(async () => undefined);
+    const swCoordinator = createCrossViewCoordinator({
+      surface: 'background',
+      storageArea: {
+        get: vi.fn(
+          () =>
+            new Promise<Record<string, unknown>>(resolve => {
+              resolveSwStorage = resolve;
+            }),
+        ),
+        set: swSetSpy,
+      },
+      webStorage: null,
+      createBroadcastChannel: () => null,
+    });
+
+    swCoordinator.broadcastDeviceOnly(true);
+    expect(swSetSpy).toHaveBeenCalled();
+
+    resolveSwStorage({
+      [CROSS_VIEW_STORAGE_KEY]: {
+        lockEpoch: 2,
+        vaultLocked: true,
+        deviceOnly: false,
+        themePreference: 'dark',
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(swCoordinator.getSnapshot()).toEqual({
+        lockEpoch: 2,
+        vaultLocked: true,
+        deviceOnly: true,
+        themePreference: 'dark',
+      });
+    });
+    swCoordinator.dispose();
+  });
 });

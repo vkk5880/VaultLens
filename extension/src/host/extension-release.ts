@@ -48,9 +48,10 @@ export function createExtensionWorkspaceRelease(
 ): ExtensionWorkspaceReleaseBundle {
   const surfaceOrigin = resolveExtensionSurfaceOrigin(runtime);
   const hostPolicy = resolveExtensionHostPolicy(env, surfaceOrigin);
+  const isExtensionRuntime = isChromeExtensionOrigin(surfaceOrigin);
   const needsExtensionOriginBridge =
     hostPolicy.state === 'ready' &&
-    isChromeExtensionOrigin(surfaceOrigin) &&
+    isExtensionRuntime &&
     typeof env.VITE_FIREBASE_ORIGIN !== 'string';
   const bridgeOrigin = needsExtensionOriginBridge
     ? `https://${hostPolicy.projectId}.web.app`
@@ -58,9 +59,10 @@ export function createExtensionWorkspaceRelease(
   const effectiveEnv = resolveInstalledAssetEnv(env, bridgeOrigin);
   const baseRelease = createWorkspaceRelease(effectiveEnv);
 
+  const shouldPatchExtensionOrigin = hostPolicy.state === 'ready' && isExtensionRuntime;
   const patchedProject = Object.freeze({
     ...baseRelease.target.project,
-    ...(needsExtensionOriginBridge && hostPolicy.state === 'ready'
+    ...(shouldPatchExtensionOrigin
       ? {
           origin: hostPolicy.origin,
           allowedOrigins: hostPolicy.allowedOrigins,
@@ -70,7 +72,7 @@ export function createExtensionWorkspaceRelease(
   });
 
   const release: WorkspaceRelease =
-    baseRelease.target.project.siteKey === '' && !needsExtensionOriginBridge
+    baseRelease.target.project.siteKey === '' && !shouldPatchExtensionOrigin
       ? baseRelease
       : Object.freeze({
           ...baseRelease,

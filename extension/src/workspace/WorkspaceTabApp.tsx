@@ -21,18 +21,15 @@ import {
   parseExtensionMessage,
 } from '../contracts/messages';
 import {
-  consumeAllClips,
   consumeClip,
+  peekPendingClips,
   type ClipQueueOptions,
 } from '../host/clip-queue';
 import {
   formatClipNoteMarkdown,
   ingestClipPayload,
 } from '../host/clip-ingest';
-import {
-  createCrossViewCoordinator,
-  type CrossViewCoordinator,
-} from '../host/cross-view-sync';
+import { type CrossViewCoordinator } from '../host/cross-view-sync';
 import {
   getExtensionAuth,
   signInWithChromeIdentity,
@@ -53,6 +50,7 @@ import {
   ExtensionSurfaceBar,
   type ExtensionStatusTone,
 } from '../ui/ExtensionSurfaceBar';
+import { useCrossViewCoordinator } from '../ui/useCrossViewCoordinator';
 import { useExtensionThemeSync } from '../ui/useExtensionThemeSync';
 import './workspace.css';
 
@@ -307,14 +305,9 @@ export function WorkspaceTabApp({
     [explicitReleaseBundle, resolvedEnv],
   );
 
-  const ownedCoordinator = useMemo(
-    () =>
-      explicitCoordinator
-        ? null
-        : createCrossViewCoordinator({ surface: 'workspace' }),
-    [explicitCoordinator],
-  );
-  const coordinator = explicitCoordinator ?? ownedCoordinator!;
+  const coordinator = useCrossViewCoordinator(explicitCoordinator, {
+    surface: 'workspace',
+  });
 
   const firebaseHost = useMemo(
     () =>
@@ -354,7 +347,7 @@ export function WorkspaceTabApp({
   const [signedInIdentity, setSignedInIdentity] = useState<GoogleIdentity | null>(null);
   const [authStatusMessage, setAuthStatusMessage] = useState<string>('');
 
-  const { setThemePreference } = useExtensionThemeSync({
+  const { themePreference, resolvedTheme, setThemePreference } = useExtensionThemeSync({
     coordinator,
     surface: 'workspace',
     resyncKey: appMountKey,
@@ -395,15 +388,14 @@ export function WorkspaceTabApp({
     }
   }, [chromeIdentity, signOutRunner]);
 
-  // Dispose internally created coordinator and tear down online Firebase app on unmount
+  // Tear down online Firebase app on unmount
   useEffect(() => {
     return () => {
-      ownedCoordinator?.dispose();
       if (!explicitFirebaseHost) {
         void firebaseHost.teardownOnlineApp().catch(() => undefined);
       }
     };
-  }, [ownedCoordinator, explicitFirebaseHost, firebaseHost]);
+  }, [explicitFirebaseHost, firebaseHost]);
 
   // Subscribe to cross-surface BroadcastChannel + chrome.runtime state bus
   useEffect(() => {
@@ -436,6 +428,7 @@ export function WorkspaceTabApp({
           domVaultUnlockedRef.current = false;
           vaultLockedRef.current = true;
           setVaultLocked(true);
+          setAuthStatusMessage('');
           clickedDesiredSectionRef.current = null;
           desiredSectionRef.current = activeSectionRef.current;
           setDesiredSection(activeSectionRef.current);
@@ -578,8 +571,10 @@ export function WorkspaceTabApp({
             // User locked Vault directly via VaultDrawer / InferenceStatus inside @web/app/App
             vaultLockedRef.current = true;
             setVaultLocked(true);
+            setAuthStatusMessage('');
+            handledLockEpochRef.current = coordinator.getSnapshot().lockEpoch + 1;
             const snap = coordinator.broadcastVaultLock();
-            handledLockEpochRef.current = snap.lockEpoch;
+            handledLockEpochRef.current = Math.max(handledLockEpochRef.current, snap.lockEpoch);
           }
         }
       }
@@ -614,13 +609,13 @@ export function WorkspaceTabApp({
           ? parseWorkspaceDeepLink(window.location.search)
           : { section: null, clipId: null };
 
+      const allPending = await peekPendingClips(clipQueueOptions);
       const prioritized = link.clipId
-        ? await consumeClip(link.clipId, clipQueueOptions)
+        ? allPending.find(c => c.id === link.clipId) ?? null
         : null;
-      const remaining = await consumeAllClips(clipQueueOptions);
 
       const seenIds = new Set<string>();
-      const batch = [...(prioritized ? [prioritized] : []), ...remaining].filter(clip => {
+      const batch = [...(prioritized ? [prioritized] : []), ...allPending].filter(clip => {
         if (seenIds.has(clip.id)) return false;
         seenIds.add(clip.id);
         return true;
@@ -650,45 +645,65 @@ export function WorkspaceTabApp({
 
       let primaryInferredSection: WorkspaceSection | null = null;
       let summaryLabel = '';
+      let hadFailure = false;
 
       try {
-        for (const clip of batch) {
+        for (const candidate of batch) {
           if (controller.signal.aborted) break;
-          const outcome = await ingestClipPayload(clip, { workspace: ingestWorkspace });
+          const clip = await consumeClip(candidate.id, clipQueueOptions);
+          if (!clip) continue;
 
-          if (outcome.kind === 'csv-dataset') {
-            const docResult = await ingestWorkspace.capture({
-              kind: 'document',
-              title: outcome.sourceTitle,
-              tags: ['web-clip', 'table-csv'],
-              fields: { text: formatClipNoteMarkdown(clip), attachmentIds: [] },
-            });
-            const readyFile = ensureCsvFileArrayBuffer(outcome.file, clip.content);
-            await ingestWorkspace.attachOriginal(
-              docResult.receipt.id,
-              docResult.receipt.revision,
-              readyFile,
-              controller.signal,
-            );
-            primaryInferredSection ??= 'analytics';
-            summaryLabel ||= `Imported "${outcome.sourceTitle}" CSV into Analytics.`;
-          } else if (outcome.kind === 'chat-draft') {
-            const chatTitle = `Clip: ${outcome.groundedTitle.slice(0, 80)}`;
-            const chatReceipt = await ingestWorkspace.newChat(chatTitle);
-            await ingestWorkspace.draft(
-              chatReceipt.id,
-              chatReceipt.revision,
-              outcome.prefillPrompt,
-            );
-            primaryInferredSection ??= 'chats';
-            summaryLabel ||= `Prepared local chat draft from "${outcome.groundedTitle}".`;
-          } else {
-            primaryInferredSection ??= 'notes';
-            summaryLabel ||= `Saved "${outcome.title}" locally in Notes.`;
+          try {
+            const outcome = await ingestClipPayload(clip, { workspace: ingestWorkspace });
+
+            if (outcome.kind === 'csv-dataset') {
+              const docResult = await ingestWorkspace.capture({
+                kind: 'document',
+                title: outcome.sourceTitle,
+                tags: ['web-clip', 'table-csv'],
+                fields: { text: formatClipNoteMarkdown(clip), attachmentIds: [] },
+              });
+              const readyFile = ensureCsvFileArrayBuffer(outcome.file, clip.content);
+              try {
+                await ingestWorkspace.attachOriginal(
+                  docResult.receipt.id,
+                  docResult.receipt.revision,
+                  readyFile,
+                  controller.signal,
+                );
+              } catch (attachErr) {
+                await ingestWorkspace
+                  .delete(docResult.receipt.id, docResult.receipt.revision)
+                  .catch(() => undefined);
+                throw attachErr;
+              }
+              primaryInferredSection ??= 'analytics';
+              summaryLabel ||= `Imported "${outcome.sourceTitle}" CSV into Analytics.`;
+            } else if (outcome.kind === 'chat-draft') {
+              const chatTitle = `Clip: ${outcome.groundedTitle.slice(0, 80)}`;
+              const chatReceipt = await ingestWorkspace.newChat(chatTitle);
+              await ingestWorkspace.draft(
+                chatReceipt.id,
+                chatReceipt.revision,
+                outcome.prefillPrompt,
+              );
+              primaryInferredSection ??= 'chats';
+              summaryLabel ||= `Prepared local chat draft from "${outcome.groundedTitle}".`;
+            } else {
+              primaryInferredSection ??= 'notes';
+              summaryLabel ||= `Saved "${outcome.title}" locally in Notes.`;
+            }
+          } catch {
+            hadFailure = true;
           }
         }
       } finally {
         ingestWorkspace.close();
+      }
+
+      if (hadFailure && !summaryLabel && !controller.signal.aborted) {
+        setStatusTone('warning');
+        setStatusMessage('Clipped content could not be imported into local storage.');
       }
 
       if (typeof BroadcastChannel === 'function') {
@@ -767,8 +782,10 @@ export function WorkspaceTabApp({
     domVaultUnlockedRef.current = false;
     vaultLockedRef.current = true;
     setVaultLocked(true);
+    setAuthStatusMessage('');
+    handledLockEpochRef.current = coordinator.getSnapshot().lockEpoch + 1;
     const snap = coordinator.broadcastVaultLock();
-    handledLockEpochRef.current = snap.lockEpoch;
+    handledLockEpochRef.current = Math.max(handledLockEpochRef.current, snap.lockEpoch);
     clickedDesiredSectionRef.current = null;
     desiredSectionRef.current = activeSectionRef.current;
     setDesiredSection(activeSectionRef.current);
@@ -793,13 +810,23 @@ export function WorkspaceTabApp({
         const pending = runtime.sendMessage?.({
           schemaVersion: 1,
           type: 'OPEN_SIDE_PANEL',
-          surface: 'workspace',
         });
         if (pending && typeof (pending as PromiseLike<unknown>).then === 'function') {
-          void Promise.resolve(pending).catch(() => undefined);
+          void Promise.resolve(pending)
+            .then(res => {
+              if (res && typeof res === 'object' && (res as { ok?: unknown }).ok === false) {
+                setStatusTone('warning');
+                setStatusMessage('Open Side Panel from the toolbar or press Alt+Shift+V.');
+              }
+            })
+            .catch(() => {
+              setStatusTone('warning');
+              setStatusMessage('Open Side Panel from the toolbar or press Alt+Shift+V.');
+            });
         }
       } catch {
-        // Ignore runtime messaging teardown errors.
+        setStatusTone('warning');
+        setStatusMessage('Open Side Panel from the toolbar or press Alt+Shift+V.');
       }
     };
   }, []);
@@ -891,7 +918,17 @@ export function WorkspaceTabApp({
   }, [authBusy, disconnectExtensionAuth, firebaseHost]);
 
   return (
-    <div className="vl-ext-workspace-root">
+    <div
+      className="vl-ext-workspace-root"
+      data-ext-surface="workspace"
+      data-theme={resolvedTheme}
+      data-theme-preference={themePreference}
+      data-device-only={deviceOnly ? 'true' : 'false'}
+      data-vault-locked={vaultLocked ? 'true' : 'false'}
+    >
+      <a className="skip-link" href="#workspace-main">
+        Skip to workspace content
+      </a>
       <ExtensionSurfaceBar
         surface="workspace"
         deviceOnly={deviceOnly}
@@ -934,8 +971,8 @@ export function WorkspaceTabApp({
                 </p>
               ) : (
                 <p className="vl-text-meta">
-                  Authenticate via Chrome Identity (`chrome.identity`) without remote popups so
-                  Account &amp; sync can stage AES-256-GCM ciphertext envelopes.
+                  Sign in with your Google Chrome profile without remote popups so Account &amp;
+                  sync can store end-to-end encrypted data.
                 </p>
               )}
 
@@ -943,7 +980,11 @@ export function WorkspaceTabApp({
                 role="status"
                 aria-live="polite"
                 data-testid="ext-sync-auth-status"
-                className="vl-text-meta"
+                className={
+                  authStatusMessage.trim().length > 0
+                    ? 'vl-text-meta'
+                    : 'vl-ext-sync-auth-status--empty'
+                }
               >
                 {authStatusMessage}
               </p>

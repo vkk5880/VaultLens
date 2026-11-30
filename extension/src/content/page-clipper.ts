@@ -204,7 +204,24 @@ export function installOnDemandPageClipper(options?: InstallPageClipperOptions):
     writable: false,
   });
 
-  const listener: PageClipperMessageListener = (message, _sender, sendResponse) => {
+  const listener: PageClipperMessageListener = (message, sender, sendResponse) => {
+    const runtimeId = (
+      globalThis as { readonly chrome?: { readonly runtime?: { readonly id?: string } } }
+    ).chrome?.runtime?.id;
+    const senderId =
+      typeof sender === 'object' && sender !== null && 'id' in sender
+        ? (sender as { id?: unknown }).id
+        : undefined;
+    if (
+      typeof runtimeId === 'string' &&
+      runtimeId.length > 0 &&
+      typeof senderId === 'string' &&
+      senderId.length > 0 &&
+      senderId !== runtimeId
+    ) {
+      return false;
+    }
+
     const doc = options?.doc ?? (typeof document !== 'undefined' ? document : undefined);
     const win = options?.win ?? (typeof window !== 'undefined' ? window : undefined);
     const response = handleClipExtractionRequest(message, doc, win);

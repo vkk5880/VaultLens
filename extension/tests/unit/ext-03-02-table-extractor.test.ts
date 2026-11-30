@@ -127,6 +127,9 @@ describe('EXT03.02 webpage HTML table to formula-safe CSV extractor', () => {
     expect(neutralizeFormulaCell('@SUM(1+1)*cmd')).toBe('\'@SUM(1+1)*cmd');
     expect(neutralizeFormulaCell('\t=1+1')).toBe('\'\t=1+1');
     expect(neutralizeFormulaCell('\r=1+1')).toBe('\'\r=1+1');
+    expect(neutralizeFormulaCell('\u200B=CMD()')).toBe('\'=CMD()');
+    expect(neutralizeFormulaCell('\u0001+1+1')).toBe('\'+1+1');
+    expect(neutralizeFormulaCell(' \t=1+1')).toBe('\' \t=1+1');
     expect(neutralizeFormulaCell('-42.50')).toBe('-42.50');
     expect(neutralizeFormulaCell('-125.40')).toBe('-125.40');
     expect(neutralizeFormulaCell('-0.5')).toBe('-0.5');
@@ -135,7 +138,7 @@ describe('EXT03.02 webpage HTML table to formula-safe CSV extractor', () => {
       <body>
         <table>
           <thead>
-            <tr><th>Account</th><th>Delta</th><th>Formula</th><th>Notes</th></tr>
+            <tr><th>Account</th><th>-1</th><th>-1</th><th>Notes</th></tr>
           </thead>
           <tbody>
             <tr>
@@ -163,6 +166,7 @@ describe('EXT03.02 webpage HTML table to formula-safe CSV extractor', () => {
     expect(result.payload.content).not.toContain('secret-pw');
 
     const parsed = parseCsv([new TextEncoder().encode(result.payload.content)], ',', false);
+    expect(parsed.header).toEqual(['Account', '-1', '\'-1_2', 'Notes']);
     expect(parsed.rows[0]?.cells).toEqual([
       'Ops',
       '-125.40',

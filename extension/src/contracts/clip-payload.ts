@@ -35,6 +35,27 @@ export function measureUtf8Bytes(value: string): number {
   return utf8Encoder.encode(value).byteLength;
 }
 
+const RESTRICTED_WEB_STORE_PREFIXES: ReadonlyArray<{
+  readonly hostname: string;
+  readonly pathPrefix: string;
+}> = [
+  { hostname: 'chromewebstore.google.com', pathPrefix: '/' },
+  { hostname: 'chrome.google.com', pathPrefix: '/webstore' },
+  { hostname: 'addons.mozilla.org', pathPrefix: '/' },
+  { hostname: 'microsoftedge.microsoft.com', pathPrefix: '/addons' },
+];
+
+export function isRestrictedClipOrigin(parsed: URL): boolean {
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return true;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const path = parsed.pathname.toLowerCase();
+  return RESTRICTED_WEB_STORE_PREFIXES.some(
+    entry => host === entry.hostname && path.startsWith(entry.pathPrefix),
+  );
+}
+
 export function sanitizeClipSourceUrl(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0 || trimmed.length > MAX_RAW_CLIP_URL_CHARS) {
@@ -48,7 +69,7 @@ export function sanitizeClipSourceUrl(rawUrl: string): string | null {
     return null;
   }
 
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+  if (isRestrictedClipOrigin(parsed)) {
     return null;
   }
 

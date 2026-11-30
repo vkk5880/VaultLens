@@ -11,10 +11,10 @@ import {
   parseExtensionBusEvent,
 } from '../contracts/messages';
 import {
-  createCrossViewCoordinator,
   type CrossViewCoordinator,
   type CrossViewSurface,
 } from '../host/cross-view-sync';
+import { useCrossViewCoordinator } from './useCrossViewCoordinator';
 
 export type ResolvedExtensionTheme = 'light' | 'dark';
 
@@ -93,12 +93,7 @@ export function useExtensionThemeSync(
     resyncKey = 0,
   } = options;
 
-  const ownedCoordinator = useMemo(
-    () =>
-      externalCoordinator ? null : createCrossViewCoordinator({ surface }),
-    [externalCoordinator, surface],
-  );
-  const coordinator = externalCoordinator ?? ownedCoordinator!;
+  const coordinator = useCrossViewCoordinator(externalCoordinator, { surface });
 
   const matchMediaFn = useMemo(
     () => resolveMatchMediaFn(explicitMatchMedia),
@@ -111,12 +106,6 @@ export function useExtensionThemeSync(
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() =>
     readSystemPrefersDark(matchMediaFn),
   );
-
-  useEffect(() => {
-    return () => {
-      ownedCoordinator?.dispose();
-    };
-  }, [ownedCoordinator]);
 
   // Subscribe to cross-view-sync coordinator theme changes without touching deviceOnly / vaultLocked
   useEffect(() => {
@@ -229,13 +218,38 @@ export function useExtensionThemeSync(
     );
   }, [effectiveTarget, themePreference, resolvedTheme, resyncKey]);
 
-  // Re-assert after child mount effects (e.g., LocalKnowledge initial mount)
+  // Re-assert after child mount effects (e.g., LocalKnowledge initial mount) and guard against child dataset.theme deletions
   useEffect(() => {
     applyExtensionThemeToElement(
       effectiveTarget,
       themePreference,
       resolvedTheme,
     );
+    if (!effectiveTarget || typeof MutationObserver !== 'function') {
+      return undefined;
+    }
+    const expectedColorScheme =
+      themePreference === 'system' ? 'light dark' : resolvedTheme;
+    const observer = new MutationObserver(() => {
+      if (
+        effectiveTarget.dataset.theme !== resolvedTheme ||
+        effectiveTarget.dataset.themePreference !== themePreference ||
+        effectiveTarget.style.colorScheme !== expectedColorScheme
+      ) {
+        applyExtensionThemeToElement(
+          effectiveTarget,
+          themePreference,
+          resolvedTheme,
+        );
+      }
+    });
+    observer.observe(effectiveTarget, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-theme-preference', 'style'],
+    });
+    return () => {
+      observer.disconnect();
+    };
   }, [effectiveTarget, themePreference, resolvedTheme, resyncKey]);
 
   const setThemePreference = useCallback(

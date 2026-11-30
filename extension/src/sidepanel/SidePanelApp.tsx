@@ -14,6 +14,7 @@ import {
 } from '@web/components/WorkspaceFrame';
 import type { LocalWorkspace } from '@web/core/knowledge/local-workspace';
 import type { VaultWorkspace } from '@web/core/knowledge/vault-workspace';
+import { notifyPolicyEpoch } from '@web/core/storage/writer-lock';
 import type { ClipPayload } from '../contracts/clip-payload';
 import {
   EXTENSION_BUS_CHANNEL_NAME,
@@ -32,7 +33,6 @@ import {
   type ClipQueueOptions,
 } from '../host/clip-queue';
 import {
-  createCrossViewCoordinator,
   type CrossViewCoordinator,
   type CrossViewSnapshot,
 } from '../host/cross-view-sync';
@@ -44,6 +44,7 @@ import {
   ExtensionSurfaceBar,
   type ExtensionStatusTone,
 } from '../ui/ExtensionSurfaceBar';
+import { useCrossViewCoordinator } from '../ui/useCrossViewCoordinator';
 import { useExtensionThemeSync } from '../ui/useExtensionThemeSync';
 import '../ui/sidepanel-overrides.css';
 
@@ -211,14 +212,9 @@ export function SidePanelApp({
     [releaseBundle, env],
   );
 
-  const ownedCoordinator = useMemo(
-    () =>
-      externalCoordinator
-        ? null
-        : createCrossViewCoordinator({ surface: 'sidepanel' }),
-    [externalCoordinator],
-  );
-  const coordinator = externalCoordinator ?? ownedCoordinator!;
+  const coordinator = useCrossViewCoordinator(externalCoordinator, {
+    surface: 'sidepanel',
+  });
 
   const initialSnapshot = coordinator.getSnapshot();
   const [deviceOnly, setDeviceOnly] = useState<boolean>(initialSnapshot.deviceOnly);
@@ -260,9 +256,8 @@ export function SidePanelApp({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      ownedCoordinator?.dispose();
     };
-  }, [ownedCoordinator]);
+  }, []);
 
   const effectiveVaultLocked = busVaultLocked && !localVaultUnlocked;
 
@@ -278,6 +273,8 @@ export function SidePanelApp({
     if (activeVault?.snapshot().unlocked) {
       void activeVault.lock().catch(() => {});
     }
+    notifyPolicyEpoch();
+    setActiveHandoff(null);
     setLocalVaultUnlocked(false);
     setBusVaultLocked(true);
     setWorkspaceResetKey(prev => prev + 1);
@@ -295,6 +292,7 @@ export function SidePanelApp({
 
     drainingRef.current = true;
     let ingestedAny = false;
+    let hadFailure = false;
 
     try {
       do {
@@ -315,14 +313,18 @@ export function SidePanelApp({
             );
             if (!claimed) continue;
 
-            const saved = await ingestClipPayload(claimed, { workspace: ws });
-            ingestedAny = true;
-            notifyKnowledgeChanged();
-            if (mountedRef.current && saved.kind === 'saved-note') {
-              setStatus({
-                message: `Saved clipped note locally: "${saved.title}".`,
-                tone: 'privacy',
-              });
+            try {
+              const saved = await ingestClipPayload(claimed, { workspace: ws });
+              ingestedAny = true;
+              notifyKnowledgeChanged();
+              if (mountedRef.current && saved.kind === 'saved-note') {
+                setStatus({
+                  message: `Saved clipped note locally: "${saved.title}".`,
+                  tone: 'privacy',
+                });
+              }
+            } catch {
+              hadFailure = true;
             }
             continue;
           }
@@ -333,33 +335,44 @@ export function SidePanelApp({
           );
           if (!claimed) continue;
 
-          const result = await ingestClipPayload(claimed);
-          ingestedAny = true;
-          if (!mountedRef.current) return ingestedAny;
+          try {
+            const result = await ingestClipPayload(claimed);
+            ingestedAny = true;
+            if (!mountedRef.current) return ingestedAny;
 
-          if (result.kind === 'chat-draft') {
-            setActiveHandoff({
-              kind: 'chat-draft',
-              handoff: result,
-              rawPayload: claimed,
-            });
-            setStatus({
-              message: `Clipped context ready for local chat: "${result.groundedTitle}".`,
-              tone: 'privacy',
-            });
-          } else if (result.kind === 'csv-dataset') {
-            setActiveHandoff({
-              kind: 'csv-dataset',
-              handoff: result,
-              rawPayload: claimed,
-            });
-            setStatus({
-              message: `Clipped table ready (${result.rowCount} rows): "${result.sourceTitle}".`,
-              tone: 'privacy',
-            });
+            if (result.kind === 'chat-draft') {
+              setActiveHandoff({
+                kind: 'chat-draft',
+                handoff: result,
+                rawPayload: claimed,
+              });
+              setStatus({
+                message: `Clipped context ready for local chat: "${result.groundedTitle}".`,
+                tone: 'privacy',
+              });
+            } else if (result.kind === 'csv-dataset') {
+              setActiveHandoff({
+                kind: 'csv-dataset',
+                handoff: result,
+                rawPayload: claimed,
+              });
+              setStatus({
+                message: `Clipped table ready (${result.rowCount} rows): "${result.sourceTitle}".`,
+                tone: 'privacy',
+              });
+            }
+          } catch {
+            hadFailure = true;
           }
         }
       } while (redrainRequestedRef.current && mountedRef.current);
+
+      if (hadFailure && !ingestedAny && mountedRef.current) {
+        setStatus({
+          message: 'Clipped content could not be imported.',
+          tone: 'warning',
+        });
+      }
     } catch {
       if (mountedRef.current) {
         setStatus({
@@ -408,7 +421,7 @@ export function SidePanelApp({
     return coordinator.subscribe(syncFromSnapshot);
   }, [coordinator, applyExternalVaultLock]);
 
-  // Subscribe to EC01 bus events (CLIP_STAGED & VAULT_STATE_CHANGED with `locked` field)
+  // Subscribe to EC01 CLIP_STAGED bus events (vault/device/theme state is handled solely by coordinator.subscribe)
   useEffect(() => {
     const handleBusMessage = (raw: unknown) => {
       const parsed = parseExtensionBusEvent(raw);
@@ -416,42 +429,10 @@ export function SidePanelApp({
       const event = parsed.event;
 
       if (event.type === 'CLIP_STAGED') {
-        void drainStagedClips();
-        return;
-      }
-
-      if (event.type === 'VAULT_STATE_CHANGED') {
-        if (event.lockEpoch < lastHandledLockEpochRef.current) {
+        if (event.targetSurface === 'workspace') {
           return;
         }
-        if (
-          event.locked &&
-          (event.lockEpoch > lastHandledLockEpochRef.current ||
-            prevLocalUnlockedRef.current ||
-            !busVaultLocked)
-        ) {
-          applyExternalVaultLock(
-            Math.max(lastHandledLockEpochRef.current + 1, event.lockEpoch),
-          );
-        } else if (!event.locked) {
-          lastHandledLockEpochRef.current = event.lockEpoch;
-          setBusVaultLocked(false);
-        }
-        return;
-      }
-
-      if (event.type === 'DEVICE_ONLY_CHANGED') {
-        const transitionedToDeviceOnly =
-          !prevDeviceOnlyRef.current && event.deviceOnly;
-        prevDeviceOnlyRef.current = event.deviceOnly;
-        setDeviceOnly(event.deviceOnly);
-        if (
-          event.deviceOnly &&
-          workspaceRef.current &&
-          (transitionedToDeviceOnly || workspaceRef.current.onlineAllowed)
-        ) {
-          void workspaceRef.current.enforceDeviceOnly().catch(() => {});
-        }
+        void drainStagedClips();
       }
     };
 
@@ -483,7 +464,7 @@ export function SidePanelApp({
         }
       }
     };
-  }, [applyExternalVaultLock, busVaultLocked, drainStagedClips]);
+  }, [drainStagedClips]);
 
   // Automatically drain staged clips on mount and whenever LocalWorkspace finishes opening
   useEffect(() => {
@@ -514,8 +495,13 @@ export function SidePanelApp({
         setBusVaultLocked(false);
         coordinator.broadcastVaultUnlocked();
       } else if (wasUnlocked && !unlocked) {
+        lastHandledLockEpochRef.current = coordinator.getSnapshot().lockEpoch + 1;
         const nextSnap = coordinator.broadcastVaultLock();
-        lastHandledLockEpochRef.current = nextSnap.lockEpoch;
+        lastHandledLockEpochRef.current = Math.max(
+          lastHandledLockEpochRef.current,
+          nextSnap.lockEpoch,
+        );
+        setActiveHandoff(null);
         setBusVaultLocked(true);
         setStatus({
           message: 'Vault locked across all extension views.',
@@ -560,9 +546,15 @@ export function SidePanelApp({
       void activeVault.lock().catch(() => {});
     }
 
+    notifyPolicyEpoch();
+    lastHandledLockEpochRef.current = coordinator.getSnapshot().lockEpoch + 1;
     const nextSnap = coordinator.broadcastVaultLock();
-    lastHandledLockEpochRef.current = nextSnap.lockEpoch;
+    lastHandledLockEpochRef.current = Math.max(
+      lastHandledLockEpochRef.current,
+      nextSnap.lockEpoch,
+    );
 
+    setActiveHandoff(null);
     setLocalVaultUnlocked(false);
     setBusVaultLocked(true);
     setWorkspaceResetKey(prev => prev + 1);
@@ -606,12 +598,26 @@ export function SidePanelApp({
 
         const responseRecord =
           response && typeof response === 'object'
-            ? (response as { ok?: unknown })
+            ? (response as { ok?: unknown; errorCode?: unknown })
             : null;
         if (responseRecord?.ok === false) {
+          const code = typeof responseRecord.errorCode === 'string' ? responseRecord.errorCode : '';
+          const friendlyError =
+            code === 'NO_TABLES_FOUND'
+              ? 'No data tables were found on this page.'
+              : code === 'CSV_TOO_LARGE'
+                ? 'Table exceeds the 2 MB CSV clip limit.'
+                : code === 'EMPTY_CONTENT'
+                  ? 'No readable article content was found on this page.'
+                  : code === 'RESTRICTED_ORIGIN'
+                    ? 'Cannot clip this restricted browser page. Open a standard webpage and try again.'
+                    : code === 'SCRIPT_INJECTION_FAILED'
+                      ? 'Grant active-tab access via the toolbar popup or Alt+Shift+S on a standard webpage.'
+                      : code === 'NO_ACTIVE_TAB'
+                        ? 'No active webpage tab found. Focus a webpage and try again.'
+                        : 'Unable to clip this tab. Open a standard webpage and try again.';
           setStatus({
-            message:
-              'Unable to clip this tab. Open a standard http(s) webpage and try again.',
+            message: friendlyError,
             tone: 'warning',
           });
           return;
@@ -829,12 +835,17 @@ export function SidePanelApp({
           attachmentIds: [],
         },
       });
-      await ws.attachOriginal(
-        captured.receipt.id,
-        captured.receipt.revision,
-        safeFile,
-        AbortSignal.timeout(30_000),
-      );
+      try {
+        await ws.attachOriginal(
+          captured.receipt.id,
+          captured.receipt.revision,
+          safeFile,
+          AbortSignal.timeout(30_000),
+        );
+      } catch (attachErr) {
+        await ws.delete(captured.receipt.id, captured.receipt.revision).catch(() => {});
+        throw attachErr;
+      }
       notifyKnowledgeChanged();
       if (mountedRef.current) {
         setActiveHandoff(null);
@@ -889,6 +900,7 @@ export function SidePanelApp({
       <a className="skip-link" href="#workspace-main">
         Skip to workspace content
       </a>
+      <h1 className="vl-ext-sr-only">VaultLens Companion</h1>
 
       <ExtensionSurfaceBar
         surface="sidepanel"
@@ -927,7 +939,9 @@ export function SidePanelApp({
               </strong>
               <span className="vl-ext-handoff-banner__detail">
                 {activeHandoff.kind === 'chat-draft'
-                  ? `Ready for grounded local chat · ${activeHandoff.handoff.sourceUrl}`
+                  ? activeHandoff.handoff.sourceUrl === 'https://localhost/quick-ask'
+                    ? 'Ready for grounded local chat · Local prompt'
+                    : `Ready for grounded local chat · ${activeHandoff.handoff.sourceUrl}`
                   : `${activeHandoff.handoff.rowCount} rows × ${activeHandoff.handoff.columns.length} cols · ${activeHandoff.handoff.fileName}`}
               </span>
             </div>

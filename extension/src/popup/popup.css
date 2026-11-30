@@ -181,6 +181,7 @@ body {
 
 .vl-ext-popup-ask-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2, 8px);
@@ -189,10 +190,19 @@ body {
 .vl-ext-popup-checkbox-label {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  min-height: 28px;
   font-size: var(--font-size-meta, 0.75rem);
   color: var(--color-muted, #647084);
   cursor: pointer;
+}
+
+.vl-ext-popup-checkbox-label input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--color-primary, #6154e8);
 }
 
 .vl-ext-popup-checkbox-label:has(input:disabled) {
@@ -246,7 +256,7 @@ body {
 
 .vl-ext-popup-launchers {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: var(--space-2, 8px);
   margin-top: auto;
 }

@@ -514,6 +514,12 @@ describe('EXT04.02 — Quick-Action Toolbar Popup (popup.html + PopupApp)', () =
     expect(clipPageBtn.disabled).toBe(true);
     expect(clipTableBtn.disabled).toBe(true);
     expect(includePageToggle.disabled).toBe(true);
+    expect(
+      (container.querySelector('[data-testid="ext-clip-page-btn"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (container.querySelector('[data-testid="ext-clip-table-btn"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
 
     // Side Panel launcher still works on chrome:// tabs
     const openSidePanelBtn = container.querySelector(

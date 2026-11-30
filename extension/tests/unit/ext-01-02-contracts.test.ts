@@ -37,6 +37,8 @@ describe('EXT01.02 — Runtime Message Protocol & Bounded Clip Schemas (EC01, EC
         'chrome://settings',
         'chrome://extensions/?id=abcdefghijklmnopabcdefghijklmnop',
         'chrome-extension://abcdefghijklmnopabcdefghijklmnop/sidepanel.html',
+        'https://chromewebstore.google.com/detail/vaultlens/abcdefghijklmnopabcdefghijklmnop',
+        'https://chrome.google.com/webstore/detail/vaultlens/abcdefghijklmnopabcdefghijklmnop',
         'edge://flags',
         'file:///etc/passwd',
         'about:blank',

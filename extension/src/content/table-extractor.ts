@@ -68,23 +68,57 @@ const EXCLUDED_CELL_TAGS = new Set<string>([
   'KEYGEN',
 ]);
 
+const MAX_GRID_ROWS = 10_000;
+const MAX_GRID_COLS = 512;
+const MAX_GRID_CELLS = 200_000;
+
 const GENUINE_SIGNED_NUMBER_RE = /^ *[+-]?\d+(?:\.\d+)? *$/;
-const FORMULA_TRIGGER_RE = /^(?: *[=+\-@]|[\t\r])/;
+const FORMULA_TRIGGER_RE = /^(?:\s*[=+\-@]|[\t\r\n\v\f])/;
+const INVISIBLE_AND_CONTROL_RE =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
 const CURRENCY_NUMBER_RE =
   /^([+-])?\s*[$€£¥₹]\s*([+-])?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?$/;
+
+const CREDENTIAL_AUTOCOMPLETE_TOKENS = new Set<string>([
+  'current-password',
+  'new-password',
+  'one-time-code',
+  'webauthn',
+  'username',
+]);
 
 function isElement(node: Node): node is Element {
   return node.nodeType === 1;
 }
 
+function hasSensitiveAutocomplete(el: Element): boolean {
+  const raw = el.getAttribute('autocomplete')?.trim().toLowerCase() ?? '';
+  if (raw.length === 0) {
+    return false;
+  }
+  for (const token of raw.split(/\s+/)) {
+    if (token.startsWith('cc-') || CREDENTIAL_AUTOCOMPLETE_TOKENS.has(token)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isHiddenOrExcludedElement(el: Element): boolean {
-  if (EXCLUDED_CELL_TAGS.has(el.tagName.toUpperCase())) {
+  const tag = el.tagName.toUpperCase();
+  if (EXCLUDED_CELL_TAGS.has(tag)) {
     return true;
   }
-  if (el.hasAttribute('hidden')) {
+  if (tag === 'DIALOG' && !el.hasAttribute('open')) {
+    return true;
+  }
+  if (el.hasAttribute('hidden') || el.hasAttribute('inert')) {
     return true;
   }
   if (el.getAttribute('aria-hidden')?.toLowerCase() === 'true') {
+    return true;
+  }
+  if (el.getAttribute('role')?.trim().toLowerCase() === 'textbox') {
     return true;
   }
   if (el.hasAttribute('contenteditable')) {
@@ -93,13 +127,39 @@ function isHiddenOrExcludedElement(el: Element): boolean {
       return true;
     }
   }
-  const autocomplete = el.getAttribute('autocomplete')?.trim().toLowerCase() ?? '';
-  if (autocomplete.startsWith('cc-')) {
+  if ((el as Element & { isContentEditable?: boolean }).isContentEditable === true) {
+    return true;
+  }
+  if (hasSensitiveAutocomplete(el)) {
     return true;
   }
   const style = (el as Element & { style?: CSSStyleDeclaration }).style;
-  if (style && (style.display === 'none' || style.visibility === 'hidden')) {
+  if (
+    style &&
+    (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')
+  ) {
     return true;
+  }
+  const view = el.ownerDocument?.defaultView;
+  if (view && typeof view.getComputedStyle === 'function') {
+    try {
+      const computed = view.getComputedStyle(el);
+      if (
+        computed.display === 'none' ||
+        computed.visibility === 'hidden' ||
+        computed.visibility === 'collapse'
+      ) {
+        return true;
+      }
+      const textSecurity = (
+        computed as CSSStyleDeclaration & { readonly webkitTextSecurity?: string }
+      ).webkitTextSecurity;
+      if (typeof textSecurity === 'string' && textSecurity !== '' && textSecurity !== 'none') {
+        return true;
+      }
+    } catch {
+      // Ignore detached or cross-realm computed style errors.
+    }
   }
   return false;
 }
@@ -121,7 +181,10 @@ function isLayoutTable(table: HTMLTableElement): boolean {
 }
 
 function collapseWhitespace(text: string): string {
-  return text.replace(/\0/g, '').replace(/[\t\r\n ]+/g, ' ').trim();
+  return text
+    .replace(INVISIBLE_AND_CONTROL_RE, '')
+    .replace(/[\t\r\n\v\f\u00A0 ]+/g, ' ')
+    .trim();
 }
 
 function extractSafeCellText(node: Node): string {
@@ -142,17 +205,17 @@ function extractSafeCellText(node: Node): string {
 }
 
 export function neutralizeFormulaCell(rawValue: string): string {
-  const withoutNulls = rawValue.replace(/\0/g, '');
-  if (withoutNulls.length === 0) {
+  const sanitized = rawValue.replace(INVISIBLE_AND_CONTROL_RE, '');
+  if (sanitized.length === 0) {
     return '';
   }
-  if (GENUINE_SIGNED_NUMBER_RE.test(withoutNulls)) {
-    return withoutNulls.trim();
+  if (GENUINE_SIGNED_NUMBER_RE.test(sanitized)) {
+    return sanitized.trim();
   }
-  if (FORMULA_TRIGGER_RE.test(withoutNulls)) {
-    return `'${withoutNulls}`;
+  if (FORMULA_TRIGGER_RE.test(sanitized)) {
+    return `'${sanitized}`;
   }
-  return withoutNulls;
+  return sanitized;
 }
 
 function normalizeDataCell(rawCell: string): string {
@@ -187,7 +250,7 @@ function deduplicateHeaders(rawHeaders: readonly string[]): string[] {
     let candidate = safeBase;
     let suffix = 2;
     while (seen.has(candidate.toLowerCase())) {
-      candidate = `${safeBase}_${suffix}`;
+      candidate = neutralizeFormulaCell(`${raw.length > 0 ? raw : safeBase}_${suffix}`);
       suffix += 1;
     }
     seen.add(candidate.toLowerCase());
@@ -240,7 +303,7 @@ function resolveTableTitle(doc: Document, table: HTMLTableElement, ordinal: numb
     const labelParts = labelledBy
       .split(/\s+/)
       .map(id => doc.getElementById(id))
-      .filter((el): el is HTMLElement => el !== null && !isHiddenOrExcludedElement(el))
+      .filter((el): el is HTMLElement => el !== null && !hasHiddenAncestor(el))
       .map(el => collapseWhitespace(extractSafeCellText(el)))
       .filter(text => text.length > 0);
     if (labelParts.length > 0) {
@@ -260,8 +323,12 @@ function expandTableToGrid(table: HTMLTableElement): string[][] {
   const grid: (string | undefined)[][] = [];
   const rows = Array.from(table.rows);
   let rowIndex = 0;
+  let allocatedCells = 0;
 
   for (const tr of rows) {
+    if (rowIndex >= MAX_GRID_ROWS || allocatedCells >= MAX_GRID_CELLS) {
+      break;
+    }
     if (isHiddenOrExcludedElement(tr)) {
       continue;
     }
@@ -275,26 +342,39 @@ function expandTableToGrid(table: HTMLTableElement): string[][] {
 
     let colIndex = 0;
     for (const cell of rowCells) {
+      if (colIndex >= MAX_GRID_COLS || allocatedCells >= MAX_GRID_CELLS) {
+        break;
+      }
       if (isHiddenOrExcludedElement(cell)) {
         continue;
       }
-      while (currentRow[colIndex] !== undefined) {
+      while (currentRow[colIndex] !== undefined && colIndex < MAX_GRID_COLS) {
         colIndex += 1;
+      }
+      if (colIndex >= MAX_GRID_COLS) {
+        break;
       }
 
       const rawColspan = Number.parseInt(cell.getAttribute('colspan') ?? '1', 10);
       const rawRowspan = Number.parseInt(cell.getAttribute('rowspan') ?? '1', 10);
-      const colspan = Number.isFinite(rawColspan) && rawColspan > 0 ? Math.min(rawColspan, 256) : 1;
-      const rowspan = Number.isFinite(rawRowspan) && rawRowspan > 0 ? Math.min(rawRowspan, 1000) : 1;
+      const colspan =
+        Number.isFinite(rawColspan) && rawColspan > 0
+          ? Math.min(rawColspan, MAX_GRID_COLS - colIndex)
+          : 1;
+      const rowspan =
+        Number.isFinite(rawRowspan) && rawRowspan > 0
+          ? Math.min(rawRowspan, MAX_GRID_ROWS - rowIndex)
+          : 1;
       const text = collapseWhitespace(extractSafeCellText(cell));
 
-      for (let dr = 0; dr < rowspan; dr += 1) {
+      for (let dr = 0; dr < rowspan && allocatedCells < MAX_GRID_CELLS; dr += 1) {
         const targetRowIdx = rowIndex + dr;
         const targetRow = grid[targetRowIdx] ?? [];
         grid[targetRowIdx] = targetRow;
-        for (let dc = 0; dc < colspan; dc += 1) {
+        for (let dc = 0; dc < colspan && allocatedCells < MAX_GRID_CELLS; dc += 1) {
           if (targetRow[colIndex + dc] === undefined) {
             targetRow[colIndex + dc] = text;
+            allocatedCells += 1;
           }
         }
       }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { UiIcon } from '@web/components/UiButton';
 import {
   MAX_CLIP_SOURCE_TITLE_CHARS,
@@ -14,13 +14,13 @@ import {
 } from '../contracts/messages';
 import { enqueueClip, type ClipSessionStorageArea } from '../host/clip-queue';
 import {
-  createCrossViewCoordinator,
   type ChromeRuntimeMessagingLike,
   type ChromeStorageAreaLike,
   type CrossViewCoordinator,
   type CrossViewSnapshot,
 } from '../host/cross-view-sync';
 import { ExtensionSurfaceBar, type ExtensionStatusTone } from '../ui/ExtensionSurfaceBar';
+import { useCrossViewCoordinator } from '../ui/useCrossViewCoordinator';
 import { useExtensionThemeSync } from '../ui/useExtensionThemeSync';
 import './popup.css';
 
@@ -338,6 +338,26 @@ async function openStudioTab(chromeApi: PopupChromeApi | undefined): Promise<boo
   return runtimeResult.ok;
 }
 
+function formatPopupClipError(errorCode: string | undefined, fallback?: string): string {
+  switch (errorCode) {
+    case 'RESTRICTED_ORIGIN':
+    case 'SCRIPT_INJECTION_FAILED':
+      return RESTRICTED_TAB_HINT;
+    case 'EMPTY_SELECTION':
+      return 'Highlight text on the page first, then clip selection.';
+    case 'NO_TABLES_FOUND':
+      return 'No data tables were found on the active page.';
+    case 'CSV_TOO_LARGE':
+      return 'Table exceeds the 2 MB CSV clip limit.';
+    case 'EMPTY_CONTENT':
+      return 'No readable article content was found on this page.';
+    case 'NO_ACTIVE_TAB':
+      return 'No active webpage tab found. Focus a webpage and try again.';
+    default:
+      return fallback ?? 'Unable to clip active tab right now';
+  }
+}
+
 export function PopupApp({
   chromeApi,
   coordinator: externalCoordinator,
@@ -345,18 +365,11 @@ export function PopupApp({
 }: PopupAppProps = {}) {
   const resolvedChromeApi = useMemo(() => resolveChromeApi(chromeApi), [chromeApi]);
 
-  const ownedCoordinator = useMemo(() => {
-    if (externalCoordinator) {
-      return null;
-    }
-    return createCrossViewCoordinator({
-      surface: 'popup',
-      runtime: resolvedChromeApi?.runtime ?? null,
-      storageArea: resolvedChromeApi?.storage?.local ?? null,
-    });
-  }, [externalCoordinator, resolvedChromeApi]);
-
-  const coordinator = externalCoordinator ?? ownedCoordinator!;
+  const coordinator = useCrossViewCoordinator(externalCoordinator, {
+    surface: 'popup',
+    runtime: resolvedChromeApi?.runtime ?? null,
+    storageArea: resolvedChromeApi?.storage?.local ?? null,
+  });
 
   const [snapshot, setSnapshot] = useState<CrossViewSnapshot>(() => coordinator.getSnapshot());
   const [activeTab, setActiveTab] = useState<ActiveTabState>(INITIAL_TAB_STATE);
@@ -365,19 +378,24 @@ export function PopupApp({
   const [includePageExcerpt, setIncludePageExcerpt] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [statusTone, setStatusTone] = useState<ExtensionStatusTone>('neutral');
+  const prevVaultLockedRef = useRef<boolean>(snapshot.vaultLocked);
 
   useEffect(() => {
     setSnapshot(coordinator.getSnapshot());
-    const unsubscribe = coordinator.subscribe(next => {
+    return coordinator.subscribe(next => {
       setSnapshot(next);
     });
-    return () => {
-      unsubscribe();
-      ownedCoordinator?.dispose();
-    };
-  }, [coordinator, ownedCoordinator]);
+  }, [coordinator]);
 
-  useExtensionThemeSync({
+  useEffect(() => {
+    if (!prevVaultLockedRef.current && snapshot.vaultLocked) {
+      setQuestion('');
+      setIncludePageExcerpt(false);
+    }
+    prevVaultLockedRef.current = snapshot.vaultLocked;
+  }, [snapshot.vaultLocked]);
+
+  const { themePreference, resolvedTheme } = useExtensionThemeSync({
     coordinator,
     surface: 'popup',
   });
@@ -420,7 +438,7 @@ export function PopupApp({
     coordinator.broadcastDeviceOnly(nextDeviceOnly);
     setStatus(
       nextDeviceOnly
-        ? 'Device Only enabled (0 network egress)'
+        ? 'Device Only active (zero network egress)'
         : 'Hybrid Ready enabled (online opt-in unlocked)',
       nextDeviceOnly ? 'privacy' : 'neutral',
     );
@@ -465,11 +483,7 @@ export function PopupApp({
 
       const result = await sendRuntimeMessage(resolvedChromeApi, message);
       if (!result.ok) {
-        if (result.errorCode === 'RESTRICTED_ORIGIN') {
-          setStatus(RESTRICTED_TAB_HINT, 'warning');
-        } else {
-          setStatus(result.message ?? 'Unable to clip active tab right now', 'warning');
-        }
+        setStatus(formatPopupClipError(result.errorCode, result.message), 'warning');
         return;
       }
 
@@ -574,6 +588,10 @@ export function PopupApp({
     <div
       className="vl-ext-popup-shell"
       data-ext-surface="popup"
+      data-theme={resolvedTheme}
+      data-theme-preference={themePreference}
+      data-device-only={snapshot.deviceOnly ? 'true' : 'false'}
+      data-vault-locked={snapshot.vaultLocked ? 'true' : 'false'}
       data-testid="popup-app-shell"
     >
       <ExtensionSurfaceBar
@@ -583,6 +601,7 @@ export function PopupApp({
         statusMessage={statusMessage}
         statusTone={statusTone}
         busy={busy}
+        clipDisabled={!canClipActiveTab}
         onToggleDeviceOnly={handleToggleDeviceOnly}
         onClipPage={() => {
           void handleClipAction('page');
@@ -595,6 +614,7 @@ export function PopupApp({
       />
 
       <main className="vl-ext-popup-main">
+        <h1 className="vl-ext-sr-only">VaultLens Quick Actions</h1>
         {isRestrictedTab ? (
           <div
             role="note"
@@ -670,10 +690,10 @@ export function PopupApp({
               </span>
               <span className="vl-ext-popup-card-body">
                 <span className="vl-ext-popup-card-title">
-                  Extract Page Table -&gt; CSV Analytics
+                  Extract Page Table &rarr; CSV Analytics
                 </span>
                 <span className="vl-ext-popup-card-desc">
-                  Convert HTML table to formula-safe CSV for DuckDB analysis
+                  Convert HTML table to formula-safe CSV for local analytics
                 </span>
               </span>
             </button>

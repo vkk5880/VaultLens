@@ -306,9 +306,15 @@ export async function signInWithChromeIdentity(
     }
 
     if (options.isDeviceOnly()) {
+      if (acquiredAccessToken && identity.removeCachedAuthToken) {
+        await identity.removeCachedAuthToken({ token: acquiredAccessToken }).catch(() => undefined);
+      }
       throw new Error('POLICY_DENIED');
     }
     if (options.signal?.aborted) {
+      if (acquiredAccessToken && identity.removeCachedAuthToken) {
+        await identity.removeCachedAuthToken({ token: acquiredAccessToken }).catch(() => undefined);
+      }
       return { status: 'cancelled' };
     }
 
