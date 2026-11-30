@@ -32,7 +32,7 @@ export function permits(input: unknown, secret: boolean, operation: PolicyOperat
   case 'reveal': case 'mutate': return scope.humanConfirmed===true;
   case 'model-read': case 'index': return scope.capabilityVerified===true;
   case 'cloud-ai': case 'live':
-   return p.storage==='NORMAL'&&p.egress!=='NEVER'&&scope.chatLocalOnly===false&&
+   return p.storage==='NORMAL'&&p.egress==='APPROVED_CLOUD'&&scope.chatLocalOnly===false&&
     scope.publicReviewed===true&&scope.capabilityVerified===true;
   case 'ciphertext-sync':
    return p.sync==='CIPHERTEXT_OPT_IN'&&scope.ciphertextVerified===true&&scope.ciphertextOptIn===true&&scope.capabilityVerified===true;

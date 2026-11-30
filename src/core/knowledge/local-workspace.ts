@@ -84,6 +84,8 @@ import {policy} from '../contracts/domain';
 import type {Source} from '../contracts/domain';
 import {allowsNormalPolicyChange} from '../policy/policy-change';
 import type {NormalPermission,PolicyChangeReview} from '../policy/policy-change';
+import {readServerCloudModels} from '../policy/server-models-and-privacy';
+import type {OfflineDownloadProgress} from '../policy/server-models-and-privacy';
 
 export interface AnalyticsCsvExportReview{
  readonly filename:string;
@@ -270,12 +272,14 @@ export class LocalWorkspace {
    const before=await this.repo.read(ctx,id);
    if(!before||before.metadata.revision!==expected||!['note','chat'].includes(before.metadata.kind)||before.metadata.lineage.length)
     throw new Error('CONFLICT');
-   const old=before.metadata.policy,changed=old.egress!=='CIPHERTEXT_ONLY'||old.sync!=='CIPHERTEXT_OPT_IN';
+   const old=before.metadata.policy;
+   const nextEgress=old.egress==='APPROVED_CLOUD'?'APPROVED_CLOUD':'CIPHERTEXT_ONLY';
+   const changed=old.egress!==nextEgress||old.sync!=='CIPHERTEXT_OPT_IN';
    const value=normalRecord.parse({...before,metadata:{...before.metadata,revision:expected+1,updatedAt:new Date().toISOString(),
-    policy:changed?{storage:'NORMAL',egress:'CIPHERTEXT_ONLY',sync:'CIPHERTEXT_OPT_IN',version:old.version+1}:old}});
+    policy:changed?{storage:'NORMAL',egress:nextEgress,sync:'CIPHERTEXT_OPT_IN',version:old.version+1}:old}});
    const review=await this.online.sync.prepareNormal(value,secret,true);
    this.syncReviews.set(ctx.operationId,review);
-   if(changed)this.policyReviews.set(ctx.operationId,{confirmed:true,independentPublic:false,ciphertextOptIn:true});
+   if(changed)this.policyReviews.set(ctx.operationId,{confirmed:true,independentPublic:nextEgress==='APPROVED_CLOUD',ciphertextOptIn:true});
    try{return await this.repo.saveWithSync(ctx,value,expected,review.prepared,changed);}
    finally{this.syncReviews.delete(ctx.operationId);this.policyReviews.delete(ctx.operationId);}
   });
@@ -428,11 +432,11 @@ export class LocalWorkspace {
   return Object.freeze({epoch:state.epoch,dbVersion:this.db.verno,acknowledged:state.strict&&this.strictState==='STRICT_READY'&&!this.lifetime.signal.aborted,
    activeJobs:Math.max(before,busy()),pendingWrites:state.pendingWrites});
  }
- async prepareOffline(explicit:boolean,signal:AbortSignal){
+ async prepareOffline(explicit:boolean,signal:AbortSignal,onProgress?:(progress:OfflineDownloadProgress)=>void){
   if(signal.aborted||this.localWorkBusy||this.inferenceBusy||this.online.busy||this.preparingOffline||this.vaultOpening||this.vault?.busy||this.lifetime.signal.aborted)throw new Error('BUSY');
   this.preparingOffline=true;
   if(this.vault?.snapshot().unlocked)try{await this.vault.lock();}catch{this.preparingOffline=false;throw new Error('POLICY_DENIED');}
-  this.setupTask=this.online.prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]));
+  this.setupTask=(this.online as unknown as {prepare(e:boolean,s:AbortSignal,p?:(info:OfflineDownloadProgress)=>void):Promise<void>}).prepare(explicit,AbortSignal.any([signal,this.lifetime.signal]),onProgress);
   try{return await this.setupTask;}
   finally{this.preparingOffline=false;this.setupTask=undefined;}
  }
@@ -659,7 +663,10 @@ export class LocalWorkspace {
  get cloudGroundingAvailable(){return this.online.cloudAvailable&&!!this.release?.inference?.cloud?.web;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
  get verifiedCloudModels():readonly string[]{
-  return this.release?.inference?.cloud?.models??['gemini-3-flash-preview','gemini-3.1-flash-lite-preview','gemini-3.1-pro-preview'];
+  return readServerCloudModels().models;
+ }
+ get serverDefaultCloudModel():string{
+  return readServerCloudModels().defaultModel;
  }
  get configRefreshAvailable(){return this.online.configRefreshAvailable;}
  get exportActive(){return this.online.backupActive;}
@@ -767,18 +774,18 @@ export class LocalWorkspace {
    if(!termMatched&&!listIntent)continue;
 
    const egress=meta.policy.egress;
-   if(egress!=='NEVER'){
+   if(egress==='APPROVED_CLOUD'){
     matchedApprovedCount++;
     continue;
    }
-   if(egress==='NEVER'){
+   if(egress==='NEVER'||egress==='CIPHERTEXT_ONLY'){
     if(approvedOnlyCue&&!contentTermMatch)continue;
     const originalExcerpt=buildExcerpt(bodyText||row.payload.title);
     const redacted=redactSensitiveText(originalExcerpt,extraOmissions);
     protectedMatches.push({
      id:meta.id,
      title:row.payload.title||'Untitled record',
-     tier:'DEVICE_ONLY',
+     tier:egress==='CIPHERTEXT_ONLY'?'ENCRYPTED_SYNC':'DEVICE_ONLY',
      originalExcerpt,
      sanitizedExcerpt:redacted.redacted,
      removedFindings:redacted.findings,
@@ -1157,8 +1164,9 @@ export class LocalWorkspace {
   this.changed();return receipt;
  }
  async createChatWithOptions(options?:{title?:string;promptForTitle?:string;firstPrompt?:string;egress?:'NEVER'|'CIPHERTEXT_ONLY'|'APPROVED_CLOUD';egressPolicy?:'NEVER'|'CIPHERTEXT_ONLY'|'APPROVED_CLOUD';policy?:{egress?:'NEVER'|'CIPHERTEXT_ONLY'|'APPROVED_CLOUD';sync?:'NEVER'|'CIPHERTEXT_OPT_IN'};sync?:'NEVER'|'CIPHERTEXT_OPT_IN'}){
-  const egress=options?.egress??options?.egressPolicy??options?.policy?.egress??'NEVER';
-  const sync=options?.sync??options?.policy?.sync??(egress==='CIPHERTEXT_ONLY'?'CIPHERTEXT_OPT_IN':'NEVER');
+  const rawEgress=options?.egress??options?.egressPolicy??options?.policy?.egress??'NEVER';
+  const sync=options?.sync??options?.policy?.sync??(rawEgress==='CIPHERTEXT_ONLY'?'CIPHERTEXT_OPT_IN':'NEVER');
+  const egress=rawEgress==='NEVER'&&sync==='CIPHERTEXT_OPT_IN'?'CIPHERTEXT_ONLY':rawEgress;
   if(!policy.safeParse({storage:'NORMAL',egress,sync,version:1}).success){
    throw new Error('POLICY_DENIED');
   }

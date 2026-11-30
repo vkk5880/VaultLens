@@ -59,7 +59,7 @@ export async function eligibleSourcesCurrent(db:KnowledgeDb,ctx:OperationContext
     if(checked.has(ref.id))continue;
     if(checked.size>=128)return false;
     const meta=row.value.metadata;
-    if(meta.kind==='secret'||meta.state!=='active'||meta.policy.storage!=='NORMAL'||meta.policy.egress==='NEVER')return false;
+    if(meta.kind==='secret'||meta.state!=='active'||meta.policy.storage!=='NORMAL'||meta.policy.egress!=='APPROVED_CLOUD')return false;
     const transition=await db.mutationJournal.where('[profileId+id]').equals([ref.profileId,ref.id])
      .filter(j=>j.kind==='transition'&&j.state!=='CLEANED').first();
     if(transition)return false;
@@ -68,7 +68,7 @@ export async function eligibleSourcesCurrent(db:KnowledgeDb,ctx:OperationContext
    const rootRow=await db.normalRecords.get([root.profileId,root.id]);
    if(!rootRow)return false;
    const effective=await currentLineage(db,rootRow.value.metadata);
-   if(!effective||effective.storage!=='NORMAL'||effective.egress==='NEVER')return false;
+   if(!effective||effective.storage!=='NORMAL'||effective.egress!=='APPROVED_CLOUD')return false;
   }
   return !ctx.signal.aborted&&performance.now()<ctx.deadline&&await readEpoch(db)===ctx.policyEpoch;
  }catch{return false;}
