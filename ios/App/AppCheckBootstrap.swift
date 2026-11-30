@@ -12,6 +12,7 @@ public enum AppCheckFactoryKind: String, Codable, CaseIterable, Sendable, Equata
 ///
 /// Prefers Apple `AppAttestProvider` on supported iOS 14.0+ hardware and falls back cleanly
 /// to `DeviceCheckProvider` when `AppAttestProvider` is unavailable.
+@objc(ReleaseAppCheckProviderFactory)
 public final class ReleaseAppCheckProviderFactory: NSObject, AppCheckProviderFactory {
     public override init() {
         super.init()

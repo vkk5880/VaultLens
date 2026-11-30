@@ -193,7 +193,7 @@ public final class FirestoreSyncStore: SyncTransportStore, @unchecked Sendable {
         for _ in 0..<3 {
             let txResult: Any?
             do {
-                txResult = try await db.runTransaction({ (transaction, errorPointer) -> sending Any? in
+                txResult = try await db.runTransaction({ (transaction, errorPointer) -> Any? in
                     let settingsSnap: DocumentSnapshot
                     let keySnap: DocumentSnapshot
                     let deviceSnap: DocumentSnapshot
@@ -387,7 +387,7 @@ public final class FirestoreSyncStore: SyncTransportStore, @unchecked Sendable {
 
         let encodedOutcomeData: Any?
         do {
-            encodedOutcomeData = try await db.runTransaction({ (transaction, errorPointer) -> sending Any? in
+            encodedOutcomeData = try await db.runTransaction({ (transaction, errorPointer) -> Any? in
                 let existingOpSnap: DocumentSnapshot
                 let existingRecSnap: DocumentSnapshot
                 do {
@@ -533,7 +533,7 @@ public final class FirestoreSyncStore: SyncTransportStore, @unchecked Sendable {
 
         let stageOneResult: Any?
         do {
-            stageOneResult = try await db.runTransaction({ (transaction, errorPointer) -> sending Any? in
+            stageOneResult = try await db.runTransaction({ (transaction, errorPointer) -> Any? in
                 let settingsSnap: DocumentSnapshot
                 let recSnap: DocumentSnapshot
                 let cleanupSnap: DocumentSnapshot
@@ -626,7 +626,7 @@ public final class FirestoreSyncStore: SyncTransportStore, @unchecked Sendable {
         }
 
         do {
-            _ = try await db.runTransaction({ (transaction, errorPointer) -> sending Any? in
+            _ = try await db.runTransaction({ (transaction, errorPointer) -> Any? in
                 let cleanupSnap: DocumentSnapshot
                 let recSnap: DocumentSnapshot
                 do {
@@ -660,7 +660,7 @@ public final class FirestoreSyncStore: SyncTransportStore, @unchecked Sendable {
 
         let result: Any?
         do {
-            result = try await db.runTransaction({ (transaction, errorPointer) -> sending Any? in
+            result = try await db.runTransaction({ (transaction, errorPointer) -> Any? in
                 let settingsSnap: DocumentSnapshot
                 do {
                     settingsSnap = try transaction.getDocument(settingsRef)

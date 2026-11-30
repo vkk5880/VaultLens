@@ -36,7 +36,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vaultlens.ios
-        PRODUCT_NAME: VaultLens
+        PRODUCT_NAME: VaultLensApp
+        PRODUCT_MODULE_NAME: VaultLensApp
         MARKETING_VERSION: 0.1.0
         CURRENT_PROJECT_VERSION: 1
         SWIFT_VERSION: "5.0"
@@ -44,6 +45,9 @@ targets:
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: Config/VaultLens.entitlements
         ENABLE_USER_SCRIPT_SANDBOXING: YES
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: YES
     dependencies:
       - package: VaultLensKit
         product: VaultLensContracts
