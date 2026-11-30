@@ -191,6 +191,13 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
       const chatRegion = host.querySelector('section[aria-label="Local chat history"]');
       expect(chatRegion).not.toBeNull();
       expect(host.querySelector('[aria-label="Chat starter prompts"]')).not.toBeNull();
+      const plusBtn = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Attach and tools"]',
+      )!;
+      expect(plusBtn).not.toBeNull();
+      await act(async () => {
+        plusBtn.click();
+      });
       const togglesGroup = host.querySelector('[aria-label="Chat data, scan, and sync toggles"]');
       expect(togglesGroup).not.toBeNull();
       expect(togglesGroup?.textContent).toContain('Saved data');
@@ -223,10 +230,10 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
       expect(workspace.draft).not.toHaveBeenCalled();
 
       // Submitting first prompt via unified Send materializes, notifies parent, answers, and auto-names
-      const sendBtn = Array.from(host.querySelectorAll('button')).find(
-        btn => btn.textContent?.trim() === 'Send',
-      ) as HTMLButtonElement;
-      expect(sendBtn).toBeDefined();
+      const sendBtn = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Send"]',
+      )!;
+      expect(sendBtn).not.toBeNull();
       expect(sendBtn.disabled).toBe(false);
 
       await act(async () => {

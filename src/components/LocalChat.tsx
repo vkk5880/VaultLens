@@ -526,6 +526,8 @@ export function LocalChat({
   const [vaultPassphrase, setVaultPassphrase] = useState('');
   const [vaultUnlockBusy, setVaultUnlockBusy] = useState(false);
   const [vaultUnlockError, setVaultUnlockError] = useState('');
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const liveAbortRef = useRef<AbortController | null>(null);
   const active = useRef<AbortController | null>(null);
   const generatingKindRef = useRef<'local' | 'cloud' | null>(null);
@@ -552,6 +554,26 @@ export function LocalChat({
   onClearFollowUpRef.current = onClearFollowUp;
   const isPinnedToBottom = useRef(true);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+
+  useEffect(() => {
+    if (!plusMenuOpen) return;
+    function onPointerDown(event: MouseEvent) {
+      if (plusMenuRef.current && !plusMenuRef.current.contains(event.target as Node)) {
+        setPlusMenuOpen(false);
+      }
+    }
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setPlusMenuOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [plusMenuOpen]);
 
   const cachedLiveSnapRef = useRef<ReturnType<LocalWorkspace['liveSnapshot']> | null>(null);
   const liveSubscribe = useCallback(
@@ -2495,11 +2517,22 @@ export function LocalChat({
                 ) : null}
               </>
             )}
-            <UiStatusPill
-              tone={isEphemeral ? 'neutral' : 'privacy'}
-              icon={isEphemeral ? 'note' : 'check'}
-              label={isEphemeral ? 'New unsaved chat' : `Saved · rev ${revision}`}
-            />
+            <span
+              className={
+                isDirectCloudMode || isCloudRoute
+                  ? 'vl-header-model-pill vl-header-model-pill--cloud'
+                  : 'vl-header-model-pill vl-header-model-pill--local'
+              }
+            >
+              <span className="vl-header-model-pill__dot" aria-hidden="true" />
+              <span>
+                {onlyDeviceMode || effectiveMode === 'prefer-device'
+                  ? 'Nano 4'
+                  : effectiveMode === 'auto' && nano4Ready
+                    ? 'Auto · Nano 4'
+                    : selectedCloudModel || 'Cloud AI'}
+              </span>
+            </span>
           </div>
 
           <div className="vl-chat-header__meta">
@@ -2683,13 +2716,16 @@ export function LocalChat({
       >
         <div className="vl-container vl-chat-stream">
           {visible.length === 0 && !partial && (
-            <section className="vl-card vl-chat-empty" aria-label="Chat starter prompts">
+            <section className="vl-chat-empty" aria-label="Chat starter prompts">
+              <div className="vl-chat-empty__emblem" aria-hidden="true">
+                <UiIcon name="chat" size={24} />
+              </div>
               <div className="vl-chat-empty__copy">
-                <h4 className="vl-heading-card">Start a private conversation</h4>
-                <p className="vl-text-meta">
+                <h2 className="vl-chat-empty__title">How can I help you today?</h2>
+                <p className="vl-chat-empty__subtitle">
                   {localReady
-                    ? 'Choose a starter prompt to send on device, or type your own message below.'
-                    : 'Choose a starter prompt to load into the composer, or type your own message below.'}
+                    ? 'Private on-device Gemini Nano 4 is ready, or switch to Cloud AI anytime.'
+                    : 'Ask anything, attach documents, or choose a hybrid AI model below.'}
                 </p>
               </div>
               <div className="vl-chat-starter-chips">
@@ -2697,12 +2733,24 @@ export function LocalChat({
                   <button
                     key={chip.id}
                     type="button"
-                    className="vl-chip vl-chat-starter-chip"
+                    className="vl-chat-starter-chip"
                     disabled={blocked || !ready}
                     onClick={() => handleStarterPrompt(chip)}
                   >
-                    <UiIcon name={chip.useTools ? 'search' : 'chat'} size={14} />
-                    <span>{chip.label}</span>
+                    <div className="vl-chat-starter-chip__top">
+                      <span
+                        className={
+                          chip.useTools
+                            ? 'vl-chat-starter-chip__tag vl-chat-starter-chip__tag--data'
+                            : 'vl-chat-starter-chip__tag vl-chat-starter-chip__tag--general'
+                        }
+                      >
+                        {chip.useTools ? 'Workspace Data' : 'Quick Prompt'}
+                      </span>
+                      <UiIcon name="chevron" direction="right" size={14} />
+                    </div>
+                    <p className="vl-chat-starter-chip__title">{chip.label}</p>
+                    <p className="vl-chat-starter-chip__desc">{chip.prompt}</p>
                   </button>
                 ))}
               </div>
@@ -2927,23 +2975,6 @@ export function LocalChat({
             </div>
           )}
 
-          <UiTextarea
-            ref={composerTextareaRef}
-            label="Draft"
-            placeholder="Message Firebase AI Logic or ask across your saved notes…"
-            value={draft}
-            onChange={e => updateDraft(e.target.value)}
-            onKeyDown={handleComposerKeyDown}
-            minRows={2}
-            maxHeight={200}
-            maxLength={CHAT_DRAFT_LIMIT}
-            disabled={!ready || blocked}
-            fieldClassName="vl-composer__field"
-            className="vl-composer__textarea"
-            helperText={promptHelper}
-            error={promptError}
-          />
-
           <input
             ref={fileInputRef}
             type="file"
@@ -2989,118 +3020,201 @@ export function LocalChat({
             </div>
           )}
 
-          <div
-            className="vl-composer__toggles"
-            role="group"
-            aria-label="Chat data, scan, and sync toggles"
-          >
-            <UiSwitch
-              label="Saved data"
-              checked={tools}
-              disabled={!ready || blocked}
-              onCheckedChange={setTools}
-              className="vl-composer__switch"
-            />
-            <UiSwitch
-              label="Scan docs"
-              checked={docScanMode === 'scan'}
-              disabled={!ready || blocked}
-              onCheckedChange={checked => {
-                docScanTouchedRef.current = true;
-                setDocScanMode(checked ? 'scan' : 'none');
-              }}
-              className="vl-composer__switch"
-            />
-            <UiSwitch
-              label="Encrypted sync"
-              checked={syncChoice === 'CIPHERTEXT_OPT_IN'}
-              disabled={blocked || policySaving}
-              onCheckedChange={checked =>
-                void handleTwoAxisPolicyChange(
-                  activeChatTwoAxis.aiAccess,
-                  checked ? 'ENCRYPTED_CLOUD' : 'LOCAL_ONLY',
-                )
-              }
-              className="vl-composer__switch"
-            />
-          </div>
+          <UiTextarea
+            ref={composerTextareaRef}
+            label="Draft"
+            placeholder="Message VaultLens…"
+            value={draft}
+            onChange={e => updateDraft(e.target.value)}
+            onKeyDown={handleComposerKeyDown}
+            minRows={1}
+            maxHeight={176}
+            maxLength={CHAT_DRAFT_LIMIT}
+            disabled={!ready || blocked}
+            fieldClassName="vl-composer__field"
+            className="vl-composer__textarea"
+            helperText={promptHelper}
+            error={promptError}
+          />
 
-          <div
-            className="vl-composer__tools-bar"
-            role="group"
-            aria-label="Attachment and AI visual tools"
-          >
-            <div className="vl-composer__tools-chips">
+          <div className="vl-composer__toolbar">
+            <div className="vl-composer__left">
+              <div className="vl-plus-menu" ref={plusMenuRef}>
+                <button
+                  type="button"
+                  className={
+                    plusMenuOpen
+                      ? 'vl-plus-btn vl-plus-btn--open'
+                      : 'vl-plus-btn'
+                  }
+                  aria-haspopup="dialog"
+                  aria-expanded={plusMenuOpen}
+                  aria-label="Attach and tools"
+                  title="Attach & Tools"
+                  disabled={!ready || blocked}
+                  onClick={() => setPlusMenuOpen(prev => !prev)}
+                >
+                  <UiIcon name="plus" size={16} />
+                </button>
+
+                {plusMenuOpen ? (
+                  <div
+                    className="vl-plus-popover"
+                    role="dialog"
+                    aria-label="Attachments, privacy toggles, and visual tools"
+                  >
+                    <button
+                      type="button"
+                      className="vl-plus-popover__item"
+                      disabled={!ready || blocked}
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        fileInputRef.current?.click();
+                      }}
+                    >
+                      <span className="vl-plus-popover__icon">
+                        <UiIcon name="document" size={16} />
+                      </span>
+                      <span className="vl-plus-popover__text">
+                        <span className="vl-plus-popover__title">Upload file or document</span>
+                        <span className="vl-plus-popover__desc">PDF, text, CSV, JSON, or code</span>
+                      </span>
+                    </button>
+
+                    <div
+                      className="vl-plus-popover__section"
+                      role="group"
+                      aria-label="Chat data, scan, and sync toggles"
+                    >
+                      <div className="vl-plus-popover__heading">Privacy &amp; Data</div>
+                      <UiSwitch
+                        label="Saved data"
+                        checked={tools}
+                        disabled={!ready || blocked}
+                        onCheckedChange={setTools}
+                        className="vl-composer__switch"
+                      />
+                      <UiSwitch
+                        label="Scan docs"
+                        checked={docScanMode === 'scan'}
+                        disabled={!ready || blocked}
+                        onCheckedChange={checked => {
+                          docScanTouchedRef.current = true;
+                          setDocScanMode(checked ? 'scan' : 'none');
+                        }}
+                        className="vl-composer__switch"
+                      />
+                      <UiSwitch
+                        label="Encrypted sync"
+                        checked={syncChoice === 'CIPHERTEXT_OPT_IN'}
+                        disabled={blocked || policySaving}
+                        onCheckedChange={checked =>
+                          void handleTwoAxisPolicyChange(
+                            activeChatTwoAxis.aiAccess,
+                            checked ? 'ENCRYPTED_CLOUD' : 'LOCAL_ONLY',
+                          )
+                        }
+                        className="vl-composer__switch"
+                      />
+                    </div>
+
+                    <div className="vl-plus-popover__section">
+                      <div className="vl-plus-popover__heading">Visual Tools</div>
+                      <div className="vl-plus-popover__tools">
+                        {MAIN_CHAT_TOOL_ACTIONS.filter(action => action.id !== 'workspace-rag').map(
+                          action => {
+                            const isActive =
+                              action.id === 'graph' ||
+                              action.id === 'table' ||
+                              action.id === 'diagram'
+                                ? visualTools[action.id]
+                                : false;
+                            return (
+                              <button
+                                key={action.id}
+                                type="button"
+                                aria-pressed={isActive}
+                                className={
+                                  isActive
+                                    ? 'vl-chip vl-selected vl-composer__tool-action'
+                                    : 'vl-chip vl-composer__tool-action'
+                                }
+                                disabled={!ready || blocked}
+                                onClick={() => handleMainToolAction(action)}
+                              >
+                                <UiIcon name={action.icon} size={14} />
+                                <span>{action.label}</span>
+                              </button>
+                            );
+                          },
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
               <button
                 type="button"
+                aria-pressed={tools}
                 className={
-                  attachedFiles.length > 0
-                    ? 'vl-chip vl-selected vl-composer__tool-action'
-                    : 'vl-chip vl-composer__tool-action'
+                  tools
+                    ? 'vl-pill-toggle vl-pill-toggle--active-sky'
+                    : 'vl-pill-toggle'
                 }
                 disabled={!ready || blocked}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => setTools(prev => !prev)}
               >
-                <UiIcon name="plus" size={14} />
-                <span>Attach doc</span>
+                <UiIcon name="search" size={14} />
+                <span>Saved data</span>
               </button>
 
-              {MAIN_CHAT_TOOL_ACTIONS.filter(action => action.id !== 'workspace-rag').map(
-                action => {
-                  const isActive =
-                    action.id === 'graph' || action.id === 'table' || action.id === 'diagram'
-                      ? visualTools[action.id]
-                      : false;
-                  return (
-                    <button
-                      key={action.id}
-                      type="button"
-                      aria-pressed={isActive}
-                      className={
-                        isActive
-                          ? 'vl-chip vl-selected vl-composer__tool-action'
-                          : 'vl-chip vl-composer__tool-action'
-                      }
-                      disabled={!ready || blocked}
-                      onClick={() => handleMainToolAction(action)}
-                    >
-                      <UiIcon name={action.icon} size={14} />
-                      <span>{action.label}</span>
-                    </button>
-                  );
-                },
-              )}
+              <button
+                type="button"
+                aria-pressed={docScanMode === 'scan'}
+                className={
+                  docScanMode === 'scan'
+                    ? 'vl-pill-toggle vl-pill-toggle--active-emerald'
+                    : 'vl-pill-toggle'
+                }
+                disabled={!ready || blocked}
+                onClick={() => {
+                  docScanTouchedRef.current = true;
+                  setDocScanMode(prev => (prev === 'scan' ? 'none' : 'scan'));
+                }}
+              >
+                <UiIcon name="shield" size={14} />
+                <span>{docScanMode === 'scan' ? 'Scan docs' : 'Direct send'}</span>
+              </button>
 
-              <div className="vl-composer__voice-inline">
-                <VoiceControls
-                  workspace={workspace}
-                  id={id}
-                  revision={revision}
-                  lastResponse={
-                    visible
-                      .filter(t => t.role === 'assistant' && t.status === 'complete')
-                      .at(-1)?.id
-                  }
-                  disabled={!ready || busy || cloudActive || setup || !!proposal}
-                  onTranscript={text => {
-                    draftDirtyForRev.current = true;
-                    setDraft(old =>
-                      [old, text].filter(Boolean).join(' ').slice(0, CHAT_DRAFT_LIMIT),
-                    );
-                    setFork(old =>
-                      old?.regenerateUserId !== undefined ? { parentId: old.parentId } : old,
-                    );
-                  }}
-                />
-              </div>
+              {MAIN_CHAT_TOOL_ACTIONS.filter(
+                action =>
+                  (action.id === 'graph' ||
+                    action.id === 'table' ||
+                    action.id === 'diagram') &&
+                  visualTools[action.id],
+              ).map(action => (
+                <button
+                  key={action.id}
+                  type="button"
+                  className="vl-pill-toggle vl-pill-toggle--active-sky"
+                  disabled={!ready || blocked}
+                  onClick={() => handleMainToolAction(action)}
+                  title={`Disable ${action.label}`}
+                >
+                  <UiIcon name={action.icon} size={14} />
+                  <span>{action.label}</span>
+                  <UiIcon name="close" size={14} />
+                </button>
+              ))}
 
               {canUseInlineLive && (
                 <button
                   type="button"
                   className={
                     showInlineLive
-                      ? 'vl-chip vl-selected vl-composer__tool-action'
-                      : 'vl-chip vl-composer__tool-action'
+                      ? 'vl-pill-toggle vl-pill-toggle--active-emerald'
+                      : 'vl-pill-toggle'
                   }
                   aria-pressed={showInlineLive}
                   disabled={blocked}
@@ -3110,11 +3224,7 @@ export function LocalChat({
                   <span>Live chat</span>
                 </button>
               )}
-            </div>
-          </div>
 
-          <div className="vl-composer__toolbar">
-            <div className="vl-composer__left">
               <ChatControls
                 compact
                 mode={effectiveMode}
@@ -3186,6 +3296,29 @@ export function LocalChat({
             </div>
 
             <div className="vl-composer__right">
+              <div className="vl-composer__voice-inline">
+                <VoiceControls
+                  workspace={workspace}
+                  id={id}
+                  revision={revision}
+                  lastResponse={
+                    visible
+                      .filter(t => t.role === 'assistant' && t.status === 'complete')
+                      .at(-1)?.id
+                  }
+                  disabled={!ready || busy || cloudActive || setup || !!proposal}
+                  onTranscript={text => {
+                    draftDirtyForRev.current = true;
+                    setDraft(old =>
+                      [old, text].filter(Boolean).join(' ').slice(0, CHAT_DRAFT_LIMIT),
+                    );
+                    setFork(old =>
+                      old?.regenerateUserId !== undefined ? { parentId: old.parentId } : old,
+                    );
+                  }}
+                />
+              </div>
+
               <UiMenu
                 label="More actions"
                 triggerVariant="outline"
@@ -3220,9 +3353,11 @@ export function LocalChat({
               />
 
               {isLocalGenerating ? (
-                <UiButton
-                  variant="destructive"
-                  icon="stop"
+                <button
+                  type="button"
+                  className="vl-stop-circle-btn"
+                  aria-label="Stop"
+                  title="Stop generating"
                   onClick={() => {
                     const lease = active.current;
                     active.current = null;
@@ -3239,18 +3374,20 @@ export function LocalChat({
                     setStatus('Stop requested. Any already committed response remains saved.');
                   }}
                 >
-                  Stop
-                </UiButton>
+                  <UiIcon name="stop" size={14} />
+                </button>
               ) : isDirectCloudMode ? (
-                <UiButton
-                  variant="primary"
-                  icon="cloud"
-                  busy={inspectingCloud}
+                <button
+                  type="button"
+                  className="vl-send-circle-btn"
+                  aria-label="Send"
+                  title="Send message"
                   disabled={
                     blocked ||
                     !ready ||
                     !hostIdle ||
                     !hasSendableInput ||
+                    inspectingCloud ||
                     effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
                   }
                   onClick={() =>
@@ -3265,21 +3402,25 @@ export function LocalChat({
                     )
                   }
                 >
-                  Send
-                </UiButton>
+                  <UiIcon name="chevron" direction="up" size={16} />
+                </button>
               ) : isCloudRoute ? (
-                <UiButton
-                  variant="primary"
-                  icon="cloud"
+                <button
+                  type="button"
+                  className="vl-send-circle-btn"
+                  aria-label="Send"
+                  title="Send message"
                   disabled={blocked || !ready}
                   onClick={() => setAdvancedCloudOpen(true)}
                 >
-                  Send
-                </UiButton>
+                  <UiIcon name="chevron" direction="up" size={16} />
+                </button>
               ) : canAnswerLocally ? (
-                <UiButton
-                  variant="primary"
-                  icon="shield"
+                <button
+                  type="button"
+                  className="vl-send-circle-btn"
+                  aria-label="Send"
+                  title="Send message"
                   disabled={
                     blocked ||
                     !localReady ||
@@ -3298,12 +3439,14 @@ export function LocalChat({
                     )
                   }
                 >
-                  Send
-                </UiButton>
+                  <UiIcon name="chevron" direction="up" size={16} />
+                </button>
               ) : (
-                <UiButton
-                  variant="primary"
-                  icon="check"
+                <button
+                  type="button"
+                  className="vl-send-circle-btn"
+                  aria-label="Send"
+                  title="Save message"
                   disabled={
                     !ready ||
                     blocked ||
@@ -3312,8 +3455,8 @@ export function LocalChat({
                   }
                   onClick={handleSaveMessage}
                 >
-                  Send
-                </UiButton>
+                  <UiIcon name="chevron" direction="up" size={16} />
+                </button>
               )}
             </div>
           </div>
