@@ -60,6 +60,7 @@ import { PersistentIndex } from './persistent-index';
 import { canUse } from '../contracts/capabilities';
 import type { Capability } from '../contracts/capabilities';
 import {WorkspaceInference} from '../ai/workspace-inference';
+import {deriveSmartTitleSync,isPlaceholderTitle,refineTitleWithModel} from '../ai/auto-title';
 import type {ComposerMode} from '../ai/route-policy';
 import type {ExecutionTrace} from '../ai/execution-trace';
 import type {LocalAnswer} from '../ai/workspace-inference';
@@ -73,6 +74,7 @@ import {repairCanonicalBudget} from '../storage/canonical-budget';
 import {authorizeResolved} from '../policy/engine';
 import {allowsTransfer} from '../policy/transfer';
 import type {DispatchOutcome} from '../policy/dispatch';
+import {policy} from '../contracts/domain';
 import type {Source} from '../contracts/domain';
 import {allowsNormalPolicyChange} from '../policy/policy-change';
 import type {NormalPermission,PolicyChangeReview} from '../policy/policy-change';
@@ -195,6 +197,17 @@ export class LocalWorkspace {
  syncSubscribe=(listener:()=>void)=>this.online.sync.subscribe(listener);
  get syncEnabled(){return this.online.sync.enabled;}
  get syncAccountLabel(){const a=this.online.sync.account;return a?.email??a?.displayName??a?.uid??null;}
+ get syncAccountProfile():{readonly uid:string;readonly email:string|null;readonly displayName:string|null;readonly photoURL?:string|null}|null{
+  const a=this.online.sync.account;
+  if(!a)return null;
+  const withPhoto=a as {readonly photoURL?:string|null};
+  return {
+   uid:a.uid,
+   email:a.email,
+   displayName:a.displayName,
+   ...(withPhoto.photoURL!==undefined?{photoURL:withPhoto.photoURL}:{}),
+  };
+ }
  get onlineAllowed(){return this.online.onlineAllowed;}
  routingStatus(){return this.online.routingStatus();}
  chatAnalyticsResults(id:string,revision:number):ReadonlyMap<string,AnalyticsResult>|undefined{
@@ -789,6 +802,89 @@ export class LocalWorkspace {
  async newChat(title:string){
   const receipt=await this.run('capture',ctx=>createThread(this.repo,ctx,title));
   this.changed();return receipt;
+ }
+ async createChatWithOptions(options?:{title?:string;promptForTitle?:string;egress?:'NEVER'|'CIPHERTEXT_ONLY'|'APPROVED_CLOUD';sync?:'NEVER'|'CIPHERTEXT_OPT_IN'}){
+  const egress=options?.egress??'NEVER';
+  const sync=options?.sync??'NEVER';
+  if(!policy.safeParse({storage:'NORMAL',egress,sync,version:1}).success){
+   throw new Error('POLICY_DENIED');
+  }
+  const resolvedTitle=options?.title?.trim()
+   ?options.title.trim().slice(0,256)
+   :options?.promptForTitle?.trim()
+    ?deriveSmartTitleSync(options.promptForTitle,'chat')
+    :'New chat';
+  const receipt=await this.newChat(resolvedTitle||'New chat');
+  if(egress!=='NEVER'||sync!=='NEVER'){
+   const changed=await this.changePolicy(
+    receipt.id,
+    receipt.revision,
+    1,
+    {egress,sync},
+    {confirmed:true,independentPublic:egress==='APPROVED_CLOUD',ciphertextOptIn:sync==='CIPHERTEXT_OPT_IN'},
+   );
+   return changed.receipt;
+  }
+  return receipt;
+ }
+ async autoNameRecord(id:string,expectedRevision:number,sourceText:string,signal?:AbortSignal):Promise<{title:string;revision:number}|null>{
+  if(this.lifetime.signal.aborted||signal?.aborted||!sourceText.trim())return null;
+  let current:NormalRecord|null=null;
+  try{
+   current=await this.run('retrieve',ctx=>this.repo.read(ctx,id),signal);
+  }catch{
+   return null;
+  }
+  if(!current||current.metadata.revision!==expectedRevision||!['chat','note'].includes(current.metadata.kind))return null;
+  const kind=current.metadata.kind as 'chat'|'note';
+  if(!isPlaceholderTitle(current.payload.title,kind))return null;
+  let nextTitle=deriveSmartTitleSync(sourceText,kind);
+  const inference=this.inference;
+  if(inference&&this.aiState==='ready'&&!this.onlineAllowed&&this.chatAIIdle){
+   try{
+    const opSignal=signal??new AbortController().signal;
+    const refined=await this.withLocalAILease(opSignal,async combined=>{
+     const runtime=this.online.inferenceRuntime();
+     const inferCtx=await runtime.operation('infer',15000,combined);
+     try{
+      return await refineTitleWithModel(sourceText,kind,async(prompt,modelSignal)=>{
+       const res=await inference.device.run(inferCtx,prompt,modelSignal,8000);
+       if(res.observed!=='ON_DEVICE'||res.blocked||res.finish!=='STOP')throw new Error('MODEL_UNAVAILABLE');
+       return res.text;
+      },combined);
+     }finally{
+      runtime.finish(inferCtx);
+     }
+    });
+    if(refined&&!isPlaceholderTitle(refined,kind))nextTitle=refined;
+   }catch{
+    // Retain deterministic title when on-device refinement is unavailable or interrupted.
+   }
+  }
+  const boundedTitle=nextTitle.trim().slice(0,256);
+  if(!boundedTitle||boundedTitle===current.payload.title.trim())return null;
+  if(this.lifetime.signal.aborted||signal?.aborted)return null;
+  try{
+   const receipt=await this.run('mutate',async ctx=>{
+    const latest=await this.repo.read(ctx,id);
+    if(!latest||latest.metadata.revision!==expectedRevision||latest.metadata.kind!==kind)return null;
+    if(!isPlaceholderTitle(latest.payload.title,kind))return null;
+    if(boundedTitle===latest.payload.title.trim())return null;
+    const nextRecord=normalRecord.parse({
+     ...latest,
+     metadata:{...latest.metadata,revision:expectedRevision+1,updatedAt:new Date().toISOString()},
+     payload:{...latest.payload,title:boundedTitle},
+    });
+    return this.repo.save(ctx,nextRecord,expectedRevision);
+   },signal);
+   if(!receipt)return null;
+   this.changed();
+   await this.indexSaved(id,receipt.revision);
+   await this.cleanup(receipt.operationId);
+   return {title:boundedTitle,revision:receipt.revision};
+  }catch{
+   return null;
+  }
  }
  async deferCloudReview(threadId:string,expected:number,mode:ComposerMode,selectedTurns:readonly string[]){
   const intent=cloudIntentSchema.parse({version:1,intent:'review-cloud',mode,tier:'NORMAL',selectedTurns});
