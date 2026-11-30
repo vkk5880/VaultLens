@@ -45,7 +45,7 @@ import {
 } from './ProtectedCloudConfirmDialog';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
 import { UiPasswordInput, UiTextarea } from './UiField';
-import { UiBanner, UiMenu, UiToastStatus } from './UiFeedback';
+import { UiBanner, UiToastStatus } from './UiFeedback';
 import { UiChip, UiStatusPill, UiSwitch } from './UiStatus';
 import type { VisualToolSelection } from '../core/ai/chat-tools-synthesizer';
 import type { VaultAskTarget } from './VaultRecords';
@@ -3150,42 +3150,113 @@ export function LocalChat({
                         )}
                       </div>
                     </div>
+
+                    <div className="vl-plus-popover__section">
+                      <div className="vl-plus-popover__heading">More Options</div>
+                      <div className="vl-plus-popover__tools">
+                        {canUseInlineLive && (
+                          <button
+                            type="button"
+                            className={
+                              showInlineLive
+                                ? 'vl-chip vl-selected vl-composer__tool-action'
+                                : 'vl-chip vl-composer__tool-action'
+                            }
+                            aria-pressed={showInlineLive}
+                            disabled={blocked}
+                            onClick={() => {
+                              setPlusMenuOpen(false);
+                              handleToggleLiveChat();
+                            }}
+                          >
+                            <UiIcon name="mic" size={14} />
+                            <span>Live chat</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="vl-chip vl-composer__tool-action"
+                          disabled={!ready || blocked}
+                          onClick={() => {
+                            setPlusMenuOpen(false);
+                            handleSaveDraft();
+                          }}
+                        >
+                          <UiIcon name="note" size={14} />
+                          <span>Save draft</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="vl-chip vl-composer__tool-action"
+                          disabled={
+                            !ready ||
+                            blocked ||
+                            !draft.trim() ||
+                            fork?.regenerateUserId !== undefined
+                          }
+                          onClick={() => {
+                            setPlusMenuOpen(false);
+                            handleSaveMessage();
+                          }}
+                        >
+                          <UiIcon name="check" size={14} />
+                          <span>Save message</span>
+                        </button>
+                        {isDirectCloudMode && (
+                          <button
+                            type="button"
+                            className={
+                              advancedCloudOpen
+                                ? 'vl-chip vl-selected vl-composer__tool-action'
+                                : 'vl-chip vl-composer__tool-action'
+                            }
+                            aria-pressed={advancedCloudOpen}
+                            disabled={blocked && !advancedCloudOpen}
+                            onClick={() => {
+                              setPlusMenuOpen(false);
+                              setAdvancedCloudOpen(prev => !prev);
+                            }}
+                          >
+                            <UiIcon name="cloud" size={14} />
+                            <span>Reviewed cloud</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </div>
                 ) : null}
               </div>
 
-              <button
-                type="button"
-                aria-pressed={tools}
-                className={
-                  tools
-                    ? 'vl-pill-toggle vl-pill-toggle--active-sky'
-                    : 'vl-pill-toggle'
-                }
-                disabled={!ready || blocked}
-                onClick={() => setTools(prev => !prev)}
-              >
-                <UiIcon name="search" size={14} />
-                <span>Saved data</span>
-              </button>
+              {tools && (
+                <button
+                  type="button"
+                  className="vl-pill-toggle vl-pill-toggle--active-sky"
+                  disabled={!ready || blocked}
+                  onClick={() => setTools(false)}
+                  title="Disable Saved data"
+                >
+                  <UiIcon name="search" size={14} />
+                  <span>Saved data</span>
+                  <UiIcon name="close" size={14} />
+                </button>
+              )}
 
-              <button
-                type="button"
-                aria-pressed={docScanMode === 'scan'}
-                className={
-                  docScanMode === 'scan'
-                    ? 'vl-pill-toggle vl-pill-toggle--active-emerald'
-                    : 'vl-pill-toggle'
-                }
-                disabled={!ready || blocked}
-                onClick={() => {
-                  docScanTouchedRef.current = true;
-                  setDocScanMode(prev => (prev === 'scan' ? 'none' : 'scan'));
-                }}
-              >
-                <UiIcon name="shield" size={14} />
-                <span>{docScanMode === 'scan' ? 'Scan docs' : 'Direct send'}</span>
-              </button>
+              {docScanMode === 'none' && (
+                <button
+                  type="button"
+                  className="vl-pill-toggle vl-pill-toggle--active-emerald"
+                  disabled={!ready || blocked}
+                  onClick={() => {
+                    docScanTouchedRef.current = true;
+                    setDocScanMode('scan');
+                  }}
+                  title="Switch back to Scan docs"
+                >
+                  <UiIcon name="cloud" size={14} />
+                  <span>Direct send</span>
+                  <UiIcon name="close" size={14} />
+                </button>
+              )}
 
               {MAIN_CHAT_TOOL_ACTIONS.filter(
                 action =>
@@ -3207,23 +3278,6 @@ export function LocalChat({
                   <UiIcon name="close" size={14} />
                 </button>
               ))}
-
-              {canUseInlineLive && (
-                <button
-                  type="button"
-                  className={
-                    showInlineLive
-                      ? 'vl-pill-toggle vl-pill-toggle--active-emerald'
-                      : 'vl-pill-toggle'
-                  }
-                  aria-pressed={showInlineLive}
-                  disabled={blocked}
-                  onClick={handleToggleLiveChat}
-                >
-                  <UiIcon name="mic" size={14} />
-                  <span>Live chat</span>
-                </button>
-              )}
 
               <ChatControls
                 compact
@@ -3318,39 +3372,6 @@ export function LocalChat({
                   }}
                 />
               </div>
-
-              <UiMenu
-                label="More actions"
-                triggerVariant="outline"
-                triggerIcon="more"
-                align="end"
-                items={[
-                  {
-                    id: 'save-draft',
-                    label: 'Save draft',
-                    icon: 'note',
-                    disabled: !ready || blocked,
-                    disabledReason: !ready ? 'Loading draft…' : blocked ? 'Busy' : undefined,
-                    onSelect: handleSaveDraft,
-                  },
-                  {
-                    id: 'save-message',
-                    label: 'Save message',
-                    icon: 'check',
-                    disabled:
-                      !ready ||
-                      blocked ||
-                      !draft.trim() ||
-                      fork?.regenerateUserId !== undefined,
-                    disabledReason: !draft.trim()
-                      ? 'Enter a message first'
-                      : fork?.regenerateUserId !== undefined
-                        ? 'Cancel regeneration edit first'
-                        : undefined,
-                    onSelect: handleSaveMessage,
-                  },
-                ]}
-              />
 
               {isLocalGenerating ? (
                 <button
@@ -3694,21 +3715,6 @@ export function LocalChat({
               setProposal(null);
             }}
           />
-        )}
-
-        {isDirectCloudMode && (
-          <div className="vl-chat-advanced-cloud-toggle">
-            <UiButton
-              variant="ghost"
-              icon="chevron"
-              iconPosition="end"
-              aria-expanded={advancedCloudOpen}
-              disabled={blocked && !advancedCloudOpen}
-              onClick={() => setAdvancedCloudOpen(prev => !prev)}
-            >
-              Advanced cloud options
-            </UiButton>
-          </div>
         )}
 
         {!onlyDeviceMode &&

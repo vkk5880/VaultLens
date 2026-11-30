@@ -569,6 +569,14 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
         await Promise.resolve();
       });
 
+      const plusBtn = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Attach and tools"]',
+      )!;
+      expect(plusBtn).not.toBeNull();
+      await act(async () => {
+        plusBtn.click();
+      });
+
       const liveChatBtn = Array.from(host.querySelectorAll('button')).find(
         btn => btn.textContent?.trim() === 'Live chat',
       )!;
