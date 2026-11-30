@@ -813,3 +813,78 @@
     animation: none;
   }
 }
+
+/* Ephemeral Chat Sharing Policy, Header Cloud CTA & Inline Live Chat (UX-04) */
+
+.vl-chat-header__cloud-cta {
+  min-height: 32px;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--font-size-meta);
+  border-radius: 9999px;
+}
+
+.vl-composer__policy-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-composer__policy-label {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-nav);
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+
+.vl-composer__policy-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.vl-composer__policy-pill {
+  min-height: 30px;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--font-size-meta);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.vl-composer__policy-pill.vl-selected {
+  border-color: var(--color-primary);
+  font-weight: var(--font-weight-button);
+}
+
+.vl-composer__policy-pill:hover:not(:disabled) {
+  border-color: var(--color-primary);
+}
+
+.vl-chat-live-inline {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-chat-header__cloud-cta,
+  .vl-composer__policy-pill {
+    min-height: var(--touch-target-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-composer__policy-pill {
+    transition: none;
+  }
+}

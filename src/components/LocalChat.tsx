@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import { threadSchema, threadBranchTips } from '../core/storage/schema';
@@ -7,8 +7,15 @@ import { VoiceControls } from './VoiceControls';
 import { ExecutionInspector } from './ExecutionInspector';
 import { CloudDrafts } from './CloudDrafts';
 import { CloudComposer } from './CloudComposer';
+import { LiveConsent } from './LiveConsent';
+import { LivePanel } from './LivePanel';
 import type { ComposerMode } from '../core/ai/route-policy';
-import { ChatControls, preferLocal } from './ChatControls';
+import {
+  ChatControls,
+  isCloudComposerMode,
+  preferLocal,
+  resolveCloudQuickMode,
+} from './ChatControls';
 import type { ArtifactFollowUpContext } from './ArtifactWorkspace';
 import { RichResponse, type RichResponseOpenHandler } from './RichResponse';
 import { SafeMarkdown } from './SafeMarkdown';
@@ -17,7 +24,7 @@ import { SaveNote } from './SaveNote';
 import { MutationReview } from './MutationReview';
 import type { MutationPreview } from '../core/tools/mutation-review';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
-import { UiButton, UiIcon } from './UiButton';
+import { UiButton, UiIcon, type UiIconName } from './UiButton';
 import { UiTextarea } from './UiField';
 import { UiBanner, UiMenu, UiToastStatus } from './UiFeedback';
 import { UiChip, UiStatusPill } from './UiStatus';
@@ -112,30 +119,167 @@ function distanceFromBottom(el: HTMLElement): number {
   return Math.max(0, el.scrollHeight - (el.scrollTop + el.clientHeight));
 }
 
+export type ChatEgressPolicyChoice = 'NEVER' | 'CIPHERTEXT_ONLY' | 'APPROVED_CLOUD';
+
+export interface ChatSharingPolicyOption {
+  readonly value: ChatEgressPolicyChoice;
+  readonly label: string;
+  readonly icon: UiIconName;
+}
+
+export const CHAT_SHARING_POLICY_OPTIONS: ReadonlyArray<ChatSharingPolicyOption> = [
+  { value: 'NEVER', label: 'Device only', icon: 'shield' },
+  { value: 'CIPHERTEXT_ONLY', label: 'Encrypted sync', icon: 'lock' },
+  { value: 'APPROVED_CLOUD', label: 'Allow Cloud AI', icon: 'cloud' },
+];
+
+export function deriveSmartChatTitle(prompt: string): string {
+  const cleaned = prompt
+    .replace(/^[\s#*>-]+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'New chat';
+  if (cleaned.length <= 64) return cleaned;
+  const sliced = cleaned.slice(0, 64);
+  const lastSpace = sliced.lastIndexOf(' ');
+  return `${(lastSpace >= 24 ? sliced.slice(0, lastSpace) : sliced).trimEnd()}…`;
+}
+
+type WorkspaceCreateChatResult =
+  | NormalRecord
+  | { readonly record: NormalRecord }
+  | { readonly id: string; readonly revision: number; readonly profileId?: string | undefined };
+
+interface WorkspaceExtendedChatApi {
+  createChatWithOptions?: (options: {
+    title: string;
+    egress: ChatEgressPolicyChoice;
+    egressPolicy: ChatEgressPolicyChoice;
+    policy: {
+      egress: ChatEgressPolicyChoice;
+      sync: 'NEVER' | 'CIPHERTEXT_OPT_IN';
+    };
+    firstPrompt: string;
+  }) => Promise<WorkspaceCreateChatResult>;
+  autoNameRecord?: (id: string, firstPrompt?: string) => Promise<unknown>;
+}
+
+function isNormalRecordLike(value: unknown): value is NormalRecord {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'metadata' in value &&
+    'payload' in value
+  );
+}
+
+function buildSyntheticMaterializedRecord(
+  id: string,
+  revision: number,
+  profileId: string,
+  title: string,
+  policyChoice: ChatEgressPolicyChoice,
+): NormalRecord {
+  const now = new Date().toISOString();
+  return {
+    metadata: {
+      schemaVersion: 1,
+      id,
+      profileId,
+      revision,
+      kind: 'chat',
+      policy: {
+        storage: 'NORMAL',
+        egress: policyChoice,
+        sync: policyChoice === 'CIPHERTEXT_ONLY' ? 'CIPHERTEXT_OPT_IN' : 'NEVER',
+        version: 1,
+      },
+      createdAt: now,
+      updatedAt: now,
+      state: 'active',
+      lineage: [],
+      origin: 'captured',
+    },
+    payload: {
+      title,
+      tags: [],
+      capturedAt: now,
+      mime: null,
+      hash: null,
+      fields: {
+        text: '',
+        turns: [],
+      },
+    },
+  };
+}
+
+export interface LocalChatProps {
+  record?: NormalRecord | undefined;
+  ephemeral?: boolean | undefined;
+  ephemeralKey?: string | number | undefined;
+  initialDraft?: string | undefined;
+  workspace: LocalWorkspace;
+  onChanged: () => Promise<void>;
+  onMaterializeThread?:
+    | ((firstPrompt: string, policyChoice: ChatEgressPolicyChoice) => Promise<NormalRecord>)
+    | undefined;
+  defaultEgressPolicy?: ChatEgressPolicyChoice | undefined;
+  onEgressPolicyChange?: ((policyChoice: ChatEgressPolicyChoice) => void) | undefined;
+  onSelectCreatedThread?: ((record: NormalRecord) => void) | undefined;
+  lockEpoch?: number | undefined;
+  hideInspector?: boolean | undefined;
+  onOpenWorkspace?: RichResponseOpenHandler | undefined;
+  followUpContext?: ArtifactFollowUpContext | null | undefined;
+  onClearFollowUp?: (() => void) | undefined;
+  onBranchSwitch?: (() => void) | undefined;
+}
+
+interface MaterializedThreadOutcome {
+  readonly record: NormalRecord;
+  readonly usedFallbackNewChat: boolean;
+}
+
 export function LocalChat({
   record,
+  ephemeral,
+  ephemeralKey,
+  initialDraft,
   workspace,
   onChanged,
+  onMaterializeThread,
+  defaultEgressPolicy,
+  onEgressPolicyChange,
+  onSelectCreatedThread,
   lockEpoch = 0,
   hideInspector = false,
   onOpenWorkspace,
   followUpContext,
   onClearFollowUp,
   onBranchSwitch,
-}: {
-  record: NormalRecord;
-  workspace: LocalWorkspace;
-  onChanged: () => Promise<void>;
-  lockEpoch?: number;
-  hideInspector?: boolean | undefined;
-  onOpenWorkspace?: RichResponseOpenHandler | undefined;
-  followUpContext?: ArtifactFollowUpContext | null | undefined;
-  onClearFollowUp?: (() => void) | undefined;
-  onBranchSwitch?: (() => void) | undefined;
-}) {
-  const { turns } = threadSchema.parse(record.payload.fields);
-  const [draft, setDraft] = useState('');
-  const [ready, setReady] = useState(false);
+}: LocalChatProps) {
+  const propIsEphemeral = Boolean(ephemeral) || !record || record.metadata.revision === 0;
+  const [materializedRecord, setMaterializedRecord] = useState<NormalRecord | null>(null);
+  const effectiveRecord = !propIsEphemeral && record ? record : materializedRecord;
+  const isEphemeral = !effectiveRecord || effectiveRecord.metadata.revision === 0;
+  const ephemeralInspectorId = useMemo(() => crypto.randomUUID(), []);
+
+  const turns = useMemo(() => {
+    if (!effectiveRecord || effectiveRecord.metadata.revision === 0) {
+      const fallback = record ? threadSchema.safeParse(record.payload.fields) : null;
+      return fallback?.success ? fallback.data.turns : [];
+    }
+    const parsed = threadSchema.safeParse(effectiveRecord.payload.fields);
+    if (parsed.success) return parsed.data.turns;
+    return threadSchema.parse(effectiveRecord.payload.fields).turns;
+  }, [effectiveRecord, record]);
+
+  const [draft, setDraft] = useState(() => (propIsEphemeral ? (initialDraft ?? '') : ''));
+  const [ready, setReady] = useState(() => propIsEphemeral);
+  const [policyChoice, setPolicyChoice] = useState<ChatEgressPolicyChoice>(
+    () => defaultEgressPolicy ?? 'NEVER',
+  );
+  const policyTouchedRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [cloudActive, setCloudActive] = useState(false);
@@ -145,10 +289,23 @@ export function LocalChat({
   const [proposal, setProposal] = useState<MutationPreview | null>(null);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const [returningLocal, setReturningLocal] = useState(false);
+  const [liveOpen, setLiveOpen] = useState(false);
+  const [liveBusy, setLiveBusy] = useState(false);
+  const [liveStatusMsg, setLiveStatusMsg] = useState('');
+  const liveAbortRef = useRef<AbortController | null>(null);
   const active = useRef<AbortController | null>(null);
   const localWrite = useRef(false);
   const cloudLease = useRef(false);
   const draftDirtyForRev = useRef(false);
+  const justMaterializedIdRef = useRef<string | null>(null);
+  const materializeInFlightRef = useRef<Promise<MaterializedThreadOutcome> | null>(null);
+  const pendingFirstTurnRef = useRef<{
+    id: string;
+    prompt: string;
+    usedFallbackNewChat: boolean;
+    policy: ChatEgressPolicyChoice;
+  } | null>(null);
+  const autoNamedIdsRef = useRef<Set<string>>(new Set());
   const proposalRef = useRef<MutationPreview | null>(null);
   proposalRef.current = proposal;
   const copiedTimerRef = useRef<number | null>(null);
@@ -158,6 +315,36 @@ export function LocalChat({
   onClearFollowUpRef.current = onClearFollowUp;
   const isPinnedToBottom = useRef(true);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+
+  const cachedLiveSnapRef = useRef<ReturnType<LocalWorkspace['liveSnapshot']> | null>(null);
+  const liveSubscribe = useCallback(
+    (listener: () => void) =>
+      typeof workspace.liveSubscribe === 'function'
+        ? workspace.liveSubscribe(listener)
+        : () => {},
+    [workspace],
+  );
+  const liveGetSnapshot = useCallback(() => {
+    if (typeof workspace.liveSnapshot !== 'function') return null;
+    const next = workspace.liveSnapshot();
+    const prev = cachedLiveSnapRef.current;
+    if (
+      prev !== null &&
+      next !== null &&
+      prev.state === next.state &&
+      prev.micActive === next.micActive &&
+      prev.model === next.model &&
+      prev.statusDetail === next.statusDetail &&
+      prev.spec === next.spec
+    ) {
+      return prev;
+    }
+    cachedLiveSnapRef.current = next;
+    return next;
+  }, [workspace]);
+  const liveSnap = useSyncExternalStore(liveSubscribe, liveGetSnapshot, liveGetSnapshot);
+  const liveSnapRef = useRef(liveSnap);
+  liveSnapRef.current = liveSnap;
 
   const onCloudActive = useCallback((value: boolean) => {
     cloudLease.current = value;
@@ -188,6 +375,11 @@ export function LocalChat({
         lease.abort();
         workspace.cancelAI();
       }
+      liveAbortRef.current?.abort();
+      liveAbortRef.current = null;
+      if (liveSnapRef.current?.state === 'CONSENT') {
+        workspace.cancelLiveConsent?.();
+      }
     },
     [workspace],
   );
@@ -202,16 +394,96 @@ export function LocalChat({
     [workspace],
   );
 
-  const id = record.metadata.id;
-  const revision = record.metadata.revision;
+  useEffect(() => {
+    if (isEphemeral && !policyTouchedRef.current && defaultEgressPolicy !== undefined) {
+      setPolicyChoice(defaultEgressPolicy);
+    }
+  }, [isEphemeral, defaultEgressPolicy]);
+
+  const prevTriggerRef = useRef({
+    workspace,
+    recordId: record?.metadata.id,
+    propIsEphemeral,
+    ephemeralKey,
+  });
+  useEffect(() => {
+    const prev = prevTriggerRef.current;
+    prevTriggerRef.current = {
+      workspace,
+      recordId: record?.metadata.id,
+      propIsEphemeral,
+      ephemeralKey,
+    };
+
+    const workspaceChanged = prev.workspace !== workspace;
+    const switchedToNewEphemeral =
+      propIsEphemeral &&
+      (!prev.propIsEphemeral ||
+        prev.ephemeralKey !== ephemeralKey ||
+        (prev.recordId !== record?.metadata.id &&
+          record?.metadata.id !== materializedRecord?.metadata.id));
+    const switchedSavedRecord =
+      !propIsEphemeral && prev.recordId !== record?.metadata.id;
+
+    if (workspaceChanged || switchedToNewEphemeral || switchedSavedRecord) {
+      if (switchedSavedRecord && record?.metadata.id === justMaterializedIdRef.current) {
+        setMaterializedRecord(null);
+        return;
+      }
+      justMaterializedIdRef.current = null;
+      pendingFirstTurnRef.current = null;
+      setMaterializedRecord(null);
+      if (propIsEphemeral) {
+        draftDirtyForRev.current = Boolean(initialDraft);
+        setDraft(initialDraft ?? '');
+        setPolicyChoice(defaultEgressPolicy ?? 'NEVER');
+        policyTouchedRef.current = false;
+        setFork(null);
+        setBranchTip(null);
+        setReady(true);
+      }
+    }
+  }, [
+    workspace,
+    record?.metadata.id,
+    propIsEphemeral,
+    ephemeralKey,
+    materializedRecord?.metadata.id,
+    initialDraft,
+    defaultEgressPolicy,
+  ]);
+
+  const id = isEphemeral ? '' : effectiveRecord.metadata.id;
+  const revision = isEphemeral ? 0 : effectiveRecord.metadata.revision;
+  const storagePolicy =
+    effectiveRecord?.metadata.policy.storage ?? record?.metadata.policy.storage ?? 'NORMAL';
+  const displayTitle =
+    effectiveRecord?.payload.title ?? record?.payload.title ?? 'New chat';
 
   useEffect(() => {
+    if (isEphemeral) {
+      setReady(true);
+      return;
+    }
+    if (justMaterializedIdRef.current === id) {
+      setReady(true);
+      return;
+    }
     setReady(false);
     setDraft('');
     draftDirtyForRev.current = false;
-  }, [workspace, id]);
+  }, [workspace, id, isEphemeral]);
 
   useEffect(() => {
+    if (isEphemeral) {
+      setReady(true);
+      return;
+    }
+    if (justMaterializedIdRef.current === id && revision <= 1) {
+      justMaterializedIdRef.current = null;
+      setReady(true);
+      return;
+    }
     let mounted = true;
     draftDirtyForRev.current = false;
     void workspace
@@ -233,7 +505,7 @@ export function LocalChat({
     return () => {
       mounted = false;
     };
-  }, [workspace, id, revision]);
+  }, [workspace, id, revision, isEphemeral]);
 
   useEffect(() => {
     isPinnedToBottom.current = true;
@@ -242,7 +514,7 @@ export function LocalChat({
 
   useEffect(() => {
     onClearFollowUpRef.current?.();
-  }, [id, revision, lockEpoch, record.metadata.policy.storage]);
+  }, [id, revision, lockEpoch, storagePolicy]);
 
   const last = turns[turns.length - 1];
   const tips = threadBranchTips(turns);
@@ -264,7 +536,8 @@ export function LocalChat({
 
   const activeFollowUp =
     followUpContext &&
-    record.metadata.policy.storage === 'NORMAL' &&
+    !isEphemeral &&
+    storagePolicy === 'NORMAL' &&
     followUpContext.threadId === id &&
     followUpContext.revision === revision &&
     visible.some(turn => turn.id === followUpContext.turnId)
@@ -353,6 +626,169 @@ export function LocalChat({
     if (fork?.regenerateUserId !== undefined) setFork({ parentId: fork.parentId });
   };
 
+  const applyPostCreatePolicy = useCallback(
+    async (targetId: string, desiredPolicy: ChatEgressPolicyChoice) => {
+      if (
+        desiredPolicy === 'NEVER' ||
+        typeof workspace.read !== 'function' ||
+        typeof workspace.changePolicy !== 'function'
+      ) {
+        return;
+      }
+      try {
+        const latest = await workspace.read(targetId);
+        if (!latest || latest.metadata.policy.egress === desiredPolicy) {
+          return;
+        }
+        await workspace.changePolicy(
+          latest.metadata.id,
+          latest.metadata.revision,
+          latest.metadata.policy.version,
+          {
+            egress: desiredPolicy,
+            sync: desiredPolicy === 'CIPHERTEXT_ONLY' ? 'CIPHERTEXT_OPT_IN' : 'NEVER',
+          },
+          {
+            confirmed: true,
+            independentPublic: desiredPolicy === 'APPROVED_CLOUD',
+            ciphertextOptIn: desiredPolicy === 'CIPHERTEXT_ONLY',
+          },
+        );
+      } catch {
+        // Optional post-create policy refinement should not fail completed chat turn
+      }
+    },
+    [workspace],
+  );
+
+  const runPostFirstTurnEffects = useCallback(
+    async (
+      targetId: string,
+      firstPrompt: string,
+      usedFallbackNewChat: boolean,
+      desiredPolicy: ChatEgressPolicyChoice,
+    ) => {
+      if (usedFallbackNewChat && desiredPolicy !== 'NEVER') {
+        await applyPostCreatePolicy(targetId, desiredPolicy);
+      }
+      const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
+      if (
+        typeof extWorkspace.autoNameRecord === 'function' &&
+        !autoNamedIdsRef.current.has(targetId)
+      ) {
+        autoNamedIdsRef.current.add(targetId);
+        try {
+          await extWorkspace.autoNameRecord(targetId, firstPrompt);
+          if (typeof workspace.read === 'function' && propIsEphemeral) {
+            const refreshed = await workspace.read(targetId);
+            if (refreshed) {
+              setMaterializedRecord(refreshed);
+            }
+          }
+          await onChanged();
+        } catch {
+          // Best-effort auto-naming
+        }
+      }
+    },
+    [applyPostCreatePolicy, onChanged, propIsEphemeral, workspace],
+  );
+
+  const materializeThread = useCallback(
+    async (firstPrompt: string): Promise<MaterializedThreadOutcome> => {
+      if (!isEphemeral && effectiveRecord) {
+        return { record: effectiveRecord, usedFallbackNewChat: false };
+      }
+      if (materializeInFlightRef.current) {
+        return materializeInFlightRef.current;
+      }
+
+      const task = (async (): Promise<MaterializedThreadOutcome> => {
+        const smartTitle = deriveSmartChatTitle(firstPrompt);
+        const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
+        let created: NormalRecord;
+        let usedFallbackNewChat = false;
+
+        if (onMaterializeThread) {
+          created = await onMaterializeThread(firstPrompt, policyChoice);
+        } else if (typeof extWorkspace.createChatWithOptions === 'function') {
+          const syncTarget =
+            policyChoice === 'CIPHERTEXT_ONLY' ? 'CIPHERTEXT_OPT_IN' : 'NEVER';
+          const raw = await extWorkspace.createChatWithOptions({
+            title: smartTitle,
+            egress: policyChoice,
+            egressPolicy: policyChoice,
+            policy: { egress: policyChoice, sync: syncTarget },
+            firstPrompt,
+          });
+          if (isNormalRecordLike(raw)) {
+            created = raw;
+          } else if ('record' in raw) {
+            created = raw.record;
+          } else {
+            const loaded =
+              typeof workspace.read === 'function' ? await workspace.read(raw.id) : null;
+            created =
+              loaded ??
+              buildSyntheticMaterializedRecord(
+                raw.id,
+                raw.revision,
+                raw.profileId ?? crypto.randomUUID(),
+                smartTitle,
+                policyChoice,
+              );
+          }
+        } else {
+          usedFallbackNewChat = true;
+          const raw = (await workspace.newChat(smartTitle)) as unknown;
+          if (isNormalRecordLike(raw)) {
+            created = raw;
+          } else {
+            const receipt = raw as {
+              readonly id: string;
+              readonly revision: number;
+              readonly profileId?: string | undefined;
+            };
+            const loaded =
+              typeof workspace.read === 'function'
+                ? await workspace.read(receipt.id)
+                : null;
+            created =
+              loaded ??
+              buildSyntheticMaterializedRecord(
+                receipt.id,
+                receipt.revision,
+                receipt.profileId ?? crypto.randomUUID(),
+                smartTitle,
+                policyChoice,
+              );
+          }
+        }
+
+        justMaterializedIdRef.current = created.metadata.id;
+        pendingFirstTurnRef.current = {
+          id: created.metadata.id,
+          prompt: firstPrompt,
+          usedFallbackNewChat,
+          policy: policyChoice,
+        };
+        setMaterializedRecord(created);
+        onSelectCreatedThread?.(created);
+        return { record: created, usedFallbackNewChat };
+      })();
+
+      materializeInFlightRef.current = task;
+      try {
+        return await task;
+      } finally {
+        if (materializeInFlightRef.current === task) {
+          materializeInFlightRef.current = null;
+        }
+      }
+    },
+    [effectiveRecord, isEphemeral, onMaterializeThread, onSelectCreatedThread, policyChoice, workspace],
+  );
+
   const saveLocal = async (work: () => Promise<void>) => {
     if (!canStartLocalAction() || blocked || !ready) return;
     localWrite.current = true;
@@ -380,15 +816,29 @@ export function LocalChat({
     ) {
       return;
     }
+    const wasFirstTurn = isEphemeral || turns.length === 0;
     const controller = new AbortController();
     active.current = controller;
     setBusy(true);
     setPartial('');
     const current = () => active.current === controller && !controller.signal.aborted;
     try {
+      let targetId = id;
+      let targetRevision = revision;
+      let usedFallbackNewChat = false;
+      const desiredPolicy = policyChoice;
+
+      if (isEphemeral) {
+        const materialized = await materializeThread(question);
+        if (!current()) return;
+        targetId = materialized.record.metadata.id;
+        targetRevision = materialized.record.metadata.revision;
+        usedFallbackNewChat = materialized.usedFallbackNewChat;
+      }
+
       const answer = await workspace.answerChat(
-        id,
-        revision,
+        targetId,
+        targetRevision,
         question,
         controller.signal,
         toolsOverride ?? tools,
@@ -403,13 +853,28 @@ export function LocalChat({
         setProposal(answer.proposal);
         setStatus('Review proposed change. Nothing has been written.');
       } else {
+        pendingFirstTurnRef.current = null;
         draftDirtyForRev.current = false;
         setDraft('');
         setFork(null);
         setBranchTip(null);
         onClearFollowUpRef.current?.();
         setStatus('Local response saved.');
+        if (typeof workspace.read === 'function' && propIsEphemeral) {
+          const refreshed = await workspace.read(targetId);
+          if (refreshed) {
+            setMaterializedRecord(refreshed);
+          }
+        }
         await onChanged();
+        if (wasFirstTurn) {
+          await runPostFirstTurnEffects(
+            targetId,
+            question,
+            usedFallbackNewChat,
+            desiredPolicy,
+          );
+        }
       }
     } catch {
       if (current()) setStatus('Local inference unavailable or context changed. No cloud fallback.');
@@ -425,8 +890,18 @@ export function LocalChat({
   const handleSaveDraft = () => {
     void saveLocal(async () => {
       try {
-        await workspace.draft(id, revision, draft);
+        let targetId = id;
+        let targetRevision = revision;
+        if (isEphemeral) {
+          const materialized = await materializeThread(draft || 'New chat');
+          targetId = materialized.record.metadata.id;
+          targetRevision = materialized.record.metadata.revision;
+        }
+        await workspace.draft(targetId, targetRevision, draft);
         setStatus('Draft saved.');
+        if (isEphemeral) {
+          await onChanged();
+        }
       } catch {
         setStatus('Draft not saved.');
       }
@@ -434,7 +909,7 @@ export function LocalChat({
   };
 
   const handleCopyResponse = async (text: string, turnId: string) => {
-    if (record.metadata.policy.storage !== 'NORMAL') return;
+    if (storagePolicy !== 'NORMAL') return;
     if (
       typeof navigator === 'undefined' ||
       !navigator.clipboard ||
@@ -470,12 +945,26 @@ export function LocalChat({
         : crypto.randomUUID();
     void saveLocal(async () => {
       try {
-        await workspace.addUserTurn(id, revision, draft, parentId, branchId);
+        let targetId = id;
+        let targetRevision = revision;
+        if (isEphemeral) {
+          const materialized = await materializeThread(draft);
+          targetId = materialized.record.metadata.id;
+          targetRevision = materialized.record.metadata.revision;
+        }
+        await workspace.addUserTurn(targetId, targetRevision, draft, parentId, branchId);
+        pendingFirstTurnRef.current = null;
         draftDirtyForRev.current = false;
         setDraft('');
         setFork(null);
         setBranchTip(null);
         onClearFollowUpRef.current?.();
+        if (typeof workspace.read === 'function' && propIsEphemeral) {
+          const refreshed = await workspace.read(targetId);
+          if (refreshed) {
+            setMaterializedRecord(refreshed);
+          }
+        }
         await onChanged();
       } catch {
         setStatus('Message not saved.');
@@ -523,6 +1012,74 @@ export function LocalChat({
   const isLocalGenerating = busy && active.current !== null && !setup;
   const isCloudRoute = !localRoute && workspace.cloudAIAvailable && strict !== 'STRICT_PENDING';
   const canVerifyDeviceOnly = typeof workspace.enforceDeviceOnly === 'function';
+  const isCloudModeSelected = isCloudComposerMode(effectiveMode);
+  const isLiveCloudActive =
+    strict !== 'STRICT_PENDING' &&
+    Boolean(workspace.cloudAIAvailable) &&
+    (Boolean(workspace.onlineAllowed) || isCloudModeSelected);
+  const showCloudReadyBadge = Boolean(workspace.cloudAIAvailable) && deviceState !== 'ready';
+  const showUseCloudNowButton =
+    strict !== 'STRICT_PENDING' &&
+    deviceState !== 'ready' &&
+    Boolean(workspace.cloudAIAvailable) &&
+    !isCloudModeSelected;
+
+  const isLiveSessionActive =
+    liveSnap !== null &&
+    (liveSnap.state === 'CONSENT' ||
+      liveSnap.state === 'CONNECTING' ||
+      liveSnap.state === 'ACTIVE' ||
+      liveSnap.state === 'STOPPING');
+  const canUseInlineLive = Boolean(workspace.liveAvailable) && strict !== 'STRICT_PENDING';
+  const showInlineLive = canUseInlineLive && (liveOpen || isLiveSessionActive);
+
+  const handleUseCloudNow = () => {
+    if (blocked || strict === 'STRICT_PENDING' || !workspace.cloudAIAvailable) return;
+    const nextMode = resolveCloudQuickMode(draft);
+    setMode(nextMode);
+    if (!draft.trim()) {
+      composerTextareaRef.current?.focus();
+    }
+  };
+
+  const handleToggleLiveChat = () => {
+    if (!canUseInlineLive || blocked) return;
+    if (
+      showInlineLive &&
+      !liveBusy &&
+      (liveSnap === null ||
+        liveSnap.state === 'IDLE' ||
+        liveSnap.state === 'CONSENT' ||
+        liveSnap.state === 'CLOSED' ||
+        liveSnap.state === 'ERROR')
+    ) {
+      if (liveSnap?.state === 'CONSENT') {
+        workspace.cancelLiveConsent?.();
+      }
+      setLiveOpen(false);
+      setLiveStatusMsg('');
+      setSyncTick(n => (n + 1) % 1_000_000);
+      return;
+    }
+
+    setLiveOpen(true);
+    setLiveStatusMsg('');
+    const snap = typeof workspace.liveSnapshot === 'function' ? workspace.liveSnapshot() : null;
+    if (
+      (snap === null || snap.state === 'IDLE' || snap.state === 'CLOSED') &&
+      workspace.chatAIIdle &&
+      typeof workspace.requestLiveConsent === 'function'
+    ) {
+      try {
+        workspace.requestLiveConsent();
+      } catch {
+        setLiveStatusMsg(
+          'Finish any active workspace session or lock Vault before starting Gemini Live.',
+        );
+      }
+    }
+    setSyncTick(n => (n + 1) % 1_000_000);
+  };
 
   const handleReturnToDeviceOnly = () => {
     if (!canVerifyDeviceOnly || returningLocal || blocked) return;
@@ -590,9 +1147,34 @@ export function LocalChat({
     <section aria-label="Local chat history" className="vl-chat">
       <div className="vl-chat-header">
         <div className="vl-chat-header__top">
-          <h3 className="vl-heading-card">{record.payload.title}</h3>
+          <h3 className="vl-heading-card">{displayTitle}</h3>
           <div className="vl-chat-header__meta">
             {headerStatusPill}
+            {showCloudReadyBadge ? (
+              <UiStatusPill
+                tone="cloud"
+                icon="cloud"
+                label={
+                  isLiveCloudActive
+                    ? 'Live Cloud active'
+                    : 'Cloud AI ready · Local setup optional'
+                }
+              />
+            ) : isLiveCloudActive ? (
+              <UiStatusPill tone="cloud" icon="cloud" label="Live Cloud active" />
+            ) : null}
+            {showUseCloudNowButton ? (
+              <UiButton
+                variant="secondary"
+                icon="cloud"
+                iconSize={16}
+                className="vl-chat-header__cloud-cta"
+                disabled={blocked}
+                onClick={handleUseCloudNow}
+              >
+                Use Cloud AI now
+              </UiButton>
+            ) : null}
             {strict === 'ONLINE_ALLOWED' ? (
               <UiStatusPill tone="cloud" icon="eye" label="Online session permitted" />
             ) : strict === 'STRICT_PENDING' ? (
@@ -603,7 +1185,7 @@ export function LocalChat({
         {!hideInspector ? (
           <ExecutionInspector
             workspace={workspace}
-            id={id}
+            id={isEphemeral ? ephemeralInspectorId : id}
             revision={revision}
             lockEpoch={lockEpoch}
           />
@@ -748,7 +1330,7 @@ export function LocalChat({
                   {meta.uncitedInference && <UiStatusPill tone="neutral" label="Uncited inference" />}
                 </div>
                 <div className="vl-chat-assistant-body vl-text-chat">
-                  {record.metadata.policy.storage === 'NORMAL' ? (
+                  {storagePolicy === 'NORMAL' ? (
                     <RichResponse
                       turn={turn}
                       displayText={meta.body}
@@ -821,7 +1403,7 @@ export function LocalChat({
                     disabled={busy || cloudActive || setup || !!proposal}
                     lockEpoch={lockEpoch}
                   />
-                  {turn.status === 'complete' && record.metadata.policy.storage === 'NORMAL' && (
+                  {turn.status === 'complete' && storagePolicy === 'NORMAL' && (
                     <UiButton
                       variant="ghost"
                       icon={copiedTurnId === turn.id ? 'check' : 'copy'}
@@ -867,6 +1449,42 @@ export function LocalChat({
 
       <div className="vl-container vl-composer-dock">
         <div className="vl-composer">
+          {isEphemeral && (
+            <div
+              className="vl-composer__policy-bar"
+              role="group"
+              aria-label="Chat sharing policy"
+            >
+              <span className="vl-composer__policy-label">Chat sharing policy</span>
+              <div className="vl-composer__policy-pills">
+                {CHAT_SHARING_POLICY_OPTIONS.map(option => {
+                  const activeOption = policyChoice === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      className={
+                        activeOption
+                          ? 'vl-chip vl-selected vl-composer__policy-pill'
+                          : 'vl-chip vl-composer__policy-pill'
+                      }
+                      aria-pressed={activeOption}
+                      disabled={blocked}
+                      onClick={() => {
+                        policyTouchedRef.current = true;
+                        setPolicyChoice(option.value);
+                        onEgressPolicyChange?.(option.value);
+                      }}
+                    >
+                      <UiIcon name={option.icon} size={14} />
+                      <span>{option.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {activeFollowUp && (
             <div className="vl-composer__context">
               <UiChip
@@ -927,9 +1545,23 @@ export function LocalChat({
                 disabled={blocked}
                 strictState={strict}
                 cloudAvailable={workspace.cloudAIAvailable}
+                deviceReady={deviceState === 'ready'}
+                onlineAllowed={Boolean(workspace.onlineAllowed)}
                 onChange={setMode}
                 onVerifyDeviceOnly={canVerifyDeviceOnly ? handleReturnToDeviceOnly : undefined}
               />
+              {canUseInlineLive && (
+                <UiButton
+                  variant={showInlineLive ? 'secondary' : 'outline'}
+                  icon="mic"
+                  iconSize={16}
+                  aria-pressed={showInlineLive}
+                  disabled={blocked}
+                  onClick={handleToggleLiveChat}
+                >
+                  Live chat
+                </UiButton>
+              )}
               {workspace.aiAvailable && (
                 <label
                   className={
@@ -1101,7 +1733,7 @@ export function LocalChat({
                   .filter(t => t.role === 'assistant' && t.status === 'complete')
                   .at(-1)?.id
               }
-              disabled={!ready || busy || cloudActive || setup || !!proposal}
+              disabled={!ready || isEphemeral || busy || cloudActive || setup || !!proposal}
               onTranscript={text => {
                 draftDirtyForRev.current = true;
                 setDraft(old =>
@@ -1224,6 +1856,90 @@ export function LocalChat({
           </div>
         </div>
 
+        {showInlineLive && (
+          <div
+            className="vl-chat-live-inline"
+            role="region"
+            aria-label="Inline Live chat"
+          >
+            <LivePanel
+              state={liveSnap?.state ?? 'IDLE'}
+              micActive={liveSnap?.micActive ?? false}
+              model={liveSnap?.model ?? undefined}
+              statusDetail={liveStatusMsg || liveSnap?.statusDetail || undefined}
+              startDisabled={busy || liveBusy || !workspace.chatAIIdle}
+              onStart={() => {
+                setLiveStatusMsg('');
+                try {
+                  workspace.requestLiveConsent();
+                } catch {
+                  setLiveStatusMsg(
+                    'Finish any active workspace session or lock Vault before starting Gemini Live.',
+                  );
+                }
+                setSyncTick(n => (n + 1) % 1_000_000);
+              }}
+              onToggleMic={enabled => {
+                void workspace
+                  .toggleLiveMic(enabled)
+                  .then(() => {
+                    setSyncTick(n => (n + 1) % 1_000_000);
+                  })
+                  .catch(() => {
+                    setLiveStatusMsg('Microphone capture unavailable or denied.');
+                  });
+              }}
+              onStop={() => {
+                liveAbortRef.current?.abort();
+                liveAbortRef.current = null;
+                setLiveBusy(true);
+                void workspace
+                  .stopLiveSession()
+                  .catch(() => {})
+                  .finally(() => {
+                    setLiveBusy(false);
+                    setSyncTick(n => (n + 1) % 1_000_000);
+                  });
+              }}
+            />
+            {liveSnap?.state === 'CONSENT' && liveSnap.spec ? (
+              <LiveConsent
+                spec={liveSnap.spec}
+                disabled={busy || liveBusy}
+                onConfirm={() => {
+                  if (liveBusy) return;
+                  liveAbortRef.current?.abort();
+                  const controller = new AbortController();
+                  liveAbortRef.current = controller;
+                  setLiveBusy(true);
+                  setLiveStatusMsg('');
+                  void workspace
+                    .confirmLiveSession(true, controller.signal)
+                    .catch(() => {
+                      if (liveAbortRef.current === controller) {
+                        setLiveStatusMsg(
+                          'Unable to open Gemini Live session. Verify network access and permissions.',
+                        );
+                      }
+                    })
+                    .finally(() => {
+                      if (liveAbortRef.current === controller) {
+                        liveAbortRef.current = null;
+                      }
+                      setLiveBusy(false);
+                      setSyncTick(n => (n + 1) % 1_000_000);
+                    });
+                }}
+                onCancel={() => {
+                  setLiveStatusMsg('');
+                  workspace.cancelLiveConsent?.();
+                  setSyncTick(n => (n + 1) % 1_000_000);
+                }}
+              />
+            ) : null}
+          </div>
+        )}
+
         {strict === 'ONLINE_ALLOWED' &&
           !cloudActive &&
           !busy &&
@@ -1268,6 +1984,14 @@ export function LocalChat({
           revision={revision}
           question={draft}
           mode={effectiveMode}
+          onModeChange={setMode}
+          onEnsureThread={async question => {
+            const materialized = await materializeThread(question);
+            return {
+              id: materialized.record.metadata.id,
+              revision: materialized.record.metadata.revision,
+            };
+          }}
           parentId={
             fork
               ? fork.parentId
@@ -1280,12 +2004,33 @@ export function LocalChat({
           disabled={busy || setup || !!proposal || !ready}
           onActive={onCloudActive}
           onChanged={async () => {
+            const firstTurn = pendingFirstTurnRef.current;
+            const wasFirstTurn = firstTurn !== null || turns.length === 0;
+            const targetId = firstTurn?.id ?? id;
+            const sentPrompt = firstTurn?.prompt ?? draft;
+            const usedFallback = firstTurn?.usedFallbackNewChat ?? false;
+            const desiredPolicy = firstTurn?.policy ?? policyChoice;
+            pendingFirstTurnRef.current = null;
             draftDirtyForRev.current = false;
             setDraft('');
             setFork(null);
             setBranchTip(null);
             onClearFollowUpRef.current?.();
+            if (targetId && typeof workspace.read === 'function' && propIsEphemeral) {
+              const refreshed = await workspace.read(targetId);
+              if (refreshed) {
+                setMaterializedRecord(refreshed);
+              }
+            }
             await onChanged();
+            if (wasFirstTurn && targetId && sentPrompt.trim()) {
+              await runPostFirstTurnEffects(
+                targetId,
+                sentPrompt,
+                usedFallback,
+                desiredPolicy,
+              );
+            }
           }}
         />
 
@@ -1294,7 +2039,7 @@ export function LocalChat({
           thread={id}
           revision={revision}
           turns={turns.map(turn => turn.id)}
-          disabled={busy || cloudActive || setup || !!proposal}
+          disabled={busy || cloudActive || setup || !!proposal || isEphemeral}
           defaultExpanded={isCloudRoute}
         />
 

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { publicQuestion } from '../core/ai/redaction';
 import type { ComposerMode } from '../core/ai/route-policy';
 import { UiButton } from './UiButton';
 import { UiSelect } from './UiField';
@@ -64,12 +65,28 @@ export function preferLocal(
   );
 }
 
+export function isCloudComposerMode(mode: ComposerMode): boolean {
+  return (
+    mode === 'sanitize-cloud' ||
+    mode === 'prefer-cloud' ||
+    mode === 'cloud-only'
+  );
+}
+
+export function resolveCloudQuickMode(question: string): ComposerMode {
+  return question.trim().length > 0 && !publicQuestion(question, [])
+    ? 'sanitize-cloud'
+    : 'prefer-cloud';
+}
+
 export interface ChatControlsProps {
   mode: ComposerMode;
   disabled: boolean;
   onChange: (mode: ComposerMode) => void;
   strictState?: 'STRICT_PENDING' | 'STRICT_READY' | 'ONLINE_ALLOWED' | undefined;
   cloudAvailable?: boolean | undefined;
+  deviceReady?: boolean | undefined;
+  onlineAllowed?: boolean | undefined;
   onVerifyDeviceOnly?: (() => Promise<void> | void) | undefined;
 }
 
