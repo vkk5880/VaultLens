@@ -1,0 +1,195 @@
+.vl-ext-surface-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1, 4px) var(--space-2, 8px);
+  min-height: 44px;
+  width: 100%;
+  max-width: 100%;
+  padding: 6px var(--space-2, 8px);
+  box-sizing: border-box;
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text, #172033);
+  border-bottom: 1px solid var(--color-border, #e2e6ef);
+  font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+}
+
+.vl-ext-bar-leading,
+.vl-ext-bar-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vl-ext-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-meta, 0.75rem);
+  font-weight: var(--font-weight-card, 600);
+  letter-spacing: 0.01em;
+  color: var(--color-text, #172033);
+  white-space: nowrap;
+}
+
+.vl-ext-brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--color-selected, #eeebff);
+  color: var(--color-primary, #6154e8);
+  flex-shrink: 0;
+}
+
+.vl-ext-pill,
+.vl-ext-action-btn,
+.vl-ext-hint-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: var(--font-size-meta, 0.75rem);
+  font-weight: var(--font-weight-button, 550);
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast, 120ms) var(--ease-standard, ease),
+    border-color var(--duration-fast, 120ms) var(--ease-standard, ease),
+    color var(--duration-fast, 120ms) var(--ease-standard, ease);
+}
+
+.vl-ext-pill--device-only {
+  background: var(--color-privacy-surface, #e6f6f2);
+  color: var(--color-privacy-text, #065f4c);
+  border: 1px solid var(--color-privacy, #087f65);
+}
+
+.vl-ext-pill--hybrid-ready {
+  background: var(--color-cloud-surface, #ebf2ff);
+  color: var(--color-cloud-text, #1d4ed8);
+  border: 1px solid var(--color-cloud, #2563eb);
+}
+
+.vl-ext-action-btn {
+  border-radius: var(--radius-control, 8px);
+  background: var(--color-button-bg, #ffffff);
+  color: var(--color-text, #172033);
+  border: 1px solid var(--color-border-strong, #727f95);
+}
+
+.vl-ext-action-btn:hover:not(:disabled) {
+  background: var(--color-button-bg-hover, #f3f5fa);
+}
+
+.vl-ext-action-btn--vault {
+  background: var(--color-vault-surface, #f3ecff);
+  color: var(--color-vault-text, #6d28d9);
+  border-color: var(--color-vault, #7c3aed);
+}
+
+.vl-ext-action-btn--primary {
+  background: var(--color-primary, #6154e8);
+  color: var(--color-on-primary, #ffffff);
+  border-color: var(--color-primary, #6154e8);
+}
+
+.vl-ext-action-btn--primary:hover:not(:disabled) {
+  background: var(--color-primary-hover, #5245d9);
+}
+
+.vl-ext-action-btn:disabled,
+.vl-ext-pill:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.vl-ext-hint-badge {
+  cursor: default;
+  background: var(--color-surface-muted, #f4f6fb);
+  color: var(--color-muted, #647084);
+  border: 1px solid var(--color-border, #e2e6ef);
+}
+
+.vl-ext-pill:focus-visible,
+.vl-ext-action-btn:focus-visible {
+  outline: var(--focus-ring-width, 2px) solid var(--color-focus, #6154e8);
+  outline-offset: var(--focus-ring-offset, 2px);
+}
+
+/* Persistent aria-live="polite" region: NEVER display: none */
+.vl-ext-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-size-meta, 0.75rem);
+  line-height: 1.3;
+  max-width: 100%;
+}
+
+.vl-ext-status--empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.vl-ext-status--visible {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--color-surface-muted, #f4f6fb);
+  color: var(--color-text, #172033);
+  border: 1px solid var(--color-border, #e2e6ef);
+}
+
+.vl-ext-status--privacy {
+  background: var(--color-privacy-surface, #e6f6f2);
+  color: var(--color-privacy-text, #065f4c);
+  border-color: var(--color-privacy, #087f65);
+}
+
+.vl-ext-status--warning {
+  background: var(--color-warning-surface, #fef3c7);
+  color: var(--color-warning-text, #92400e);
+  border-color: var(--color-warning, #b45309);
+}
+
+.vl-ext-status--danger {
+  background: var(--color-danger-surface, #fee2e2);
+  color: var(--color-danger-text, #b91c1c);
+  border-color: var(--color-danger, #dc2626);
+}
+
+@media (max-width: 400px) {
+  .vl-ext-brand-text {
+    display: inline;
+  }
+
+  .vl-ext-pill,
+  .vl-ext-action-btn,
+  .vl-ext-hint-badge {
+    padding: 4px 7px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-ext-pill,
+  .vl-ext-action-btn {
+    transition: none;
+  }
+}
