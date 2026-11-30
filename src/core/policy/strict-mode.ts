@@ -8,7 +8,7 @@ import type {RuntimeFence} from './epoch';
 import type {StrictState} from './classification';
 import type {AdmissionCoordinator,AdmissionRequest} from './egress';
 import {isControlPayload} from './payload';
-import type {Payload} from './payload';
+import type {FrozenPayload,Payload} from './payload';
 import {TabCoordinator} from './tab-coordinator';
 import type {EffectRequest,ScopedEffect} from './scoped-effect';
 import {effectPurposeMatches} from './scoped-effect';
@@ -31,6 +31,7 @@ export interface OnlineLifecycle {
 export type HostSession=Readonly<{fence:RuntimeFence;sessionId:string;chatId:string|null;
  configVersion:number;capabilityVersion:number;chatLocalOnly:boolean;transportVerified:boolean;
  activeOperation?:(ctx:AdmissionRequest['context'])=>boolean}>;
+const candidateDigestCache=new WeakMap<FrozenPayload,string>();
 export class StrictMode implements AdmissionCoordinator {
  #state:StrictState='STRICT_PENDING';
  #staticSetup=false;
@@ -252,7 +253,16 @@ export class StrictMode implements AdmissionCoordinator {
     if(!isControlPayload(payload)||request.binding.sources.length!==0)return false;
    }else if(!['inference','grounding','tool-followup'].includes(payload.purpose))return false;
    const resultDisclosure=payload.purpose==='tool-followup'&&payload.tools.some(t=>t.name==='public_aggregate')&&payload.toolResults.length>0;
-   const payloadHash=resultDisclosure?await aggregateDigest(new TextEncoder().encode(request.candidate.serialized)):null;
+   let payloadHash:string|null=null;
+   if(resultDisclosure){
+    const cached=candidateDigestCache.get(request.candidate);
+    if(cached!==undefined){
+     payloadHash=cached;
+    }else{
+     payloadHash=await aggregateDigest(new TextEncoder().encode(request.candidate.serialized));
+     candidateDigestCache.set(request.candidate,payloadHash);
+    }
+   }
    return await this.db.transaction('r',[this.db.settings,this.db.normalRecords,this.db.mutationJournal,this.db.budgets],async()=>{
     const state=await this.#tabs.read();
     if(state.deviceOnly||state.epoch!==request.binding.fence.policyEpoch||

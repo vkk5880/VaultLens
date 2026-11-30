@@ -118,6 +118,7 @@ export function ChatControls({
   deviceSupported = true,
   onVerifyDeviceOnly,
   onlyDeviceMode = false,
+  cloudModels,
   selectedCloudModel = '',
   onCloudModelChange,
 }: ChatControlsProps) {
@@ -206,13 +207,18 @@ export function ChatControls({
   const strictPendingReason =
     'Cloud routing modes disabled while Device Only verification is pending.';
 
+  const trimmedSelectedModel = selectedCloudModel.trim();
+  const mergedModels = Array.from(
+    new Set([
+      ...serverModels.models,
+      ...(cloudModels ?? []),
+      ...(trimmedSelectedModel ? [trimmedSelectedModel] : []),
+    ]),
+  );
   const serverModelOptions = showAllModels
-    ? serverModels.models
-    : serverModels.models.slice(0, 4);
-  const resolvedSelectedModel =
-    selectedCloudModel && serverModels.models.includes(selectedCloudModel)
-      ? selectedCloudModel
-      : serverModels.defaultModel;
+    ? mergedModels
+    : mergedModels.slice(0, 4);
+  const resolvedSelectedModel = trimmedSelectedModel || serverModels.defaultModel;
 
   const showCloudModelPicker =
     !effectiveOnlyDevice &&
@@ -389,7 +395,7 @@ export function ChatControls({
                 <div className="vl-model-popover__section vl-model-popover__section--models">
                   <div className="vl-model-popover__heading-row">
                     <span className="vl-model-popover__heading">Cloud model</span>
-                    {serverModels.models.length > 4 ? (
+                    {mergedModels.length > 4 ? (
                       <button
                         type="button"
                         className="vl-model-popover__more-btn"

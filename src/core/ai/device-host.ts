@@ -22,6 +22,7 @@ export class DeviceHost{
  constructor(private readonly release:LocalModelRelease,private readonly current:(ctx:OperationContext)=>Promise<boolean>){}
  get busy(){return this.#preparing;}
  get state():DeviceState{return this.#device?.state??(this.release.preparedOffline()?'downloadable':'unavailable');}
+ get nativeReady():boolean{return this.#device?(this.#device.nativeReady??(this.#device.state==='ready')):false;}
  get downloadAvailable(){return this.release.current()&&this.release.onlinePreparation?.current()===true;}
  get enabled(){return this.release.current()&&this.release.preparedOffline();}
  async prepare(signal:AbortSignal,progress:(n:number)=>void,onlineSetup=false){

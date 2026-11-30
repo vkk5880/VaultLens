@@ -183,7 +183,7 @@ export class KnowledgeRepository {
     const digest = await digestBytes(new TextEncoder().encode(JSON.stringify(parsedOriginalHash===undefined?[expected,value,reviewed??null,attachment??null]:[expected,value,reviewed??null,attachment??null,parsedOriginalHash])));
     this.assertCurrent(ctx);
     const result=await withWriter(ctx.profileId,ctx.signal,() => this.db.transaction('rw',[
-      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors,this.db.blobManifest,this.db.outbox,this.db.datasetManifest
+      this.db.normalRecords,this.db.settings,this.db.revisions,this.db.receipts,this.db.reverseLineage,this.db.dirty,this.db.mutationJournal,this.db.drafts,this.db.proposals,this.db.localSummaries,this.db.normalVectors,this.db.blobManifest,this.db.outbox,this.db.datasetManifest,this.db.budgets
     ],async () => {
       this.assertCurrent(ctx);
       const current = await readEpoch(this.db);

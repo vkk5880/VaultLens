@@ -4,6 +4,7 @@ import type { ServiceRegistry } from './service-registry';
 import { CONFIG_MAX_AGE, DEFAULT_CONFIG, parseConfig } from '../core/policy/config-snapshot';
 import type { ConfigSnapshot, RoutingConfig } from '../core/policy/config-snapshot';
 import {
+  BASELINE_SERVER_CLOUD_MODELS,
   BASELINE_SERVER_DEFAULT_MODEL,
   isValidServerModelId,
   normalizeServerModelsList,
@@ -175,10 +176,10 @@ function resolveRemoteParameters(
   const candidateModels =
     explicitCloudModels.length > 0
       ? explicitCloudModels
-      : assembledIndividualModels.length > 0
-        ? assembledIndividualModels
-        : parsedVaultlens.config.cloud_models && parsedVaultlens.config.cloud_models.length > 0
-          ? [...parsedVaultlens.config.cloud_models]
+      : parsedVaultlens.config.cloud_models && parsedVaultlens.config.cloud_models.length > 0
+        ? [...parsedVaultlens.config.cloud_models]
+        : assembledIndividualModels.length > 0
+          ? [...assembledIndividualModels, ...BASELINE_SERVER_CLOUD_MODELS]
           : undefined;
 
   const models = normalizeServerModelsList(candidateModels, defaultModel);

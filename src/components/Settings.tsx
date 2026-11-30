@@ -376,7 +376,13 @@ export function Settings({
       );
     } else {
       setCustomCloudModelError('');
-      writeSetupPreferences({ preferredCloudModel: trimmed });
+      writeSetupPreferences({
+        preferredCloudModel: trimmed,
+        ...(setupPrefs.onlyDeviceMode ? { onlyDeviceMode: false } : {}),
+        ...(setupPrefs.preferredComposerMode === 'prefer-device'
+          ? { preferredComposerMode: 'prefer-cloud' }
+          : {}),
+      });
     }
   };
   const browserLocale =
@@ -835,6 +841,10 @@ export function Settings({
                             setCustomCloudModelError('');
                             writeSetupPreferences({
                               preferredCloudModel: event.target.value,
+                              ...(setupPrefs.onlyDeviceMode ? { onlyDeviceMode: false } : {}),
+                              ...(setupPrefs.preferredComposerMode === 'prefer-device'
+                                ? { preferredComposerMode: 'prefer-cloud' }
+                                : {}),
                             });
                           }}
                           options={primaryCloudModelOptions}
@@ -894,6 +904,10 @@ export function Settings({
                                           setCustomCloudModelError('');
                                           writeSetupPreferences({
                                             preferredCloudModel: model.value,
+                                            ...(setupPrefs.onlyDeviceMode ? { onlyDeviceMode: false } : {}),
+                                            ...(setupPrefs.preferredComposerMode === 'prefer-device'
+                                              ? { preferredComposerMode: 'prefer-cloud' }
+                                              : {}),
                                           });
                                         }}
                                         className={
