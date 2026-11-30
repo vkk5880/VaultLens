@@ -89,13 +89,13 @@ object PublicQuestionGuard {
         if (
             URL_USERINFO_REGEX.containsMatchIn(value) ||
             URL_USERINFO_REGEX.containsMatchIn(normalized) ||
+            URL_QUERY_OR_FRAGMENT_REGEX.containsMatchIn(value) ||
+            URL_QUERY_OR_FRAGMENT_REGEX.containsMatchIn(normalized) ||
             PRIVATE_OR_CLEARTEXT_URL_REGEX.containsMatchIn(value) ||
             PRIVATE_OR_CLEARTEXT_URL_REGEX.containsMatchIn(normalized) ||
             (
                 !allowPublicHttpsUrls && (
-                    URL_QUERY_OR_FRAGMENT_REGEX.containsMatchIn(value) ||
-                        URL_QUERY_OR_FRAGMENT_REGEX.containsMatchIn(normalized) ||
-                        ANY_URL_REGEX.containsMatchIn(value) ||
+                    ANY_URL_REGEX.containsMatchIn(value) ||
                         ANY_URL_REGEX.containsMatchIn(normalized)
                 )
             )
