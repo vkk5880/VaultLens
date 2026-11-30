@@ -130,7 +130,9 @@ export function ChatControls({
 
   const effectiveOnlyDevice = Boolean(onlyDeviceMode && deviceSupported);
   const effectiveDeviceReady = Boolean(deviceSupported && deviceReady);
-  const lockedByPrivacy = !effectiveOnlyDevice && !cloudAvailable && !deviceSupported;
+  const lockedByStrictPending = !effectiveOnlyDevice && strictState === 'STRICT_PENDING';
+  const lockedByPrivacy =
+    lockedByStrictPending || (!effectiveOnlyDevice && !cloudAvailable && !deviceSupported);
 
   const baseModes =
     mode === 'sanitize-cloud'
@@ -155,7 +157,9 @@ export function ChatControls({
     }
     return {
       ...choice,
-      disabled: choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice),
+      disabled:
+        choice.cloudCapable &&
+        (!cloudAvailable || effectiveOnlyDevice || strictState === 'STRICT_PENDING'),
     };
   });
 
@@ -175,7 +179,7 @@ export function ChatControls({
     visibleModes.find(choice => choice.value === selected) ?? visibleModes[0]!;
   const lockedReason =
     strictState === 'STRICT_PENDING'
-      ? 'Cloud and on-device routing unavailable until setup completes.'
+      ? 'Cloud routing modes disabled while Device Only verification is pending.'
       : 'Cloud and on-device AI are unavailable in this browser environment.';
 
   const serverModelOptions = serverModels.models.slice(0, 4);
@@ -224,7 +228,8 @@ export function ChatControls({
             disabled:
               Boolean(choice.disabled) ||
               (choice.value === 'prefer-device' && !deviceSupported) ||
-              (choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice)),
+              (choice.cloudCapable &&
+                (!cloudAvailable || effectiveOnlyDevice || strictState === 'STRICT_PENDING')),
           }))}
           onChange={event => {
             const nextValue = event.target.value;

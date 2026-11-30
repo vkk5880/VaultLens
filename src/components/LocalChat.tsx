@@ -45,7 +45,7 @@ import {
 } from './ProtectedCloudConfirmDialog';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
 import { UiPasswordInput, UiTextarea } from './UiField';
-import { UiBanner, UiToastStatus } from './UiFeedback';
+import { UiBanner, UiMenu, UiToastStatus } from './UiFeedback';
 import { UiChip, UiStatusPill } from './UiStatus';
 import type { VaultAskTarget } from './VaultRecords';
 import './chat.css';
@@ -586,7 +586,7 @@ export function LocalChat({
     readServerCloudModels,
   );
   const rawOnlyDeviceMode = Boolean(setupPrefs.onlyDeviceMode);
-  const hasNano4 = Boolean(workspace.deviceSupported);
+  const hasNano4 = workspace.deviceSupported ?? workspace.deviceReadiness !== 'unsupported';
   const onlyDeviceMode = Boolean(rawOnlyDeviceMode && hasNano4);
   const preferredComposerMode = setupPrefs.preferredComposerMode;
   const selectedCloudModel =
@@ -940,13 +940,15 @@ export function LocalChat({
     hasNano4 && (workspace.aiAvailable || workspace.localSynthesisAvailable === true);
   const normalizedMode: ComposerMode =
     !hasNano4 && mode === 'prefer-device' ? 'auto' : mode;
+  const cloudRoutingPermitted =
+    Boolean(workspace.cloudAIAvailable) && (strict !== 'STRICT_PENDING' || cloudActive);
   const effectiveMode: ComposerMode = onlyDeviceMode
     ? normalizedMode === 'auto'
       ? 'auto'
       : 'prefer-device'
-    : workspace.cloudAIAvailable
+    : cloudRoutingPermitted
       ? normalizedMode
-      : !hasNano4
+      : !hasNano4 || strict === 'STRICT_PENDING'
         ? 'auto'
         : normalizedMode === 'prefer-device'
           ? 'prefer-device'
@@ -964,7 +966,8 @@ export function LocalChat({
     effectiveMode === 'auto' &&
     (!nano4Ready || hasAttachments) &&
     !onlyDeviceMode &&
-    Boolean(workspace.cloudAIAvailable);
+    Boolean(workspace.cloudAIAvailable) &&
+    strict !== 'STRICT_PENDING';
 
   const localRoute = autoCloudFallback
     ? false
@@ -989,10 +992,18 @@ export function LocalChat({
     (nano4Ready || workspace.localSynthesisAvailable === true) &&
     strict !== 'ONLINE_ALLOWED' &&
     hostIdle;
+  const hasDirectCloudApi =
+    typeof (workspace as unknown as WorkspaceExtendedChatApi).sendDirectCloudChat === 'function';
   const isCloudRoute =
-    !onlyDeviceMode && !localRoute && Boolean(workspace.cloudAIAvailable);
+    !onlyDeviceMode &&
+    !localRoute &&
+    Boolean(workspace.cloudAIAvailable) &&
+    strict !== 'STRICT_PENDING';
   const isDirectCloudMode =
-    isCloudRoute && (isCloudComposerMode(effectiveMode) || effectiveMode === 'auto');
+    isCloudRoute &&
+    hasDirectCloudApi &&
+    effectiveMode !== 'sanitize-cloud' &&
+    (isCloudComposerMode(effectiveMode) || effectiveMode === 'auto');
   const workspaceExtModels = workspace as unknown as {
     verifiedCloudModels?: readonly string[] | undefined;
     cloudModels?: readonly string[] | undefined;
@@ -1965,6 +1976,42 @@ export function LocalChat({
         }
       } catch {
         setStatus('Chat not saved.');
+      }
+    });
+  };
+
+  const handleSaveDraft = () => {
+    void saveLocal(async () => {
+      try {
+        const wasEphemeral = isEphemeral;
+        const desiredPolicy = policyChoice;
+        const desiredSync = syncChoice;
+        let targetId = id;
+        let targetRevision = revision;
+        if (wasEphemeral) {
+          const materialized = await materializeThread(draft.trim() || 'New chat');
+          targetId = materialized.record.metadata.id;
+          targetRevision = materialized.record.metadata.revision;
+        }
+        if (typeof workspace.draft === 'function') {
+          await workspace.draft(targetId, targetRevision, draft);
+        }
+        if (wasEphemeral && (desiredPolicy !== 'NEVER' || desiredSync !== 'NEVER')) {
+          await applyPostCreatePolicy(targetId, desiredPolicy, desiredSync);
+        }
+        draftDirtyForRev.current = false;
+        setStatus('Draft saved.');
+        if (wasEphemeral) {
+          if (typeof workspace.read === 'function' && propIsEphemeral) {
+            const refreshed = await workspace.read(targetId);
+            if (refreshed) {
+              setMaterializedRecord(refreshed);
+            }
+          }
+          await onChanged();
+        }
+      } catch {
+        setStatus('Draft not saved.');
       }
     });
   };
@@ -3093,20 +3140,22 @@ export function LocalChat({
                 />
               </div>
 
-              <button
-                type="button"
-                className={
-                  showInlineLive
-                    ? 'vl-chip vl-selected vl-composer__tool-action'
-                    : 'vl-chip vl-composer__tool-action'
-                }
-                aria-pressed={showInlineLive}
-                disabled={!canUseInlineLive || blocked}
-                onClick={handleToggleLiveChat}
-              >
-                <UiIcon name="mic" size={14} />
-                <span>Live</span>
-              </button>
+              {canUseInlineLive && (
+                <button
+                  type="button"
+                  className={
+                    showInlineLive
+                      ? 'vl-chip vl-selected vl-composer__tool-action'
+                      : 'vl-chip vl-composer__tool-action'
+                  }
+                  aria-pressed={showInlineLive}
+                  disabled={blocked}
+                  onClick={handleToggleLiveChat}
+                >
+                  <UiIcon name="mic" size={14} />
+                  <span>Live chat</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -3183,6 +3232,39 @@ export function LocalChat({
               >
                 Save chat
               </UiButton>
+
+              <UiMenu
+                label="More actions"
+                triggerVariant="outline"
+                triggerIcon="more"
+                align="end"
+                items={[
+                  {
+                    id: 'save-draft',
+                    label: 'Save draft',
+                    icon: 'note',
+                    disabled: !ready || blocked,
+                    disabledReason: !ready ? 'Loading draft…' : blocked ? 'Busy' : undefined,
+                    onSelect: handleSaveDraft,
+                  },
+                  {
+                    id: 'save-message',
+                    label: 'Save message',
+                    icon: 'check',
+                    disabled:
+                      !ready ||
+                      blocked ||
+                      !draft.trim() ||
+                      fork?.regenerateUserId !== undefined,
+                    disabledReason: !draft.trim()
+                      ? 'Enter a message first'
+                      : fork?.regenerateUserId !== undefined
+                        ? 'Cancel regeneration edit first'
+                        : undefined,
+                    onSelect: handleSaveMessage,
+                  },
+                ]}
+              />
 
               {isLocalGenerating ? (
                 <UiButton
@@ -3515,7 +3597,24 @@ export function LocalChat({
           />
         )}
 
-        {!onlyDeviceMode && (advancedCloudOpen || cloudActive) && (
+        {isDirectCloudMode && (
+          <div className="vl-chat-advanced-cloud-toggle">
+            <UiButton
+              variant="ghost"
+              icon="chevron"
+              iconPosition="end"
+              aria-expanded={advancedCloudOpen}
+              disabled={blocked && !advancedCloudOpen}
+              onClick={() => setAdvancedCloudOpen(prev => !prev)}
+            >
+              Advanced cloud options
+            </UiButton>
+          </div>
+        )}
+
+        {!onlyDeviceMode &&
+          strict !== 'STRICT_PENDING' &&
+          (advancedCloudOpen || cloudActive || (isCloudRoute && !isDirectCloudMode)) && (
           <>
             <CloudComposer
               workspace={workspace}

@@ -247,8 +247,9 @@ describe('rw-05 real-world chat composer & consent UX', () => {
     const u1 = crypto.randomUUID();
     const a1 = crypto.randomUUID();
     const branchId = crypto.randomUUID();
+    const privateTurnText = 'Private prompt for alice@example.com';
     const record = makeChatRecord([
-      { id: u1, parentId: null, branchId, role: 'user', text: 'Private prompt', status: 'complete', evidence: [] },
+      { id: u1, parentId: null, branchId, role: 'user', text: privateTurnText, status: 'complete', evidence: [] },
       { id: a1, parentId: u1, branchId, role: 'assistant', text: 'Initial reply', status: 'complete', evidence: [] },
     ]);
 
@@ -270,7 +271,7 @@ describe('rw-05 real-world chat composer & consent UX', () => {
       async (): Promise<CloudPreview> => ({
         kind: 'redaction',
         value: {
-          original: 'Private prompt',
+          original: privateTurnText,
           question: 'Public rewrite v1',
           warning: 'Inspect carefully',
         },
@@ -280,7 +281,7 @@ describe('rw-05 real-world chat composer & consent UX', () => {
       async (q: string): Promise<CloudPreview> => ({
         kind: 'redaction',
         value: {
-          original: 'Private prompt',
+          original: privateTurnText,
           question: q,
           warning: 'Inspect carefully',
         },
@@ -319,7 +320,7 @@ describe('rw-05 real-world chat composer & consent UX', () => {
     const onChanged = vi.fn(async () => {
       const updated = makeChatRecord(
         [
-          { id: u1, parentId: null, branchId, role: 'user', text: 'Private prompt', status: 'complete', evidence: [] },
+          { id: u1, parentId: null, branchId, role: 'user', text: privateTurnText, status: 'complete', evidence: [] },
           { id: a1, parentId: u1, branchId, role: 'assistant', text: 'Initial reply', status: 'complete', evidence: [] },
         ],
         2,
@@ -334,15 +335,15 @@ describe('rw-05 real-world chat composer & consent UX', () => {
       });
 
       const select = Array.from(host.querySelectorAll('select')).find(s =>
-        Array.from(s.options).some(o => o.value === 'sanitize-cloud'),
+        Array.from(s.options).some(o => o.value === 'prefer-cloud'),
       ) as HTMLSelectElement;
       expect(select).toBeDefined();
       await act(async () => {
-        select.value = 'sanitize-cloud';
+        select.value = 'prefer-cloud';
         select.dispatchEvent(new Event('change', { bubbles: true }));
       });
 
-      // Stage cloud regeneration fork
+      // Stage cloud regeneration fork with private token -> triggers sanitize-cloud handoff
       const regenBtn = Array.from(host.querySelectorAll('button')).find(b =>
         b.textContent?.includes('Regenerate'),
       ) as HTMLButtonElement;
@@ -351,14 +352,15 @@ describe('rw-05 real-world chat composer & consent UX', () => {
       });
       expect(host.textContent).toContain('Regeneration creates a new assistant branch');
 
-      // Open explicit online review -> Step 1 RedactionReview
-      const openReviewBtn = Array.from(host.querySelectorAll('button')).find(b =>
-        b.textContent === 'Open explicit online review',
+      const sanitizeBtn = Array.from(host.querySelectorAll('button')).find(b =>
+        b.textContent?.includes('Sanitize & review for Cloud AI'),
       ) as HTMLButtonElement;
+      expect(sanitizeBtn).toBeDefined();
       await act(async () => {
-        openReviewBtn.click();
+        sanitizeBtn.click();
         await Promise.resolve();
       });
+      expect(select.value).toBe('sanitize-cloud');
 
       const redactionSection = host.querySelector('[aria-label="Public question review"]');
       expect(redactionSection).not.toBeNull();

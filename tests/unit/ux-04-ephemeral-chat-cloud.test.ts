@@ -191,11 +191,12 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
       const chatRegion = host.querySelector('section[aria-label="Local chat history"]');
       expect(chatRegion).not.toBeNull();
       expect(host.querySelector('[aria-label="Chat starter prompts"]')).not.toBeNull();
-      const policyGroup = host.querySelector('[aria-label="Chat sharing policy"]');
+      const policyGroup = host.querySelector('[aria-label="Chat privacy and sync settings"]');
       expect(policyGroup).not.toBeNull();
-      expect(policyGroup?.textContent).toContain('Device only');
-      expect(policyGroup?.textContent).toContain('Encrypted sync');
-      expect(policyGroup?.textContent).toContain('Allow Cloud AI');
+      expect(policyGroup?.textContent).toContain('AI: Only Nano 4');
+      expect(policyGroup?.textContent).toContain('AI: Any Model');
+      expect(policyGroup?.textContent).toContain('Sync: Local');
+      expect(policyGroup?.textContent).toContain('Sync: Encrypted Cloud');
 
       const textarea = host.querySelector('textarea') as HTMLTextAreaElement;
       expect(textarea).not.toBeNull();
@@ -206,14 +207,14 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
       expect(workspace.loadDraft).not.toHaveBeenCalled();
       expect(workspace.draft).not.toHaveBeenCalled();
 
-      // Typing draft and choosing sharing policy still does NOT materialize the thread
+      // Typing draft and choosing 2-axis privacy policy still does NOT materialize the thread
       await act(async () => {
         setTextareaValue(textarea, '# Summarize my Q3 launch notes and next steps');
       });
 
       const encryptedSyncBtn = Array.from(
         policyGroup!.querySelectorAll('button'),
-      ).find(btn => btn.textContent?.includes('Encrypted sync'))!;
+      ).find(btn => btn.textContent?.includes('Sync: Encrypted Cloud'))!;
       await act(async () => {
         encryptedSyncBtn.click();
       });
@@ -222,9 +223,9 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
       expect(workspace.loadDraft).not.toHaveBeenCalled();
       expect(workspace.draft).not.toHaveBeenCalled();
 
-      // Submitting first prompt via Send privately materializes, notifies parent, answers, and auto-names
-      const sendBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-        btn.textContent?.includes('Send privately'),
+      // Submitting first prompt via unified Send materializes, notifies parent, answers, and auto-names
+      const sendBtn = Array.from(host.querySelectorAll('button')).find(
+        btn => btn.textContent?.trim() === 'Send',
       ) as HTMLButtonElement;
       expect(sendBtn).toBeDefined();
       expect(sendBtn.disabled).toBe(false);
@@ -234,10 +235,11 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
         await Promise.resolve();
       });
 
-      expect(workspace.newChat).toHaveBeenCalledTimes(1);
-      expect(workspace.newChat).toHaveBeenCalledWith(
-        deriveSmartChatTitle('# Summarize my Q3 launch notes and next steps'),
+      expect(deriveSmartChatTitle('# Summarize my Q3 launch notes and next steps')).toBe(
+        'Summarize my Q3 launch notes and next steps',
       );
+      expect(workspace.newChat).toHaveBeenCalledTimes(1);
+      expect(workspace.newChat).toHaveBeenCalledWith('Q3 Launch Notes and Next Steps');
       expect(onSelectCreatedThread).toHaveBeenCalledTimes(1);
       const createdRecord = onSelectCreatedThread.mock.calls[0]![0] as NormalRecord;
       expect(workspace.answerChat).toHaveBeenCalledWith(
@@ -300,13 +302,12 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
       expect(onMaterializeThread).not.toHaveBeenCalled();
       expect(workspace.newChat).not.toHaveBeenCalled();
 
-      // Switch to Cloud AI via header CTA
-      const useCloudBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-        btn.textContent?.includes('Use Cloud AI now'),
-      )!;
-      expect(useCloudBtn).toBeDefined();
+      // Switch to Prefer Cloud via Firebase AI mode selector
+      const routingSelect = host.querySelector<HTMLSelectElement>('select')!;
+      expect(routingSelect).not.toBeNull();
       await act(async () => {
-        useCloudBtn.click();
+        routingSelect.value = 'prefer-cloud';
+        routingSelect.dispatchEvent(new Event('change', { bubbles: true }));
       });
 
       const textarea = host.querySelector('textarea') as HTMLTextAreaElement;
@@ -375,7 +376,7 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
     }
   });
 
-  it('shows Cloud AI ready pill when deviceState !== ready, switches to sanitize-cloud on private tokens, and offers 1-click Sanitize & review in CloudComposer', async () => {
+  it('supports cloud fallback when deviceState !== ready, switches to sanitize-cloud on private tokens, and offers 1-click Sanitize & review in CloudComposer', async () => {
     const prepareCloudAI = vi.fn(
       async (): Promise<CloudPreview> => ({
         kind: 'redaction',
@@ -413,19 +414,13 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
         await Promise.resolve();
       });
 
-      // Header displays prominent Cloud AI ready pill and 1-click Use Cloud AI now CTA
-      expect(host.textContent).toContain('Cloud AI ready · Local setup optional');
-      const useCloudBtn = Array.from(host.querySelectorAll('button')).find(btn =>
-        btn.textContent?.includes('Use Cloud AI now'),
-      )!;
-      expect(useCloudBtn).toBeDefined();
-
-      // Clicking Use Cloud AI now with empty draft selects prefer-cloud and shows Live Cloud active
-      await act(async () => {
-        useCloudBtn.click();
-      });
-      expect(host.textContent).toContain('Live Cloud active');
+      // Selecting prefer-cloud in Firebase AI mode selector activates CloudComposer review
       const routingSelect = host.querySelector<HTMLSelectElement>('select')!;
+      expect(routingSelect).not.toBeNull();
+      await act(async () => {
+        routingSelect.value = 'prefer-cloud';
+        routingSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
       expect(routingSelect.value).toBe('prefer-cloud');
 
       // Entering a question with an email in prefer-cloud shows 1-click Sanitize & review for Cloud AI banner
