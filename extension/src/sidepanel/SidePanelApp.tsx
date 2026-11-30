@@ -44,6 +44,8 @@ import {
   ExtensionSurfaceBar,
   type ExtensionStatusTone,
 } from '../ui/ExtensionSurfaceBar';
+import { useExtensionThemeSync } from '../ui/useExtensionThemeSync';
+import '../ui/sidepanel-overrides.css';
 
 const KNOWLEDGE_CHANGED_CHANNEL = 'vaultlens:knowledge-changed';
 
@@ -234,6 +236,13 @@ export function SidePanelApp({
     message: '',
     tone: 'neutral',
   });
+
+  const { themePreference, resolvedTheme, setThemePreference } =
+    useExtensionThemeSync({
+      coordinator,
+      surface: 'sidepanel',
+      resyncKey: workspaceResetKey,
+    });
 
   const workspaceRef = useRef<LocalWorkspace | null>(null);
   const vaultRef = useRef<VaultWorkspace | null>(null);
@@ -876,6 +885,8 @@ export function SidePanelApp({
     <div
       className="vl-ext-sidepanel-root"
       data-ext-surface="sidepanel"
+      data-theme={resolvedTheme}
+      data-theme-preference={themePreference}
       data-device-only={deviceOnly ? 'true' : 'false'}
       data-vault-locked={effectiveVaultLocked ? 'true' : 'false'}
     >
@@ -993,7 +1004,21 @@ export function SidePanelApp({
         </section>
       ) : null}
 
-      <div className="vl-ext-sidepanel-workspace">
+      <div
+        className="vl-ext-sidepanel-workspace"
+        onChangeCapture={event => {
+          const target = event.target;
+          if (
+            target instanceof HTMLSelectElement &&
+            target.closest('section[aria-label="General settings"]') &&
+            (target.value === 'system' ||
+              target.value === 'light' ||
+              target.value === 'dark')
+          ) {
+            setThemePreference(target.value);
+          }
+        }}
+      >
         <WorkspaceFrame key={workspaceResetKey}>
           <SidePanelWorkspaceBridge
             onWorkspaceChange={handleWorkspaceChange}
