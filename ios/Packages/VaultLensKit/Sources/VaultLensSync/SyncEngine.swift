@@ -34,7 +34,7 @@ public struct SyncSummary: Codable, Sendable, Equatable, Hashable {
 /// - Blocks all sync network activity whenever `DeviceOnlyState.effectiveDeviceOnly` is ON or `VaultSession` is unlocked.
 /// - Rejects `.vault` and `.never` records immediately (`SafeError.of(.policyDenied, message: "Vault records never enter Cloud Sync")`).
 /// - Pushes queued `DurableSyncOutbox` entries atomically with idempotency receipt reconciliation on lost ACKs.
-/// - Pulls remote Normal ciphertext records, detects revision/tombstone conflicts, and resolves via `.keepLocal` or `.acceptRemote`.
+/// - Pulls remote Normal ciphertext records, detects revision/tombstone conflicts, and resolves via `.keepLocal`, `.acceptRemote`, or `.keepBothSiblings`.
 public final class SyncEngine: @unchecked Sendable {
     public let database: VaultLensDatabase
     public let outbox: DurableSyncOutbox
@@ -253,7 +253,7 @@ public final class SyncEngine: @unchecked Sendable {
         }
     }
 
-    /// Resolves a detected `SyncConflictItem` using either `.keepLocal` or `.acceptRemote`.
+    /// Resolves a detected `SyncConflictItem` using `.keepLocal`, `.acceptRemote`, or `.keepBothSiblings`.
     public func resolveConflict(
         recordId: String,
         choice: SyncConflictResolutionChoice,
@@ -290,6 +290,102 @@ public final class SyncEngine: @unchecked Sendable {
                     )
                 }
             }
+            removeConflict(profileId: resolvedProfile, recordId: canonicalRecordId)
+
+        case .keepBothSiblings:
+            let nowIso = formatUtcInstant()
+            let currentLocal = conflict.localRecord
+                ?? (try database.getNormalRecord(id: canonicalRecordId, profileId: resolvedProfile))
+
+            if let currentLocal, currentLocal.storageTier == .vault || currentLocal.kind == .secret {
+                throw SafeError.of(.policyDenied, message: SyncCrypto.vaultSyncDeniedMessage)
+            }
+
+            let clonedLocal: NormalRecordEntity? = currentLocal.map { localRecord in
+                NormalRecordEntity(
+                    id: UUID().uuidString.lowercased(),
+                    profileId: resolvedProfile,
+                    revision: 1,
+                    kind: localRecord.kind,
+                    title: localRecord.title + " (Local Copy)",
+                    markdownBody: localRecord.markdownBody,
+                    tags: localRecord.tags,
+                    storageTier: .normal,
+                    egressPolicy: localRecord.egressPolicy,
+                    syncPolicy: localRecord.syncPolicy,
+                    policyVersion: max(1, localRecord.policyVersion),
+                    state: .active,
+                    origin: localRecord.origin,
+                    contentHash: localRecord.contentHash,
+                    attachmentBlobHash: localRecord.attachmentBlobHash,
+                    attachmentMimeType: localRecord.attachmentMimeType,
+                    attachmentFileName: localRecord.attachmentFileName,
+                    datasetColumnsJson: localRecord.datasetColumnsJson,
+                    datasetRowCount: localRecord.datasetRowCount,
+                    createdAt: localRecord.createdAt,
+                    updatedAt: nowIso
+                )
+            }
+
+            let resolvedRemoteRecord: NormalRecordEntity?
+            if conflict.remoteTombstone {
+                resolvedRemoteRecord = nil
+            } else if let remoteRecord = conflict.remoteRecord {
+                resolvedRemoteRecord = remoteRecord
+            } else if let remoteWire = conflict.remoteWire,
+                      let uid = scopeState.uid,
+                      let key = try keyStore.loadKey(uid: uid, profileId: resolvedProfile) {
+                resolvedRemoteRecord = try? SyncCrypto.openRemoteRecord(
+                    remoteWire,
+                    uid: uid,
+                    targetProfileId: resolvedProfile,
+                    key: key
+                )
+            } else {
+                resolvedRemoteRecord = nil
+            }
+
+            try database.inTransaction {
+                try outbox.removeForRecord(recordId: canonicalRecordId, profileId: resolvedProfile)
+                if let clonedLocal {
+                    try database.upsertNormalRecord(clonedLocal)
+                }
+                if conflict.remoteTombstone {
+                    try database.deleteNormalRecord(id: canonicalRecordId, profileId: resolvedProfile)
+                } else if let resolvedRemoteRecord {
+                    try database.upsertNormalRecord(resolvedRemoteRecord)
+                }
+                if let uid = scopeState.uid {
+                    try outbox.setKnownRemoteRevision(
+                        profileId: resolvedProfile,
+                        uid: uid,
+                        recordId: canonicalRecordId,
+                        revision: conflict.remoteRevision,
+                        localRevision: conflict.remoteLocalRevision ?? resolvedRemoteRecord?.revision
+                    )
+                }
+            }
+
+            if let clonedLocal,
+               clonedLocal.syncPolicy == .ciphertextOptIn,
+               clonedLocal.egressPolicy != .never,
+               scopeState.isSignedIn,
+               scopeState.normalSyncOptIn,
+               let uid = scopeState.uid,
+               let key = try keyStore.loadKey(uid: uid, profileId: resolvedProfile),
+               key.canEncrypt {
+                _ = try outbox.enqueueRecord(
+                    clonedLocal,
+                    uid: uid,
+                    deviceId: scopeState.deviceId,
+                    generation: max(1, scopeState.accountGeneration),
+                    policyEpoch: broker.epochStore.currentEpoch,
+                    key: key,
+                    keyUsageBudget: keyStore.keyUsageBudget,
+                    baseRevisionOverride: .some(nil)
+                )
+            }
+
             removeConflict(profileId: resolvedProfile, recordId: canonicalRecordId)
 
         case .keepLocal:

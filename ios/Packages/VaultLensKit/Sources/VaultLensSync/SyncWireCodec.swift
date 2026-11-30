@@ -543,6 +543,7 @@ public struct SyncRemoteRecordWire: Codable, Sendable, Equatable, Hashable {
 public enum SyncConflictResolutionChoice: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
     case keepLocal = "KEEP_LOCAL"
     case acceptRemote = "ACCEPT_REMOTE"
+    case keepBothSiblings = "KEEP_BOTH_SIBLINGS"
 }
 
 /// Detected sync revision conflict between a local `NormalRecordEntity` and a remote ciphertext snapshot.

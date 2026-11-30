@@ -5,8 +5,8 @@ import VaultLensPolicy
 import VaultLensStorage
 import VaultLensSync
 
-/// Conflict resolution sheet allowing explicit `Keep Local` vs `Accept Remote` choices
-/// across detected `SyncConflictItem`s without silent data loss or tombstone resurrection.
+/// Conflict resolution sheet allowing explicit `Keep Local`, `Accept Remote`, or `Keep Both Copies`
+/// choices across detected `SyncConflictItem`s without silent data loss or tombstone resurrection.
 public struct ConflictResolutionSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
@@ -148,7 +148,7 @@ public struct ConflictResolutionSheet: View {
 
                 let remotePreview: String = {
                     if conflict.remoteTombstone {
-                        return "Deleted on another synced device. Choosing Keep Local preserves your content under a fresh non-colliding ID."
+                        return "Deleted on another synced device. Choosing Keep Local or Keep Both Copies preserves your content under a fresh non-colliding ID."
                     }
                     if let remoteRec = conflict.remoteRecord {
                         let cleaned = SafeContentPolicy.stripHtmlAndScripts(remoteRec.markdownBody)
@@ -173,26 +173,38 @@ public struct ConflictResolutionSheet: View {
                     .strokeBorder(conflict.remoteTombstone ? trust.dangerBorder : trust.cloudBlueBorder, lineWidth: 1)
             )
 
-            HStack(spacing: 10) {
-                Button {
-                    onResolve(conflict.recordId, .keepLocal)
-                } label: {
-                    Label("Keep Local", systemImage: "iphone")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+            VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    Button {
+                        onResolve(conflict.recordId, .keepLocal)
+                    } label: {
+                        Label("Keep Local", systemImage: "iphone")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(trust.safetyGreen)
+
+                    Button {
+                        onResolve(conflict.recordId, .acceptRemote)
+                    } label: {
+                        Label("Accept Remote", systemImage: "icloud.and.arrow.down")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(trust.cloudBlue)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(trust.safetyGreen)
 
                 Button {
-                    onResolve(conflict.recordId, .acceptRemote)
+                    onResolve(conflict.recordId, .keepBothSiblings)
                 } label: {
-                    Label("Accept Remote", systemImage: "icloud.and.arrow.down")
+                    Label("Keep Both Copies", systemImage: "doc.on.doc.fill")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .tint(trust.cloudBlue)
+                .tint(trust.vaultAmber)
             }
         }
         .vaultSurfaceCard(accentTone: .vaultAmber)
