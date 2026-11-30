@@ -1,14 +1,18 @@
 package com.vaultlens.core.ui.consent
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -17,8 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -28,6 +31,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +53,7 @@ import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.VaultIcons
@@ -157,6 +162,7 @@ private fun rememberOutboundPlaceholderHighlight(
  * Adaptive exact-review consent surface (`<600.dp` stacked modal; `>=600.dp` side-by-side 2-column diff)
  * gating reviewed Sanitize & Cloud dispatches with highlighted redaction placeholders vs stripped original tokens.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SanitizeConsentSheet(
     state: SanitizeConsentUiState,
@@ -174,6 +180,7 @@ fun SanitizeConsentSheet(
     val isSideBySide = effectiveWidthDp >= 600
     var showOriginal by remember { mutableStateOf(false) }
     var editedSinceOpen by remember(state.isOpen) { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
 
     val utf8Bytes = state.sanitizedDraft.toByteArray(Charsets.UTF_8).size
     val withinByteCap = utf8Bytes <= MAX_PUBLIC_QUESTION_UTF8_BYTES
@@ -181,22 +188,34 @@ fun SanitizeConsentSheet(
         state.canConfirmApprove &&
         state.validationError == null &&
         withinByteCap
+    val hasValidationIssue = !state.isPublicQuestionValid ||
+        state.validationError != null ||
+        state.blockedReason != null ||
+        !withinByteCap
+
+    LaunchedEffect(hasValidationIssue) {
+        if (hasValidationIssue) {
+            scrollState.scrollTo(scrollState.maxValue)
+        }
+    }
 
     val directionHint = if (isSideBySide) "on the right" else "below"
 
-    Card(
+    Column(
         modifier = modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(12.dp)
+            .fillMaxSize()
+            .navigationBarsPadding()
+            .imePadding()
+            .background(trust.surfaceContainerHigh)
             .testTag("sanitize_consent_sheet"),
-        shape = MaterialTheme.shapes.large,
-        border = BorderStroke(1.dp, trust.outlineStrong),
-        colors = CardDefaults.cardColors(containerColor = trust.surfaceContainerHigh),
     ) {
         Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(scrollState)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -275,31 +294,45 @@ fun SanitizeConsentSheet(
                     )
                 }
             }
+        }
 
-            Spacer(modifier = Modifier.height(2.dp))
+        HorizontalDivider(color = trust.outlineStrong)
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+        Surface(
+            color = trust.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
                     onClick = onCancel,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                     modifier = Modifier
-                        .weight(1f)
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("cancel_sanitize_btn"),
                 ) {
-                    Text("Cancel")
+                    Text(
+                        text = "Cancel",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 Button(
                     onClick = onApproveAndSend,
                     enabled = canApprove,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = trust.approvedCloudSky,
                         contentColor = trust.canvasBackground,
                     ),
                     modifier = Modifier
-                        .weight(1.3f)
+                        .weight(1f)
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("approve_sanitize_send_btn"),
                 ) {
@@ -308,7 +341,13 @@ fun SanitizeConsentSheet(
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
                     )
-                    Text("Approve & Send to Gemini", modifier = Modifier.padding(start = 6.dp))
+                    Text(
+                        text = "Approve & Send to Gemini",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 6.dp),
+                    )
                 }
             }
         }
