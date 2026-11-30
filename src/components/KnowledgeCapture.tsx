@@ -62,8 +62,8 @@ const SHARING_OPTIONS: ReadonlyArray<{ value: SharingMode; label: string }> = [
 ];
 
 const SHARING_HELPER_TEXT: Record<SharingMode, string> = {
-  NEVER: 'Local RAG only — blocked from Cloud AI and cloud sync.',
-  CIPHERTEXT_ONLY: 'Encrypted cloud sync only — blocked from Cloud AI.',
+  NEVER: 'Strictly private on this device — blocked from Cloud AI and cloud sync.',
+  CIPHERTEXT_ONLY: 'Encrypted cloud sync + accessible to Cloud AI (not marked Device only).',
   APPROVED_CLOUD: 'Non-private record allowed for direct Cloud Gemini RAG answers.',
 };
 
@@ -75,14 +75,14 @@ function parseSharingMode(value: unknown): SharingMode | null {
 }
 
 export function readSetupDefaultSharingMode(): SharingMode {
-  if (typeof window === 'undefined') return 'NEVER';
+  if (typeof window === 'undefined') return 'APPROVED_CLOUD';
   try {
     const raw = window.localStorage.getItem(SETUP_PREFERENCES_STORAGE_KEY);
-    if (!raw) return 'NEVER';
+    if (!raw) return 'APPROVED_CLOUD';
     const direct = parseSharingMode(raw.trim());
     if (direct) return direct;
     const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return 'NEVER';
+    if (!parsed || typeof parsed !== 'object') return 'APPROVED_CLOUD';
     const record = parsed as Record<string, unknown>;
     const candidates = [
       record.defaultSharingMode,
@@ -98,9 +98,9 @@ export function readSetupDefaultSharingMode(): SharingMode {
       const mode = parseSharingMode(candidate);
       if (mode) return mode;
     }
-    return 'NEVER';
+    return 'APPROVED_CLOUD';
   } catch {
-    return 'NEVER';
+    return 'APPROVED_CLOUD';
   }
 }
 
@@ -179,7 +179,9 @@ export function KnowledgeCapture({
   const [tags, setTags] = useState('');
   const [extras, setExtras] = useState<Record<string, string>>({});
   const [sharingMode, setSharingMode] = useState<SharingMode>(() => readSetupDefaultSharingMode());
-  const [publicConfirmed, setPublicConfirmed] = useState(false);
+  const [publicConfirmed, setPublicConfirmed] = useState<boolean>(
+    () => readSetupDefaultSharingMode() === 'APPROVED_CLOUD',
+  );
   const [errors, setErrors] = useState<FieldErrors>({});
   const [busy, setBusy] = useState(false);
   const [autoNaming, setAutoNaming] = useState(false);
@@ -206,8 +208,9 @@ export function KnowledgeCapture({
     setText('');
     setTags('');
     setExtras({});
-    setSharingMode(readSetupDefaultSharingMode());
-    setPublicConfirmed(false);
+    const nextDefaultMode = readSetupDefaultSharingMode();
+    setSharingMode(nextDefaultMode);
+    setPublicConfirmed(nextDefaultMode === 'APPROVED_CLOUD');
     setAutoNaming(false);
     setErrors({});
     setStatus('');
@@ -252,8 +255,9 @@ export function KnowledgeCapture({
     setText('');
     setTags('');
     setExtras({});
-    setSharingMode(readSetupDefaultSharingMode());
-    setPublicConfirmed(false);
+    const nextDefaultMode = readSetupDefaultSharingMode();
+    setSharingMode(nextDefaultMode);
+    setPublicConfirmed(nextDefaultMode === 'APPROVED_CLOUD');
     setAutoNaming(false);
     setErrors({});
     setStatus('');
@@ -434,8 +438,9 @@ export function KnowledgeCapture({
       setText('');
       setTags('');
       setExtras({});
-      setSharingMode(readSetupDefaultSharingMode());
-      setPublicConfirmed(false);
+      const postSaveDefaultMode = readSetupDefaultSharingMode();
+      setSharingMode(postSaveDefaultMode);
+      setPublicConfirmed(postSaveDefaultMode === 'APPROVED_CLOUD');
       setErrors({});
       setStatus('Saved locally');
     } catch {

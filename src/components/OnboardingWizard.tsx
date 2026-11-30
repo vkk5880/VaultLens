@@ -24,6 +24,118 @@ export const FIREBASE_CLOUD_MODEL_OPTIONS = [
   { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro' },
 ] as const;
 
+export interface FirebaseCloudModelCatalogItem {
+  readonly value: string;
+  readonly label: string;
+  readonly badge: string;
+  readonly description: string;
+}
+
+export interface FirebaseCloudModelGroup {
+  readonly id: string;
+  readonly group: string;
+  readonly label: string;
+  readonly description: string;
+  readonly models: readonly FirebaseCloudModelCatalogItem[];
+}
+
+export const FIREBASE_ALL_CLOUD_MODEL_GROUPS: readonly FirebaseCloudModelGroup[] = [
+  {
+    id: 'gemini-3-flagship',
+    group: 'Gemini 3 & 3.1 Flagship Series',
+    label: 'Gemini 3 & 3.1 Flagship Series',
+    description:
+      'Flagship Gemini 3 and 3.1 preview models via Firebase AI Logic for reasoning, low-latency chat, and multimodal generation.',
+    models: [
+      {
+        value: 'gemini-3-flash-preview',
+        label: 'Gemini 3 Flash',
+        badge: 'Fast flagship',
+        description: 'High-speed multimodal reasoning and responsive Cloud RAG synthesis.',
+      },
+      {
+        value: 'gemini-3.1-flash-lite-preview',
+        label: 'Gemini 3.1 Flash Lite',
+        badge: 'Ultra-low latency',
+        description:
+          'Lightweight, cost-efficient Gemini 3.1 model tuned for instant answers and high throughput.',
+      },
+      {
+        value: 'gemini-3.1-pro-preview',
+        label: 'Gemini 3.1 Pro',
+        badge: 'Deep reasoning',
+        description:
+          'Most capable Gemini 3.1 model for complex analysis, coding, and multi-document RAG.',
+      },
+      {
+        value: 'gemini-3-pro-preview',
+        label: 'Gemini 3 Pro',
+        badge: 'Pro preview',
+        description:
+          'Flagship Gemini 3 Pro reasoning model for deep synthesis and structured workflows.',
+      },
+      {
+        value: 'gemini-3-pro-image-preview',
+        label: 'Gemini 3 Pro Image',
+        badge: 'Multimodal image',
+        description:
+          'Specialized Gemini 3 Pro model supporting high-fidelity visual understanding and image generation.',
+      },
+    ],
+  },
+  {
+    id: 'gemini-2-5-cloud',
+    group: 'Gemini 2.5 Cloud Series',
+    label: 'Gemini 2.5 Cloud Series',
+    description: 'General-availability Gemini 2.5 Cloud models on Firebase AI Logic.',
+    models: [
+      {
+        value: 'gemini-2.5-pro',
+        label: 'Gemini 2.5 Pro',
+        badge: 'Stable Pro',
+        description:
+          'General-availability deep thinking model for long-context documents and complex reasoning.',
+      },
+      {
+        value: 'gemini-2.5-flash',
+        label: 'Gemini 2.5 Flash',
+        badge: 'Balanced GA',
+        description:
+          'General-availability workhorse balancing low latency, quality, and multimodal accuracy.',
+      },
+      {
+        value: 'gemini-2.5-flash-lite',
+        label: 'Gemini 2.5 Flash Lite',
+        badge: 'Fast GA',
+        description:
+          'Compact general-availability model optimized for rapid everyday Q&A and summarization.',
+      },
+    ],
+  },
+] as const;
+
+export function buildPrimaryCloudModelSelectOptions(
+  activeModel: string,
+): Array<{ value: string; label: string }> {
+  const options: Array<{ value: string; label: string }> = FIREBASE_CLOUD_MODEL_OPTIONS.map(opt => ({
+    value: opt.value,
+    label: opt.label,
+  }));
+  const trimmed = activeModel.trim();
+  if (!trimmed || options.some(opt => opt.value === trimmed)) {
+    return options;
+  }
+  for (const group of FIREBASE_ALL_CLOUD_MODEL_GROUPS) {
+    const match = group.models.find(item => item.value === trimmed);
+    if (match) {
+      options.push({ value: match.value, label: `${match.label} (${match.value})` });
+      return options;
+    }
+  }
+  options.push({ value: trimmed, label: `Custom model (${trimmed})` });
+  return options;
+}
+
 export interface WorkspaceSetupPreferences {
   completed: boolean;
   dismissed: boolean;
@@ -103,8 +215,9 @@ export const SETUP_COMPOSER_MODE_OPTIONS: readonly ComposerModeChoiceMeta[] = [
   {
     value: 'auto',
     label: 'Auto',
-    description: 'Uses on-device AI when ready and routes to Cloud AI only when approved.',
-    pillLabel: 'Adaptive',
+    description:
+      'Hybrid routing: uses Gemini Nano 4 on-device when available, with automatic direct Cloud AI fallback when Nano 4 is unavailable.',
+    pillLabel: 'Recommended',
     pillTone: 'privacy',
   },
   {
@@ -135,14 +248,14 @@ export const DEFAULT_DATA_SHARING_OPTIONS: readonly DefaultSharingOptionMeta[] =
   {
     value: 'NEVER',
     label: 'Private — Device Only (NEVER)',
-    description: 'Default: local RAG only; never shared with Cloud AI.',
-    pillLabel: 'Recommended default',
+    description: 'Strictly private on this device — local RAG only and never shared with Cloud AI.',
+    pillLabel: 'Device private',
     pillTone: 'privacy',
   },
   {
     value: 'CIPHERTEXT_ONLY',
     label: 'Encrypted Cloud Sync (CIPHERTEXT_ONLY)',
-    description: 'End-to-end encrypted sync when signed in; never readable by Cloud AI.',
+    description: 'End-to-end encrypted cloud sync + accessible to Cloud AI (not marked Device only).',
     pillLabel: 'Zero-knowledge sync',
     pillTone: 'vault',
   },
@@ -150,8 +263,8 @@ export const DEFAULT_DATA_SHARING_OPTIONS: readonly DefaultSharingOptionMeta[] =
     value: 'APPROVED_CLOUD',
     label: 'Allow Cloud AI RAG (APPROVED_CLOUD)',
     description:
-      'Non-private notes/chats allowed for direct Cloud Gemini RAG answers; strongly private Vault secrets still NEVER go to cloud!',
-    pillLabel: 'Cloud RAG eligible',
+      'Default: non-private notes/chats allowed for direct Cloud Gemini RAG answers; strongly private Vault secrets still NEVER go to cloud!',
+    pillLabel: 'Recommended default',
     pillTone: 'cloud',
   },
 ] as const;
@@ -162,7 +275,7 @@ export const DEFAULT_SETUP_PREFERENCES: Readonly<WorkspaceSetupPreferences> = {
   completed: false,
   dismissed: false,
   currentStep: 1,
-  defaultEgress: 'NEVER',
+  defaultEgress: 'APPROVED_CLOUD',
   defaultSync: 'NEVER',
   autoNameNotesAndChats: true,
   onlyDeviceMode: false,
@@ -609,6 +722,23 @@ function OnboardingWizardInner({
     prefs.preferredComposerMode,
   ]);
 
+  const baseReadiness = resolveWizardDeviceReadiness(deviceReadiness, workspace);
+  const effectiveDeviceReadiness: DeviceReadiness =
+    prepareStatus === 'downloading'
+      ? { state: 'downloading', progress: prepareProgress }
+      : prepareStatus === 'error'
+        ? { state: 'error' }
+        : baseReadiness;
+  const hasNano4 =
+    Boolean(workspace?.deviceSupported) &&
+    !(
+      effectiveDeviceReadiness.state === 'unavailable' &&
+      effectiveDeviceReadiness.reason === 'unsupported'
+    );
+  const effectiveOnlyDeviceMode = hasNano4 ? draftOnlyDeviceMode : false;
+  const effectiveComposerMode: PreferredComposerMode =
+    !hasNano4 && draftComposerMode === 'prefer-device' ? 'auto' : draftComposerMode;
+
   const handleSaveAndContinue = useCallback(() => {
     setSyncBusy(false);
     setSyncMessage('');
@@ -622,8 +752,8 @@ function OnboardingWizardInner({
     }
     if (activeStep === 2) {
       writeSetupPreferences({
-        onlyDeviceMode: draftOnlyDeviceMode,
-        preferredComposerMode: draftComposerMode,
+        onlyDeviceMode: effectiveOnlyDeviceMode,
+        preferredComposerMode: effectiveComposerMode,
         preferredCloudModel: draftCloudModel,
         currentStep: 3,
       });
@@ -646,8 +776,8 @@ function OnboardingWizardInner({
       dismissed: false,
       currentStep: 6,
       autoNameNotesAndChats: draftAutoName,
-      onlyDeviceMode: draftOnlyDeviceMode,
-      preferredComposerMode: draftComposerMode,
+      onlyDeviceMode: effectiveOnlyDeviceMode,
+      preferredComposerMode: effectiveComposerMode,
       preferredCloudModel: draftCloudModel,
       defaultEgress: draftEgress,
       defaultSync: resolveDefaultSyncForEgress(draftEgress),
@@ -658,9 +788,9 @@ function OnboardingWizardInner({
     activeStep,
     draftAutoName,
     draftCloudModel,
-    draftComposerMode,
     draftEgress,
-    draftOnlyDeviceMode,
+    effectiveComposerMode,
+    effectiveOnlyDeviceMode,
     onClose,
     onComplete,
   ]);
@@ -703,14 +833,6 @@ function OnboardingWizardInner({
       );
     }
   }, [onOpenVault]);
-
-  const baseReadiness = resolveWizardDeviceReadiness(deviceReadiness, workspace);
-  const effectiveDeviceReadiness: DeviceReadiness =
-    prepareStatus === 'downloading'
-      ? { state: 'downloading', progress: prepareProgress }
-      : prepareStatus === 'error'
-        ? { state: 'error' }
-        : baseReadiness;
 
   const handlePrepareDeviceModel =
     onPrepareModel ??
@@ -758,7 +880,10 @@ function OnboardingWizardInner({
     .filter(Boolean)
     .join(' ');
   const bodyId = `${baseId}-wizard-body`;
-  const cloudModeSelected = !draftOnlyDeviceMode && isCloudComposerMode(draftComposerMode);
+  const showWizardCloudModel =
+    !effectiveOnlyDeviceMode &&
+    (isCloudComposerMode(effectiveComposerMode) || effectiveComposerMode === 'auto');
+  const wizardCloudModelOptions = buildPrimaryCloudModelSelectOptions(draftCloudModel);
 
   return (
     <section
@@ -913,13 +1038,21 @@ function OnboardingWizardInner({
                 </p>
 
                 <UiSwitch
-                  label="Only Device Mode"
-                  description="Stay strictly on-device. When enabled, Cloud AI modes and Cloud model selection are hidden everywhere in the workspace."
-                  checked={draftOnlyDeviceMode}
-                  onCheckedChange={setDraftOnlyDeviceMode}
+                  label="Only Device mode"
+                  description={
+                    hasNano4
+                      ? 'Stay strictly on-device. When enabled, Cloud AI modes and Cloud model selection are hidden everywhere in the workspace.'
+                      : 'Unavailable on this device — Gemini Nano 4 is not supported by this browser/device. Auto mode automatically uses Firebase AI Logic Cloud.'
+                  }
+                  disabled={!hasNano4}
+                  checked={hasNano4 ? draftOnlyDeviceMode : false}
+                  onCheckedChange={checked => {
+                    if (!hasNano4) return;
+                    setDraftOnlyDeviceMode(checked);
+                  }}
                 />
 
-                {draftOnlyDeviceMode ? (
+                {effectiveOnlyDeviceMode ? (
                   <div className="vl-onboarding__status-row">
                     <UiStatusPill
                       label="Strict Only Device Mode active · Cloud AI hidden"
@@ -928,69 +1061,85 @@ function OnboardingWizardInner({
                     />
                   </div>
                 ) : (
-                  <div
-                    className="vl-onboarding__choice-list"
-                    role="radiogroup"
-                    aria-label="Default AI routing mode"
-                  >
-                    {SETUP_COMPOSER_MODE_OPTIONS.map(option => {
-                      const checked =
-                        option.value === 'prefer-cloud'
-                          ? isCloudComposerMode(draftComposerMode)
-                          : draftComposerMode === option.value;
-                      const radioId = `${baseId}-composer-${option.value}`;
-                      return (
-                        <div
-                          key={option.value}
-                          className={
-                            checked
-                              ? 'vl-onboarding__choice-group vl-onboarding__choice-group--selected'
-                              : 'vl-onboarding__choice-group'
-                          }
-                        >
-                          <label
-                            htmlFor={radioId}
+                  <>
+                    <div
+                      className="vl-onboarding__choice-list"
+                      role="radiogroup"
+                      aria-label="Default AI routing mode"
+                    >
+                      {SETUP_COMPOSER_MODE_OPTIONS.map(option => {
+                        const optionDisabled = option.value === 'prefer-device' && !hasNano4;
+                        const checked =
+                          !optionDisabled &&
+                          (option.value === 'prefer-cloud'
+                            ? isCloudComposerMode(effectiveComposerMode)
+                            : effectiveComposerMode === option.value);
+                        const radioId = `${baseId}-composer-${option.value}`;
+                        return (
+                          <div
+                            key={option.value}
                             className={
                               checked
-                                ? 'vl-onboarding__choice vl-onboarding__choice--selected'
-                                : 'vl-onboarding__choice'
+                                ? 'vl-onboarding__choice-group vl-onboarding__choice-group--selected'
+                                : 'vl-onboarding__choice-group'
                             }
+                            style={optionDisabled ? { opacity: 0.62 } : undefined}
                           >
-                            <input
-                              id={radioId}
-                              type="radio"
-                              name={`${baseId}-preferred-composer-mode`}
-                              value={option.value}
-                              checked={checked}
-                              onChange={() => setDraftComposerMode(option.value)}
-                              className="vl-onboarding__choice-radio"
-                            />
-                            <span className="vl-onboarding__choice-body">
-                              <span className="vl-onboarding__choice-top">
-                                <span className="vl-onboarding__choice-title">{option.label}</span>
-                                <UiStatusPill label={option.pillLabel} tone={option.pillTone} />
-                              </span>
-                              <span className="vl-onboarding__choice-desc">
-                                {option.description}
-                              </span>
-                            </span>
-                          </label>
-
-                          {option.value === 'prefer-cloud' && cloudModeSelected ? (
-                            <div className="vl-onboarding__nested-field">
-                              <UiSelect
-                                label="Firebase AI Logic Cloud model"
-                                value={draftCloudModel}
-                                helperText="Choose which Gemini model Firebase AI Logic uses when Cloud routing is selected."
-                                onChange={event => setDraftCloudModel(event.target.value)}
-                                options={[...FIREBASE_CLOUD_MODEL_OPTIONS]}
+                            <label
+                              htmlFor={radioId}
+                              aria-disabled={optionDisabled || undefined}
+                              className={
+                                checked
+                                  ? 'vl-onboarding__choice vl-onboarding__choice--selected'
+                                  : 'vl-onboarding__choice'
+                              }
+                              style={optionDisabled ? { cursor: 'not-allowed' } : undefined}
+                            >
+                              <input
+                                id={radioId}
+                                type="radio"
+                                name={`${baseId}-preferred-composer-mode`}
+                                value={option.value}
+                                checked={checked}
+                                disabled={optionDisabled}
+                                onChange={() => {
+                                  if (optionDisabled) return;
+                                  setDraftComposerMode(option.value);
+                                }}
+                                className="vl-onboarding__choice-radio"
                               />
-                            </div>
-                          ) : null}
-                        </div>
-                      );
-                    })}
-                  </div>
+                              <span className="vl-onboarding__choice-body">
+                                <span className="vl-onboarding__choice-top">
+                                  <span className="vl-onboarding__choice-title">{option.label}</span>
+                                  <UiStatusPill
+                                    label={optionDisabled ? 'No Nano 4 on device' : option.pillLabel}
+                                    tone={optionDisabled ? 'neutral' : option.pillTone}
+                                  />
+                                </span>
+                                <span className="vl-onboarding__choice-desc">
+                                  {optionDisabled
+                                    ? 'Unavailable on this device — Gemini Nano 4 is not supported by this browser/device.'
+                                    : option.description}
+                                </span>
+                              </span>
+                            </label>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {showWizardCloudModel ? (
+                      <div className="vl-onboarding__nested-field">
+                        <UiSelect
+                          label="Firebase AI Logic Cloud model"
+                          value={draftCloudModel}
+                          helperText="Choose which Gemini model Firebase AI Logic uses for Cloud routing and Auto fallback."
+                          onChange={event => setDraftCloudModel(event.target.value)}
+                          options={wizardCloudModelOptions}
+                        />
+                      </div>
+                    ) : null}
+                  </>
                 )}
               </div>
             )}
@@ -1138,8 +1287,8 @@ function OnboardingWizardInner({
                 <p className="vl-settings__lead">
                   Prepare the static offline shell or local on-device model if supported, or start
                   immediately—
-                  {draftOnlyDeviceMode
-                    ? 'Only Device Mode is active, keeping all AI, notes, search, Vault, and spreadsheet math strictly on this device.'
+                  {effectiveOnlyDeviceMode
+                    ? 'Only Device mode is active, keeping all AI, notes, search, Vault, and spreadsheet math strictly on this device.'
                     : workspace.cloudAIAvailable
                       ? 'Cloud AI is ready whenever approved, while local notes, search, Vault, and spreadsheet math work offline right away.'
                       : 'local notes, search, Vault, and spreadsheet math work offline right away.'}
@@ -1149,7 +1298,7 @@ function OnboardingWizardInner({
                   <DeviceStatus
                     readiness={effectiveDeviceReadiness}
                     deviceOnly={
-                      draftOnlyDeviceMode ||
+                      effectiveOnlyDeviceMode ||
                       (workspace.strictState !== 'ONLINE_ALLOWED' && !workspace.aiAvailable)
                     }
                     onPrepare={handlePrepareDeviceModel}
