@@ -656,6 +656,9 @@ export class LocalWorkspace {
  get cloudMediaAvailable(){return this.online.cloudMediaAvailable;}
  get cloudGroundingAvailable(){return this.online.cloudAvailable&&!!this.release?.inference?.cloud?.web;}
  get cloudAIAvailable(){return this.online.cloudAvailable;}
+ get verifiedCloudModels():readonly string[]{
+  return this.release?.inference?.cloud?.models??['gemini-3-flash-preview','gemini-3.1-flash-lite-preview','gemini-3.1-pro-preview'];
+ }
  get configRefreshAvailable(){return this.online.configRefreshAvailable;}
  get exportActive(){return this.online.backupActive;}
  beginExportSession(confirmed:boolean){
@@ -664,7 +667,7 @@ export class LocalWorkspace {
  }
  endExportSession(){return this.online.endBackupSession();}
  refreshRoutingConfig(signal:AbortSignal){return this.openOnline('inference',signal,combined=>this.online.refreshRoutingConfig(combined));}
- async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:import('../ai/public-web-tools').GroundingSelection){
+ async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:import('../ai/public-web-tools').GroundingSelection,preferredModel?:string){
   if(grounding&&(mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
   const web=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
   return this.openOnline('inference',signal,async combined=>{
@@ -676,7 +679,7 @@ export class LocalWorkspace {
     const user=turns.find(turn=>turn.id===regenerateUserId);
     if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId||aggregate||media)throw new Error('STALE_OPERATION');
    }
-   return this.online.prepareInference(thread,expected,text,mode,combined,this.inference?.device,media,aggregate,parentId,regenerateUserId,web);
+   return this.online.prepareInference(thread,expected,text,mode,combined,this.inference?.device,media,aggregate,parentId,regenerateUserId,web,preferredModel);
   });
  }
  aggregateProposal(id:string){return this.online.aggregateProposal(id);}
@@ -711,9 +714,20 @@ export class LocalWorkspace {
   ]);
   if(signal?.aborted||this.lifetime.signal.aborted)throw new Error('CANCELLED');
 
-  const terms=extractSearchTerms(trimmedQuestion);
+  const genericGateIgnore=new Set([
+   'new','chat','quick','make','create','build','draw','generate','chart','charts','graph','graphs','plot','plots',
+   'table','tables','diagram','diagrams','workflow','workflows','metric','metrics','compare','comparison','using',
+  ]);
+  const terms=extractSearchTerms(trimmedQuestion).filter(
+   t=>!genericGateIgnore.has(t)&&(t.length>=3||/^[a-z]\d+$|^\d{2,}$/i.test(t)),
+  );
+  const escapeTerm=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  const matchesWordPrefix=(haystack:string,term:string)=>
+   new RegExp(`(?:^|[^\\p{L}\\p{M}\\p{N}_])${escapeTerm(term)}`,'iu').test(haystack);
   const explicitWorkspaceCue=/\b(my|our|vault|protected|private|local|saved|workspace|secrets?)\b/i.test(trimmedQuestion)
    ||/\b(list|show|summarize|find)\s+(all|every)\b/i.test(trimmedQuestion);
+  const privateOnlyCue=/\b(vault|protected|private|secrets?)\b/i.test(trimmedQuestion);
+  const approvedOnlyCue=/\b(approved|public)\b/i.test(trimmedQuestion)&&!privateOnlyCue;
   const listIntent=explicitWorkspaceCue&&hasWorkspaceListIntent(trimmedQuestion);
   const vaultCue=/\b(vault|protected|secrets?)\b/i.test(trimmedQuestion);
 
@@ -727,6 +741,10 @@ export class LocalWorkspace {
   for(const row of normalScan.records){
    const meta=row.metadata;
    if(meta.id===threadId||meta.state!=='active')continue;
+   if(meta.kind==='chat'){
+    const parsedChat=threadSchema.safeParse(row.payload.fields);
+    if(!parsedChat.success||parsedChat.data.turns.length===0)continue;
+   }
    const norm=normalizedSourceText(row,{});
    const titleLower=row.payload.title.normalize('NFC').toLocaleLowerCase('und');
    const tagsLower=row.payload.tags.join(' ').normalize('NFC').toLocaleLowerCase('und');
@@ -739,9 +757,11 @@ export class LocalWorkspace {
    const bodyText=[norm??'',...fieldBits].filter(Boolean).join(' ');
    const bodyLower=bodyText.normalize('NFC').toLocaleLowerCase('und');
    const kindSynonyms=KIND_SYNONYMS[meta.kind]??[meta.kind];
-   const termMatched=terms.some(term=>
-    titleLower.includes(term)||tagsLower.includes(term)||bodyLower.includes(term)||(explicitWorkspaceCue&&kindSynonyms.includes(term))
+   const kindOnlyMatch=explicitWorkspaceCue&&kindSynonyms.some(syn=>terms.includes(syn));
+   const contentTermMatch=terms.some(term=>
+    !kindSynonyms.includes(term)&&(matchesWordPrefix(titleLower,term)||matchesWordPrefix(tagsLower,term)||matchesWordPrefix(bodyLower,term))
    );
+   const termMatched=contentTermMatch||kindOnlyMatch;
    if(!termMatched&&!listIntent)continue;
 
    const egress=meta.policy.egress;
@@ -750,6 +770,7 @@ export class LocalWorkspace {
     continue;
    }
    if(egress==='NEVER'||egress==='CIPHERTEXT_ONLY'){
+    if(approvedOnlyCue&&!contentTermMatch)continue;
     const originalExcerpt=buildExcerpt(bodyText||row.payload.title);
     const redacted=redactSensitiveText(originalExcerpt,extraOmissions);
     protectedMatches.push({
@@ -767,10 +788,13 @@ export class LocalWorkspace {
    const titleLower=v.title.normalize('NFC').toLocaleLowerCase('und');
    const bodyLower=v.text.normalize('NFC').toLocaleLowerCase('und');
    const kindSynonyms=KIND_SYNONYMS[v.kind]??[v.kind];
-   const termMatched=terms.some(term=>
-    titleLower.includes(term)||bodyLower.includes(term)||(explicitWorkspaceCue&&kindSynonyms.includes(term))
+   const kindOnlyMatch=explicitWorkspaceCue&&kindSynonyms.some(syn=>terms.includes(syn));
+   const contentTermMatch=terms.some(term=>
+    !kindSynonyms.includes(term)&&(matchesWordPrefix(titleLower,term)||matchesWordPrefix(bodyLower,term))
    );
+   const termMatched=contentTermMatch||kindOnlyMatch;
    if(!termMatched&&!listIntent&&!vaultCue)continue;
+   if(approvedOnlyCue&&!contentTermMatch&&!vaultCue)continue;
 
    const originalExcerpt=buildExcerpt(v.text||v.title);
    const redacted=redactSensitiveText(originalExcerpt,extraOmissions);
@@ -863,7 +887,7 @@ export class LocalWorkspace {
   mode:ComposerMode,
   signal:AbortSignal,
   onChunk?:(value:string)=>void,
-  options?:{confirmedSanitized?:boolean;parentId?:string|null;regenerateUserId?:string},
+  options?:{confirmedSanitized?:boolean;parentId?:string|null;regenerateUserId?:string;preferredModel?:string},
  ):Promise<ReceiptRow>{
   if(!options?.confirmedSanitized){
    const gate=await this.inspectCloudSendRequirement(question,thread,[],[],signal);
@@ -884,6 +908,8 @@ export class LocalWorkspace {
     undefined,
     options?.parentId,
     options?.regenerateUserId,
+    undefined,
+    options?.preferredModel,
    );
    if(preview.kind!=='review'){
     throw new Error('POLICY_DENIED');

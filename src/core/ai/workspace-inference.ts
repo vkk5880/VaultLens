@@ -41,8 +41,13 @@ import type {MutationAuthority} from '../tools/mutation-review';
 import {toolArguments} from './schemas';
 import {normalizedSourceText} from '../knowledge/provenance';
 import {parseResponsePresentation} from './response-presentation';
-import {bindResponseBlocks} from './response-evidence';
 import type {HostCapturedToolResult,HostRecordEvidence,HostSheetPreview} from './response-evidence';
+import {
+ bindProposalsWithInlineCharts,
+ sanitizeSafeDescriptorText,
+ synthesizeChatToolProposals,
+} from './chat-tools-synthesizer';
+import type {SynthesizableWorkspaceItem} from './chat-tools-synthesizer';
 import type {UnlockedVaultRagItem} from '../knowledge/vault-workspace';
 
 export interface InferenceRelease{
@@ -455,7 +460,7 @@ export class WorkspaceInference{
    // Universal structured-field and FTS-fallback scoring across all active NORMAL records.
    const [scanned,vaultItems]=await Promise.all([repo.scanLocal(ctx),vaultPromise]);
    if(ctx.signal.aborted)throw new Error('CANCELLED');
-   const listIntent=hasWorkspaceListIntent(question);
+   const listIntent=hasWorkspaceListIntent(question)||/\b(tables?|charts?|graphs?|plots?|trends?|breakdowns?|distributions?|compare|comparisons?|schedules?|diagrams?|workflows?|metrics?|kpis?)\b/i.test(question);
    const recentCandidates:Array<{id:string;revision:number;policyVersion:number;updatedAt:string}>=[];
    for(const row of scanned.records){
     const meta=row.metadata;
@@ -506,10 +511,10 @@ export class WorkspaceInference{
    }
    if(hitById.size===0&&vaultHits.size===0&&listIntent){
     recentCandidates.sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)||a.id.localeCompare(b.id));
-    for(const rec of recentCandidates.slice(0,5)){
+    for(const rec of recentCandidates.slice(0,8)){
      hitById.set(rec.id,{id:rec.id,revision:rec.revision,policyVersion:rec.policyVersion,score:1});
     }
-    for(const v of recentVault.slice(0,5)){
+    for(const v of recentVault.slice(0,8)){
      vaultHits.set(v.id,{item:v,score:1});
     }
    }
@@ -552,7 +557,8 @@ export class WorkspaceInference{
    ...[...vaultHits.values()].map(entry=>({kind:'vault' as const,entry,score:entry.score})),
   ];
   combined.sort((a,b)=>b.score-a.score);
-  const ranked=combined.slice(0,5);
+  const wantMultiItems=/\b(tables?|charts?|graphs?|plots?|trends?|breakdowns?|distributions?|lists?|compare|comparisons?|schedules?|all|everything|summaries|summarize)\b/i.test(question);
+  const ranked=combined.slice(0,wantMultiItems?8:5);
   const store=new DatasetStore(this.db,repo);
   const items:MatchedWorkspaceItem[]=[];
   for(const candidate of ranked){
@@ -617,45 +623,53 @@ export class WorkspaceInference{
   }
   return items;
  }
- private buildAutoProposals(
+ private buildDatasetHandoffProposals(
   records:ReadonlyMap<string,HostRecordEvidence>,
   handoffEntries:ReadonlyMap<string,import('../tools/analytics-agent-adapter').CapturedAnalyticsEntry>,
-  citations:ReadonlyMap<string,Source>,
- ):ResponseBlockProposal[]{
+ ):{proposals:ResponseBlockProposal[];coveredIds:Set<string>}{
   const proposals:ResponseBlockProposal[]=[];
-  const coveredRecordIds=new Set<string>();
+  const coveredIds=new Set<string>();
   for(const [toolHandle,entry] of handoffEntries){
    if(proposals.length>=MAX_RESPONSE_BLOCKS)break;
    const rec=records.get(entry.source.id);
-   const title=(rec?.title||'Dataset Analytics').slice(0,256);
-   coveredRecordIds.add(entry.source.id);
+   const title=sanitizeSafeDescriptorText(rec?.title||'Dataset Analytics',256,'Dataset Analytics');
+   coveredIds.add(entry.source.id);
    if(entry.result.rows.length>=2&&entry.result.query.groups.length>0){
     proposals.push({version:1,kind:'table',title,toolHandle});
     if(proposals.length<MAX_RESPONSE_BLOCKS){
-     proposals.push({version:1,kind:'chart',title:`${title} Chart`.slice(0,256),chartKind:'bar',toolHandle});
+     proposals.push({version:1,kind:'chart',title:sanitizeSafeDescriptorText(`${title} Chart`,256,'Dataset Chart'),chartKind:'bar',toolHandle});
     }
    }else if(entry.result.rows.length>=1){
     const items=entry.result.rows.slice(0,4).map((row,idx)=>({
-     label:(row.groups.length>0?row.groups.join(' · '):`Metric ${idx+1}`).slice(0,128),
+     label:sanitizeSafeDescriptorText(row.groups.length>0?row.groups.join(' · '):`Metric ${idx+1}`,128,`Metric ${idx+1}`),
      rowIndex:idx,
      aggregateIndex:0,
     }));
     proposals.push({version:1,kind:'metric-strip',title,toolHandle,items});
    }
   }
+  return {proposals,coveredIds};
+ }
+ private buildSourcePreviewProposals(
+  records:ReadonlyMap<string,HostRecordEvidence>,
+  citations:ReadonlyMap<string,Source>,
+  coveredIds:Set<string>,
+  maxCount:number,
+ ):ResponseBlockProposal[]{
+  const proposals:ResponseBlockProposal[]=[];
   for(const [citationHandle,src] of citations){
-   if(proposals.length>=MAX_RESPONSE_BLOCKS)break;
-   if(coveredRecordIds.has(src.id))continue;
+   if(proposals.length>=maxCount)break;
+   if(coveredIds.has(src.id))continue;
    const rec=records.get(src.id);
    if(!rec||rec.metadata.kind==='secret')continue;
    if(rec.sheetPreview){
-    proposals.push({version:1,kind:'sheet',title:(rec.title||'Dataset').slice(0,256),citationHandle,pageSize:25});
-    coveredRecordIds.add(src.id);
+    proposals.push({version:1,kind:'sheet',title:sanitizeSafeDescriptorText(rec.title||'Dataset',256,'Dataset'),citationHandle,pageSize:25});
+    coveredIds.add(src.id);
     continue;
    }
    if(rec.normalizedText?.trim()){
-    proposals.push({version:1,kind:'reference-preview',citationHandle,title:(rec.title||'Workspace Source').slice(0,256)});
-    coveredRecordIds.add(src.id);
+    proposals.push({version:1,kind:'reference-preview',citationHandle,title:sanitizeSafeDescriptorText(rec.title||'Workspace Source',256,'Workspace Source')});
+    coveredIds.add(src.id);
    }
   }
   return proposals;
@@ -948,28 +962,99 @@ export class WorkspaceInference{
     if(localMath){
      toolResults.set('calc-local',{kind:'calculate',decimal:localMath.decimal,rounded:localMath.rounded});
     }
+    const keptItemsForTools=matchedItems.filter(item=>keptEvidence.some(e=>matchesSource(e.source,item.source)));
     const cleanCitations=new Map<string,Source>();
-    for(const [handle,ref] of capturedCitations)cleanCitations.set(handle,cleanSource(ref));
+    for(const [handle,ref] of capturedCitations){
+     if(!matchedById.get(ref.id)?.vaultProtected)cleanCitations.set(handle,cleanSource(ref));
+    }
     matchedSourcesForBlocks.forEach((src,index)=>{
+     if(matchedById.get(src.id)?.vaultProtected)return;
      const cleaned=cleanSource(src);
      const existing=Array.from(cleanCitations.values()).some(ref=>matchesSource(ref,cleaned));
      if(!existing)cleanCitations.set(`cite-${index+1}`,cleaned);
     });
-    const baseAutoProposals=this.buildAutoProposals(records,handoffEntries,cleanCitations);
-    if(localMath&&baseAutoProposals.length<MAX_RESPONSE_BLOCKS){
-     baseAutoProposals.push({
+    const synthesizableItems:SynthesizableWorkspaceItem[]=keptItemsForTools.length>0
+     ?keptItemsForTools.map(item=>item.vaultProtected
+       ?{
+        id:item.source.id,
+        title:item.title,
+        kind:item.vaultKind??'vault',
+        status:'Protected Vault',
+        text:item.summaryText||item.normalizedText,
+        vaultProtected:true,
+       }
+       :{
+        id:item.source.id,
+        source:cleanSource(item.source),
+        title:item.title,
+        kind:item.metadata?.kind??'note',
+        ...(item.metadata?.updatedAt?{updatedAt:item.metadata.updatedAt}:{}),
+        text:item.summaryText||item.normalizedText,
+        vaultProtected:false,
+        ...(item.sheetPreview?{sheetPreview:item.sheetPreview}:{}),
+       })
+     :cleanSources.flatMap(src=>{
+       const rec=records.get(src.id);
+       if(!rec||rec.metadata.kind==='secret')return [];
+       return [{
+        id:src.id,
+        source:src,
+        title:rec.title,
+        kind:rec.metadata.kind,
+        updatedAt:rec.metadata.updatedAt,
+        text:rec.normalizedText??'',
+        vaultProtected:false,
+        ...(rec.sheetPreview?{sheetPreview:rec.sheetPreview}:{}),
+       }];
+      });
+    const {proposals:handoffProposals,coveredIds}=this.buildDatasetHandoffProposals(records,handoffEntries);
+    const calcProposals:ResponseBlockProposal[]=[];
+    if(localMath){
+     calcProposals.push({
       version:1,
       kind:'metric-strip',
       title:'Local Calculation',
       toolHandle:'calc-local',
-      items:[{label:localMath.expression.slice(0,128),rowIndex:0,aggregateIndex:0}],
+      items:[{label:sanitizeSafeDescriptorText(localMath.expression,128,'Calculation'),rowIndex:0,aggregateIndex:0}],
      });
     }
+    const synthesized=synthesizeChatToolProposals({
+     question,
+     responseText:text,
+     items:synthesizableItems,
+     records,
+     allowedSources,
+     existingCitations:cleanCitations,
+     existingProposals:[...presentation.proposals,...handoffProposals,...calcProposals],
+    });
+    for(const [handle,ref] of synthesized.citations){
+     if(!matchedById.get(ref.id)?.vaultProtected&&!cleanCitations.has(handle)){
+      cleanCitations.set(handle,cleanSource(ref));
+     }
+    }
+    for(const [handle,entry] of synthesized.toolResults){
+     if(!toolResults.has(handle))toolResults.set(handle,entry);
+    }
+    const combinedAutoProposals:ResponseBlockProposal[]=[
+     ...handoffProposals,
+     ...calcProposals,
+     ...synthesized.proposals,
+    ];
+    if(combinedAutoProposals.length<MAX_RESPONSE_BLOCKS){
+     combinedAutoProposals.push(
+      ...this.buildSourcePreviewProposals(
+       records,
+       cleanCitations,
+       coveredIds,
+       MAX_RESPONSE_BLOCKS-combinedAutoProposals.length,
+      ),
+     );
+    }
     const proposals=presentation.proposals.length>0
-     ?presentation.proposals
-     :baseAutoProposals;
+     ?[...presentation.proposals,...synthesized.proposals].slice(0,MAX_RESPONSE_BLOCKS)
+     :combinedAutoProposals.slice(0,MAX_RESPONSE_BLOCKS);
     if(proposals.length>0){
-     const bound=bindResponseBlocks({proposals,context:ctx,observed:'ON_DEVICE',allowedSources,records,citations:cleanCitations,toolResults});
+     const bound=bindProposalsWithInlineCharts({proposals,context:ctx,observed:'ON_DEVICE',allowedSources,records,citations:cleanCitations,toolResults});
      if(bound.blocks.length>0){
       blocks=bound.blocks;
       const resultsMap=new Map<string,AnalyticsResult>();
@@ -983,6 +1068,7 @@ export class WorkspaceInference{
       if(resultsMap.size>0)boundAnalyticsResults=resultsMap;
       const merged=[...cleanSources];
       for(const boundSource of bound.sources){
+       if(matchedById.get(boundSource.id)?.vaultProtected)continue;
        const cleaned=cleanSource(boundSource);
        if(!merged.some(existing=>matchesSource(existing,cleaned)))merged.push(cleaned);
       }
