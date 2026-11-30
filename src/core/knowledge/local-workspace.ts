@@ -37,7 +37,7 @@ import {restoreRemoteNormal} from '../sync/recovery-read';
 import type {KeyEnvelope} from '../crypto/key-envelope';
 import type {Tier} from '../sync/account-scope';
 import { WorkspaceOnlineRuntime } from '../../sw/offline-setup';
-import { createOperation } from '../contracts/runtime';
+import { CHAT_PROMPT_LIMIT, createOperation } from '../contracts/runtime';
 import type { OperationContext } from '../contracts/runtime';
 import type { NormalRecord, ReceiptRow } from '../storage/schema';
 import { normalRecord } from '../storage/schema';
@@ -63,6 +63,8 @@ import {WorkspaceInference,extractSearchTerms,hasWorkspaceListIntent,KIND_SYNONY
 import {buildSanitizedCloudPrompt,refineSanitizedPromptWithLocalAI} from '../ai/protected-cloud-sanitizer';
 import type {CloudSendGateResult,ProtectedMatchItem} from '../ai/protected-cloud-sanitizer';
 import {publicQuestion,redactSensitiveText} from '../ai/redaction';
+import {MAX_INLINE} from '../ai/media-capability';
+import type {CloudMediaSelection} from '../ai/media-capability';
 import {normalizedSourceText} from './provenance';
 import {deriveSmartTitleSync,isPlaceholderTitle,refineTitleWithModel} from '../ai/auto-title';
 import type {ComposerMode} from '../ai/route-policy';
@@ -765,18 +767,18 @@ export class LocalWorkspace {
    if(!termMatched&&!listIntent)continue;
 
    const egress=meta.policy.egress;
-   if(egress==='APPROVED_CLOUD'){
+   if(egress!=='NEVER'){
     matchedApprovedCount++;
     continue;
    }
-   if(egress==='NEVER'||egress==='CIPHERTEXT_ONLY'){
+   if(egress==='NEVER'){
     if(approvedOnlyCue&&!contentTermMatch)continue;
     const originalExcerpt=buildExcerpt(bodyText||row.payload.title);
     const redacted=redactSensitiveText(originalExcerpt,extraOmissions);
     protectedMatches.push({
      id:meta.id,
      title:row.payload.title||'Untitled record',
-     tier:egress==='NEVER'?'DEVICE_ONLY':'ENCRYPTED_SYNC',
+     tier:'DEVICE_ONLY',
      originalExcerpt,
      sanitizedExcerpt:redacted.redacted,
      removedFindings:redacted.findings,
@@ -887,24 +889,102 @@ export class LocalWorkspace {
   mode:ComposerMode,
   signal:AbortSignal,
   onChunk?:(value:string)=>void,
-  options?:{confirmedSanitized?:boolean;parentId?:string|null;regenerateUserId?:string;preferredModel?:string},
+  options?:{
+   confirmedSanitized?:boolean;
+   parentId?:string|null;
+   regenerateUserId?:string;
+   preferredModel?:string;
+   attachments?:{readonly files:readonly File[];readonly scanMode?:'none'|'scan'|undefined}|undefined;
+   skipGate?:boolean|undefined;
+  },
  ):Promise<ReceiptRow>{
-  if(!options?.confirmedSanitized){
-   const gate=await this.inspectCloudSendRequirement(question,thread,[],[],signal);
+  const cloudMediaMimes=new Set(['image/jpeg','image/png','application/pdf','audio/wav','video/mp4']);
+  const binaryFiles:File[]=[];
+  const textDocs:Array<{name:string;text:string}>=[];
+  for(const file of options?.attachments?.files??[]){
+   if(signal.aborted||this.lifetime.signal.aborted)throw new Error('CANCELLED');
+   if(cloudMediaMimes.has(file.type)){
+    if(file.size>MAX_INLINE)throw new Error('QUOTA');
+    if(file.size<1)throw new Error('INVALID_INPUT');
+    binaryFiles.push(file);
+   }else{
+    const content=(await file.text()).slice(0,12000);
+    if(signal.aborted||this.lifetime.signal.aborted)throw new Error('CANCELLED');
+    textDocs.push({name:file.name||'document.txt',text:content});
+   }
+  }
+  const scanMode=options?.attachments?.scanMode;
+  let effectiveQuestion=question;
+  if(textDocs.length>0){
+   if(scanMode==='scan'){
+    const questionRedacted=redactSensitiveText(question);
+    const docMatches:ProtectedMatchItem[]=[];
+    const scannedSections:string[]=[];
+    for(const doc of textDocs){
+     const docRedacted=redactSensitiveText(doc.text);
+     docMatches.push({
+      id:`attachment:${doc.name}`,
+      title:doc.name,
+      tier:'DEVICE_ONLY',
+      originalExcerpt:doc.text,
+      sanitizedExcerpt:docRedacted.redacted,
+      removedFindings:docRedacted.findings,
+     });
+     scannedSections.push(`[Attached Document: ${doc.name}]\n${docRedacted.redacted}`);
+    }
+    const deterministicCombined=[questionRedacted.redacted,...scannedSections].filter(Boolean).join('\n\n');
+    if(this.aiState==='ready'&&this.inference?.device.enabled&&!this.onlineAllowed&&this.chatAIIdle){
+     try{
+      const refined=await this.withLocalAILease(signal,combined=>
+       refineSanitizedPromptWithLocalAI({
+        question:questionRedacted.redacted,
+        matches:docMatches,
+        excludedIds:[],
+        extraOmissions:[],
+        device:this.inference!.device,
+        runtime:this.online.inferenceRuntime(),
+        signal:combined,
+       })
+      );
+      effectiveQuestion=refined.usedOnDeviceAI&&refined.sanitizedPrompt.trim()
+       ?refined.sanitizedPrompt
+       :deterministicCombined;
+     }catch{
+      if(signal.aborted||this.lifetime.signal.aborted)throw new Error('CANCELLED');
+      effectiveQuestion=deterministicCombined;
+     }
+    }else{
+     effectiveQuestion=deterministicCombined;
+    }
+   }else{
+    const docBlocks=textDocs.map(doc=>`[Attached Document: ${doc.name}]\n${doc.text}`);
+    effectiveQuestion=[question,...docBlocks].filter(Boolean).join('\n\n');
+   }
+  }
+  const skipGate=Boolean(options?.confirmedSanitized||options?.skipGate||scanMode==='none');
+  if(!skipGate){
+   const gate=await this.inspectCloudSendRequirement(effectiveQuestion,thread,[],[],signal);
    if(gate.requiresConfirm){
     throw new Error('CONFIRM_REQUIRED');
    }
   }
+  if(!publicQuestion(effectiveQuestion,[])){
+   effectiveQuestion=redactSensitiveText(effectiveQuestion).redacted;
+  }
+  if(effectiveQuestion.length>CHAT_PROMPT_LIMIT){
+   effectiveQuestion=effectiveQuestion.slice(0,CHAT_PROMPT_LIMIT);
+  }
   const effectiveMode:ComposerMode=options?.confirmedSanitized&&mode==='sanitize-cloud'?'cloud-only':mode;
+  const media:CloudMediaSelection|undefined=binaryFiles.length>0?{files:binaryFiles,publicConfirmed:true}:undefined;
   let sent=false;
   try{
    const preview=await this.prepareCloudAI(
     thread,
     expected,
-    question,
-    effectiveMode,
+    effectiveQuestion,
+    binaryFiles.length>0?'cloud-only':effectiveMode,
     signal,
-    undefined,
+    media,
     undefined,
     options?.parentId,
     options?.regenerateUserId,
@@ -1017,9 +1097,29 @@ export class LocalWorkspace {
  }
  async dictateDraft(id:string,revision:number,locale:string,signal:AbortSignal){
   const authority=this.release?.localSpeech;if(!authority||!this.localSpeechAvailable)throw new Error('MODEL_UNAVAILABLE');
-  return this.localTool(id,revision,signal,async(current,lease)=>{
-   const parts:string[]=[];await dictateLocal(locale,{current:()=>current()&&authority.current(),recognitionVerified:locale=>authority.recognitionVerified(locale),voiceVerified:voice=>authority.voiceVerified(voice)},lease,text=>parts.push(text));return parts.join(' ');
-  });
+  const runDictation=async(current:()=>boolean,lease:AbortSignal)=>{
+   const parts:string[]=[];
+   await dictateLocal(locale,{current:()=>current()&&authority.current(),recognitionVerified:l=>authority.recognitionVerified(l),voiceVerified:voice=>authority.voiceVerified(voice)},lease,text=>parts.push(text));
+   return parts.join(' ');
+  };
+  if(!id){
+   return this.withLocalAILease(signal,async operationSignal=>{
+    const lease=new AbortController(),combined=AbortSignal.any([operationSignal,lease.signal]);
+    const current=()=>!this.lifetime.signal.aborted&&!combined.aborted&&!this.onlineAllowed&&!this.online.busy&&!this.vault?.snapshot().unlocked;
+    const channel=typeof BroadcastChannel==='function'?new BroadcastChannel('vaultlens:policy-invalidated'):undefined;
+    if(channel)channel.onmessage=()=>lease.abort();
+    const timer=setInterval(()=>{if(!current())lease.abort();},100);
+    try{
+     if(!current())throw new Error('POLICY_DENIED');
+     const result=await runDictation(current,combined);
+     if(!current())throw new Error('STALE_OPERATION');
+     return result;
+    }finally{
+     clearInterval(timer);channel?.close();lease.abort();
+    }
+   });
+  }
+  return this.localTool(id,revision,signal,runDictation);
  }
  async readResponse(id:string,revision:number,turnId:string,locale:string,signal:AbortSignal){
   const authority=this.release?.localSpeech;if(!authority||!this.localSpeechAvailable)throw new Error('MODEL_UNAVAILABLE');

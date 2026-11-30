@@ -33,6 +33,7 @@ import {bindOrdinaryResponseBlocks} from './chat-run';
 import type {SynthesizableWorkspaceItem} from './chat-tools-synthesizer';
 import type {HostRecordEvidence} from './response-evidence';
 import type {NormalRecord,ReceiptRow} from '../storage/schema';
+import {threadSchema} from '../storage/schema';
 import type {QuotaCircuit} from './retry';
 import type {ComposerMode} from './route-policy';
 import type {GroundingSelection,GroundingRelease,WebEvidence} from './public-web-tools';
@@ -108,7 +109,7 @@ function boundApprovedSnippet(text:string,maxChars=MAX_APPROVED_SNIPPET_CHARS):{
 }
 
 type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudget;thread:string;revision:number;
- original:string;mode:PublicMode;parentId:string|null|undefined;regenerateUserId?:string;preferredModel?:string;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession;webEvidence?:WebEvidence};
+ original:string;mode:PublicMode;parentId:string|null|undefined;regenerateUserId?:string;preferredModel?:string;media?:CloudMediaSelection;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession;webEvidence?:WebEvidence};
 export class CloudWorkspace{
  #pending:Pending|undefined;
  #aggregate:CloudAggregateSession|undefined;
@@ -133,8 +134,8 @@ export class CloudWorkspace{
   return new KnowledgeRepository(this.db,{
    current:c=>c===p.context&&this.live(p),
    allows:(c,m,op,effective)=>c===p.context&&op==='read'&&m.kind!=='secret'&&m.state==='active'&&
-    m.policy.storage==='NORMAL'&&m.policy.egress==='APPROVED_CLOUD'&&
-    effective.storage==='NORMAL'&&effective.egress==='APPROVED_CLOUD'&&
+    m.policy.storage==='NORMAL'&&m.policy.egress!=='NEVER'&&
+    effective.storage==='NORMAL'&&effective.egress!=='NEVER'&&
     authorizeResolved(c,{fence:p.binding.fence,scope:{
      strict:'ONLINE_ALLOWED',vaultUnlocked:false,chatLocalOnly:false,humanConfirmed:false,
      publicReviewed:true,capabilityVerified:true,ciphertextVerified:false,ciphertextOptIn:false,
@@ -152,7 +153,7 @@ export class CloudWorkspace{
   for(const row of scanned.records){
    const meta=row.metadata;
    if(meta.id===p.thread||meta.kind==='secret'||meta.state!=='active'||
-    meta.policy.storage!=='NORMAL'||meta.policy.egress!=='APPROVED_CLOUD')continue;
+    meta.policy.storage!=='NORMAL'||meta.policy.egress==='NEVER')continue;
    const norm=normalizedSourceText(row,{});
    if(norm===null||!norm.trim())continue;
    const haystack=approvedRecordSearchHaystack(row,norm);
@@ -213,7 +214,7 @@ export class CloudWorkspace{
   }
   if(payload.config.grounding!=='none')return null;
   if(binding.sources.length>0){
-   if(payload.purpose!=='inference'||payload.attachments.length>0||
+   if(payload.purpose!=='inference'||
     payload.snippets.length!==binding.sources.length||!p.adapterId||!this.adapters.has(p.adapterId))return null;
    const dbLike=this.db as Partial<KnowledgeDb>|undefined;
    if(!dbLike?.normalRecords||typeof dbLike.normalRecords.get!=='function')return null;
@@ -223,7 +224,7 @@ export class CloudWorkspace{
     const row=await repo.read(p.context,ref.id);
     if(!row||row.metadata.kind==='secret'||row.metadata.state!=='active'||
      row.metadata.revision!==ref.revision||row.metadata.policy.version!==ref.policyVersion||
-     row.metadata.policy.storage!=='NORMAL'||row.metadata.policy.egress!=='APPROVED_CLOUD'||
+     row.metadata.policy.storage!=='NORMAL'||row.metadata.policy.egress==='NEVER'||
      !validateSourceLocator(row,ref))return null;
     const text=normalizedSourceText(row,ref);
     if(text===null||(ref.offsets?text.slice(ref.offsets.start,ref.offsets.end):text)!==payload.snippets[i])return null;
@@ -239,14 +240,14 @@ export class CloudWorkspace{
   const webSelection=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
   if(aggregate){if(media||mode!=='cloud-only'||parentId!==undefined||regenerateUserId!==undefined)throw new Error('POLICY_DENIED');return this.prepareAggregate(question,aggregate,signal,preferredModel);}
   if(this.#aggregate||this.#pending||this.#opening||signal.aborted||!this.release.current()||!this.release.providerTerms()||!question.trim()||question.length>CHAT_PROMPT_LIMIT)throw new Error('POLICY_DENIED');
-  if(media&&(!this.release.media||mode!=='cloud-only'||!media.publicConfirmed||media.files.length<1||media.files.length>8))throw new Error('POLICY_DENIED');
+  if(media&&(!this.release.media||!['cloud-only','prefer-cloud','auto','sanitize-cloud'].includes(mode)||!media.publicConfirmed||media.files.length<1||media.files.length>8))throw new Error('POLICY_DENIED');
   const opening=new AbortController();this.#opening=opening;
   let context:OperationContext|undefined,p:Pending|undefined;
   try{
    const ctx=await this.runtime.operation('infer',120000,AbortSignal.any([signal,opening.signal]));context=ctx;
    if(this.#opening!==opening||opening.signal.aborted||ctx.signal.aborted)throw new Error('CANCELLED');
    const binding=this.runtime.binding(ctx,[]);
-   p={context:ctx,binding,budget:new InferenceBudget(ctx),thread,revision,original:question,mode,parentId,...(regenerateUserId===undefined?{}:{regenerateUserId}),...(preferredModel===undefined?{}:{preferredModel})};
+   p={context:ctx,binding,budget:new InferenceBudget(ctx),thread,revision,original:question,mode,parentId,...(regenerateUserId===undefined?{}:{regenerateUserId}),...(preferredModel===undefined?{}:{preferredModel}),...(media===undefined?{}:{media})};
    this.#pending=p;
    const active=p;
    if(!await this.current(p)||binding.chatId!==thread)throw new Error('POLICY_DENIED');
@@ -278,9 +279,11 @@ export class CloudWorkspace{
   const killed=await configKilled(this.db);
   if(killed||!this.release.current()||!this.release.providerTerms()||this.release.models.length===0)throw new Error('MODEL_UNAVAILABLE');
   const trimmedPreferred=typeof preferredModel==='string'?preferredModel.trim():'';
+  const validPreferredSlug=/^[a-z0-9._-]{3,64}$/.test(trimmedPreferred);
   const canUsePreferred=trimmedPreferred.length>0&&
-   this.release.models.includes(trimmedPreferred)&&
-   !this.circuit.blocked(this.release.project,this.release.backend,trimmedPreferred);
+   (this.release.models.includes(trimmedPreferred)||validPreferredSlug)&&
+   !this.circuit.blocked(this.release.project,this.release.backend,trimmedPreferred)&&
+   !killed&&this.release.current()&&this.release.providerTerms();
   const snapshot=await loadConfigSnapshot(this.db,this.release.project);
   if(snapshot){
    if(configVersion!==undefined&&snapshot.version!==configVersion)throw new Error('MODEL_UNAVAILABLE');
@@ -337,19 +340,32 @@ export class CloudWorkspace{
  async reviewPublic():Promise<CloudPreview>{
   const p=this.#pending,value=p?.redaction?.preview(),revision=p?.redaction?.revision;
   if(!p||!value||revision===undefined||this.#sending===p||!await this.current(p)||p.redaction?.revision!==revision)throw new Error('POLICY_DENIED');
-  return this.review(p,value.question,undefined,revision);
+  return this.review(p,value.question,p.media,revision);
  }
  private async review(p:Pending,question:string,media?:CloudMediaSelection,redactionRevision?:number):Promise<CloudPreview>{
   const unchanged=()=>p.mode!=='sanitize-cloud'||p.redaction?.revision===redactionRevision&&p.redaction?.preview()?.question===question;
   if(!publicQuestion(question,[])||!await this.current(p)||!unchanged())throw new Error('POLICY_DENIED');
   const {model:cloudModel}=await this.resolveCloudModel(p.context.configVersion,p.preferredModel);
   let mode:Payload['config']['mode']='ONLY_IN_CLOUD';
-  const requested=p.mode==='prefer-cloud'?'PREFER_IN_CLOUD':p.mode==='prefer-device'?'PREFER_ON_DEVICE':null;
+  const hasMedia=Boolean(media&&media.files.length>0);
+  const requested=hasMedia?null:p.mode==='prefer-cloud'?'PREFER_IN_CLOUD':p.mode==='prefer-device'?'PREFER_ON_DEVICE':null;
   if(requested&&this.release.hybridSetupDestination&&this.release.fallbackVerified(requested)&&this.#device?.state==='ready')mode=requested;
+  if(hasMedia)mode='ONLY_IN_CLOUD';
   let payload:Payload={purpose:'inference',destination:this.release.destination,backend:this.release.backend,
    project:this.release.project,model:cloudModel,system:'',query:question,history:[],snippets:[],
    attachments:[],tools:[],toolResults:[],urls:[],headers:{},
-   config:{temperature:0.2,maxOutputTokens:1024,mode,grounding:'none'}};
+   config:{temperature:0.2,maxOutputTokens:2048,mode,grounding:'none'}};
+  const history=await this.extractConversationHistory(p,payload,unchanged);
+  if(history.length>0){
+   payload={...payload,history};
+  }
+  const approved=await this.retrieveApprovedCloudContext(p,question,payload);
+  if(!await this.current(p)||!unchanged()||this.#sending===p)throw new Error('STALE_OPERATION');
+  const useApprovedRag=approved.sources.length>0;
+  p.binding=this.runtime.binding(p.context,useApprovedRag?approved.sources:[]);
+  if(useApprovedRag){
+   payload={...payload,system:approved.system,snippets:approved.snippets};
+  }
   if(media){
    const capability=this.release.media;if(!capability||mode!=='ONLY_IN_CLOUD')throw new Error('POLICY_DENIED');
    const files=[];
@@ -368,26 +384,71 @@ export class CloudWorkspace{
    if(review.status!=='review')throw new Error('POLICY_DENIED');p.reviewId=review.id;
    return {kind:'review',value:review,providerHandling:this.release.providerHandling,prepareRequired:false};
   }
-  const approved=await this.retrieveApprovedCloudContext(p,question,payload);
-  if(!await this.current(p)||!unchanged()||this.#sending===p)throw new Error('STALE_OPERATION');
   const {onlineCloudAdapter}=await import('./adapters/cloud');
   if(!await this.current(p)||!unchanged()||this.#sending===p)throw new Error('STALE_OPERATION');
-  const useApprovedRag=approved.sources.length>0;
-  p.binding=this.runtime.binding(p.context,useApprovedRag?approved.sources:[]);
-  if(useApprovedRag){
-   payload={...payload,system:approved.system,snippets:approved.snippets};
-  }
   const adapterId=(useApprovedRag?'group04:rag:':'group04:')+mode+':'+payload.model;
   const adapter=onlineCloudAdapter(this.controller,{destination:payload.destination,backend:payload.backend,
-   project:payload.project,model:payload.model,mode,maxBytes:16384,temperature:payload.config.temperature,
+   project:payload.project,model:payload.model,mode,maxBytes:131072,temperature:payload.config.temperature,
    maxOutputTokens:payload.config.maxOutputTokens,stepTimeoutMs:()=>p.budget.stepTimeout(true),verified:()=>this.release.current()&&this.release.providerTerms(),
    fallbackVerified:()=>this.release.fallbackVerified(mode),onFailure:status=>this.circuit.trip(payload.project,payload.backend,payload.model,status),
    ...(useApprovedRag?{maxApprovedSnippets:MAX_APPROVED_RAG_SNIPPETS}:{})});
   this.adapters.set(adapterId,adapter);p.adapter=adapter;
   p.payload=payload;p.adapterId=adapterId;
-  const review=this.runtime.review.prepare(p.context,p.binding,payload,16384);
+  const review=this.runtime.review.prepare(p.context,p.binding,payload,131072);
   if(review.status!=='review')throw new Error('POLICY_DENIED');p.reviewId=review.id;
   return {kind:'review',value:review,providerHandling:this.release.providerHandling,prepareRequired:!adapter.prepared()};
+ }
+ private async extractConversationHistory(p:Pending,basePayload:Payload,unchanged:()=>boolean):Promise<Payload['history']>{
+  const dbLike=this.db as Partial<KnowledgeDb>|undefined;
+  if(!dbLike?.normalRecords||typeof dbLike.normalRecords.get!=='function')return [];
+  const stored=await dbLike.normalRecords.get([p.context.profileId,p.thread]);
+  if(!await this.current(p)||!unchanged())throw new Error('STALE_OPERATION');
+  const threadRow=stored?.value;
+  if(!threadRow||threadRow.metadata.profileId!==p.context.profileId||threadRow.metadata.kind!=='chat'||threadRow.metadata.state!=='active')return [];
+  const parsedThread=threadSchema.safeParse(threadRow.payload.fields);
+  if(!parsedThread.success)return [];
+  let branchTurns:typeof parsedThread.data.turns;
+  if(typeof p.parentId==='string'){
+   const byId=new Map(parsedThread.data.turns.map(t=>[t.id,t]));
+   const chain:typeof parsedThread.data.turns=[];
+   const seen=new Set<string>();
+   let cursor:string|null|undefined=p.parentId;
+   while(cursor&&!seen.has(cursor)){
+    seen.add(cursor);
+    const node=byId.get(cursor);
+    if(!node)break;
+    chain.push(node);
+    cursor=node.parentId;
+   }
+   chain.reverse();
+   branchTurns=chain;
+  }else if(p.parentId===null){
+   branchTurns=[];
+  }else{
+   const idx=p.regenerateUserId?parsedThread.data.turns.findIndex(t=>t.id===p.regenerateUserId):-1;
+   branchTurns=idx>=0?parsedThread.data.turns.slice(0,idx):parsedThread.data.turns;
+  }
+  const completed=branchTurns.filter(t=>t.status==='complete').slice(-12);
+  const prefixRe=/^\[(?:Ordinary generation|Local synthesis|Unpersonalized public intermediate|Partial evidence|Uncited inference)[^\]]*\]\s*/;
+  const encoder=new TextEncoder();
+  let historyBytes=0;
+  const maxHistoryBytes=65536;
+  const selected:Payload['history']=[];
+  for(let i=completed.length-1;i>=0;i--){
+   const turn=completed[i]!;
+   const cleaned=turn.text.replace(prefixRe,'').trim();
+   if(!cleaned)continue;
+   const boundedText=boundApprovedSnippet(cleaned,32768).snippet;
+   if(!boundedText)continue;
+   const probe:Payload={...basePayload,system:'',query:'',snippets:[],attachments:[],history:[{role:turn.role,text:boundedText}]};
+   if(obviousSensitiveText(probe))continue;
+   const turnBytes=encoder.encode(boundedText).length;
+   if(historyBytes+turnBytes>maxHistoryBytes)continue;
+   historyBytes+=turnBytes;
+   selected.push({role:turn.role,text:boundedText});
+  }
+  selected.reverse();
+  return selected;
  }
  private async reviewGrounding(p:Pending,question:string,selection:GroundingSelection):Promise<CloudPreview>{
   if(!publicQuestion(question,[])||!await this.current(p))throw new Error('POLICY_DENIED');
@@ -456,7 +517,7 @@ export class CloudWorkspace{
  }
  async preparePreferred(){
   const p=this.#pending,destination=this.release.hybridSetupDestination;
-  if(!p?.adapter||this.#sending===p||!destination||p.adapter.prepared()||!await this.current(p)||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+  if(!p?.adapter||this.#sending===p||!destination||p.adapter.prepared()||!await this.current(p))throw new Error('POLICY_DENIED');
   const ctx=await this.runtime.operation('probe',Math.max(1,Math.min(30000,p.context.deadline-performance.now())),p.context.signal);
   try{
    const binding=this.runtime.binding(ctx,[]);
@@ -488,9 +549,10 @@ export class CloudWorkspace{
     let text='[Ordinary generation; not live research] '+result.data.text;
     let rawForBlocks=result.data.text;
     let blockObserved:'ON_DEVICE'|'IN_CLOUD'=result.data.observed;
-    const attachmentRefs=p.binding.sources.length>0
-     ?p.binding.sources.map(s=>s.id)
-     :p.payload!.attachments.map((_a,i)=>`attachment-${i+1}`);
+    const attachmentRefs=[
+     ...p.binding.sources.map(s=>s.id),
+     ...p.payload!.attachments.map((_a,i)=>`attachment-${i+1}`),
+    ];
     const cloudRouteReason=p.mode==='sanitize-cloud'
      ?'Redacted public cloud request'
      :p.payload!.config.mode==='ONLY_IN_CLOUD'
