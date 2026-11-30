@@ -106,6 +106,7 @@ import com.vaultlens.core.ui.chat.PendingAttachmentChipUi
 import com.vaultlens.core.ui.chat.SafeClipboardPolicyDecision
 import com.vaultlens.core.ui.chat.SafeLinkPolicyDecision
 import com.vaultlens.core.ui.chat.ScopedContextChipUi
+import com.vaultlens.core.ui.chat.SentPayloadItemUi
 import com.vaultlens.core.ui.consent.NanoSetupUiState
 import com.vaultlens.core.ui.consent.NanoUiStatus
 import com.vaultlens.core.ui.consent.RedactionTokenUi
@@ -150,6 +151,7 @@ import java.security.SecureRandom
 import java.text.Normalizer
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
@@ -164,8 +166,27 @@ data class WorkspaceUiState(
     val showSyncHub: Boolean = false,
     val showInspector: Boolean = false,
     val showNanoCard: Boolean = false,
-    val chat: ChatUiState = ChatViewModel.buildInitialState(isDeviceOnly = true, policyEpoch = 0L).let {
-        it.copy(composerModes = VaultLensWorkspaceViewModel.buildComposerModes(isDeviceOnly = true, isVaultUnlocked = false))
+    val chat: ChatUiState = ChatViewModel.buildInitialState(isDeviceOnly = true, policyEpoch = 0L).let { base ->
+        val modes = VaultLensWorkspaceViewModel.buildComposerModes(isDeviceOnly = true, isVaultUnlocked = false)
+        val selectedId = modes.firstOrNull { it.id == base.selectedModeId && !it.isLocked }?.id
+            ?: modes.first().id
+        base.copy(
+            composerModes = modes,
+            selectedModeId = selectedId,
+            activeModelShortLabel = VaultLensWorkspaceViewModel.resolveActiveModelShortLabel(
+                isDeviceOnly = true,
+                isVaultUnlocked = false,
+                selectedModeId = selectedId,
+            ),
+            sendDisabledReason = VaultLensWorkspaceViewModel.computeSendDisabledReason(
+                isDeviceOnly = true,
+                isVaultUnlocked = false,
+                selectedModeId = selectedId,
+                nanoReady = base.nanoReady,
+                scopedContext = base.scopedContext,
+                pendingAttachments = base.pendingAttachments,
+            ),
+        )
     },
     val pendingConsent: SanitizeConsentUiState = SanitizeConsentUiState(
         isOpen = false,
@@ -301,6 +322,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     private var pendingCloudImageInput: LocalImageInput? = null
     private var lastTurnRequest: ChatTurnRequest? = null
     private var lastTurnScopedRecordId: String? = null
+    private val turnRequestsByTurnId: MutableMap<String, ChatTurnRequest> = ConcurrentHashMap()
+    private val sentPayloadsByChatId: MutableMap<String, List<SentPayloadItemUi>> = ConcurrentHashMap()
+    private val turnDispatchMetaByTurnId = ConcurrentHashMap<String, TurnDispatchMeta>()
+    private val vaultTouchedChatIds = ConcurrentHashMap.newKeySet<String>()
+    private val pendingLocalFallbackTurnIds = ConcurrentHashMap.newKeySet<String>()
+    private var pendingConsentHasUserTurnInTranscript: Boolean = false
     private var activeChatRunKey: ChatRunKey? = null
     private var pendingCloudOriginalPrompt: String = ""
     private var pendingCloudMode: ComposerMode = ComposerMode.AUTO
@@ -379,10 +406,15 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     val chatDao = container.db.chatDao()
                     val persistedThreads = chatDao.listThreadsByProfile(container.profileId)
                     val firstChatId = persistedThreads.firstOrNull()?.chatId
-                    val firstTurns = if (firstChatId != null) {
-                        chatDao.listTurnsForChat(container.profileId, firstChatId).map { it.toUi() }
+                    val (firstTurns, reboundFirstBlocks) = if (firstChatId != null) {
+                        val rawTurns = chatDao.listTurnsForChat(container.profileId, firstChatId).map { it.toUi() }
+                        rebindPersistedTurns(
+                            chatId = firstChatId,
+                            rawTurns = rawTurns,
+                            richEnabled = _state.value.richResponsesEnabled,
+                        )
                     } else {
-                        emptyList()
+                        emptyList<ChatTurnUi>() to emptyMap()
                     }
                     LoadedInitData(
                         appearance = appearance,
@@ -392,6 +424,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         isBiometricEnabled = isBiometricEnabled,
                         persistedThreads = persistedThreads,
                         firstTurns = firstTurns,
+                        reboundFirstBlocks = reboundFirstBlocks,
                     )
                 } catch (e: IllegalStateException) {
                     if (!isClosedDbException(e)) throw e
@@ -419,39 +452,67 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             } else {
                 cur.chat.activeChatId
             }
+            val nextRichBlocks = if (canRestorePersistedChats && loadedInit.reboundFirstBlocks.isNotEmpty()) {
+                loadedInit.reboundFirstBlocks.forEach { (tId, _) ->
+                    val turnAtt = loadedInit.firstTurns.firstOrNull { it.turnId == tId }?.attemptId.orEmpty()
+                    if (turnAtt.isNotBlank()) {
+                        completedAttemptIdByTurnId[tId] = turnAtt
+                    }
+                }
+                cur.richBlocksByTurnId + loadedInit.reboundFirstBlocks
+            } else {
+                cur.richBlocksByTurnId
+            }
             val nextTurns = if (canRestorePersistedChats) {
-                turnsByChatId[nextActiveChatId] = loadedInit.firstTurns
-                loadedInit.firstTurns
+                val synced = syncTurnRichBlocks(loadedInit.firstTurns, nextRichBlocks)
+                turnsByChatId[nextActiveChatId] = synced
+                synced
             } else {
                 cur.chat.turns
             }
             val strictAtBoot = container.deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED
+            val nanoReadyAtBoot = container.nanoReadinessManager.state.value is NanoReadinessState.Ready
             val bootModes = buildComposerModes(strictAtBoot, cur.vault.isUnlocked)
             loadedInit.persistedThreads.forEach { entity ->
                 threadSelectedModeByChatId[entity.chatId] = entity.selectedModeId
             }
             val nextSelectedMode = if (canRestorePersistedChats) {
-                val desiredMode = loadedInit.persistedThreads.first().selectedModeId
-                bootModes.firstOrNull { it.id == desiredMode && !it.isLocked }?.id
-                    ?: cur.chat.selectedModeId
+                restoreModeForThread(
+                    chatId = nextActiveChatId,
+                    modes = bootModes,
+                    fallbackModeId = cur.chat.selectedModeId,
+                    nanoReady = nanoReadyAtBoot,
+                    isDeviceOnly = strictAtBoot,
+                    isVaultUnlocked = cur.vault.isUnlocked,
+                )
+            } else if (!strictAtBoot && !cur.vault.isUnlocked && !nanoReadyAtBoot &&
+                cur.chat.selectedModeId in setOf("AUTO", "PREFER_DEVICE")
+            ) {
+                "CLOUD_FAST"
             } else {
-                cur.chat.selectedModeId
+                bootModes.firstOrNull { it.id == cur.chat.selectedModeId && !it.isLocked }?.id
+                    ?: bootModes.first().id
             }
             _state.value = cur.copy(
-                chat = cur.chat.copy(
-                    activeChatId = nextActiveChatId,
-                    threads = nextThreads,
-                    turns = nextTurns,
-                    composerModes = bootModes,
-                    isDeviceOnly = strictAtBoot,
-                    selectedModeId = nextSelectedMode,
-                    speechGateEnabled = speechReady,
-                    speechDisabledReason = if (speechReady) {
-                        "Voice dictation ready"
-                    } else {
-                        "Offline speech pack unavailable on this device"
-                    },
+                chat = syncChatDerivedFields(
+                    cur.chat.copy(
+                        activeChatId = nextActiveChatId,
+                        threads = nextThreads,
+                        turns = nextTurns,
+                        composerModes = bootModes,
+                        isDeviceOnly = strictAtBoot,
+                        nanoReady = nanoReadyAtBoot,
+                        selectedModeId = nextSelectedMode,
+                        speechGateEnabled = speechReady,
+                        speechDisabledReason = if (speechReady) {
+                            "Voice dictation ready"
+                        } else {
+                            "Offline speech pack unavailable on this device"
+                        },
+                    ),
+                    isVaultUnlocked = cur.vault.isUnlocked,
                 ),
+                richBlocksByTurnId = nextRichBlocks,
                 vault = cur.vault.copy(
                     timeoutLabel = "Auto-lock in ${loadedInit.timeoutMinutes}m",
                     isVaultInitialized = loadedInit.isVaultInitialized,
@@ -566,9 +627,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             container.remoteRoutingConfigManager.config.collect { cfg ->
                 val cur = _state.value
-                if (cur.pendingConsent.targetModelLabel != cfg.cloudModelId) {
+                val defaultLabel = cfg.cloudDefaultModelId
+                if (cur.pendingConsent.targetModelLabel != defaultLabel) {
                     _state.value = cur.copy(
-                        pendingConsent = cur.pendingConsent.copy(targetModelLabel = cfg.cloudModelId),
+                        pendingConsent = cur.pendingConsent.copy(targetModelLabel = defaultLabel),
                     )
                 }
             }
@@ -580,8 +642,24 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val strict = strictState != StrictState.ONLINE_ALLOWED
                 val isPending = strictState == StrictState.STRICT_PENDING
                 val enteredStrict = strict && !cur.chat.isDeviceOnly
+                val leftStrict = !strict && cur.chat.isDeviceOnly
                 val nextModes = buildComposerModes(strict, cur.vault.isUnlocked)
-                val selectedStillValid = nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false
+                val nextSelectedModeId = when {
+                    leftStrict && !cur.vault.isUnlocked && !cur.chat.nanoReady &&
+                        cur.chat.selectedModeId in setOf("AUTO", "PREFER_DEVICE") -> "CLOUD_FAST"
+                    leftStrict && !cur.vault.isUnlocked && cur.chat.nanoReady &&
+                        cur.chat.selectedModeId == "AUTO" -> "PREFER_DEVICE"
+                    nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false ->
+                        cur.chat.selectedModeId
+                    strict || cur.vault.isUnlocked ->
+                        nextModes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
+                            ?: nextModes.first().id
+                    !cur.chat.nanoReady -> "CLOUD_FAST"
+                    else -> "PREFER_DEVICE"
+                }
+                if (leftStrict && cur.chat.activeChatId.isNotBlank()) {
+                    threadSelectedModeByChatId[cur.chat.activeChatId] = nextSelectedModeId
+                }
                 val nextWs = if (enteredStrict) ArtifactWorkspaceUiState() else cur.artifactWorkspace
                 val nextScoped = if (enteredStrict) {
                     clearScopedMetadata()
@@ -604,13 +682,16 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val syncAvailable = container.syncEngine.syncReleaseEnabled
                 val syncEnabled = acct.normalSyncOptIn && syncAvailable && !strict
                 _state.value = cur.copy(
-                    chat = cur.chat.copy(
-                        isDeviceOnly = strict,
-                        isStrictPending = isPending,
-                        composerModes = nextModes,
-                        selectedModeId = if (selectedStillValid) cur.chat.selectedModeId else ComposerMode.AUTO.name,
-                        scopedContext = nextScoped,
-                        isGenerating = if (wasConsentOpen) false else cur.chat.isGenerating,
+                    chat = syncChatDerivedFields(
+                        cur.chat.copy(
+                            isDeviceOnly = strict,
+                            isStrictPending = isPending,
+                            composerModes = nextModes,
+                            selectedModeId = nextSelectedModeId,
+                            scopedContext = nextScoped,
+                            isGenerating = if (wasConsentOpen) false else cur.chat.isGenerating,
+                        ),
+                        isVaultUnlocked = cur.vault.isUnlocked,
                     ),
                     pendingConsent = if (wasConsentOpen) cur.pendingConsent.copy(isOpen = false) else cur.pendingConsent,
                     noteEditor = clearInlineNoteEditorIfLeaving(cur, nextWs),
@@ -767,7 +848,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val activeThreadIsVault = cur.chat.threads.firstOrNull { it.chatId == cur.chat.activeChatId }?.isVault == true
                 val nonVaultThreads = if (!unlocked) {
                     val vaultThreadIds = cur.chat.threads.filter { it.isVault }.map { it.chatId }.toSet()
-                    vaultThreadIds.forEach { turnsByChatId.remove(it) }
+                    vaultThreadIds.forEach {
+                        turnsByChatId.remove(it)
+                        sentPayloadsByChatId.remove(it)
+                        turnRequestsByTurnId.entries.removeIf { entry -> entry.value.chatId == it }
+                        turnDispatchMetaByTurnId.entries.removeIf { entry -> entry.value.chatId == it }
+                    }
                     cur.chat.threads.filterNot { it.isVault }
                 } else {
                     cur.chat.threads
@@ -790,12 +876,29 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 } else {
                     nonVaultThreads
                 }
-                if (!unlocked && vaultTouchedByTurnId.isNotEmpty()) {
+                if (!unlocked && (vaultTouchedByTurnId.isNotEmpty() || vaultTouchedChatIds.isNotEmpty())) {
                     val touchedSnapshot = vaultTouchedByTurnId.toSet()
+                    val touchedChatsSnapshot = vaultTouchedChatIds.toSet()
+                    touchedChatsSnapshot.forEach { sentPayloadsByChatId.remove(it) }
+                    sentPayloadsByChatId.keys.toList().forEach { id ->
+                        val filtered = sentPayloadsByChatId[id].orEmpty().filterNot { it.turnId in touchedSnapshot }
+                        if (filtered.isEmpty()) {
+                            sentPayloadsByChatId.remove(id)
+                        } else {
+                            sentPayloadsByChatId[id] = filtered
+                        }
+                    }
+                    turnRequestsByTurnId.entries.removeIf { (tId, req) ->
+                        tId in touchedSnapshot || req.vaultActive || req.chatId in touchedChatsSnapshot
+                    }
+                    turnDispatchMetaByTurnId.entries.removeIf { (tId, meta) ->
+                        tId in touchedSnapshot || meta.isVaultTouched || meta.chatId in touchedChatsSnapshot
+                    }
                     turnsByChatId.keys.toList().forEach { id ->
                         turnsByChatId[id] = turnsByChatId[id].orEmpty().filterNot { it.turnId in touchedSnapshot }
                     }
                     vaultTouchedByTurnId.clear()
+                    vaultTouchedChatIds.clear()
                 }
                 if (!unlocked) {
                     turnsByChatId.keys.toList().forEach { id ->
@@ -832,21 +935,31 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 }
                 val secureNow = container.vaultLockCoordinator.requireSecureWindow.value ||
                     hasVaultRichArtifacts(prunedBlocks, nextWorkspace)
+                val nextModes = buildComposerModes(cur.chat.isDeviceOnly, unlocked)
+                val nextSelectedMode = nextModes
+                    .firstOrNull { it.id == cur.chat.selectedModeId && !it.isLocked }?.id
+                    ?: if (!cur.chat.isDeviceOnly && !unlocked && !cur.chat.nanoReady) {
+                        "CLOUD_FAST"
+                    } else {
+                        nextModes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
+                            ?: nextModes.first().id
+                    }
                 _state.value = cur.copy(
-                    chat = cur.chat.copy(
-                        activeChatId = nextActiveChatId,
-                        threads = nextThreads,
+                    chat = syncChatDerivedFields(
+                        cur.chat.copy(
+                            activeChatId = nextActiveChatId,
+                            threads = nextThreads,
+                            isVaultUnlocked = unlocked,
+                            isDictating = if (!unlocked) false else cur.chat.isDictating,
+                            isGenerating = if (wasConsentOpen) false else cur.chat.isGenerating,
+                            draftText = nextDraft,
+                            turns = nextTurns,
+                            pendingAttachments = nextPendingAttachments,
+                            scopedContext = nextScoped,
+                            composerModes = nextModes,
+                            selectedModeId = nextSelectedMode,
+                        ),
                         isVaultUnlocked = unlocked,
-                        isDictating = if (!unlocked) false else cur.chat.isDictating,
-                        isGenerating = if (wasConsentOpen) false else cur.chat.isGenerating,
-                        draftText = nextDraft,
-                        turns = nextTurns,
-                        pendingAttachments = nextPendingAttachments,
-                        scopedContext = nextScoped,
-                        composerModes = buildComposerModes(cur.chat.isDeviceOnly, unlocked),
-                        selectedModeId = buildComposerModes(cur.chat.isDeviceOnly, unlocked)
-                            .firstOrNull { it.id == cur.chat.selectedModeId && !it.isLocked }?.id
-                            ?: ComposerMode.AUTO.name,
                     ),
                     pendingConsent = if (wasConsentOpen) cur.pendingConsent.copy(isOpen = false) else cur.pendingConsent,
                     vault = cur.vault.copy(
@@ -972,10 +1085,14 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val cur = _state.value
         turnsByChatId[cur.chat.activeChatId] = cur.chat.turns
         val newChatId = UUID.randomUUID().toString()
+        val isVaultChat = cur.vault.isUnlocked && cur.currentDestination == TopLevelDestination.VAULT
+        if (isVaultChat) {
+            vaultTouchedChatIds.add(newChatId)
+        }
         val newThread = ChatThreadSummaryUi(
             chatId = newChatId,
             title = "New Field Chat",
-            isVault = cur.vault.isUnlocked && cur.currentDestination == TopLevelDestination.VAULT,
+            isVault = isVaultChat,
             updatedLabel = "Now",
             dateBucket = "Today",
         )
@@ -984,15 +1101,18 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         _state.value = cur.copy(
             pendingImageName = null,
             noteEditor = null,
-            chat = cur.chat.copy(
-                activeChatId = newChatId,
-                threads = listOf(newThread) + cur.chat.threads,
-                turns = emptyList(),
-                draftText = "",
-                pendingAttachments = emptyList(),
-                scopedContext = null,
-                isGenerating = false,
-                isDictating = false,
+            chat = syncChatDerivedFields(
+                cur.chat.copy(
+                    activeChatId = newChatId,
+                    threads = listOf(newThread) + cur.chat.threads,
+                    turns = emptyList(),
+                    draftText = "",
+                    pendingAttachments = emptyList(),
+                    scopedContext = null,
+                    isGenerating = false,
+                    isDictating = false,
+                ),
+                isVaultUnlocked = cur.vault.isUnlocked,
             ),
             artifactWorkspace = ArtifactWorkspaceUiState(),
             artifactWorkspaceSheetPages = emptyMap(),
@@ -1003,6 +1123,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         recordUserActivity()
         deletedChatIds.add(chatId)
         pendingNormalUserTurnByTurnId.entries.removeIf { it.value.chatId == chatId }
+        sentPayloadsByChatId.remove(chatId)
+        vaultTouchedChatIds.remove(chatId)
+        turnRequestsByTurnId.entries.removeIf { it.value.chatId == chatId }
+        turnDispatchMetaByTurnId.entries.removeIf { it.value.chatId == chatId }
         val cur = _state.value
         val deletingActive = cur.chat.activeChatId == chatId
         if (deletingActive) {
@@ -1033,15 +1157,18 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             _state.value = cur.copy(
                 pendingImageName = null,
                 noteEditor = null,
-                chat = cur.chat.copy(
-                    activeChatId = freshId,
-                    threads = listOf(freshThread),
-                    turns = emptyList(),
-                    draftText = "",
-                    pendingAttachments = emptyList(),
-                    scopedContext = null,
-                    isGenerating = false,
-                    isDictating = false,
+                chat = syncChatDerivedFields(
+                    cur.chat.copy(
+                        activeChatId = freshId,
+                        threads = listOf(freshThread),
+                        turns = emptyList(),
+                        draftText = "",
+                        pendingAttachments = emptyList(),
+                        scopedContext = null,
+                        isGenerating = false,
+                        isDictating = false,
+                    ),
+                    isVaultUnlocked = cur.vault.isUnlocked,
                 ),
                 artifactWorkspace = ArtifactWorkspaceUiState(),
                 artifactWorkspaceSheetPages = emptyMap(),
@@ -1054,26 +1181,31 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             _state.value = cur.copy(
                 pendingImageName = null,
                 noteEditor = null,
-                chat = cur.chat.copy(
-                    activeChatId = nextThread.chatId,
-                    threads = remaining,
-                    turns = cachedTurns,
-                    draftText = "",
-                    pendingAttachments = emptyList(),
-                    scopedContext = null,
-                    selectedModeId = restoredMode,
-                    isGenerating = false,
-                    isDictating = false,
+                chat = syncChatDerivedFields(
+                    cur.chat.copy(
+                        activeChatId = nextThread.chatId,
+                        threads = remaining,
+                        turns = cachedTurns,
+                        draftText = "",
+                        pendingAttachments = emptyList(),
+                        scopedContext = null,
+                        selectedModeId = restoredMode,
+                        isGenerating = false,
+                        isDictating = false,
+                    ),
+                    isVaultUnlocked = cur.vault.isUnlocked,
                 ),
                 artifactWorkspace = ArtifactWorkspaceUiState(),
                 artifactWorkspaceSheetPages = emptyMap(),
             )
             if (cachedTurns.isEmpty() && !nextThread.isVault) {
                 loadThreadTurnsFromDb(nextThread.chatId)
+            } else if (!nextThread.isVault && cur.richResponsesEnabled && needsRichRebind(cachedTurns, cur.richBlocksByTurnId)) {
+                rebindCachedThreadTurns(nextThread.chatId, cachedTurns)
             }
         } else {
             _state.value = cur.copy(
-                chat = cur.chat.copy(threads = remaining),
+                chat = syncChatDerivedFields(cur.chat.copy(threads = remaining), isVaultUnlocked = cur.vault.isUnlocked),
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -1088,10 +1220,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         pendingImageInput = null
         pendingCloudImageInput = null
         val cur = _state.value
+        val nextAttachments = cur.chat.pendingAttachments.filterNot { it.attachmentId == attachmentId }
         _state.value = cur.copy(
             pendingImageName = null,
-            chat = cur.chat.copy(
-                pendingAttachments = cur.chat.pendingAttachments.filterNot { it.attachmentId == attachmentId },
+            chat = syncChatDerivedFields(
+                cur.chat.copy(pendingAttachments = nextAttachments),
+                isVaultUnlocked = cur.vault.isUnlocked,
             ),
         )
     }
@@ -1100,7 +1234,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         recordUserActivity()
         clearScopedMetadata()
         val cur = _state.value
-        _state.value = cur.copy(chat = cur.chat.copy(scopedContext = null))
+        _state.value = cur.copy(
+            chat = syncChatDerivedFields(
+                cur.chat.copy(scopedContext = null),
+                isVaultUnlocked = cur.vault.isUnlocked,
+            ),
+        )
     }
 
     fun onSelectChatThread(chatId: String) {
@@ -1149,14 +1288,17 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         _state.value = cur.copy(
             pendingImageName = if (threadChanged) null else cur.pendingImageName,
             noteEditor = if (threadChanged) null else cur.noteEditor,
-            chat = cur.chat.copy(
-                activeChatId = chatId,
-                turns = nextTurns,
-                pendingAttachments = if (threadChanged) emptyList() else cur.chat.pendingAttachments,
-                scopedContext = nextScoped,
-                selectedModeId = nextMode,
-                isGenerating = if (threadChanged) false else cur.chat.isGenerating,
-                isDictating = if (threadChanged) false else cur.chat.isDictating,
+            chat = syncChatDerivedFields(
+                cur.chat.copy(
+                    activeChatId = chatId,
+                    turns = nextTurns,
+                    pendingAttachments = if (threadChanged) emptyList() else cur.chat.pendingAttachments,
+                    scopedContext = nextScoped,
+                    selectedModeId = nextMode,
+                    isGenerating = if (threadChanged) false else cur.chat.isGenerating,
+                    isDictating = if (threadChanged) false else cur.chat.isDictating,
+                ),
+                isVaultUnlocked = cur.vault.isUnlocked,
             ),
             artifactWorkspace = nextWorkspace,
             artifactWorkspaceSheetPages = nextSheetPages,
@@ -1164,6 +1306,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val selectedThread = cur.chat.threads.firstOrNull { it.chatId == chatId }
         if (threadChanged && nextTurns.isEmpty() && selectedThread?.isVault != true) {
             loadThreadTurnsFromDb(chatId)
+        } else if (threadChanged && selectedThread?.isVault != true &&
+            cur.richResponsesEnabled && needsRichRebind(nextTurns, cur.richBlocksByTurnId)
+        ) {
+            rebindCachedThreadTurns(chatId, nextTurns)
         }
     }
 
@@ -1171,9 +1317,22 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         chatId: String,
         modes: List<ComposerModeOptionUi>,
         fallbackModeId: String,
+        nanoReady: Boolean = _state.value.chat.nanoReady,
+        isDeviceOnly: Boolean = _state.value.chat.isDeviceOnly,
+        isVaultUnlocked: Boolean = _state.value.vault.isUnlocked,
     ): String {
-        val desired = threadSelectedModeByChatId[chatId] ?: return fallbackModeId
-        return modes.firstOrNull { it.id == desired && !it.isLocked }?.id ?: ComposerMode.AUTO.name
+        val desired = threadSelectedModeByChatId[chatId]
+        if (desired != null) {
+            modes.firstOrNull { it.id == desired && !it.isLocked }?.id?.let { return it }
+            if (!isDeviceOnly && !isVaultUnlocked && desired == ComposerMode.AUTO.name) {
+                val mapped = if (nanoReady) "PREFER_DEVICE" else "CLOUD_FAST"
+                modes.firstOrNull { it.id == mapped && !it.isLocked }?.id?.let { return it }
+            }
+        }
+        return modes.firstOrNull { it.id == fallbackModeId && !it.isLocked }?.id
+            ?: modes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
+            ?: modes.firstOrNull { !it.isLocked }?.id
+            ?: "PREFER_DEVICE"
     }
 
     private fun abortActiveGenerationForThreadSwitch(dropCancelledTurn: Boolean = false) {
@@ -1182,6 +1341,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         activeSendJob = null
         activeChatRunKey = null
         if (prevKey != null) {
+            pendingLocalFallbackTurnIds.remove(prevKey.turnId)
             stagedProposalsByTurnId.remove(prevKey.turnId)
             approvedRedactionsByTurnId.remove(prevKey.turnId)
             turnSinglePublicByTurnId.remove(prevKey.turnId)
@@ -1214,9 +1374,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 turnsByChatId[prevChatId] = finalizedTurns
                 if (cur.chat.activeChatId == prevChatId) {
                     _state.value = cur.copy(
-                        chat = cur.chat.copy(
-                            turns = finalizedTurns,
-                            isGenerating = false,
+                        chat = syncChatDerivedFields(
+                            cur.chat.copy(
+                                turns = finalizedTurns,
+                                isGenerating = false,
+                            ),
+                            isVaultUnlocked = cur.vault.isUnlocked,
                         )
                     )
                 }
@@ -1224,6 +1387,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val isVaultThread = threadEntry?.isVault == true
                 if (cur.vault.isUnlocked || isVaultThread || turnVaultActive) {
                     vaultTouchedByTurnId.add(prevKey.turnId)
+                    vaultTouchedChatIds.add(prevChatId)
                     pendingUser?.turn?.turnId?.let { vaultTouchedByTurnId.add(it) }
                 } else {
                     val stoppedTurn = finalizedTurns.firstOrNull { it.turnId == prevKey.turnId }
@@ -1263,43 +1427,118 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     private fun loadThreadTurnsFromDb(chatId: String) {
         viewModelScope.launch {
-            val (threadEntity, loadedTurns) = withContext(Dispatchers.IO) {
+            val richEnabledNow = _state.value.richResponsesEnabled
+            val (threadEntity, reboundPair) = withContext(Dispatchers.IO) {
                 val dao = container.db.chatDao()
-                dao.getThread(container.profileId, chatId) to dao.listTurnsForChat(container.profileId, chatId).map { it.toUi() }
+                val thread = dao.getThread(container.profileId, chatId)
+                val rawTurns = dao.listTurnsForChat(container.profileId, chatId).map { it.toUi() }
+                thread to rebindPersistedTurns(chatId, rawTurns, richEnabledNow)
             }
+            val (loadedTurns, reboundBlocks) = reboundPair
             threadEntity?.selectedModeId?.let { mode ->
                 threadSelectedModeByChatId[chatId] = mode
             }
             val latest = _state.value
+            val mergedBlocks = if (latest.richResponsesEnabled && reboundBlocks.isNotEmpty()) {
+                reboundBlocks.forEach { (tId, _) ->
+                    val att = loadedTurns.firstOrNull { it.turnId == tId }?.attemptId.orEmpty()
+                    if (att.isNotBlank()) {
+                        completedAttemptIdByTurnId[tId] = att
+                    }
+                }
+                latest.richBlocksByTurnId + reboundBlocks
+            } else {
+                latest.richBlocksByTurnId
+            }
             val cached = turnsByChatId[chatId].orEmpty()
-            val syncedLoaded = syncTurnRichBlocks(loadedTurns, latest.richBlocksByTurnId)
+            val syncedLoaded = syncTurnRichBlocks(loadedTurns, mergedBlocks)
             if (cached.isEmpty() && loadedTurns.isNotEmpty()) {
                 turnsByChatId[chatId] = syncedLoaded
             }
             if (latest.chat.activeChatId == chatId) {
-                val restoredMode = threadEntity?.selectedModeId?.let { desired ->
-                    latest.chat.composerModes.firstOrNull { it.id == desired && !it.isLocked }?.id
-                } ?: latest.chat.selectedModeId
+                val restoredMode = restoreModeForThread(
+                    chatId = chatId,
+                    modes = latest.chat.composerModes,
+                    fallbackModeId = latest.chat.selectedModeId,
+                    nanoReady = latest.chat.nanoReady,
+                    isDeviceOnly = latest.chat.isDeviceOnly,
+                    isVaultUnlocked = latest.vault.isUnlocked,
+                )
                 val nextTurns = if (latest.chat.turns.isEmpty() && loadedTurns.isNotEmpty()) {
                     syncedLoaded
                 } else {
-                    latest.chat.turns
+                    syncTurnRichBlocks(latest.chat.turns, mergedBlocks)
                 }
                 _state.value = latest.copy(
-                    chat = latest.chat.copy(
-                        turns = nextTurns,
-                        selectedModeId = restoredMode,
+                    chat = syncChatDerivedFields(
+                        latest.chat.copy(
+                            turns = nextTurns,
+                            selectedModeId = restoredMode,
+                        ),
+                        isVaultUnlocked = latest.vault.isUnlocked,
                     ),
+                    richBlocksByTurnId = mergedBlocks,
                 )
+            } else if (mergedBlocks != latest.richBlocksByTurnId) {
+                _state.value = latest.copy(richBlocksByTurnId = mergedBlocks)
+            }
+        }
+    }
+
+    private fun needsRichRebind(
+        turns: List<ChatTurnUi>,
+        blocksByTurn: Map<String, List<RichArtifactBlockUi>>,
+    ): Boolean = turns.any { turn ->
+        !turn.isUser &&
+            !turn.isStreaming &&
+            turn.richBlocks.isEmpty() &&
+            blocksByTurn[turn.turnId].isNullOrEmpty() &&
+            (turn.citations.any { !it.isStaleOrRestricted } ||
+                RichResponseBinder.extractFence(turn.markdownBody).second != null)
+    }
+
+    private fun rebindCachedThreadTurns(chatId: String, currentTurns: List<ChatTurnUi>) {
+        viewModelScope.launch {
+            val epochBefore = container.epochStore.epoch.value
+            val richEnabledNow = _state.value.richResponsesEnabled
+            val (reboundTurns, reboundBlocks) = withContext(Dispatchers.IO) {
+                rebindPersistedTurns(
+                    chatId = chatId,
+                    rawTurns = currentTurns,
+                    richEnabled = richEnabledNow,
+                )
+            }
+            if (reboundBlocks.isEmpty() || container.epochStore.epoch.value != epochBefore || chatId in deletedChatIds) {
+                return@launch
+            }
+            reboundBlocks.forEach { (tId, _) ->
+                val att = reboundTurns.firstOrNull { it.turnId == tId }?.attemptId.orEmpty()
+                if (att.isNotBlank()) {
+                    completedAttemptIdByTurnId[tId] = att
+                }
+            }
+            val latest = _state.value
+            if (!latest.richResponsesEnabled) return@launch
+            val mergedBlocks = latest.richBlocksByTurnId + reboundBlocks
+            val synced = syncTurnRichBlocks(reboundTurns, mergedBlocks)
+            turnsByChatId[chatId] = synced
+            if (latest.chat.activeChatId == chatId) {
+                _state.value = latest.copy(
+                    chat = latest.chat.copy(turns = synced),
+                    richBlocksByTurnId = mergedBlocks,
+                )
+            } else {
+                _state.value = latest.copy(richBlocksByTurnId = mergedBlocks)
             }
         }
     }
 
     fun onSelectComposerMode(modeId: String) {
-        val chat = _state.value.chat
+        val cur = _state.value
+        val chat = cur.chat
         val option = chat.composerModes.firstOrNull { it.id == modeId } ?: return
         if (option.isLocked) {
-            _state.value = _state.value.copy(
+            _state.value = cur.copy(
                 chat = chat.copy(
                     lockedModeExplanation = option.lockReason ?: "Blocked while Device Only shield is active."
                 )
@@ -1309,8 +1548,11 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         if (chat.activeChatId.isNotBlank()) {
             threadSelectedModeByChatId[chat.activeChatId] = modeId
         }
-        _state.value = _state.value.copy(
-            chat = chat.copy(selectedModeId = modeId, lockedModeExplanation = null)
+        _state.value = cur.copy(
+            chat = syncChatDerivedFields(
+                chat.copy(selectedModeId = modeId, lockedModeExplanation = null),
+                isVaultUnlocked = cur.vault.isUnlocked,
+            )
         )
     }
 
@@ -1336,6 +1578,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     }
                     when (outcome) {
                         BootstrapOutcome.Ready -> {
+                            val preSwitchModeId = _state.value.chat.selectedModeId
                             withContext(Dispatchers.IO) {
                                 val oldEpoch = container.epochStore.epoch.value
                                 container.deviceOnlyStore.setDeviceOnlyEnabled(false, container.epochStore, container.profileId)
@@ -1365,7 +1608,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                                 )
                                 runCatching { container.remoteRoutingConfigManager.startRealtimeUpdates(rtGrant) }
                             }
-                            refreshPrivacyHeaders(status = "Hybrid Online enabled (approval-gated).")
+                            val latestBeforeHeader = _state.value
+                            if (!latestBeforeHeader.vault.isUnlocked &&
+                                !latestBeforeHeader.chat.nanoReady &&
+                                preSwitchModeId in setOf("AUTO", "PREFER_DEVICE")
+                            ) {
+                                val activeId = latestBeforeHeader.chat.activeChatId
+                                if (activeId.isNotBlank()) {
+                                    threadSelectedModeByChatId[activeId] = "CLOUD_FAST"
+                                }
+                                _state.value = latestBeforeHeader.copy(
+                                    chat = latestBeforeHeader.chat.copy(selectedModeId = "CLOUD_FAST")
+                                )
+                            }
+                            refreshPrivacyHeaders(status = "Hybrid Online enabled.")
                             refreshSyncState()
                         }
                         is BootstrapOutcome.Rejected -> {
@@ -1401,7 +1657,16 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             else -> return
         }
 
-        val mode = ComposerMode.entries.firstOrNull { it.name == currentChat.selectedModeId } ?: ComposerMode.AUTO
+        val selectedModeId = currentChat.selectedModeId
+        val isSelectedOnDevice = currentChat.isDeviceOnly ||
+            selectedModeId in setOf("AUTO", "PREFER_DEVICE", "ON_DEVICE")
+        val mode = when (selectedModeId) {
+            "PREFER_DEVICE", "ON_DEVICE" -> ComposerMode.PREFER_DEVICE
+            "SANITIZE_CLOUD" -> ComposerMode.SANITIZE_CLOUD
+            "PREFER_CLOUD" -> ComposerMode.PREFER_CLOUD
+            "CLOUD_FAST", "CLOUD_ONLY", "CLOUD_PRO" -> ComposerMode.CLOUD_ONLY
+            else -> ComposerMode.AUTO
+        }
         val userTurn = ChatTurnUi(
             turnId = UUID.randomUUID().toString(),
             isUser = true,
@@ -1423,6 +1688,9 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             (vaultAccessFuture && _state.value.currentDestination == TopLevelDestination.VAULT) ||
             scopedContextIsVault ||
             hasVaultAttachment
+        if (isVaultThread) {
+            vaultTouchedChatIds.add(chatId)
+        }
         val updatedTitle = if (currentChat.turns.isEmpty() &&
             (activeThread == null || activeThread.title == "New Field Chat" || activeThread.title == "Current Field Chat")
         ) {
@@ -1462,7 +1730,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             hostConversationHistory = recentTurnsHistory + scopedPrefix,
             mode = mode,
             strictDeviceOnly = currentChat.isDeviceOnly,
-            chatLocalOnly = currentChat.isDeviceOnly,
+            chatLocalOnly = isSelectedOnDevice,
             vaultActive = (vaultAccessFuture && _state.value.currentDestination == TopLevelDestination.VAULT) ||
                 capturedScopedIsVault ||
                 hasVaultAttachment,
@@ -1487,22 +1755,29 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         lastTurnScopedRecordId = capturedScopedSourceId
         pendingCloudOriginalPrompt = prompt
         pendingCloudMode = mode
-        threadSelectedModeByChatId[chatId] = mode.name
+        threadSelectedModeByChatId[chatId] = selectedModeId
 
         val nextTurnsList = currentChat.turns + userTurn
         turnsByChatId[chatId] = nextTurnsList
         _state.value = _state.value.copy(
             pendingImageName = null,
-            chat = currentChat.copy(
-                activeChatId = chatId,
-                threads = nextThreads,
-                draftText = "",
-                pendingAttachments = emptyList(),
-                scopedContext = null,
-                turns = nextTurnsList,
-                isGenerating = true,
-                isDictating = false,
-                statusAnnouncement = "Running local route & retrieval...",
+            chat = syncChatDerivedFields(
+                currentChat.copy(
+                    activeChatId = chatId,
+                    threads = nextThreads,
+                    draftText = "",
+                    pendingAttachments = emptyList(),
+                    scopedContext = null,
+                    turns = nextTurnsList,
+                    isGenerating = true,
+                    isDictating = false,
+                    statusAnnouncement = if (isSelectedOnDevice) {
+                        "Running local route & retrieval..."
+                    } else {
+                        "Dispatching to ${resolveActiveModelShortLabel(false, false, selectedModeId)}..."
+                    },
+                ),
+                isVaultUnlocked = vaultAccessFuture,
             ),
         )
 
@@ -1511,7 +1786,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             if (deviceOnlyToggleMutex.isLocked) {
                 deviceOnlyToggleMutex.withLock { }
             }
-            val access = container.vaultSession.currentAccess(container.epochStore.epoch.value)
+            val epochNow = container.epochStore.epoch.value
+            val access = container.vaultSession.currentAccess(epochNow)
             val (dbScopedVault, dbScopedForbidsPublic) = if (capturedScopedSourceId != null) {
                 withContext(Dispatchers.IO) {
                     val normalRow = container.db.normalRecordDao().getById(container.profileId, capturedScopedSourceId)
@@ -1527,41 +1803,186 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             } else {
                 false to false
             }
+            val strictNow = container.deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED
+            val vaultUnlockedNow = _state.value.vault.isUnlocked
             val resolvedReq = req.copy(
+                strictDeviceOnly = strictNow,
+                chatLocalOnly = strictNow || isSelectedOnDevice,
+                cloudReady = !strictNow,
                 vaultAccess = access,
                 vaultActive = req.vaultActive || dbScopedVault,
-                publicEligible = req.publicEligible && !dbScopedForbidsPublic,
+                publicEligible = req.publicEligible && !strictNow && !vaultUnlockedNow && !dbScopedForbidsPublic,
             )
-            turnVaultActiveByTurnId[resolvedReq.turnId] = resolvedReq.vaultActive
-            turnSinglePublicByTurnId[resolvedReq.turnId] = false
-            hostSentTurnIds.add(resolvedReq.turnId)
-            lastTurnRequest = resolvedReq
-            if (isVaultThread || resolvedReq.vaultActive) {
+
+            val routingConfig = container.remoteRoutingConfigManager.config.value
+            var redactionCount = 0
+            val canRunDirectCloud = !strictNow &&
+                !vaultUnlockedNow &&
+                !isVaultThread &&
+                !resolvedReq.vaultActive &&
+                !isSelectedOnDevice
+            val effectiveReq: ChatTurnRequest = if (canRunDirectCloud && selectedModeId == "SANITIZE_CLOUD") {
+                val safeImage = resolvedReq.imageInput?.takeIf { !it.isPrivateOrVault }
+                val safeScopedId = capturedScopedSourceId?.takeIf { !dbScopedForbidsPublic }
+                val rawHistory = if (dbScopedForbidsPublic) recentTurnsHistory else resolvedReq.hostConversationHistory
+                val redactionSummary = RedactionReviewSession.sanitizePromptForCloudReview(prompt)
+                val normalizedOriginal = Normalizer.normalize(prompt, Normalizer.Form.NFKC).trim()
+                val localRehydrationMap = LinkedHashMap<String, String>()
+                redactionSummary.spans.forEach { span ->
+                    val exactOriginal = if (span.startIndex in 0..span.endIndex &&
+                        span.endIndex <= normalizedOriginal.length
+                    ) {
+                        normalizedOriginal.substring(span.startIndex, span.endIndex)
+                    } else {
+                        ""
+                    }
+                    if (exactOriginal.isNotBlank()) {
+                        localRehydrationMap[span.placeholder] = exactOriginal
+                    }
+                }
+                if (localRehydrationMap.isNotEmpty()) {
+                    approvedRedactionsByTurnId[resolvedReq.turnId] = localRehydrationMap
+                }
+                redactionCount = redactionSummary.spans.size
+                val sanitizedPrompt = redactionSummary.sanitizedPrompt.ifBlank { prompt }
+                val sanitizedHistory = rawHistory.map { entry ->
+                    RedactionReviewSession.sanitizePromptForCloudReview(entry).sanitizedPrompt.ifBlank { entry }
+                }
+                val grant = EffectRequest.mint(
+                    operationId = UUID.randomUUID().toString(),
+                    profileId = container.profileId,
+                    policyEpoch = epochNow,
+                    accountGeneration = container.accountScopeManager.currentGeneration(),
+                    unlockGeneration = container.vaultSession.currentGeneration(),
+                    effectKind = EffectKind.CLOUD_AI,
+                    humanConfirmed = true,
+                )
+                resolvedReq.copy(
+                    prompt = sanitizedPrompt,
+                    hostConversationHistory = sanitizedHistory,
+                    mode = ComposerMode.CLOUD_ONLY,
+                    chatLocalOnly = false,
+                    publicEligible = true,
+                    exactApproval = true,
+                    fallbackVerified = true,
+                    cloudReady = true,
+                    routingConfig = routingConfig,
+                    imageInput = safeImage,
+                    scopedRecordId = safeScopedId,
+                    cloudGrant = grant,
+                    redactionApplied = redactionSummary.spans.isNotEmpty(),
+                    targetModelOverride = routingConfig.cloudDefaultModelId,
+                )
+            } else if (canRunDirectCloud &&
+                resolvedReq.publicEligible &&
+                selectedModeId in setOf("CLOUD_FAST", "CLOUD_ONLY", "CLOUD_PRO", "PREFER_CLOUD")
+            ) {
+                val safeImage = resolvedReq.imageInput?.takeIf { !it.isPrivateOrVault }
+                val targetModel = when (selectedModeId) {
+                    "CLOUD_FAST" -> routingConfig.cloudLightweightModelId
+                    "CLOUD_PRO" -> routingConfig.cloudAdvancedModelId
+                    else -> routingConfig.cloudDefaultModelId
+                }
+                val directMode = if (selectedModeId == "PREFER_CLOUD") {
+                    ComposerMode.PREFER_CLOUD
+                } else {
+                    ComposerMode.CLOUD_ONLY
+                }
+                val grant = EffectRequest.mint(
+                    operationId = UUID.randomUUID().toString(),
+                    profileId = container.profileId,
+                    policyEpoch = epochNow,
+                    accountGeneration = container.accountScopeManager.currentGeneration(),
+                    unlockGeneration = container.vaultSession.currentGeneration(),
+                    effectKind = EffectKind.CLOUD_AI,
+                    humanConfirmed = true,
+                )
+                resolvedReq.copy(
+                    mode = directMode,
+                    chatLocalOnly = false,
+                    exactApproval = true,
+                    fallbackVerified = true,
+                    cloudReady = true,
+                    routingConfig = routingConfig,
+                    imageInput = safeImage,
+                    cloudGrant = grant,
+                    targetModelOverride = targetModel,
+                )
+            } else if (!resolvedReq.publicEligible &&
+                !strictNow &&
+                selectedModeId in setOf("SANITIZE_CLOUD", "CLOUD_FAST", "CLOUD_ONLY", "CLOUD_PRO", "PREFER_CLOUD")
+            ) {
+                resolvedReq.copy(mode = ComposerMode.CLOUD_ONLY, chatLocalOnly = false)
+            } else {
+                resolvedReq
+            }
+
+            val isVaultTouchedTurn = isVaultThread || effectiveReq.vaultActive || vaultUnlockedNow
+            if (isVaultTouchedTurn) {
+                vaultTouchedChatIds.add(chatId)
+            }
+            turnVaultActiveByTurnId[effectiveReq.turnId] = effectiveReq.vaultActive
+            turnSinglePublicByTurnId[effectiveReq.turnId] = false
+            hostSentTurnIds.add(effectiveReq.turnId)
+            lastTurnRequest = effectiveReq
+            turnRequestsByTurnId[effectiveReq.turnId] = effectiveReq
+            val timestampLabel = formatPayloadTimestamp()
+            turnDispatchMetaByTurnId[effectiveReq.turnId] = TurnDispatchMeta(
+                chatId = chatId,
+                userOriginalPrompt = prompt,
+                selectedModeId = selectedModeId,
+                targetModelId = effectiveReq.targetModelOverride,
+                redactionCount = redactionCount,
+                timestampLabel = timestampLabel,
+                isVaultTouched = isVaultTouchedTurn,
+            )
+            recordInitialDispatchedPayload(
+                request = effectiveReq,
+                userPrompt = prompt,
+                selectedModeId = selectedModeId,
+                redactionCount = redactionCount,
+                timestampLabel = timestampLabel,
+                isVaultTouched = isVaultTouchedTurn,
+            )
+
+            if (isVaultThread || effectiveReq.vaultActive) {
                 vaultTouchedByTurnId.add(userTurn.turnId)
-            } else if (!vaultAccessFuture) {
+            } else if (!vaultAccessFuture && !vaultUnlockedNow) {
                 withContext(Dispatchers.IO) {
                     persistNormalThreadAndTurnLocked(
                         chatId = chatId,
                         title = updatedTitle,
-                        selectedModeId = mode.name,
+                        selectedModeId = selectedModeId,
                         turn = userTurn,
                         sequenceIndex = userTurnSequenceIndex,
                     )
                 }
             } else {
-                pendingNormalUserTurnByTurnId[resolvedReq.turnId] = PendingNormalUserTurn(
+                pendingNormalUserTurnByTurnId[effectiveReq.turnId] = PendingNormalUserTurn(
                     chatId = chatId,
                     title = updatedTitle,
-                    selectedModeId = mode.name,
+                    selectedModeId = selectedModeId,
                     turn = userTurn,
                     sequenceIndex = userTurnSequenceIndex,
                 )
             }
-            val event = withContext(Dispatchers.IO) {
-                container.orchestrator.runTurn(resolvedReq)
+
+            val mayFallbackLocally = effectiveReq.strictDeviceOnly ||
+                effectiveReq.chatLocalOnly ||
+                effectiveReq.vaultActive ||
+                effectiveReq.mode in setOf(ComposerMode.AUTO, ComposerMode.PREFER_DEVICE)
+            if (mayFallbackLocally) {
+                pendingLocalFallbackTurnIds.add(effectiveReq.turnId)
             }
-            if (event is ChatRunEvent.Blocked && event.reason == "local-unavailable") {
-                respondWithLocalFtsRetrieval(resolvedReq, capturedScopedSourceId, access)
+            try {
+                val event = withContext(Dispatchers.IO) {
+                    container.orchestrator.runTurn(effectiveReq)
+                }
+                if (event is ChatRunEvent.Blocked && event.reason == "local-unavailable") {
+                    respondWithLocalFtsRetrieval(effectiveReq, capturedScopedSourceId, access)
+                }
+            } finally {
+                pendingLocalFallbackTurnIds.remove(effectiveReq.turnId)
             }
         }
     }
@@ -1709,19 +2130,43 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             (usedVaultRecords && updatedTurns.all { it.turnId == runKey.turnId || it.turnId == pendingUserTurn?.turn?.turnId || it.turnId in vaultTouchedByTurnId })
         if (usedVaultRecords || isVaultThread) {
             vaultTouchedByTurnId.add(runKey.turnId)
+            vaultTouchedChatIds.add(request.chatId)
             pendingUserTurn?.turn?.turnId?.let { vaultTouchedByTurnId.add(it) }
         }
+        val meta = turnDispatchMetaByTurnId[runKey.turnId]
+        upsertSentPayloadForChat(
+            chatId = request.chatId,
+            item = SentPayloadItemUi(
+                turnId = runKey.turnId,
+                timestampLabel = meta?.timestampLabel ?: formatPayloadTimestamp(),
+                userPrompt = meta?.userOriginalPrompt ?: request.prompt,
+                sentToModelText = "No prompt sent to any external server — processed 100% locally on device",
+                modelOrEngineLabel = "Local FTS5 + BigDecimal",
+                privacyPostureLabel = when {
+                    usedVaultRecords || isVaultThread -> "Sealed Vault (Local)"
+                    cur.chat.isDeviceOnly -> "Device Only"
+                    else -> "Local Fallback (Zero Egress)"
+                },
+                isZeroCloudEgress = true,
+                redactionCount = 0,
+                groundedSources = resolution.matchedHits.map { it.title },
+            ),
+            isVaultTouched = usedVaultRecords || isVaultThread || cur.vault.isUnlocked,
+        )
         val nextThreads = if (markThreadVault && threadEntry != null && !threadEntry.isVault) {
             cur.chat.threads.map { t -> if (t.chatId == request.chatId) t.copy(isVault = true) else t }
         } else {
             cur.chat.threads
         }
         _state.value = cur.copy(
-            chat = cur.chat.copy(
-                threads = nextThreads,
-                turns = updatedTurns,
-                isGenerating = false,
-                statusAnnouncement = "Local FTS5 search returned ${resolution.matchedHits.size} source(s); Gemini Nano unavailable.",
+            chat = syncChatDerivedFields(
+                cur.chat.copy(
+                    threads = nextThreads,
+                    turns = updatedTurns,
+                    isGenerating = false,
+                    statusAnnouncement = "Local FTS5 search returned ${resolution.matchedHits.size} source(s); Gemini Nano unavailable.",
+                ),
+                isVaultUnlocked = cur.vault.isUnlocked,
             ),
             richBlocksByTurnId = nextBlocks,
             requireSecureWindow = secureNow,
@@ -1729,6 +2174,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         if (!isVaultThread && !usedVaultRecords) {
             val seq = updatedTurns.indexOfFirst { it.turnId == runKey.turnId }.coerceAtLeast(0)
             val threadTitle = threadEntry?.title ?: "Field Chat"
+            val persistedModeId = threadSelectedModeByChatId[request.chatId] ?: request.mode.name
             viewModelScope.launch(Dispatchers.IO) {
                 if (pendingUserTurn != null) {
                     persistNormalThreadAndTurnLocked(
@@ -1742,7 +2188,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 persistNormalThreadAndTurnLocked(
                     chatId = request.chatId,
                     title = threadTitle,
-                    selectedModeId = request.mode.name,
+                    selectedModeId = persistedModeId,
                     turn = assistantTurn,
                     sequenceIndex = seq,
                 )
@@ -1756,8 +2202,76 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         }
     }
 
-    fun onRegenerateTurn() {
-        val prev = lastTurnRequest ?: return
+    @JvmOverloads
+    fun onRegenerateTurn(turnId: String = "") {
+        val curSnapshot = _state.value
+        val turnsSnapshot = curSnapshot.chat.turns
+        val requestedTurnId = turnId.trim()
+        val prev: ChatTurnRequest = when {
+            requestedTurnId.isNotEmpty() && turnRequestsByTurnId[requestedTurnId] != null ->
+                turnRequestsByTurnId[requestedTurnId]!!
+            requestedTurnId.isNotEmpty() -> {
+                val idx = turnsSnapshot.indexOfFirst { it.turnId == requestedTurnId }
+                if (idx < 0) return
+                val targetTurn = turnsSnapshot[idx]
+                val userIdx = if (targetTurn.isUser) {
+                    idx
+                } else {
+                    turnsSnapshot.subList(0, idx).indexOfLast { it.isUser }
+                }
+                val promptText = if (userIdx >= 0) {
+                    turnsSnapshot[userIdx].markdownBody
+                } else {
+                    targetTurn.markdownBody
+                }.trim()
+                if (promptText.isEmpty()) return
+                val assistantId = if (targetTurn.isUser) {
+                    turnsSnapshot.drop(idx + 1).firstOrNull { !it.isUser }?.turnId ?: UUID.randomUUID().toString()
+                } else {
+                    targetTurn.turnId
+                }
+                val priorHistory = if (userIdx > 0) {
+                    turnsSnapshot.subList(0, userIdx)
+                        .filterNot { it.turnId in vaultTouchedByTurnId }
+                        .takeLast(6)
+                        .map { "${if (it.isUser) "User" else "Assistant"}: ${it.markdownBody}" }
+                } else {
+                    emptyList()
+                }
+                val selModeId = curSnapshot.chat.selectedModeId
+                val isOnDev = curSnapshot.chat.isDeviceOnly || selModeId in setOf("AUTO", "PREFER_DEVICE", "ON_DEVICE")
+                val mappedMode = when (selModeId) {
+                    "PREFER_DEVICE", "ON_DEVICE" -> ComposerMode.PREFER_DEVICE
+                    "PREFER_CLOUD" -> ComposerMode.PREFER_CLOUD
+                    "SANITIZE_CLOUD", "CLOUD_FAST", "CLOUD_ONLY", "CLOUD_PRO" -> ComposerMode.CLOUD_ONLY
+                    else -> ComposerMode.AUTO
+                }
+                val activeId = curSnapshot.chat.activeChatId.ifBlank { UUID.randomUUID().toString() }
+                val isVaultThreadNow = curSnapshot.chat.threads.firstOrNull { it.chatId == activeId }?.isVault == true
+                ChatTurnRequest(
+                    profileId = container.profileId,
+                    chatId = activeId,
+                    turnId = assistantId,
+                    prompt = promptText,
+                    hostConversationHistory = priorHistory,
+                    mode = mappedMode,
+                    strictDeviceOnly = curSnapshot.chat.isDeviceOnly,
+                    chatLocalOnly = isOnDev,
+                    vaultActive = isVaultThreadNow || curSnapshot.vault.isUnlocked,
+                    publicEligible = !curSnapshot.chat.isDeviceOnly && !curSnapshot.vault.isUnlocked && !isVaultThreadNow,
+                    exactApproval = !isOnDev && !curSnapshot.chat.isDeviceOnly && !curSnapshot.vault.isUnlocked && !isVaultThreadNow,
+                    fallbackVerified = !isOnDev,
+                    cloudReady = !curSnapshot.chat.isDeviceOnly,
+                    routingConfig = container.remoteRoutingConfigManager.config.value,
+                    richResponsesEnabled = curSnapshot.richResponsesEnabled,
+                    redactionApplied = selModeId == "SANITIZE_CLOUD",
+                )
+            }
+            else -> {
+                val lastAssistantId = turnsSnapshot.lastOrNull { !it.isUser }?.turnId
+                lastAssistantId?.let { turnRequestsByTurnId[it] } ?: lastTurnRequest ?: return
+            }
+        }
         clearScopedMetadata()
         viewModelScope.launch {
             if (deviceOnlyToggleMutex.isLocked) {
@@ -1768,14 +2282,49 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             val curState = _state.value
             val isDeviceOnly = curState.chat.isDeviceOnly
             val vaultUnlocked = curState.vault.isUnlocked
+            val routingConfig = container.remoteRoutingConfigManager.config.value
             val vaultActive = prev.vaultActive && access != null
-            val canReuseApproval = prev.exactApproval &&
-                prev.cloudGrant != null &&
-                !isDeviceOnly &&
+            val meta = turnDispatchMetaByTurnId[prev.turnId]
+            val effectiveModeId = meta?.selectedModeId ?: curState.chat.selectedModeId
+
+            var promptForRegen = prev.prompt
+            var redactionCount = meta?.redactionCount ?: 0
+            if (!isDeviceOnly && !vaultUnlocked && !prev.vaultActive && prev.publicEligible &&
+                (effectiveModeId == "SANITIZE_CLOUD" || prev.redactionApplied)
+            ) {
+                val originalPrompt = meta?.userOriginalPrompt ?: prev.prompt
+                val redactionSummary = RedactionReviewSession.sanitizePromptForCloudReview(originalPrompt)
+                val normalizedOriginal = Normalizer.normalize(originalPrompt, Normalizer.Form.NFKC).trim()
+                val localRehydrationMap = LinkedHashMap<String, String>()
+                redactionSummary.spans.forEach { span ->
+                    val exactOriginal = if (span.startIndex in 0..span.endIndex &&
+                        span.endIndex <= normalizedOriginal.length
+                    ) {
+                        normalizedOriginal.substring(span.startIndex, span.endIndex)
+                    } else {
+                        ""
+                    }
+                    if (exactOriginal.isNotBlank()) {
+                        localRehydrationMap[span.placeholder] = exactOriginal
+                    }
+                }
+                if (localRehydrationMap.isNotEmpty()) {
+                    approvedRedactionsByTurnId[prev.turnId] = localRehydrationMap
+                }
+                promptForRegen = redactionSummary.sanitizedPrompt.ifBlank { prev.prompt }
+                redactionCount = redactionSummary.spans.size
+            }
+
+            val wantsDirectCloud = !isDeviceOnly &&
                 !vaultUnlocked &&
                 !prev.vaultActive &&
-                PublicQuestionGuard.isPublicQuestionValid(prev.prompt)
-            val refreshedGrant = if (canReuseApproval) {
+                prev.publicEligible &&
+                (
+                    (prev.exactApproval && prev.cloudGrant != null) ||
+                        effectiveModeId in setOf("SANITIZE_CLOUD", "CLOUD_FAST", "CLOUD_ONLY", "CLOUD_PRO", "PREFER_CLOUD")
+                    ) &&
+                (prev.mode != ComposerMode.SANITIZE_CLOUD || PublicQuestionGuard.isPublicQuestionValid(promptForRegen))
+            val refreshedGrant = if (wantsDirectCloud) {
                 EffectRequest.mint(
                     operationId = UUID.randomUUID().toString(),
                     profileId = container.profileId,
@@ -1788,38 +2337,84 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             } else {
                 null
             }
+            val resolvedTargetModel = if (wantsDirectCloud) {
+                when (effectiveModeId) {
+                    "CLOUD_FAST" -> routingConfig.cloudLightweightModelId
+                    "CLOUD_PRO" -> routingConfig.cloudAdvancedModelId
+                    "SANITIZE_CLOUD", "CLOUD_ONLY", "PREFER_CLOUD" -> routingConfig.cloudDefaultModelId
+                    else -> prev.targetModelOverride ?: routingConfig.cloudDefaultModelId
+                }
+            } else {
+                null
+            }
             val refreshed = prev.copy(
+                prompt = promptForRegen,
                 strictDeviceOnly = isDeviceOnly,
-                chatLocalOnly = isDeviceOnly,
-                routingConfig = container.remoteRoutingConfigManager.config.value,
+                chatLocalOnly = isDeviceOnly || (!wantsDirectCloud && prev.chatLocalOnly),
+                routingConfig = routingConfig,
                 vaultAccess = access,
                 vaultActive = vaultActive,
                 publicEligible = !isDeviceOnly && !vaultUnlocked && !vaultActive && prev.publicEligible,
-                exactApproval = canReuseApproval,
+                exactApproval = wantsDirectCloud,
                 cloudReady = !isDeviceOnly,
                 cloudGrant = refreshedGrant,
                 scopedRecordId = prev.scopedRecordId ?: lastTurnScopedRecordId,
+                targetModelOverride = resolvedTargetModel,
             )
             lastTurnRequest = refreshed
+            turnRequestsByTurnId[refreshed.turnId] = refreshed
+            hostSentTurnIds.add(refreshed.turnId)
+            val timestampLabel = formatPayloadTimestamp()
+            turnDispatchMetaByTurnId[refreshed.turnId] = TurnDispatchMeta(
+                chatId = refreshed.chatId,
+                userOriginalPrompt = meta?.userOriginalPrompt ?: refreshed.prompt,
+                selectedModeId = effectiveModeId,
+                targetModelId = resolvedTargetModel,
+                redactionCount = redactionCount,
+                timestampLabel = timestampLabel,
+                isVaultTouched = vaultActive || vaultUnlocked,
+            )
+            recordInitialDispatchedPayload(
+                request = refreshed,
+                userPrompt = meta?.userOriginalPrompt ?: refreshed.prompt,
+                selectedModeId = effectiveModeId,
+                redactionCount = redactionCount,
+                timestampLabel = timestampLabel,
+                isVaultTouched = vaultActive || vaultUnlocked,
+            )
             _state.update { cur ->
                 cur.copy(
-                    chat = cur.chat.copy(
-                        isGenerating = true,
-                        scopedContext = null,
-                        statusAnnouncement = "Regenerating response",
+                    chat = syncChatDerivedFields(
+                        cur.chat.copy(
+                            isGenerating = true,
+                            scopedContext = null,
+                            statusAnnouncement = "Regenerating response",
+                        ),
+                        isVaultUnlocked = cur.vault.isUnlocked,
                     ),
                     artifactWorkspace = ArtifactWorkspaceUiState(),
                 )
             }
-            val event = withContext(Dispatchers.IO) {
-                container.orchestrator.regenerate(refreshed)
+            val mayFallbackLocally = refreshed.strictDeviceOnly ||
+                refreshed.chatLocalOnly ||
+                refreshed.vaultActive ||
+                refreshed.mode in setOf(ComposerMode.AUTO, ComposerMode.PREFER_DEVICE)
+            if (mayFallbackLocally) {
+                pendingLocalFallbackTurnIds.add(refreshed.turnId)
             }
-            if (event is ChatRunEvent.Blocked && event.reason == "local-unavailable") {
-                respondWithLocalFtsRetrieval(
-                    request = refreshed,
-                    scopedRecordId = refreshed.scopedRecordId ?: lastTurnScopedRecordId,
-                    vaultAccess = access,
-                )
+            try {
+                val event = withContext(Dispatchers.IO) {
+                    container.orchestrator.regenerate(refreshed)
+                }
+                if (event is ChatRunEvent.Blocked && event.reason == "local-unavailable") {
+                    respondWithLocalFtsRetrieval(
+                        request = refreshed,
+                        scopedRecordId = refreshed.scopedRecordId ?: lastTurnScopedRecordId,
+                        vaultAccess = access,
+                    )
+                }
+            } finally {
+                pendingLocalFallbackTurnIds.remove(refreshed.turnId)
             }
         }
     }
@@ -1958,14 +2553,119 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     fun onQuickActionAskLocal() {
         recordUserActivity()
-        val preferDevice = _state.value.chat.composerModes.firstOrNull {
+        val cur = _state.value
+        val preferDevice = cur.chat.composerModes.firstOrNull {
             it.id == ComposerMode.PREFER_DEVICE.name && !it.isLocked
-        }?.id ?: ComposerMode.AUTO.name
-        _state.value = _state.value.copy(
-            chat = _state.value.chat.copy(
-                selectedModeId = preferDevice,
-                lockedModeExplanation = null,
-                statusAnnouncement = "Local knowledge query mode ready.",
+        }?.id ?: cur.chat.composerModes.firstOrNull { !it.isLocked }?.id ?: ComposerMode.PREFER_DEVICE.name
+        if (cur.chat.activeChatId.isNotBlank()) {
+            threadSelectedModeByChatId[cur.chat.activeChatId] = preferDevice
+        }
+        _state.value = cur.copy(
+            chat = syncChatDerivedFields(
+                cur.chat.copy(
+                    selectedModeId = preferDevice,
+                    lockedModeExplanation = null,
+                    statusAnnouncement = "Local knowledge query mode ready.",
+                ),
+                isVaultUnlocked = cur.vault.isUnlocked,
+            ),
+        )
+    }
+
+    @JvmOverloads
+    fun openSanitizeConsentPreview(rawPromptOverride: String? = null) {
+        recordUserActivity()
+        val cur = _state.value
+        if (cur.chat.isDeviceOnly || cur.vault.isUnlocked) {
+            _state.value = cur.copy(
+                chat = cur.chat.copy(
+                    statusAnnouncement = "Cloud sanitize preview is unavailable while Device Only or Vault is active.",
+                ),
+            )
+            return
+        }
+        val sourcePrompt = (rawPromptOverride ?: cur.chat.draftText).trim()
+        if (sourcePrompt.isEmpty()) return
+
+        val candidateImg = pendingImageInput?.takeIf { !it.isPrivateOrVault } ?: pendingCloudImageInput
+        pendingCloudImageInput = candidateImg
+        pendingCloudOriginalPrompt = sourcePrompt
+        pendingCloudMode = ComposerMode.SANITIZE_CLOUD
+        pendingConsentHasUserTurnInTranscript = false
+
+        val routingConfig = container.remoteRoutingConfigManager.config.value
+        val activeModelId = routingConfig.cloudDefaultModelId
+        val epoch = container.epochStore.epoch.value
+        val chatId = cur.chat.activeChatId.ifBlank { UUID.randomUUID().toString() }
+        val opCtx = OperationContext(
+            operationId = UUID.randomUUID().toString(),
+            profileId = container.profileId,
+            policyEpoch = epoch,
+            configVersion = 1L,
+            capabilityVersion = 1L,
+            purpose = OperationPurpose.INFER,
+            deadlineElapsedMs = (System.nanoTime() / 1_000_000L) + 15_000L,
+        )
+        val session = RedactionReviewSession(
+            context = opCtx,
+            isContextCurrent = { container.epochStore.epoch.value == epoch && !_state.value.chat.isDeviceOnly },
+            onInvalidateApproval = {},
+        )
+        val deterministic = RedactionReviewSession.sanitizePromptForCloudReview(sourcePrompt)
+        activeRedactionSession = session
+        activeRedactionChatId = chatId
+
+        val normalizedOriginal = Normalizer.normalize(sourcePrompt, Normalizer.Form.NFKC).trim()
+        val originalValuesMap = LinkedHashMap<String, String>()
+        val tokenUis = deterministic.spans.map { span ->
+            val exactOriginal = if (span.startIndex in 0..span.endIndex && span.endIndex <= normalizedOriginal.length) {
+                normalizedOriginal.substring(span.startIndex, span.endIndex)
+            } else {
+                ""
+            }
+            if (exactOriginal.isNotBlank()) {
+                originalValuesMap[span.placeholder] = exactOriginal
+            }
+            RedactionTokenUi(
+                placeholder = span.placeholder,
+                category = span.category,
+                replacementPreview = span.originalPreview,
+                exactOriginalText = exactOriginal,
+            )
+        }
+        activeRedactionOriginalValues = originalValuesMap
+        val violation = if (deterministic.isPublicQuestionValid) {
+            null
+        } else {
+            PublicQuestionGuard.explainViolation(deterministic.sanitizedPrompt)
+                ?: "Edit prompt to remove personal identifiers, URLs, or secrets."
+        }
+        val attachedImgLabel = candidateImg?.let { img ->
+            val baseName = cur.pendingImageName ?: "Attached photo"
+            "$baseName (${img.width}x${img.height})"
+        }
+        _state.value = cur.copy(
+            chat = cur.chat.copy(
+                isGenerating = false,
+                statusAnnouncement = "Review sanitized prompt before cloud egress",
+            ),
+            noteEditor = clearInlineNoteEditorIfLeaving(cur, ArtifactWorkspaceUiState()),
+            artifactWorkspace = ArtifactWorkspaceUiState(),
+            artifactWorkspaceSheetPages = emptyMap(),
+            pendingConsent = SanitizeConsentUiState(
+                isOpen = true,
+                originalQuestion = sourcePrompt,
+                sanitizedDraft = deterministic.sanitizedPrompt,
+                isPublicQuestionValid = deterministic.isPublicQuestionValid && violation == null,
+                validationError = violation,
+                redactions = tokenUis,
+                canConfirmApprove = true,
+                targetModelLabel = activeModelId,
+                attachmentCount = if (candidateImg != null) 1 else 0,
+                attachedImageLabel = attachedImgLabel,
+                allowStripAttachment = candidateImg != null,
+                redactionOriginalValues = originalValuesMap,
+                requiresFreshApprovalAfterEdit = false,
             ),
         )
     }
@@ -2004,6 +2704,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     fun onCancelSanitizeConsent() {
         pendingCloudImageInput = null
+        pendingConsentHasUserTurnInTranscript = false
         activeChatRunKey = null
         activeRedactionSession = null
         activeRedactionChatId = null
@@ -2023,17 +2724,92 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val approvedPrompt = consent.sanitizedDraft.trim()
         val approvedImage = pendingCloudImageInput
         val localRehydrationMap = activeRedactionOriginalValues.toMap()
+        val hadUserTurnAlready = pendingConsentHasUserTurnInTranscript
+        pendingConsentHasUserTurnInTranscript = false
         pendingCloudImageInput = null
+        pendingImageInput = null
         activeRedactionSession = null
         activeRedactionChatId = null
         activeRedactionOriginalValues = emptyMap()
-        val activeChatId = _state.value.chat.activeChatId.ifBlank { UUID.randomUUID().toString() }
+        val curBeforeSend = _state.value
+        val activeChatId = curBeforeSend.chat.activeChatId.ifBlank { UUID.randomUUID().toString() }
         val routingConfig = container.remoteRoutingConfigManager.config.value
-        _state.value = _state.value.copy(
+
+        var appendedUserTurn: ChatTurnUi? = null
+        var appendedSeqIdx = 0
+        var updatedTitle = curBeforeSend.chat.threads.firstOrNull { it.chatId == activeChatId }?.title ?: "Field Chat"
+        val nextChatState = if (!hadUserTurnAlready) {
+            val displayUserText = consent.originalQuestion.ifBlank { approvedPrompt }
+            val userTurn = ChatTurnUi(
+                turnId = UUID.randomUUID().toString(),
+                isUser = true,
+                markdownBody = displayUserText,
+                isStreaming = false,
+                observedSource = ObservedInferenceSource.UNKNOWN,
+                durationLabel = null,
+                citations = emptyList(),
+                attachedImageLabel = if (approvedImage != null) curBeforeSend.pendingImageName else null,
+            )
+            appendedUserTurn = userTurn
+            appendedSeqIdx = curBeforeSend.chat.turns.size
+            val activeThread = curBeforeSend.chat.threads.firstOrNull { it.chatId == activeChatId }
+            updatedTitle = if (curBeforeSend.chat.turns.isEmpty() &&
+                (activeThread == null || activeThread.title == "New Field Chat" || activeThread.title == "Current Field Chat")
+            ) {
+                displayUserText.replace('\n', ' ').trim().take(42).ifBlank { "Field Chat" }
+            } else {
+                activeThread?.title ?: "Field Chat"
+            }
+            val nextThreads = if (activeThread != null) {
+                curBeforeSend.chat.threads.map { t ->
+                    if (t.chatId == activeChatId) t.copy(title = updatedTitle, updatedLabel = "Now", dateBucket = "Today") else t
+                }
+            } else {
+                listOf(
+                    ChatThreadSummaryUi(
+                        chatId = activeChatId,
+                        title = updatedTitle,
+                        isVault = false,
+                        updatedLabel = "Now",
+                        dateBucket = "Today",
+                    )
+                ) + curBeforeSend.chat.threads
+            }
+            val nextTurns = curBeforeSend.chat.turns + userTurn
+            turnsByChatId[activeChatId] = nextTurns
+            curBeforeSend.chat.copy(
+                activeChatId = activeChatId,
+                threads = nextThreads,
+                turns = nextTurns,
+                draftText = "",
+                pendingAttachments = emptyList(),
+                isGenerating = true,
+                statusAnnouncement = "Dispatching approved cloud request...",
+            )
+        } else {
+            curBeforeSend.chat.copy(
+                isGenerating = true,
+                statusAnnouncement = "Dispatching approved cloud request...",
+            )
+        }
+
+        _state.value = curBeforeSend.copy(
+            pendingImageName = if (!hadUserTurnAlready) null else curBeforeSend.pendingImageName,
             pendingConsent = consent.copy(isOpen = false),
-            chat = _state.value.chat.copy(isGenerating = true, statusAnnouncement = "Dispatching approved cloud request..."),
+            chat = syncChatDerivedFields(nextChatState, isVaultUnlocked = curBeforeSend.vault.isUnlocked),
         )
         viewModelScope.launch {
+            if (appendedUserTurn != null && !_state.value.vault.isUnlocked) {
+                withContext(Dispatchers.IO) {
+                    persistNormalThreadAndTurnLocked(
+                        chatId = activeChatId,
+                        title = updatedTitle,
+                        selectedModeId = nextChatState.selectedModeId,
+                        turn = appendedUserTurn,
+                        sequenceIndex = appendedSeqIdx,
+                    )
+                }
+            }
             val epoch = container.epochStore.epoch.value
             val grant = EffectRequest.mint(
                 operationId = UUID.randomUUID().toString(),
@@ -2044,6 +2820,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 effectKind = EffectKind.CLOUD_AI,
                 humanConfirmed = true,
             )
+            val targetCloudModel = routingConfig.cloudDefaultModelId
             val canUseGrounding = container.groundedCloudAdapter.groundingGateEnabled &&
                 routingConfig.searchGroundingEnabled &&
                 approvedImage == null &&
@@ -2058,7 +2835,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val groundedOutcome = withContext(Dispatchers.IO) {
                     runCatching {
                         container.groundedCloudAdapter.query(
-                            modelId = routingConfig.cloudModelId,
+                            modelId = targetCloudModel,
                             publicPrompt = approvedPrompt,
                             policy = RecordPolicy(StorageTier.NORMAL, EgressPolicy.APPROVED_CLOUD, SyncPolicy.NEVER, 1L),
                             grant = grant,
@@ -2094,7 +2871,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         status = TraceStatus.COMPLETED,
                     )
                     val isStrictNow = _state.value.chat.isDeviceOnly
-                    lastTurnRequest = ChatTurnRequest(
+                    val groundedReq = ChatTurnRequest(
                         profileId = container.profileId,
                         chatId = activeChatId,
                         turnId = turnId,
@@ -2114,6 +2891,35 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         richResponsesEnabled = _state.value.richResponsesEnabled,
                         singleTurnPublicNoTools = true,
                         redactionApplied = consent.redactions.isNotEmpty(),
+                        targetModelOverride = targetCloudModel,
+                    )
+                    lastTurnRequest = groundedReq
+                    turnRequestsByTurnId[turnId] = groundedReq
+                    val ts = formatPayloadTimestamp()
+                    turnDispatchMetaByTurnId[turnId] = TurnDispatchMeta(
+                        chatId = activeChatId,
+                        userOriginalPrompt = consent.originalQuestion.ifBlank { approvedPrompt },
+                        selectedModeId = if (consent.redactions.isNotEmpty()) "SANITIZE_CLOUD" else "CLOUD_ONLY",
+                        targetModelId = targetCloudModel,
+                        redactionCount = consent.redactions.size,
+                        timestampLabel = ts,
+                        isVaultTouched = false,
+                    )
+                    upsertSentPayloadForChat(
+                        chatId = activeChatId,
+                        item = SentPayloadItemUi(
+                            turnId = turnId,
+                            timestampLabel = ts,
+                            userPrompt = consent.originalQuestion.ifBlank { approvedPrompt },
+                            sentToModelText = approvedPrompt,
+                            modelOrEngineLabel = targetCloudModel,
+                            privacyPostureLabel = if (consent.redactions.isNotEmpty()) "Sanitize & Cloud" else "Hybrid Online",
+                            isZeroCloudEgress = false,
+                            redactionCount = consent.redactions.size,
+                            groundedSources = grounded.suggestions.take(5).map {
+                                it.title.ifBlank { it.domain.ifBlank { it.queryText } }
+                            },
+                        ),
                     )
                     turnSinglePublicByTurnId[turnId] = true
                     processChatEvent(
@@ -2122,6 +2928,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                             finalText = groundedMarkdown,
                             citations = emptyList(),
                             trace = trace,
+                            sentPromptText = approvedPrompt,
                         )
                     )
                     return@launch
@@ -2138,21 +2945,23 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 )
                 dispatchApprovedCloudTurn(
                     chatId = activeChatId,
+                    originalPrompt = consent.originalQuestion.ifBlank { approvedPrompt },
                     approvedPrompt = approvedPrompt,
                     approvedImage = approvedImage,
                     grant = fallbackGrant,
                     routingConfig = routingConfig,
-                    redactionApplied = consent.redactions.isNotEmpty(),
+                    redactionCount = consent.redactions.size,
                     localRehydrationMap = localRehydrationMap,
                 )
             } else {
                 dispatchApprovedCloudTurn(
                     chatId = activeChatId,
+                    originalPrompt = consent.originalQuestion.ifBlank { approvedPrompt },
                     approvedPrompt = approvedPrompt,
                     approvedImage = approvedImage,
                     grant = grant,
                     routingConfig = routingConfig,
-                    redactionApplied = consent.redactions.isNotEmpty(),
+                    redactionCount = consent.redactions.size,
                     localRehydrationMap = localRehydrationMap,
                 )
             }
@@ -2161,21 +2970,24 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     private suspend fun dispatchApprovedCloudTurn(
         chatId: String,
+        originalPrompt: String,
         approvedPrompt: String,
         approvedImage: LocalImageInput?,
         grant: EffectRequest,
         routingConfig: com.vaultlens.core.ai.RemoteRoutingConfig,
-        redactionApplied: Boolean = false,
+        redactionCount: Int = 0,
         localRehydrationMap: Map<String, String> = emptyMap(),
     ) {
         val isStrictNow = _state.value.chat.isDeviceOnly
         val turnId = UUID.randomUUID().toString()
+        val redactionApplied = redactionCount > 0
         if (localRehydrationMap.isNotEmpty()) {
             approvedRedactionsByTurnId[turnId] = localRehydrationMap
         }
         turnVaultActiveByTurnId[turnId] = false
         turnSinglePublicByTurnId[turnId] = true
         hostSentTurnIds.add(turnId)
+        val targetModel = routingConfig.cloudDefaultModelId
         val req = ChatTurnRequest(
             profileId = container.profileId,
             chatId = chatId,
@@ -2196,29 +3008,51 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             richResponsesEnabled = _state.value.richResponsesEnabled,
             singleTurnPublicNoTools = true,
             redactionApplied = redactionApplied,
+            targetModelOverride = targetModel,
         )
         lastTurnRequest = req
+        turnRequestsByTurnId[turnId] = req
+        val modeLabelId = if (redactionApplied) "SANITIZE_CLOUD" else "CLOUD_ONLY"
+        val ts = formatPayloadTimestamp()
+        turnDispatchMetaByTurnId[turnId] = TurnDispatchMeta(
+            chatId = chatId,
+            userOriginalPrompt = originalPrompt,
+            selectedModeId = modeLabelId,
+            targetModelId = targetModel,
+            redactionCount = redactionCount,
+            timestampLabel = ts,
+            isVaultTouched = false,
+        )
+        recordInitialDispatchedPayload(
+            request = req,
+            userPrompt = originalPrompt,
+            selectedModeId = modeLabelId,
+            redactionCount = redactionCount,
+            timestampLabel = ts,
+            isVaultTouched = false,
+        )
         withContext(Dispatchers.IO) {
             container.orchestrator.runTurn(req)
         }
     }
 
     fun onAttachImage(filename: String, mime: String, bytes: ByteArray, width: Int, height: Int) {
+        val cur = _state.value
         val img = LocalImageInput(
             mime = mime,
             bytes = bytes,
             width = width,
             height = height,
-            isPrivateOrVault = _state.value.vault.isUnlocked,
+            isPrivateOrVault = cur.vault.isUnlocked,
         )
         if (!img.validateBounds()) {
-            _state.value = _state.value.copy(
-                chat = _state.value.chat.copy(statusAnnouncement = "Rejected image: only JPEG/PNG <= 4096px and <= 15 MiB supported.")
+            _state.value = cur.copy(
+                chat = cur.chat.copy(statusAnnouncement = "Rejected image: only JPEG/PNG <= 4096px and <= 15 MiB supported.")
             )
             return
         }
         pendingImageInput = img
-        val tierLabel = if (_state.value.vault.isUnlocked) "VAULT" else "NORMAL"
+        val tierLabel = if (cur.vault.isUnlocked) "VAULT" else "NORMAL"
         val chip = PendingAttachmentChipUi(
             attachmentId = "img_${UUID.randomUUID()}",
             displayName = filename,
@@ -2226,11 +3060,14 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             tierLabel = tierLabel,
             isImage = true,
         )
-        _state.value = _state.value.copy(
+        _state.value = cur.copy(
             pendingImageName = filename,
-            chat = _state.value.chat.copy(
-                pendingAttachments = listOf(chip),
-                statusAnnouncement = "Attached image: $filename",
+            chat = syncChatDerivedFields(
+                cur.chat.copy(
+                    pendingAttachments = listOf(chip),
+                    statusAnnouncement = "Attached image: $filename",
+                ),
+                isVaultUnlocked = cur.vault.isUnlocked,
             ),
         )
     }
@@ -4839,12 +5676,15 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val scopeId = "$turnId:${block.blockId}"
         val notice = "Scoped follow-up attached for ${block.title}; press Send when ready."
         _state.value = cur.copy(
-            chat = cur.chat.copy(
-                scopedContext = ScopedContextChipUi(
-                    scopeId = scopeId,
-                    label = label,
+            chat = syncChatDerivedFields(
+                cur.chat.copy(
+                    scopedContext = ScopedContextChipUi(
+                        scopeId = scopeId,
+                        label = label,
+                    ),
+                    statusAnnouncement = notice,
                 ),
-                statusAnnouncement = notice,
+                isVaultUnlocked = cur.vault.isUnlocked,
             ),
             artifactWorkspace = if (cur.artifactWorkspace.isOpen) {
                 cur.artifactWorkspace.copy(actionFeedback = notice)
@@ -5487,6 +6327,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             evidenceRecordIdByHandle.clear()
             threadSelectedModeByChatId.clear()
             deletedChatIds.clear()
+            sentPayloadsByChatId.clear()
+            turnRequestsByTurnId.clear()
+            turnDispatchMetaByTurnId.clear()
+            vaultTouchedChatIds.clear()
+            pendingLocalFallbackTurnIds.clear()
+            pendingConsentHasUserTurnInTranscript = false
             clearScopedMetadata()
             pendingImageInput = null
             pendingCloudImageInput = null
@@ -5502,20 +6348,24 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             val freshChatId = UUID.randomUUID().toString()
             val freshThread = ChatThreadSummaryUi(freshChatId, "Current Field Chat", false, "Now")
             refreshAllStates()
-            _state.value = _state.value.copy(
+            val wipedSnap = _state.value
+            _state.value = wipedSnap.copy(
                 pendingImageName = null,
                 noteEditor = null,
                 activeChart = null,
                 traces = emptyList(),
-                chat = _state.value.chat.copy(
-                    activeChatId = freshChatId,
-                    threads = listOf(freshThread),
-                    turns = emptyList(),
-                    draftText = "",
-                    isGenerating = false,
-                    isDictating = false,
-                    scopedContext = null,
-                    pendingAttachments = emptyList(),
+                chat = syncChatDerivedFields(
+                    wipedSnap.chat.copy(
+                        activeChatId = freshChatId,
+                        threads = listOf(freshThread),
+                        turns = emptyList(),
+                        draftText = "",
+                        isGenerating = false,
+                        isDictating = false,
+                        scopedContext = null,
+                        pendingAttachments = emptyList(),
+                    ),
+                    isVaultUnlocked = false,
                 ),
                 richBlocksByTurnId = emptyMap(),
                 artifactWorkspace = ArtifactWorkspaceUiState(),
@@ -5667,16 +6517,27 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val syncEnabled = acct.normalSyncOptIn && syncAvailable
         val cur = _state.value
         val nextModes = buildComposerModes(strict, cur.vault.isUnlocked)
-        val selectedStillValid = nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false
+        val nextSelectedModeId = when {
+            nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false ->
+                cur.chat.selectedModeId
+            strict || cur.vault.isUnlocked ->
+                nextModes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
+                    ?: nextModes.first().id
+            !cur.chat.nanoReady -> "CLOUD_FAST"
+            else -> "PREFER_DEVICE"
+        }
         _state.value = cur.copy(
-            chat = cur.chat.copy(
-                isDeviceOnly = strict,
-                isStrictPending = isPending,
-                policyEpoch = epoch,
-                composerModes = nextModes,
-                selectedModeId = if (selectedStillValid) cur.chat.selectedModeId else ComposerMode.AUTO.name,
-                speechGateEnabled = speechReady,
-                statusAnnouncement = status ?: cur.chat.statusAnnouncement,
+            chat = syncChatDerivedFields(
+                cur.chat.copy(
+                    isDeviceOnly = strict,
+                    isStrictPending = isPending,
+                    policyEpoch = epoch,
+                    composerModes = nextModes,
+                    selectedModeId = nextSelectedModeId,
+                    speechGateEnabled = speechReady,
+                    statusAnnouncement = status ?: cur.chat.statusAnnouncement,
+                ),
+                isVaultUnlocked = cur.vault.isUnlocked,
             ),
             syncHub = cur.syncHub.copy(
                 isDeviceOnly = strict,
@@ -5942,7 +6803,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         }
         val cur = _state.value
         _state.value = cur.copy(
-            chat = cur.chat.copy(nanoReady = ready),
+            chat = syncChatDerivedFields(
+                cur.chat.copy(nanoReady = ready),
+                isVaultUnlocked = cur.vault.isUnlocked,
+            ),
             nanoSetup = NanoSetupUiState(
                 status = uiStatus,
                 downloadedBytes = (nano as? NanoReadinessState.Downloading)?.bytesDownloaded ?: 0L,
@@ -5996,6 +6860,45 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 completedAttemptIdByTurnId.remove(event.key.turnId)
                 val cleanPreview = RichResponseBinder.stripRichProposalFence(event.previewText)
                 val cur = _state.value
+                if (event.sentPromptText.isNotBlank()) {
+                    val existing = sentPayloadsByChatId[event.key.chatId]
+                        .orEmpty()
+                        .firstOrNull { it.turnId == event.key.turnId }
+                    val meta = turnDispatchMetaByTurnId[event.key.turnId]
+                    val isZeroEgress = event.observedSource != ObservedInferenceSource.IN_CLOUD
+                    val updatedSentText = if (isZeroEgress) {
+                        "No prompt sent to any external server — processed 100% locally on device\n\n${event.sentPromptText}"
+                    } else {
+                        event.sentPromptText
+                    }
+                    upsertSentPayloadForChat(
+                        chatId = event.key.chatId,
+                        item = SentPayloadItemUi(
+                            turnId = event.key.turnId,
+                            timestampLabel = existing?.timestampLabel ?: meta?.timestampLabel ?: formatPayloadTimestamp(),
+                            userPrompt = existing?.userPrompt ?: meta?.userOriginalPrompt ?: event.sentPromptText,
+                            sentToModelText = updatedSentText,
+                            modelOrEngineLabel = when (event.observedSource) {
+                                ObservedInferenceSource.IN_CLOUD ->
+                                    meta?.targetModelId ?: existing?.modelOrEngineLabel
+                                        ?: container.remoteRoutingConfigManager.config.value.cloudDefaultModelId
+                                ObservedInferenceSource.ON_DEVICE -> "Gemini Nano 4 (On-Device)"
+                                ObservedInferenceSource.UNKNOWN -> existing?.modelOrEngineLabel ?: "Local FTS5 + BigDecimal"
+                            },
+                            privacyPostureLabel = existing?.privacyPostureLabel ?: when {
+                                meta?.isVaultTouched == true || cur.vault.isUnlocked -> "Sealed Vault (Local)"
+                                isZeroEgress && cur.chat.isDeviceOnly -> "Device Only"
+                                isZeroEgress -> "On-Device (Zero Egress)"
+                                (meta?.redactionCount ?: 0) > 0 -> "Sanitize & Cloud"
+                                else -> "Hybrid Online"
+                            },
+                            isZeroCloudEgress = isZeroEgress,
+                            redactionCount = existing?.redactionCount ?: meta?.redactionCount ?: 0,
+                            groundedSources = existing?.groundedSources.orEmpty(),
+                        ),
+                        isVaultTouched = meta?.isVaultTouched == true || cur.vault.isUnlocked,
+                    )
+                }
                 val nextBlocks = cur.richBlocksByTurnId - event.key.turnId
                 val nextWs = if (cur.artifactWorkspace.selection?.turnId == event.key.turnId) {
                     ArtifactWorkspaceUiState()
@@ -6005,17 +6908,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val secureNow = container.vaultLockCoordinator.requireSecureWindow.value ||
                     hasVaultRichArtifacts(nextBlocks, nextWs)
                 _state.value = cur.copy(
-                    chat = cur.chat.copy(
-                        turns = upsertAssistantTurn(
-                            cur.chat.turns,
-                            event.key.turnId,
-                            cleanPreview,
-                            streaming = true,
-                            source = event.observedSource,
-                            durationLabel = null,
-                            citations = emptyList(),
+                    chat = syncChatDerivedFields(
+                        cur.chat.copy(
+                            turns = upsertAssistantTurn(
+                                cur.chat.turns,
+                                event.key.turnId,
+                                cleanPreview,
+                                streaming = true,
+                                source = event.observedSource,
+                                durationLabel = null,
+                                citations = emptyList(),
+                            ),
+                            isGenerating = true,
                         ),
-                        isGenerating = true,
+                        isVaultUnlocked = cur.vault.isUnlocked,
                     ),
                     richBlocksByTurnId = nextBlocks,
                     artifactWorkspace = nextWs,
@@ -6029,18 +6935,18 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val preBindActiveKey = activeChatRunKey
                 val expectedKey = preBindActiveKey ?: event.key
                 val stagedProposal = stagedProposalsByTurnId.remove(event.key.turnId)
+                val reqForTurn = turnRequestsByTurnId[event.key.turnId]
+                    ?: lastTurnRequest?.takeIf { it.turnId == event.key.turnId && it.chatId == event.key.chatId }
                 val isSingleTurnPublic = turnSinglePublicByTurnId.remove(event.key.turnId) == true ||
-                    (lastTurnRequest?.turnId == event.key.turnId && lastTurnRequest?.singleTurnPublicNoTools == true)
+                    reqForTurn?.singleTurnPublicNoTools == true
                 val isCloudTurn = event.trace.observedSource == ObservedInferenceSource.IN_CLOUD ||
                     (event.trace.effectiveSdkMode != null && event.trace.effectiveSdkMode != RequestedSdkMode.ONLY_ON_DEVICE)
                 val effectiveScope = if (isCloudTurn) RetrievalScope.CLOUD_ELIGIBLE else RetrievalScope.LOCAL_READ
                 val vaultAccess = if (isCloudTurn) null else container.vaultSession.currentAccess(activeEpoch)
                 val richEnabled = _state.value.richResponsesEnabled
-                val matchingTurnPrompt = lastTurnRequest
-                    ?.takeIf { it.turnId == event.key.turnId && it.chatId == event.key.chatId }
-                    ?.prompt
-                val matchingScopedId = lastTurnScopedRecordId
-                    ?.takeIf { lastTurnRequest?.turnId == event.key.turnId }
+                val matchingTurnPrompt = reqForTurn?.prompt
+                val matchingScopedId = reqForTurn?.scopedRecordId
+                    ?: lastTurnScopedRecordId?.takeIf { lastTurnRequest?.turnId == event.key.turnId }
                 val rehydrationMap = approvedRedactionsByTurnId.remove(event.key.turnId).orEmpty()
                 val eventWithRehydratedText = if (rehydrationMap.isNotEmpty()) {
                     event.copy(finalText = rehydrateLocalPlaceholders(event.finalText, rehydrationMap))
@@ -6048,6 +6954,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     event
                 }
 
+                var persistedRichFenceJson: String? = null
                 val (resolvedEvent, bindOutcome) = withContext(Dispatchers.IO) {
                     if (stagedProposal != null || !richEnabled) {
                         val outcome = richResponseBinder.bind(
@@ -6064,7 +6971,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         val (_, fencedRaw) = RichResponseBinder.extractFence(eventWithRehydratedText.finalText)
                         val modelEnvelope = fencedRaw?.let { raw ->
                             when (val parsed = RichResponseProposalValidator.parseAndValidate(raw)) {
-                                is RichProposalValidationResult.Valid -> parsed.envelope
+                                is RichProposalValidationResult.Valid -> {
+                                    persistedRichFenceJson = raw.trim()
+                                    parsed.envelope
+                                }
                                 is RichProposalValidationResult.Rejected -> null
                             }
                         }
@@ -6149,12 +7059,11 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val turnVaultFlag = turnVaultActiveByTurnId.remove(event.key.turnId) == true
                 val isHostTurn = hostSentTurnIds.remove(event.key.turnId) ||
                     turnVaultFlag ||
-                    (lastTurnRequest?.turnId == event.key.turnId && lastTurnRequest?.chatId == event.key.chatId)
+                    reqForTurn != null
                 val pendingUserTurn = pendingNormalUserTurnByTurnId.remove(event.key.turnId)
                 val threadEntry = latest.chat.threads.firstOrNull { it.chatId == event.key.chatId }
                 val isVaultThread = threadEntry?.isVault == true
-                val requestVaultActive = turnVaultFlag ||
-                    (lastTurnRequest?.turnId == event.key.turnId && lastTurnRequest?.vaultActive == true)
+                val requestVaultActive = turnVaultFlag || reqForTurn?.vaultActive == true
                 val usedVaultRecords = requestVaultActive ||
                     vaultCitationHandles.isNotEmpty() ||
                     bindOutcome.requiresSecureWindow
@@ -6186,8 +7095,75 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
                 if (isHostTurn && (usedVaultRecords || isVaultThread)) {
                     vaultTouchedByTurnId.add(event.key.turnId)
+                    vaultTouchedChatIds.add(event.key.chatId)
                     pendingUserTurn?.turn?.turnId?.let { vaultTouchedByTurnId.add(it) }
                 }
+                val meta = turnDispatchMetaByTurnId[event.key.turnId]
+                val existingPayload = sentPayloadsByChatId[event.key.chatId]
+                    .orEmpty()
+                    .firstOrNull { it.turnId == event.key.turnId }
+                if (isHostTurn || existingPayload != null || event.sentPromptText.isNotBlank()) {
+                    val isZeroEgress = event.trace.observedSource != ObservedInferenceSource.IN_CLOUD &&
+                        event.trace.effectiveSdkMode != RequestedSdkMode.ONLY_IN_CLOUD
+                    val resolvedSentText = if (isZeroEgress) {
+                        val localRuntimePrompt = event.sentPromptText.trim()
+                        if (localRuntimePrompt.isNotBlank()) {
+                            "No prompt sent to any external server — processed 100% locally on device\n\n$localRuntimePrompt"
+                        } else {
+                            "No prompt sent to any external server — processed 100% locally on device"
+                        }
+                    } else {
+                        event.sentPromptText.ifBlank {
+                            existingPayload?.sentToModelText
+                                ?: reqForTurn?.prompt
+                                ?: meta?.userOriginalPrompt.orEmpty()
+                        }
+                    }
+                    val resolvedEngine = when {
+                        !isZeroEgress -> meta?.targetModelId
+                            ?: reqForTurn?.targetModelOverride
+                            ?: existingPayload?.modelOrEngineLabel
+                            ?: container.remoteRoutingConfigManager.config.value.cloudDefaultModelId
+                        event.trace.observedSource == ObservedInferenceSource.ON_DEVICE ->
+                            "Gemini Nano 4 (On-Device)"
+                        else -> "Local FTS5 + BigDecimal"
+                    }
+                    val resolvedPosture = when {
+                        usedVaultRecords || isVaultThread -> "Sealed Vault (Local)"
+                        isZeroEgress && latest.chat.isDeviceOnly -> "Device Only"
+                        isZeroEgress -> "On-Device (Zero Egress)"
+                        (meta?.redactionCount ?: 0) > 0 || event.trace.redactionApplied -> "Sanitize & Cloud"
+                        else -> "Hybrid Online"
+                    }
+                    val precedingUserPrompt = updatedTurns
+                        .takeWhile { it.turnId != event.key.turnId }
+                        .lastOrNull { it.isUser }
+                        ?.markdownBody
+                    val combinedSources = (existingPayload?.groundedSources.orEmpty() + citations.map { it.label })
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                    upsertSentPayloadForChat(
+                        chatId = event.key.chatId,
+                        item = SentPayloadItemUi(
+                            turnId = event.key.turnId,
+                            timestampLabel = existingPayload?.timestampLabel
+                                ?: meta?.timestampLabel
+                                ?: formatPayloadTimestamp(),
+                            userPrompt = existingPayload?.userPrompt
+                                ?: meta?.userOriginalPrompt
+                                ?: precedingUserPrompt
+                                ?: reqForTurn?.prompt.orEmpty(),
+                            sentToModelText = resolvedSentText,
+                            modelOrEngineLabel = resolvedEngine,
+                            privacyPostureLabel = resolvedPosture,
+                            isZeroCloudEgress = isZeroEgress,
+                            redactionCount = meta?.redactionCount ?: existingPayload?.redactionCount ?: 0,
+                            groundedSources = combinedSources,
+                        ),
+                        isVaultTouched = usedVaultRecords || isVaultThread || meta?.isVaultTouched == true,
+                    )
+                }
+
                 val markThreadVault = isHostTurn &&
                     (isVaultThread || (usedVaultRecords && updatedTurns.all {
                         it.turnId == event.key.turnId ||
@@ -6201,11 +7177,14 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 }
 
                 _state.value = latest.copy(
-                    chat = latest.chat.copy(
-                        threads = nextThreads,
-                        turns = updatedTurns,
-                        isGenerating = false,
-                        statusAnnouncement = "Completed via ${observedSourceDisplayLabel(event.trace.observedSource)}",
+                    chat = syncChatDerivedFields(
+                        latest.chat.copy(
+                            threads = nextThreads,
+                            turns = updatedTurns,
+                            isGenerating = false,
+                            statusAnnouncement = "Completed via ${observedSourceDisplayLabel(event.trace.observedSource)}",
+                        ),
+                        isVaultUnlocked = latest.vault.isUnlocked,
                     ),
                     traces = (listOf(event.trace.toUi()) + latest.traces).take(25),
                     richBlocksByTurnId = nextBlocks,
@@ -6216,6 +7195,9 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     val savedTurn = updatedTurns.firstOrNull { it.turnId == event.key.turnId }
                     val seqIdx = updatedTurns.indexOfFirst { it.turnId == event.key.turnId }
                     val threadTitle = threadEntry?.title ?: "Field Chat"
+                    val persistedBodyOverride = persistedRichFenceJson?.let { rawFence ->
+                        "${bindOutcome.safeMarkdownBody.trimEnd()}\n\n```vaultlens-rich-v1\n$rawFence\n```"
+                    }
                     if (savedTurn != null && seqIdx >= 0) {
                         viewModelScope.launch(Dispatchers.IO) {
                             if (pendingUserTurn != null) {
@@ -6233,6 +7215,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                                 selectedModeId = latest.chat.selectedModeId,
                                 turn = savedTurn,
                                 sequenceIndex = seqIdx,
+                                persistedMarkdownOverride = persistedBodyOverride,
                             )
                         }
                     }
@@ -6273,6 +7256,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val isVaultThread = threadEntry?.isVault == true
                 if (cur.vault.isUnlocked || isVaultThread || turnVaultActive) {
                     vaultTouchedByTurnId.add(event.key.turnId)
+                    vaultTouchedChatIds.add(event.key.chatId)
                     pendingUser?.turn?.turnId?.let { vaultTouchedByTurnId.add(it) }
                 } else {
                     val stoppedTurn = updatedTurns.firstOrNull { it.turnId == event.key.turnId }
@@ -6300,11 +7284,14 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     }
                 }
                 _state.value = cur.copy(
-                    chat = cur.chat.copy(
-                        turns = updatedTurns,
-                        scopedContext = if (clearScoped) null else cur.chat.scopedContext,
-                        isGenerating = false,
-                        statusAnnouncement = "Generation stopped",
+                    chat = syncChatDerivedFields(
+                        cur.chat.copy(
+                            turns = updatedTurns,
+                            scopedContext = if (clearScoped) null else cur.chat.scopedContext,
+                            isGenerating = false,
+                            statusAnnouncement = "Generation stopped",
+                        ),
+                        isVaultUnlocked = cur.vault.isUnlocked,
                     ),
                     traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
                     richBlocksByTurnId = nextBlocks,
@@ -6317,12 +7304,14 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 if (activeChatRunKey?.turnId == event.key.turnId) {
                     activeChatRunKey = null
                 }
+                pendingConsentHasUserTurnInTranscript = true
                 val turnVaultActive = turnVaultActiveByTurnId.remove(event.key.turnId) == true
                 val pendingUser = pendingNormalUserTurnByTurnId.remove(event.key.turnId)
                 val preSuspendCur = _state.value
                 val preIsVault = preSuspendCur.chat.threads.firstOrNull { it.chatId == event.key.chatId }?.isVault == true
                 if (preSuspendCur.vault.isUnlocked || preIsVault || turnVaultActive) {
                     vaultTouchedByTurnId.add(event.key.turnId)
+                    vaultTouchedChatIds.add(event.key.chatId)
                     pendingUser?.turn?.turnId?.let { vaultTouchedByTurnId.add(it) }
                 } else if (pendingUser != null) {
                     viewModelScope.launch(Dispatchers.IO) {
@@ -6336,7 +7325,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     }
                 }
 
-                val activeModelId = container.remoteRoutingConfigManager.config.value.cloudModelId
+                val activeModelId = container.remoteRoutingConfigManager.config.value.cloudDefaultModelId
                 val nanoReady = container.nanoReadinessManager.state.value is NanoReadinessState.Ready
                 val epoch = container.epochStore.epoch.value
                 val opCtx = OperationContext(
@@ -6394,9 +7383,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     pendingCloudImageInput = null
                     _state.update { latest ->
                         latest.copy(
-                            chat = latest.chat.copy(
-                                isGenerating = false,
-                                statusAnnouncement = "Cloud sanitize review cancelled after policy change.",
+                            chat = syncChatDerivedFields(
+                                latest.chat.copy(
+                                    isGenerating = false,
+                                    statusAnnouncement = "Cloud sanitize review cancelled after policy change.",
+                                ),
+                                isVaultUnlocked = latest.vault.isUnlocked,
                             )
                         )
                     }
@@ -6417,7 +7409,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     activeRedactionOriginalValues = emptyMap()
                     pendingCloudImageInput = null
                     _state.update { latest ->
-                        latest.copy(chat = latest.chat.copy(isGenerating = false))
+                        latest.copy(
+                            chat = syncChatDerivedFields(
+                                latest.chat.copy(isGenerating = false),
+                                isVaultUnlocked = latest.vault.isUnlocked,
+                            )
+                        )
                     }
                     return
                 }
@@ -6456,9 +7453,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     "$baseName (${img.width}x${img.height})"
                 }
                 _state.value = cur.copy(
-                    chat = cur.chat.copy(
-                        isGenerating = false,
-                        statusAnnouncement = "Approval required before cloud egress",
+                    chat = syncChatDerivedFields(
+                        cur.chat.copy(
+                            isGenerating = false,
+                            statusAnnouncement = "Approval required before cloud egress",
+                        ),
+                        isVaultUnlocked = cur.vault.isUnlocked,
                     ),
                     noteEditor = clearInlineNoteEditorIfLeaving(cur, ArtifactWorkspaceUiState()),
                     artifactWorkspace = ArtifactWorkspaceUiState(),
@@ -6486,33 +7486,96 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     activeChatRunKey = null
                 }
                 val cur = _state.value
-                if (event.reason == "local-unavailable") {
+                if (event.reason == "local-unavailable" && event.key.turnId in pendingLocalFallbackTurnIds) {
                     _state.value = cur.copy(traces = (listOf(event.trace.toUi()) + cur.traces).take(25))
                 } else {
                     approvedRedactionsByTurnId.remove(event.key.turnId)
                     turnSinglePublicByTurnId.remove(event.key.turnId)
+                    hostSentTurnIds.remove(event.key.turnId)
                     val turnVaultActive = turnVaultActiveByTurnId.remove(event.key.turnId) == true
                     val pendingUser = pendingNormalUserTurnByTurnId.remove(event.key.turnId)
-                    val isVault = cur.chat.threads.firstOrNull { it.chatId == event.key.chatId }?.isVault == true
+                    val friendlyBlockedMarkdown = describeUserFacingBlockedReason(event.reason)
+                    val updatedTurns = upsertAssistantTurn(
+                        turns = cur.chat.turns,
+                        turnId = event.key.turnId,
+                        body = friendlyBlockedMarkdown,
+                        streaming = false,
+                        source = event.trace.observedSource,
+                        durationLabel = "Blocked",
+                        citations = emptyList(),
+                        requestedModeLabel = event.trace.requestedComposerMode.name,
+                        routeFallbackReason = event.reason,
+                        attemptId = event.key.attemptId,
+                    )
+                    turnsByChatId[event.key.chatId] = updatedTurns
+                    val threadEntry = cur.chat.threads.firstOrNull { it.chatId == event.key.chatId }
+                    val isVault = threadEntry?.isVault == true
+                    val meta = turnDispatchMetaByTurnId[event.key.turnId]
+                    val existingPayload = sentPayloadsByChatId[event.key.chatId]
+                        .orEmpty()
+                        .firstOrNull { it.turnId == event.key.turnId }
+                    if (existingPayload != null || meta != null) {
+                        upsertSentPayloadForChat(
+                            chatId = event.key.chatId,
+                            item = SentPayloadItemUi(
+                                turnId = event.key.turnId,
+                                timestampLabel = existingPayload?.timestampLabel
+                                    ?: meta?.timestampLabel
+                                    ?: formatPayloadTimestamp(),
+                                userPrompt = existingPayload?.userPrompt
+                                    ?: meta?.userOriginalPrompt.orEmpty(),
+                                sentToModelText = "No prompt sent to any external server — blocked locally (${event.reason})",
+                                modelOrEngineLabel = existingPayload?.modelOrEngineLabel ?: "Policy Gate (Local)",
+                                privacyPostureLabel = if (cur.vault.isUnlocked || isVault || turnVaultActive) {
+                                    "Sealed Vault (Local)"
+                                } else {
+                                    "Blocked Locally (Zero Egress)"
+                                },
+                                isZeroCloudEgress = true,
+                                redactionCount = 0,
+                                groundedSources = emptyList(),
+                            ),
+                            isVaultTouched = cur.vault.isUnlocked || isVault || turnVaultActive,
+                        )
+                    }
                     if (cur.vault.isUnlocked || isVault || turnVaultActive) {
                         vaultTouchedByTurnId.add(event.key.turnId)
+                        vaultTouchedChatIds.add(event.key.chatId)
                         pendingUser?.turn?.turnId?.let { vaultTouchedByTurnId.add(it) }
-                    } else if (pendingUser != null) {
+                    } else {
+                        val blockedTurn = updatedTurns.firstOrNull { it.turnId == event.key.turnId }
+                        val seqIdx = updatedTurns.indexOfFirst { it.turnId == event.key.turnId }
+                        val threadTitle = threadEntry?.title ?: "Field Chat"
                         viewModelScope.launch(Dispatchers.IO) {
-                            persistNormalThreadAndTurnLocked(
-                                chatId = pendingUser.chatId,
-                                title = pendingUser.title,
-                                selectedModeId = pendingUser.selectedModeId,
-                                turn = pendingUser.turn,
-                                sequenceIndex = pendingUser.sequenceIndex,
-                            )
+                            if (pendingUser != null) {
+                                persistNormalThreadAndTurnLocked(
+                                    chatId = pendingUser.chatId,
+                                    title = pendingUser.title,
+                                    selectedModeId = pendingUser.selectedModeId,
+                                    turn = pendingUser.turn,
+                                    sequenceIndex = pendingUser.sequenceIndex,
+                                )
+                            }
+                            if (blockedTurn != null && seqIdx >= 0) {
+                                persistNormalThreadAndTurnLocked(
+                                    chatId = event.key.chatId,
+                                    title = threadTitle,
+                                    selectedModeId = cur.chat.selectedModeId,
+                                    turn = blockedTurn,
+                                    sequenceIndex = seqIdx,
+                                )
+                            }
                         }
                     }
                     _state.value = cur.copy(
-                        chat = cur.chat.copy(
-                            isGenerating = false,
-                            lockedModeExplanation = "Blocked: ${event.reason}",
-                            statusAnnouncement = "Blocked: ${event.reason}",
+                        chat = syncChatDerivedFields(
+                            cur.chat.copy(
+                                turns = updatedTurns,
+                                isGenerating = false,
+                                lockedModeExplanation = friendlyBlockedMarkdown,
+                                statusAnnouncement = "Blocked: ${event.reason}",
+                            ),
+                            isVaultUnlocked = cur.vault.isUnlocked,
                         ),
                         traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
                     )
@@ -6522,32 +7585,66 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 stagedProposalsByTurnId.remove(event.key.turnId)
                 approvedRedactionsByTurnId.remove(event.key.turnId)
                 turnSinglePublicByTurnId.remove(event.key.turnId)
+                hostSentTurnIds.remove(event.key.turnId)
                 val turnVaultActive = turnVaultActiveByTurnId.remove(event.key.turnId) == true
                 val pendingUser = pendingNormalUserTurnByTurnId.remove(event.key.turnId)
-                val cur = _state.value
-                val isVault = cur.chat.threads.firstOrNull { it.chatId == event.key.chatId }?.isVault == true
-                if (cur.vault.isUnlocked || isVault || turnVaultActive) {
-                    vaultTouchedByTurnId.add(event.key.turnId)
-                    pendingUser?.turn?.turnId?.let { vaultTouchedByTurnId.add(it) }
-                } else if (pendingUser != null) {
-                    viewModelScope.launch(Dispatchers.IO) {
-                        persistNormalThreadAndTurnLocked(
-                            chatId = pendingUser.chatId,
-                            title = pendingUser.title,
-                            selectedModeId = pendingUser.selectedModeId,
-                            turn = pendingUser.turn,
-                            sequenceIndex = pendingUser.sequenceIndex,
-                        )
-                    }
-                }
                 if (activeChatRunKey?.turnId == event.key.turnId) {
                     activeChatRunKey = null
                 }
+                val cur = _state.value
                 val friendlyError = HybridChatOrchestrator.describeUserFacingError(event.errorCode)
+                val updatedTurns = upsertAssistantTurn(
+                    turns = cur.chat.turns,
+                    turnId = event.key.turnId,
+                    body = friendlyError,
+                    streaming = false,
+                    source = event.trace.observedSource,
+                    durationLabel = "Failed",
+                    citations = emptyList(),
+                    requestedModeLabel = event.trace.requestedComposerMode.name,
+                    routeFallbackReason = event.trace.routeReason,
+                    attemptId = event.key.attemptId,
+                )
+                turnsByChatId[event.key.chatId] = updatedTurns
+                val threadEntry = cur.chat.threads.firstOrNull { it.chatId == event.key.chatId }
+                val isVault = threadEntry?.isVault == true
+                if (cur.vault.isUnlocked || isVault || turnVaultActive) {
+                    vaultTouchedByTurnId.add(event.key.turnId)
+                    vaultTouchedChatIds.add(event.key.chatId)
+                    pendingUser?.turn?.turnId?.let { vaultTouchedByTurnId.add(it) }
+                } else {
+                    val failedTurn = updatedTurns.firstOrNull { it.turnId == event.key.turnId }
+                    val seqIdx = updatedTurns.indexOfFirst { it.turnId == event.key.turnId }
+                    val threadTitle = threadEntry?.title ?: "Field Chat"
+                    viewModelScope.launch(Dispatchers.IO) {
+                        if (pendingUser != null) {
+                            persistNormalThreadAndTurnLocked(
+                                chatId = pendingUser.chatId,
+                                title = pendingUser.title,
+                                selectedModeId = pendingUser.selectedModeId,
+                                turn = pendingUser.turn,
+                                sequenceIndex = pendingUser.sequenceIndex,
+                            )
+                        }
+                        if (failedTurn != null && seqIdx >= 0) {
+                            persistNormalThreadAndTurnLocked(
+                                chatId = event.key.chatId,
+                                title = threadTitle,
+                                selectedModeId = cur.chat.selectedModeId,
+                                turn = failedTurn,
+                                sequenceIndex = seqIdx,
+                            )
+                        }
+                    }
+                }
                 _state.value = cur.copy(
-                    chat = cur.chat.copy(
-                        isGenerating = false,
-                        statusAnnouncement = friendlyError,
+                    chat = syncChatDerivedFields(
+                        cur.chat.copy(
+                            turns = updatedTurns,
+                            isGenerating = false,
+                            statusAnnouncement = friendlyError,
+                        ),
+                        isVaultUnlocked = cur.vault.isUnlocked,
                     ),
                     traces = (listOf(event.trace.toUi()) + cur.traces).take(25),
                 )
@@ -6586,9 +7683,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
                 hasVaultRichArtifacts(prunedBlocks, nextWs)
             _state.value = cur.copy(
-                chat = cur.chat.copy(
-                    turns = syncTurnRichBlocks(cur.chat.turns, prunedBlocks),
-                    scopedContext = nextScoped,
+                chat = syncChatDerivedFields(
+                    cur.chat.copy(
+                        turns = syncTurnRichBlocks(cur.chat.turns, prunedBlocks),
+                        scopedContext = nextScoped,
+                    ),
+                    isVaultUnlocked = cur.vault.isUnlocked,
                 ),
                 noteEditor = clearInlineNoteEditorIfLeaving(cur, nextWs),
                 richBlocksByTurnId = prunedBlocks,
@@ -6625,9 +7725,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val secure = container.vaultLockCoordinator.requireSecureWindow.value ||
             hasVaultRichArtifacts(prunedBlocks, nextWs)
         _state.value = cur.copy(
-            chat = cur.chat.copy(
-                turns = syncTurnRichBlocks(cur.chat.turns, prunedBlocks),
-                scopedContext = nextScoped,
+            chat = syncChatDerivedFields(
+                cur.chat.copy(
+                    turns = syncTurnRichBlocks(cur.chat.turns, prunedBlocks),
+                    scopedContext = nextScoped,
+                ),
+                isVaultUnlocked = cur.vault.isUnlocked,
             ),
             noteEditor = clearInlineNoteEditorIfLeaving(cur, nextWs),
             richBlocksByTurnId = prunedBlocks,
@@ -6641,6 +7744,10 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         datasetBindingsByHandle.clear()
         stagedProposalsByTurnId.clear()
         completedAttemptIdByTurnId.clear()
+        sentPayloadsByChatId.clear()
+        turnRequestsByTurnId.clear()
+        turnDispatchMetaByTurnId.clear()
+        vaultTouchedChatIds.clear()
         activeChatRunKey = null
         clearScopedMetadata()
         val cur = _state.value
@@ -6648,10 +7755,13 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             turnsByChatId[id] = syncTurnRichBlocks(turnsByChatId[id].orEmpty(), emptyMap())
         }
         _state.value = cur.copy(
-            chat = cur.chat.copy(
-                turns = syncTurnRichBlocks(cur.chat.turns, emptyMap()),
-                scopedContext = null,
-                statusAnnouncement = statusReason,
+            chat = syncChatDerivedFields(
+                cur.chat.copy(
+                    turns = syncTurnRichBlocks(cur.chat.turns, emptyMap()),
+                    scopedContext = null,
+                    statusAnnouncement = statusReason,
+                ),
+                isVaultUnlocked = cur.vault.isUnlocked,
             ),
             noteEditor = clearInlineNoteEditorIfLeaving(cur, ArtifactWorkspaceUiState()),
             richBlocksByTurnId = emptyMap(),
@@ -6815,6 +7925,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         activeEpoch: Long,
         vaultAccess: com.vaultlens.core.crypto.VaultAccessScope?,
         retrievalScope: RetrievalScope = RetrievalScope.LOCAL_READ,
+        allowFtsSearch: Boolean = true,
     ): AutoTurnRichResolution {
         val mergedEvTable = EvidenceTable(container.profileId, activeEpoch)
         val handleByRecordId = LinkedHashMap<String, OpaqueEvidenceHandle>()
@@ -6867,7 +7978,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             }
         }
 
-        if (prompt.isNotBlank()) {
+        if (allowFtsSearch && prompt.isNotBlank()) {
             val searched = searchLocalRecordsSmart(
                 prompt = prompt,
                 activeEpoch = activeEpoch,
@@ -7406,12 +8517,15 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         scopedContextForbidsPublicEgress = forbidsPublicEgress
         val cleanTitle = title.ifBlank { "Attached source" }
         _state.value = cur.copy(
-            chat = cur.chat.copy(
-                scopedContext = ScopedContextChipUi(
-                    scopeId = "src:$recordId",
-                    label = "Scoped: $cleanTitle",
+            chat = syncChatDerivedFields(
+                cur.chat.copy(
+                    scopedContext = ScopedContextChipUi(
+                        scopeId = "src:$recordId",
+                        label = "Scoped: $cleanTitle",
+                    ),
+                    statusAnnouncement = "Attached $cleanTitle to chat context",
                 ),
-                statusAnnouncement = "Attached $cleanTitle to chat context",
+                isVaultUnlocked = cur.vault.isUnlocked,
             )
         )
     }
@@ -7423,6 +8537,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         turn: ChatTurnUi,
         sequenceIndex: Int,
         expectedWipeGen: Long = wipeGeneration.get(),
+        persistedMarkdownOverride: String? = null,
     ) {
         if (chatId in deletedChatIds || wipeGeneration.get() != expectedWipeGen) return
         try {
@@ -7447,7 +8562,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     chatId = chatId,
                     sequenceIndex = sequenceIndex,
                     isUser = turn.isUser,
-                    markdownBody = turn.markdownBody,
+                    markdownBody = persistedMarkdownOverride ?: turn.markdownBody,
                     observedSource = turn.observedSource.name,
                     durationLabel = turn.durationLabel,
                     requestedModeLabel = turn.requestedModeLabel,
@@ -7762,6 +8877,16 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val decryptedSecrets: Map<String, String>,
     )
 
+    private data class TurnDispatchMeta(
+        val chatId: String,
+        val userOriginalPrompt: String,
+        val selectedModeId: String,
+        val targetModelId: String?,
+        val redactionCount: Int,
+        val timestampLabel: String,
+        val isVaultTouched: Boolean,
+    )
+
     private data class LoadedInitData(
         val appearance: AppearanceMode,
         val reducedMotion: Boolean,
@@ -7770,7 +8895,267 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         val isBiometricEnabled: Boolean,
         val persistedThreads: List<ChatThreadEntity>,
         val firstTurns: List<ChatTurnUi>,
+        val reboundFirstBlocks: Map<String, List<RichArtifactBlockUi>> = emptyMap(),
     )
+
+    private fun syncChatDerivedFields(
+        chat: ChatUiState,
+        isVaultUnlocked: Boolean = _state.value.vault.isUnlocked,
+    ): ChatUiState {
+        val payloads = if (chat.activeChatId.isNotBlank()) {
+            sentPayloadsByChatId[chat.activeChatId].orEmpty()
+        } else {
+            emptyList()
+        }
+        return chat.copy(
+            activeModelShortLabel = resolveActiveModelShortLabel(
+                isDeviceOnly = chat.isDeviceOnly,
+                isVaultUnlocked = isVaultUnlocked,
+                selectedModeId = chat.selectedModeId,
+            ),
+            sendDisabledReason = computeSendDisabledReason(
+                isDeviceOnly = chat.isDeviceOnly,
+                isVaultUnlocked = isVaultUnlocked,
+                selectedModeId = chat.selectedModeId,
+                nanoReady = chat.nanoReady,
+                scopedContext = chat.scopedContext,
+                pendingAttachments = chat.pendingAttachments,
+            ),
+            sentPayloads = payloads,
+        )
+    }
+
+    private fun upsertSentPayloadForChat(
+        chatId: String,
+        item: SentPayloadItemUi,
+        isVaultTouched: Boolean = false,
+    ) {
+        if (chatId.isBlank() || chatId in deletedChatIds) return
+        if (isVaultTouched) {
+            vaultTouchedChatIds.add(chatId)
+            vaultTouchedByTurnId.add(item.turnId)
+        }
+        val current = sentPayloadsByChatId[chatId].orEmpty()
+        val existingIdx = current.indexOfFirst { it.turnId == item.turnId }
+        val updated = if (existingIdx >= 0) {
+            current.toMutableList().apply { set(existingIdx, item) }
+        } else {
+            (current + item).takeLast(50)
+        }
+        sentPayloadsByChatId[chatId] = updated
+        val cur = _state.value
+        if (cur.chat.activeChatId == chatId) {
+            _state.value = cur.copy(
+                chat = cur.chat.copy(sentPayloads = updated),
+            )
+        }
+    }
+
+    private fun recordInitialDispatchedPayload(
+        request: ChatTurnRequest,
+        userPrompt: String,
+        selectedModeId: String,
+        redactionCount: Int,
+        timestampLabel: String,
+        isVaultTouched: Boolean,
+    ) {
+        val isCloudDispatch = !request.strictDeviceOnly &&
+            !request.chatLocalOnly &&
+            !request.vaultActive &&
+            request.publicEligible &&
+            request.exactApproval &&
+            request.cloudGrant != null &&
+            request.mode in setOf(ComposerMode.CLOUD_ONLY, ComposerMode.PREFER_CLOUD, ComposerMode.SANITIZE_CLOUD)
+        val engineLabel = when {
+            isCloudDispatch -> request.targetModelOverride ?: request.routingConfig.cloudDefaultModelId
+            _state.value.chat.nanoReady -> "Gemini Nano 4 (On-Device)"
+            else -> "Local FTS5 + BigDecimal"
+        }
+        val postureLabel = when {
+            isVaultTouched || request.vaultActive -> "Sealed Vault (Local)"
+            !isCloudDispatch && request.strictDeviceOnly -> "Device Only"
+            !isCloudDispatch -> "On-Device (Zero Egress)"
+            selectedModeId == "SANITIZE_CLOUD" || redactionCount > 0 || request.redactionApplied -> "Sanitize & Cloud"
+            else -> "Hybrid Online"
+        }
+        val sentText = if (isCloudDispatch) {
+            request.prompt
+        } else {
+            "No prompt sent to any external server — processed 100% locally on device"
+        }
+        upsertSentPayloadForChat(
+            chatId = request.chatId,
+            item = SentPayloadItemUi(
+                turnId = request.turnId,
+                timestampLabel = timestampLabel,
+                userPrompt = userPrompt,
+                sentToModelText = sentText,
+                modelOrEngineLabel = engineLabel,
+                privacyPostureLabel = postureLabel,
+                isZeroCloudEgress = !isCloudDispatch,
+                redactionCount = redactionCount,
+                groundedSources = emptyList(),
+            ),
+            isVaultTouched = isVaultTouched,
+        )
+    }
+
+    private fun formatPayloadTimestamp(): String =
+        PAYLOAD_TIME_FORMATTER.format(Instant.now().atZone(ZoneId.systemDefault()))
+
+    private fun describeUserFacingBlockedReason(reason: String): String = when (reason) {
+        "cloud-unavailable" ->
+            "Cloud AI is currently disabled in Remote Config or unavailable. Switch to a local dataset/note or check Hybrid Online settings."
+        "cloud-locked-device-only" ->
+            "Cloud AI is blocked while **Device Only Shield** is active (zero network egress). Tap **Device Only Shield** at the top to switch to Hybrid Online, or query a local dataset/note."
+        "vault-active" ->
+            "Cloud AI is disabled while **Vault** is unlocked so sealed records never leave your device. Lock Vault first or query local sources."
+        "private-input" ->
+            "This request includes local-only or private context that cannot be sent directly to Gemini Cloud. Switch to **Sanitize & Gemini Cloud**, use **Gemini Nano 4 (On-Device)**, or clear the private attachment."
+        "local-unavailable" ->
+            "Gemini Nano 4 is unavailable on this device right now. Tap **Device Only Shield** at the top to switch to Hybrid Online, or attach a local CSV/note."
+        else ->
+            "Request blocked by privacy policy (`$reason`). Adjust your selected model or check Hybrid Online settings."
+    }
+
+    private suspend fun rebindPersistedTurns(
+        chatId: String,
+        rawTurns: List<ChatTurnUi>,
+        richEnabled: Boolean,
+    ): Pair<List<ChatTurnUi>, Map<String, List<RichArtifactBlockUi>>> {
+        if (rawTurns.isEmpty()) return emptyList<ChatTurnUi>() to emptyMap()
+        if (!richEnabled) {
+            val stripped = rawTurns.map { turn ->
+                if (turn.isUser) {
+                    turn
+                } else {
+                    turn.copy(
+                        markdownBody = RichResponseBinder.stripRichProposalFence(turn.markdownBody),
+                        richBlocks = emptyList(),
+                    )
+                }
+            }
+            return stripped to emptyMap()
+        }
+
+        val activeEpoch = container.epochStore.epoch.value
+        val reboundBlocks = LinkedHashMap<String, List<RichArtifactBlockUi>>()
+        val updatedTurns = rawTurns.mapIndexed { idx, turn ->
+            if (turn.isUser || turn.isStreaming) {
+                return@mapIndexed turn
+            }
+            val (cleanProse, fencedRaw) = RichResponseBinder.extractFence(turn.markdownBody)
+            if (turn.richBlocks.isNotEmpty()) {
+                reboundBlocks[turn.turnId] = turn.richBlocks
+                return@mapIndexed if (turn.markdownBody == cleanProse) turn else turn.copy(markdownBody = cleanProse)
+            }
+            val validCitations = turn.citations.filterNot { it.isStaleOrRestricted }
+            if (fencedRaw == null && validCitations.isEmpty()) {
+                return@mapIndexed if (turn.markdownBody == cleanProse) turn else turn.copy(markdownBody = cleanProse)
+            }
+
+            val modelEnvelope = fencedRaw?.let { raw ->
+                when (val parsed = RichResponseProposalValidator.parseAndValidate(raw)) {
+                    is RichProposalValidationResult.Valid -> parsed.envelope
+                    is RichProposalValidationResult.Rejected -> null
+                }
+            }
+            val precedingUserPrompt = rawTurns.subList(0, idx).lastOrNull { it.isUser }?.markdownBody.orEmpty()
+            val evTable = EvidenceTable(container.profileId, activeEpoch)
+            val rehydratedHandles = mutableListOf<OpaqueEvidenceHandle>()
+            for (cit in validCitations) {
+                val ev = loadCanonicalEvidenceForRecord(
+                    recordId = cit.handle,
+                    activeEpoch = activeEpoch,
+                    vaultAccess = null,
+                ) ?: continue
+                val h = evTable.register(ev)
+                evTable.resolve(h, container.profileId, activeEpoch)?.let { resolved ->
+                    rehydratedHandles += resolved
+                    evidenceRecordIdByHandle[resolved.handle] = resolved.recordId
+                }
+            }
+
+            val autoRes = if (rehydratedHandles.isNotEmpty()) {
+                resolveAutoRichTurnData(
+                    prompt = precedingUserPrompt,
+                    scopedRecordId = null,
+                    existingCitations = rehydratedHandles,
+                    existingEvidenceTable = evTable,
+                    activeEpoch = activeEpoch,
+                    vaultAccess = null,
+                    retrievalScope = RetrievalScope.LOCAL_READ,
+                    allowFtsSearch = false,
+                )
+            } else {
+                null
+            }
+
+            val combinedProposal = mergeLiveProposals(
+                modelEnvelope = modelEnvelope,
+                autoResolution = autoRes,
+            )
+            if (combinedProposal == null) {
+                return@mapIndexed if (turn.markdownBody == cleanProse) turn else turn.copy(markdownBody = cleanProse)
+            }
+
+            val effectiveAttemptId = turn.attemptId.ifBlank { "persisted-${turn.turnId}" }
+            val runKey = ChatRunKey(
+                profileId = container.profileId,
+                chatId = chatId,
+                turnId = turn.turnId,
+                attemptId = effectiveAttemptId,
+                policyEpoch = activeEpoch,
+            )
+            val syntheticTrace = ExecutionTrace(
+                traceId = "rebind-${turn.turnId}",
+                attemptId = effectiveAttemptId,
+                policyEpoch = activeEpoch,
+                requestedComposerMode = ComposerMode.AUTO,
+                effectiveSdkMode = if (turn.observedSource == ObservedInferenceSource.IN_CLOUD) {
+                    RequestedSdkMode.ONLY_IN_CLOUD
+                } else {
+                    RequestedSdkMode.ONLY_ON_DEVICE
+                },
+                observedSource = turn.observedSource,
+                routeReason = turn.routeFallbackReason ?: "persisted-rebind",
+                redactionApplied = false,
+                toolCallCount = rehydratedHandles.size,
+                firstTokenDurationMs = 0L,
+                totalDurationMs = 1L,
+                status = TraceStatus.COMPLETED,
+            )
+            val syntheticEvent = ChatRunEvent.Completed(
+                key = runKey,
+                finalText = turn.markdownBody,
+                citations = autoRes?.verifiedHandles ?: rehydratedHandles,
+                trace = syntheticTrace,
+            )
+            val mergedBindings = if (autoRes != null) {
+                datasetBindingsByHandle.toMap() + autoRes.datasetBindings
+            } else {
+                datasetBindingsByHandle.toMap()
+            }
+            val outcome = richResponseBinder.bind(
+                richResponsesEnabled = true,
+                event = syntheticEvent,
+                expectedKey = runKey,
+                proposal = combinedProposal,
+                evidenceTable = autoRes?.evidenceTable ?: evTable,
+                datasetBindings = mergedBindings,
+                vaultAccess = null,
+            )
+            if (outcome.boundBlocks.isNotEmpty()) {
+                reboundBlocks[turn.turnId] = outcome.boundBlocks
+            }
+            turn.copy(
+                markdownBody = outcome.safeMarkdownBody,
+                attemptId = effectiveAttemptId,
+                richBlocks = outcome.boundBlocks,
+            )
+        }
+        return updatedTurns to reboundBlocks
+    }
 
     private fun ChatThreadEntity.toSummaryUi(): ChatThreadSummaryUi = ChatThreadSummaryUi(
         chatId = chatId,
@@ -7841,6 +9226,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     companion object {
         private val FIXED_MILLIS_INSTANT_FORMATTER: DateTimeFormatter =
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
+        private val PAYLOAD_TIME_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("h:mm a")
         private const val VAULT_ENVELOPE_KEY = "vault:key_envelope"
         private const val VAULT_BIOMETRIC_ENVELOPE_KEY = "vault:biometric_envelope"
         private const val SYNC_DEVICE_ID_KEY = "sync:device_id"
@@ -7848,6 +9235,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         private const val REDUCED_MOTION_KEY = "ui:reduced_motion"
         private const val VAULT_TIMEOUT_MINUTES_KEY = "vault:timeout_minutes"
         private val VALID_VAULT_TIMEOUTS = setOf(1, 5, 15)
+        private const val NANO_UNAVAILABLE_SEND_DISABLED_REASON =
+            "Gemini Nano 4 is unavailable on this device — tap 'Device Only Shield' at top to switch to Hybrid Online."
         private val QUERY_TOKEN_REGEX = Regex("""[\p{L}\p{N}_-]+""")
         private val DATASET_QUERY_HINTS = listOf(
             "csv", "dataset", "table", "sheet", "spreadsheet", "kpi", "metric", "metrics",
@@ -7864,18 +9253,68 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         )
 
         fun buildComposerModes(isDeviceOnly: Boolean, isVaultUnlocked: Boolean): List<ComposerModeOptionUi> {
-            val cloudLockedReason = when {
-                isDeviceOnly -> "Locked while Device Only shield is active."
-                isVaultUnlocked -> "Cloud modes are disabled inside Vault views."
-                else -> null
+            if (isDeviceOnly || isVaultUnlocked) {
+                return listOf(
+                    ComposerModeOptionUi(
+                        id = "PREFER_DEVICE",
+                        label = "Gemini Nano 4 (On-Device)",
+                        isCloudCapable = false,
+                        isLocked = false,
+                        lockReason = null,
+                    ),
+                    ComposerModeOptionUi(
+                        id = "AUTO",
+                        label = "Local Auto (On-Device)",
+                        isCloudCapable = false,
+                        isLocked = false,
+                        lockReason = null,
+                    ),
+                )
             }
             return listOf(
-                ComposerModeOptionUi("AUTO", "Auto", isCloudCapable = false, isLocked = false, lockReason = null),
-                ComposerModeOptionUi("PREFER_DEVICE", "Prefer Device", isCloudCapable = false, isLocked = false, lockReason = null),
-                ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Cloud", isCloudCapable = true, isLocked = cloudLockedReason != null, lockReason = cloudLockedReason),
-                ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", isCloudCapable = true, isLocked = cloudLockedReason != null, lockReason = cloudLockedReason),
-                ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", isCloudCapable = true, isLocked = cloudLockedReason != null, lockReason = cloudLockedReason),
+                ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Gemini Cloud", isCloudCapable = true, isLocked = false),
+                ComposerModeOptionUi("CLOUD_FAST", "Gemini 4 Hydrogen (Fast)", isCloudCapable = true, isLocked = false),
+                ComposerModeOptionUi("CLOUD_ONLY", "Gemini 4 Neon (Balanced)", isCloudCapable = true, isLocked = false),
+                ComposerModeOptionUi("CLOUD_PRO", "Gemini 4 Carbon (Pro)", isCloudCapable = true, isLocked = false),
+                ComposerModeOptionUi("PREFER_DEVICE", "Gemini Nano 4 (On-Device)", isCloudCapable = false, isLocked = false),
             )
+        }
+
+        fun resolveActiveModelShortLabel(
+            isDeviceOnly: Boolean,
+            isVaultUnlocked: Boolean,
+            selectedModeId: String,
+        ): String = when {
+            isDeviceOnly -> "Device Only Shield"
+            isVaultUnlocked -> "Gemini Nano 4"
+            else -> when (selectedModeId) {
+                "SANITIZE_CLOUD" -> "Sanitize & Gemini"
+                "CLOUD_FAST" -> "Gemini 4 Hydrogen"
+                "CLOUD_ONLY", "PREFER_CLOUD" -> "Gemini 4 Neon"
+                "CLOUD_PRO" -> "Gemini 4 Carbon"
+                "PREFER_DEVICE", "AUTO", "ON_DEVICE" -> "Gemini Nano 4"
+                else -> "Gemini 4 Neon"
+            }
+        }
+
+        fun computeSendDisabledReason(
+            isDeviceOnly: Boolean,
+            isVaultUnlocked: Boolean,
+            selectedModeId: String,
+            nanoReady: Boolean,
+            scopedContext: ScopedContextChipUi?,
+            pendingAttachments: List<PendingAttachmentChipUi>,
+        ): String? {
+            val isOnDeviceSelected = isDeviceOnly ||
+                isVaultUnlocked ||
+                selectedModeId in setOf("AUTO", "PREFER_DEVICE", "ON_DEVICE")
+            val hasLocalDatasetOrScopedContext = scopedContext != null ||
+                pendingAttachments.any { !it.isImage }
+            return if (isOnDeviceSelected && !nanoReady && !hasLocalDatasetOrScopedContext) {
+                NANO_UNAVAILABLE_SEND_DISABLED_REASON
+            } else {
+                null
+            }
         }
 
         fun factory(container: VaultLensAppContainer): ViewModelProvider.Factory =
