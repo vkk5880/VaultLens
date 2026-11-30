@@ -1,6 +1,12 @@
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { publicQuestion } from '../core/ai/redaction';
 import type { ComposerMode } from '../core/ai/route-policy';
+import {
+  formatCloudModelOptionLabel,
+  formatServerModelName,
+  readServerCloudModels,
+  subscribeServerCloudModels,
+} from '../core/policy/server-models-and-privacy';
 import { UiButton } from './UiButton';
 import { UiSelect } from './UiField';
 import { UiBanner } from './UiFeedback';
@@ -8,58 +14,51 @@ import { UiStatusPill } from './UiStatus';
 import './ui-controls.css';
 import './chat.css';
 
-const DEFAULT_CLOUD_MODELS: readonly string[] = [
-  'gemini-3-flash-preview',
-  'gemini-3.1-flash-lite-preview',
-  'gemini-3.1-pro-preview',
-];
-
 export interface ComposerModeOption {
   readonly value: ComposerMode;
   readonly label: string;
   readonly description: string;
   readonly cloudCapable: boolean;
+  readonly disabled?: boolean | undefined;
 }
 
 export const AUTO_HYBRID_DESCRIPTION =
-  'Hybrid: uses Gemini Nano 4 on-device when ready or Cloud AI as needed.';
+  'Firebase Hybrid: uses Gemini Nano 4 locally when ready, or falls back to Cloud AI.';
 
 export const AUTO_CLOUD_FALLBACK_DESCRIPTION =
-  'Auto (Cloud fallback active — Gemini Nano 4 not supported on this device).';
+  'Auto Cloud fallback active (Gemini Nano 4 not available on this device).';
+
+const SANITIZE_CLOUD_OPTION: ComposerModeOption = {
+  value: 'sanitize-cloud',
+  label: 'Sanitize & Cloud (Firebase AI)',
+  description:
+    'Rewrites locally into a standalone public question before Firebase AI Logic Cloud execution.',
+  cloudCapable: true,
+};
 
 export const composerModes: ReadonlyArray<ComposerModeOption> = [
   {
     value: 'auto',
-    label: 'Auto',
+    label: 'Auto (Prefer On-Device)',
     description: AUTO_HYBRID_DESCRIPTION,
     cloudCapable: false,
   },
   {
     value: 'prefer-device',
-    label: 'Device only',
-    description:
-      'Prioritizes local execution; hybrid fallback still requires explicit cloud review.',
+    label: 'On-Device Only (Nano 4)',
+    description: 'Strictly runs on local Gemini Nano 4 without Cloud AI.',
     cloudCapable: false,
   },
   {
-    value: 'sanitize-cloud',
-    label: 'Sanitize & Cloud',
-    description:
-      'Rewrites locally into a standalone public question for manual inspection before cloud review.',
-    cloudCapable: true,
-  },
-  {
     value: 'prefer-cloud',
-    label: 'Cloud (Hybrid)',
-    description:
-      'Prepares reviewed public cloud request with local fallback eligibility if verified.',
+    label: 'Prefer Cloud (Firebase AI)',
+    description: 'Primary Firebase AI Logic Cloud execution with on-device fallback if offline.',
     cloudCapable: true,
   },
   {
     value: 'cloud-only',
-    label: 'Cloud',
-    description:
-      'Explicit public cloud request (required for gated public media or reviewed aggregate commentary).',
+    label: 'Cloud Only (Firebase AI)',
+    description: 'Direct Firebase AI Logic Cloud model execution.',
     cloudCapable: true,
   },
 ];
@@ -95,6 +94,7 @@ export interface ChatControlsProps {
   mode: ComposerMode;
   disabled: boolean;
   onChange: (mode: ComposerMode) => void;
+  compact?: boolean | undefined;
   strictState?: 'STRICT_PENDING' | 'STRICT_READY' | 'ONLINE_ALLOWED' | undefined;
   cloudAvailable?: boolean | undefined;
   deviceReady?: boolean | undefined;
@@ -111,6 +111,7 @@ export function ChatControls({
   mode,
   disabled,
   onChange,
+  compact = false,
   strictState = 'STRICT_READY',
   cloudAvailable = true,
   deviceReady = false,
@@ -121,11 +122,22 @@ export function ChatControls({
   onCloudModelChange,
 }: ChatControlsProps) {
   const [verifying, setVerifying] = useState(false);
+  const serverModels = useSyncExternalStore(
+    subscribeServerCloudModels,
+    readServerCloudModels,
+    readServerCloudModels,
+  );
+
   const effectiveOnlyDevice = Boolean(onlyDeviceMode && deviceSupported);
   const effectiveDeviceReady = Boolean(deviceSupported && deviceReady);
   const lockedByPrivacy = !effectiveOnlyDevice && !cloudAvailable && !deviceSupported;
 
-  const resolvedModes = composerModes.map(choice => {
+  const baseModes =
+    mode === 'sanitize-cloud'
+      ? [...composerModes, SANITIZE_CLOUD_OPTION]
+      : composerModes;
+
+  const visibleModes: ReadonlyArray<ComposerModeOption> = baseModes.map(choice => {
     if (choice.value === 'auto') {
       return {
         ...choice,
@@ -134,18 +146,18 @@ export function ChatControls({
           : AUTO_CLOUD_FALLBACK_DESCRIPTION,
       };
     }
-    if (choice.value === 'prefer-device' && !deviceSupported) {
+    if (choice.value === 'prefer-device') {
       return {
         ...choice,
-        label: 'Device only (Unavailable — no Nano 4)',
+        label: deviceSupported ? 'On-Device Only (Nano 4)' : 'On-Device Only (No Nano 4)',
+        disabled: !deviceSupported,
       };
     }
-    return choice;
+    return {
+      ...choice,
+      disabled: choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice),
+    };
   });
-
-  const visibleModes = effectiveOnlyDevice
-    ? resolvedModes.filter(choice => !choice.cloudCapable)
-    : resolvedModes;
 
   const selected: ComposerMode = effectiveOnlyDevice
     ? mode === 'auto'
@@ -166,14 +178,24 @@ export function ChatControls({
       ? 'Cloud and on-device routing unavailable until setup completes.'
       : 'Cloud and on-device AI are unavailable in this browser environment.';
 
+  const serverModelOptions = serverModels.models.slice(0, 4);
+  const resolvedSelectedModel =
+    selectedCloudModel && serverModelOptions.includes(selectedCloudModel)
+      ? selectedCloudModel
+      : serverModels.defaultModel;
+
   const showCloudModelPicker =
-    !effectiveOnlyDevice &&
-    cloudAvailable &&
-    (isCloudComposerMode(selected) || (selected === 'auto' && !effectiveDeviceReady));
-  const resolvedCloudModels =
-    selectedCloudModel && !DEFAULT_CLOUD_MODELS.includes(selectedCloudModel)
-      ? [selectedCloudModel, ...DEFAULT_CLOUD_MODELS]
-      : DEFAULT_CLOUD_MODELS;
+    compact ||
+    (!effectiveOnlyDevice &&
+      cloudAvailable &&
+      (isCloudComposerMode(selected) || (selected === 'auto' && !effectiveDeviceReady)));
+
+  const cloudModelSelectDisabled =
+    disabled ||
+    lockedByPrivacy ||
+    !cloudAvailable ||
+    effectiveOnlyDevice ||
+    selected === 'prefer-device';
 
   async function handleVerifyDeviceOnly() {
     if (!onVerifyDeviceOnly || verifying) return;
@@ -186,21 +208,23 @@ export function ChatControls({
   }
 
   return (
-    <div className="vl-mode-select">
+    <div className={compact ? 'vl-mode-select vl-mode-select--compact' : 'vl-mode-select'}>
       <div className="vl-mode-select__header">
         <UiSelect
-          label="Routing intent"
+          label={compact ? 'Firebase AI mode' : 'Routing intent'}
           value={selected}
+          title={activeMode.description}
           disabled={disabled || lockedByPrivacy}
           fieldClassName="vl-mode-select__field"
           className="vl-mode-select__control"
-          helperText={activeMode.description}
+          helperText={compact ? undefined : activeMode.description}
           options={visibleModes.map(choice => ({
             value: choice.value,
             label: choice.label,
             disabled:
+              Boolean(choice.disabled) ||
               (choice.value === 'prefer-device' && !deviceSupported) ||
-              (choice.cloudCapable && !cloudAvailable),
+              (choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice)),
           }))}
           onChange={event => {
             const nextValue = event.target.value;
@@ -208,56 +232,57 @@ export function ChatControls({
               return;
             }
             const choice = visibleModes.find(item => item.value === nextValue);
-            if (choice && !(choice.cloudCapable && !cloudAvailable)) {
+            if (choice && !choice.disabled) {
               onChange(choice.value);
             }
           }}
         />
-        {effectiveOnlyDevice ? (
-          <UiStatusPill
-            tone="privacy"
-            icon="shield"
-            label="Device only (Cloud hidden by setting)"
-            className="vl-mode-select__badge"
-          />
-        ) : !deviceSupported && selected === 'auto' && cloudAvailable ? (
-          <UiStatusPill
-            tone="cloud"
-            icon="cloud"
-            label="Auto · Cloud fallback active"
-            className="vl-mode-select__badge"
-          />
-        ) : !lockedByPrivacy && activeMode.cloudCapable ? (
-          <UiStatusPill
-            tone="cloud"
-            icon="eye"
-            label="Intent only — cloud still requires review"
-            className="vl-mode-select__badge"
-          />
+
+        {showCloudModelPicker ? (
+          <div className="vl-mode-select__cloud-model">
+            <UiSelect
+              label="Cloud model"
+              value={resolvedSelectedModel}
+              title={`Cloud model: ${formatServerModelName(resolvedSelectedModel)}`}
+              disabled={cloudModelSelectDisabled}
+              fieldClassName="vl-mode-select__cloud-model-field"
+              className="vl-mode-select__cloud-model-control"
+              options={serverModelOptions.map(modelId => ({
+                value: modelId,
+                label: formatCloudModelOptionLabel(modelId, serverModels.defaultModel),
+              }))}
+              onChange={event => {
+                onCloudModelChange?.(event.target.value);
+              }}
+            />
+          </div>
+        ) : null}
+
+        {!compact ? (
+          effectiveOnlyDevice ? (
+            <UiStatusPill
+              tone="privacy"
+              icon="shield"
+              label="Device only (Cloud hidden by setting)"
+              className="vl-mode-select__badge"
+            />
+          ) : !deviceSupported && selected === 'auto' && cloudAvailable ? (
+            <UiStatusPill
+              tone="cloud"
+              icon="cloud"
+              label="Auto · Cloud fallback active"
+              className="vl-mode-select__badge"
+            />
+          ) : !lockedByPrivacy && activeMode.cloudCapable ? (
+            <UiStatusPill
+              tone="cloud"
+              icon="eye"
+              label="Firebase AI Logic Cloud"
+              className="vl-mode-select__badge"
+            />
+          ) : null
         ) : null}
       </div>
-
-      {showCloudModelPicker ? (
-        <div className="vl-mode-select__cloud-model">
-          <UiSelect
-            label="Cloud model"
-            value={selectedCloudModel}
-            disabled={disabled}
-            fieldClassName="vl-mode-select__cloud-model-field"
-            className="vl-mode-select__cloud-model-control"
-            options={[
-              { value: '', label: 'Default Cloud (Firebase AI Logic)' },
-              ...resolvedCloudModels.map(modelName => ({
-                value: modelName,
-                label: modelName,
-              })),
-            ]}
-            onChange={event => {
-              onCloudModelChange?.(event.target.value);
-            }}
-          />
-        </div>
-      ) : null}
 
       {lockedByPrivacy ? (
         <UiBanner
@@ -281,41 +306,44 @@ export function ChatControls({
         />
       ) : null}
 
-      <details className="vl-mode-select__details">
-        <summary className="vl-mode-select__summary">
-          All routing modes
-        </summary>
-        <ul className="vl-mode-select__list">
-          {visibleModes.map(choice => {
-            const isActive = choice.value === selected;
-            const isDisabledChoice =
-              (choice.value === 'prefer-device' && !deviceSupported) ||
-              (choice.cloudCapable && !cloudAvailable);
-            const itemClass = [
-              'vl-mode-select__item',
-              isActive ? 'vl-selected' : '',
-              isDisabledChoice ? 'vl-mode-select__item--disabled' : '',
-            ]
-              .filter(Boolean)
-              .join(' ');
-            return (
-              <li
-                key={choice.value}
-                className={itemClass}
-                aria-current={isActive ? 'true' : undefined}
-                aria-disabled={isDisabledChoice ? 'true' : undefined}
-              >
-                <span className="vl-mode-select__item-title">
-                  {choice.label}
-                </span>
-                <span className="vl-mode-select__item-desc">
-                  {choice.description}
-                </span>
-              </li>
-            );
-          })}
-        </ul>
-      </details>
+      {!compact ? (
+        <details className="vl-mode-select__details">
+          <summary className="vl-mode-select__summary">
+            All routing modes
+          </summary>
+          <ul className="vl-mode-select__list">
+            {visibleModes.map(choice => {
+              const isActive = choice.value === selected;
+              const isDisabledChoice =
+                Boolean(choice.disabled) ||
+                (choice.value === 'prefer-device' && !deviceSupported) ||
+                (choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice));
+              const itemClass = [
+                'vl-mode-select__item',
+                isActive ? 'vl-selected' : '',
+                isDisabledChoice ? 'vl-mode-select__item--disabled' : '',
+              ]
+                .filter(Boolean)
+                .join(' ');
+              return (
+                <li
+                  key={choice.value}
+                  className={itemClass}
+                  aria-current={isActive ? 'true' : undefined}
+                  aria-disabled={isDisabledChoice ? 'true' : undefined}
+                >
+                  <span className="vl-mode-select__item-title">
+                    {choice.label}
+                  </span>
+                  <span className="vl-mode-select__item-desc">
+                    {choice.description}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      ) : null}
     </div>
   );
 }

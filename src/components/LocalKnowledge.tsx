@@ -13,10 +13,9 @@ import { VaultPanel, type VaultAskTarget } from './VaultPanel';
 import { Settings, type SettingsSectionId, type ThemeOption } from './Settings';
 import type { ComposerMode } from '../core/ai/route-policy';
 import {
-  OnboardingWizard,
+  FirstTimeSetupModal,
   readSetupPreferences,
   useSetupPreferences,
-  writeSetupPreferences,
 } from './OnboardingWizard';
 import {
   KnowledgeBrowser,
@@ -56,7 +55,6 @@ import { UiBanner, UiEmptyState } from './UiFeedback';
 import { UiDialog } from './UiOverlay';
 import { UiChip, UiStatusPill } from './UiStatus';
 import { WorkspaceFrame, type WorkspaceSection } from './WorkspaceFrame';
-import { WorkspaceWelcome } from './WorkspaceWelcome';
 import './analytics.css';
 import './knowledge.css';
 
@@ -1535,81 +1533,210 @@ export function LocalKnowledge({
           className="vl-section"
           data-vault-lock-epoch={vaultLockEpoch}
         >
-          <p role="status">{status}</p>
-          {!workspace && section === 'chats' && (
-            <WorkspaceWelcome
-              loading={!storageError}
-              storageError={storageError}
-              theme={theme}
-              onThemeChange={setTheme}
-              onOpenVault={() => switchSection('vault')}
-              onAskKnowledge={requestNewChat}
-              onExploreDocument={() => {
-                setCaptureDefaultKind('document');
-                switchSection('knowledge');
-              }}
-              onAnalyzeSpreadsheet={() => switchSection('analytics')}
-              onCaptureKnowledge={() => {
-                setCaptureDefaultKind('note');
-                switchSection('knowledge');
-              }}
-            />
+          <p role="status" className={storageError ? 'vl-status-banner' : 'vl-sr-only'}>
+            {status}
+          </p>
+          {!workspace && (
+            <section
+              aria-label="Local storage readiness"
+              aria-busy={!storageError}
+              className="vl-card vl-chat-storage-gate"
+            >
+              {storageError ? (
+                <UiBanner
+                  tone="warning"
+                  icon="warning"
+                  message={storageError}
+                  action={
+                    <UiButton
+                      variant="outline"
+                      icon="refresh"
+                      onClick={() => {
+                        if (typeof window !== 'undefined') {
+                          window.location.reload();
+                        }
+                      }}
+                    >
+                      Reload workspace
+                    </UiButton>
+                  }
+                />
+              ) : (
+                <div className="vl-chat-storage-gate__loading">
+                  <span className="vl-chat-storage-gate__spinner" aria-hidden="true" />
+                  <div className="vl-chat-storage-gate__copy">
+                    <h2 className="vl-heading-card">Preparing local storage…</h2>
+                    <p className="vl-text-meta">
+                      Opening IndexedDB workspace so chats and notes can be saved locally.
+                    </p>
+                    <div
+                      className="vl-chat-storage-gate__progress"
+                      role="progressbar"
+                      aria-label="Opening local storage"
+                    >
+                      <span className="vl-chat-storage-gate__progress-bar" />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
           )}
           {workspace && (
             <>
               {section === 'chats' && (
                 <section id="workspace-chats" aria-label="Chats workspace" className="vl-section">
-                  {activeItem ? (
+                  {activeItem?.metadata.kind === 'chat' ? (
+                    <LocalChat
+                      key={activeItem.metadata.id}
+                      workspace={workspace}
+                      record={activeItem}
+                      onChanged={refresh}
+                      lockEpoch={vaultLockEpoch}
+                      hideInspector={inspectorOpen}
+                      followUpContext={followUpContext}
+                      onClearFollowUp={() => setFollowUpContext(null)}
+                      onBranchSwitch={() => {
+                        setArtifactTarget(null);
+                        setFollowUpContext(null);
+                      }}
+                      onOpenWorkspace={(turnId, blockId, triggerEl) => {
+                        if (activeItem.metadata.policy.storage !== 'NORMAL') return;
+                        artifactTriggerRef.current = triggerEl;
+                        setInspectorOpen(false);
+                        setArtifactTarget({
+                          threadId: activeItem.metadata.id,
+                          revision: activeItem.metadata.revision,
+                          turnId,
+                          blockId,
+                        });
+                      }}
+                      onRenameChat={async title => {
+                        if (moveLease.current || !workspace.chatAIIdle) {
+                          throw new Error('BUSY');
+                        }
+                        try {
+                          await workspace.renameChat(
+                            activeItem.metadata.id,
+                            activeItem.metadata.revision,
+                            title,
+                          );
+                          await refresh();
+                          setStatus('Chat title saved locally.');
+                        } catch {
+                          setStatus('Unable to rename chat.');
+                          throw new Error('RENAME_FAILED');
+                        }
+                      }}
+                      onDeleteChat={async () => {
+                        if (moveLease.current || !workspace.chatAIIdle) {
+                          throw new Error('BUSY');
+                        }
+                        setArtifactTarget(null);
+                        setFollowUpContext(null);
+                        artifactTriggerRef.current = null;
+                        try {
+                          const result = await workspace.delete(
+                            activeItem.metadata.id,
+                            activeItem.metadata.revision,
+                          );
+                          setRecords(old =>
+                            old.filter(row => row.metadata.id !== activeItem.metadata.id),
+                          );
+                          setContextIds(old =>
+                            old.filter(id => id !== activeItem.metadata.id),
+                          );
+                          updateRecordDraft(activeItem.metadata.id, null);
+                          if (selectedRef.current === activeItem.metadata.id) {
+                            applySelection(null);
+                          }
+                          await refresh();
+                          setStatus(
+                            result.cleanup === 'cleaned'
+                              ? 'Deleted locally.'
+                              : 'Record inaccessible. Cleanup pending.',
+                          );
+                        } catch {
+                          setStatus('Delete failed or record changed.');
+                          throw new Error('DELETE_FAILED');
+                        }
+                      }}
+                      canMoveToVault={Boolean(
+                        workspace.vaultMovesEnabled &&
+                          selectedPrivacy &&
+                          !selectedPrivacy.locked &&
+                          !selectedPrivacy.pending &&
+                          !moving,
+                      )}
+                      movingToVault={moving}
+                      onMoveToVault={
+                        workspace.vaultMovesEnabled
+                          ? async () => {
+                              if (
+                                moveLease.current ||
+                                !selectedPrivacy ||
+                                selectedPrivacy.locked ||
+                                selectedPrivacy.pending
+                              ) {
+                                return;
+                              }
+                              moveLease.current = true;
+                              setMoving(true);
+                              setArtifactTarget(null);
+                              setFollowUpContext(null);
+                              artifactTriggerRef.current = null;
+                              try {
+                                const result = await workspace.moveToVault(
+                                  activeItem.metadata.id,
+                                  activeItem.metadata.revision,
+                                  true,
+                                );
+                                setRecords(old =>
+                                  old.filter(row => row.metadata.id !== activeItem.metadata.id),
+                                );
+                                setContextIds(old =>
+                                  old.filter(id => id !== activeItem.metadata.id),
+                                );
+                                updateRecordDraft(activeItem.metadata.id, null);
+                                if (selectedRef.current === activeItem.metadata.id) {
+                                  applySelection(null);
+                                }
+                                await refresh();
+                                setStatus(
+                                  'Revision ' +
+                                    result.revision +
+                                    ' fenced locally. Encrypted move and cleanup are pending; unlock Vault to resume.',
+                                );
+                              } catch {
+                                setStatus('Move unavailable or Vault locked.');
+                                throw new Error('MOVE_FAILED');
+                              } finally {
+                                moveLease.current = false;
+                                setMoving(false);
+                              }
+                            }
+                          : undefined
+                      }
+                    />
+                  ) : activeItem ? (
                     renderSelectedDetails(activeItem)
                   ) : (
-                    <>
-                      <LocalChat
-                        key={`ephemeral-${ephemeralChatKey}-${vaultLockEpoch}`}
-                        ephemeral
-                        ephemeralKey={ephemeralChatKey}
-                        initialDraft={ephemeralSeed?.draft}
-                        initialMode={ephemeralSeed?.mode}
-                        initialCloudVaultTarget={ephemeralSeed?.cloudVaultTarget ?? null}
-                        workspace={workspace}
-                        defaultEgressPolicy={setupPrefs.defaultEgress}
-                        onChanged={handleEphemeralChatChanged}
-                        onSelectCreatedThread={created => {
-                          pendingCreatedChatIdRef.current = created.metadata.id;
-                        }}
-                        lockEpoch={vaultLockEpoch}
-                        hideInspector
-                      />
-                      <WorkspaceWelcome
-                        workspace={workspace}
-                        storageError={storageError}
-                        busy={moving}
-                        theme={theme}
-                        onThemeChange={setTheme}
-                        onOpenVault={() => switchSection('vault')}
-                        onPrepareModel={
-                          typeof workspace.prepareAI === 'function'
-                            ? () => {
-                                void workspace
-                                  .prepareAI(AbortSignal.timeout(120000), pct => {
-                                    setStatus(`Preparing on-device model: ${Math.round(pct * 100)}%`);
-                                  })
-                                  .then(() => setStatus('On-device model ready.'))
-                                  .catch(() => setStatus('On-device model preparation unavailable.'));
-                              }
-                            : undefined
-                        }
-                        onAskKnowledge={requestNewChat}
-                        onExploreDocument={() => {
-                          setCaptureDefaultKind('document');
-                          switchSection('knowledge');
-                        }}
-                        onAnalyzeSpreadsheet={() => switchSection('analytics')}
-                        onCaptureKnowledge={() => {
-                          setCaptureDefaultKind('note');
-                          switchSection('knowledge');
-                        }}
-                      />
-                    </>
+                    <LocalChat
+                      key={`ephemeral-${ephemeralChatKey}-${vaultLockEpoch}`}
+                      ephemeral
+                      ephemeralKey={ephemeralChatKey}
+                      initialDraft={ephemeralSeed?.draft}
+                      initialMode={ephemeralSeed?.mode}
+                      initialCloudVaultTarget={ephemeralSeed?.cloudVaultTarget ?? null}
+                      workspace={workspace}
+                      defaultEgressPolicy={setupPrefs.defaultEgress}
+                      defaultSyncPolicy={setupPrefs.defaultSync}
+                      onChanged={handleEphemeralChatChanged}
+                      onSelectCreatedThread={created => {
+                        pendingCreatedChatIdRef.current = created.metadata.id;
+                      }}
+                      lockEpoch={vaultLockEpoch}
+                      hideInspector
+                    />
                   )}
                 </section>
               )}
@@ -1950,45 +2077,27 @@ export function LocalKnowledge({
           </UiDialog>
 
           {workspace ? (
-            <UiDialog
-              open={!setupPrefs.completed && !setupPrefs.dismissed}
-              size="wide"
-              title="Welcome to VaultLens — Quick Setup"
-              description="Configure appearance, privacy defaults, cloud sync, Vault security, and offline AI."
-              closeLabel="Dismiss quick setup"
-              onClose={() => {
-                writeSetupPreferences({ dismissed: true });
+            <FirstTimeSetupModal
+              workspace={workspace}
+              theme={theme}
+              onThemeChange={setTheme}
+              onOpenVault={() => switchSection('vault')}
+              onPrepareModel={
+                typeof workspace.prepareAI === 'function'
+                  ? () => {
+                      void workspace
+                        .prepareAI(AbortSignal.timeout(120000), pct => {
+                          setStatus(`Preparing on-device model: ${Math.round(pct * 100)}%`);
+                        })
+                        .then(() => setStatus('On-device model ready.'))
+                        .catch(() => setStatus('On-device model preparation unavailable.'));
+                    }
+                  : undefined
+              }
+              onComplete={() => {
+                setStatus('Workspace setup complete.');
               }}
-            >
-              <OnboardingWizard
-                workspace={workspace}
-                theme={theme}
-                onThemeChange={setTheme}
-                onOpenVault={() => {
-                  writeSetupPreferences({ dismissed: true });
-                  switchSection('vault');
-                }}
-                onPrepareModel={
-                  typeof workspace.prepareAI === 'function'
-                    ? () => {
-                        void workspace
-                          .prepareAI(AbortSignal.timeout(120000), pct => {
-                            setStatus(`Preparing on-device model: ${Math.round(pct * 100)}%`);
-                          })
-                          .then(() => setStatus('On-device model ready.'))
-                          .catch(() => setStatus('On-device model preparation unavailable.'));
-                      }
-                    : undefined
-                }
-                onComplete={() => {
-                  writeSetupPreferences({ completed: true, dismissed: false });
-                  setStatus('Workspace setup complete.');
-                }}
-                onDismiss={() => {
-                  writeSetupPreferences({ dismissed: true });
-                }}
-              />
-            </UiDialog>
+            />
           ) : null}
         </section>
       </WorkspaceFrame>
