@@ -1,6 +1,7 @@
 package com.vaultlens.core.ui.knowledge
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -67,6 +68,12 @@ enum class KnowledgeFilterUi(val label: String) {
     NORMAL("Normal"),
     VAULT("Vault"),
     NEVER("Local Only"),
+}
+
+private enum class KnowledgeSortUi(val label: String) {
+    RECENT("Recent"),
+    TITLE("Title"),
+    TYPE("Type"),
 }
 
 @Immutable
@@ -169,6 +176,16 @@ fun KnowledgeBrowserScreen(
         scaffoldDirective = directive,
     )
     var pendingDeleteSource by remember { mutableStateOf<KnowledgeSourceUi?>(null) }
+    var activeSort by remember { mutableStateOf(KnowledgeSortUi.RECENT) }
+    val sortedSources = remember(state.sources, activeSort) {
+        when (activeSort) {
+            KnowledgeSortUi.RECENT -> state.sources
+            KnowledgeSortUi.TITLE -> state.sources.sortedBy { it.title.lowercase() }
+            KnowledgeSortUi.TYPE -> state.sources.sortedWith(
+                compareBy<KnowledgeSourceUi> { it.sourceKind.lowercase() }.thenBy { it.title.lowercase() },
+            )
+        }
+    }
 
     ListDetailPaneScaffold(
         directive = directive,
@@ -321,6 +338,56 @@ fun KnowledgeBrowserScreen(
                         }
                     }
 
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            KnowledgeSortUi.entries.forEach { sort ->
+                                val selected = sort == activeSort
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { activeSort = sort },
+                                    leadingIcon = if (selected) {
+                                        {
+                                            Icon(
+                                                imageVector = VaultIcons.Check,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    label = { Text(sort.label) },
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("knowledge_sort_${sort.name}"),
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = MaterialTheme.shapes.extraSmall,
+                            color = trust.onDeviceContainer,
+                            border = BorderStroke(1.dp, trust.onDeviceBorder),
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .testTag("knowledge_instant_local_ai_badge"),
+                        ) {
+                            Text(
+                                text = "⚡ Instant Local AI Ready",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = trust.onDeviceTeal,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+
                     val isSealedVaultFilter =
                         state.activeFilter == KnowledgeFilterUi.VAULT && !state.isVaultUnlocked
 
@@ -420,7 +487,7 @@ fun KnowledgeBrowserScreen(
                             modifier = Modifier.fillMaxWidth().weight(1f),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(state.sources, key = { it.sourceId }) { source ->
+                            items(sortedSources, key = { it.sourceId }) { source ->
                                 val isSealedSource = source.isVault && !state.isVaultUnlocked
                                 val isLocalOnlySource = !source.isVault && (
                                     source.sensitivity.equals("NEVER", ignoreCase = true) ||
@@ -467,7 +534,10 @@ fun KnowledgeBrowserScreen(
                                             trust.surfaceContainer
                                         },
                                     ),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = !isSealedSource) { onSelectSource(source) }
+                                        .testTag("knowledge_source_card_${source.sourceId}"),
                                 ) {
                                     Column(
                                         modifier = Modifier.padding(14.dp),

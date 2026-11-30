@@ -3,6 +3,7 @@ package com.vaultlens.core.ui.settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
@@ -137,14 +139,20 @@ fun SettingsScreen(
         )
     }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(12.dp)
             .testTag("settings_screen"),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentAlignment = Alignment.TopCenter,
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 920.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
         Text("Settings & Privacy Controls", style = MaterialTheme.typography.headlineMedium, color = trust.primaryInk)
 
         state.recentActionStatus?.takeIf { it.isNotBlank() }?.let { status ->
@@ -511,6 +519,7 @@ fun SettingsScreen(
                 testTag = "settings_live_switch",
                 onCheckedChange = onToggleLiveVoice,
             )
+        }
         }
     }
 }
