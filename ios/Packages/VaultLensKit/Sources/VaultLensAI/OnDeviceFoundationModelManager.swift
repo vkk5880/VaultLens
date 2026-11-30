@@ -38,12 +38,29 @@ public enum OnDeviceAiStatus: String, Codable, CaseIterable, Sendable, Equatable
             return "Local Deterministic RAG & Decimal Synthesis Active"
         }
     }
+
+    public var unavailableUserReason: String? {
+        switch self {
+        case .available:
+            return nil
+        case .unavailableHardware:
+            return "This iPhone or iPad does not meet Apple Intelligence hardware requirements. Local RAG and exact Decimal analytics remain active."
+        case .appleIntelligenceDisabled:
+            return "Apple Intelligence is turned off in iOS Settings. Enable Apple Intelligence & Siri to use Built-in AI, or continue with local deterministic synthesis."
+        case .modelNotReady:
+            return "iOS is downloading or preparing the on-device Apple Intelligence model. Local deterministic synthesis remains active until ready."
+        case .localDeterministicFallback:
+            return "Apple Intelligence Foundation Models require iOS 26+ on eligible hardware. Local RAG and exact Decimal analytics remain active."
+        }
+    }
 }
 
 /// Manages Apple Intelligence `FoundationModels` availability and local session execution on iOS 26+,
 /// with deterministic local RAG + FTS5 + `Decimal` CSV synthesis fallback whenever `FoundationModels`
 /// is unavailable (e.g., iOS 18–25, Simulator, ineligible hardware, or Apple Intelligence disabled).
 public final class OnDeviceFoundationModelManager: @unchecked Sendable {
+    public static let maxOnDevicePromptBytes: Int = 10_000
+
     public typealias StatusProvider = @Sendable () -> OnDeviceAiStatus
     public typealias OnDeviceGenerator = @Sendable (_ systemPrompt: String, _ userPrompt: String) async throws -> String?
 
@@ -60,6 +77,33 @@ public final class OnDeviceFoundationModelManager: @unchecked Sendable {
 
     public var status: OnDeviceAiStatus {
         currentStatus()
+    }
+
+    public var isBuiltInAiSelectable: Bool {
+        currentStatus().isFoundationModelAvailable
+    }
+
+    /// Safely truncates `text` at valid extended grapheme cluster boundaries so its UTF-8 byte length
+    /// never exceeds `maxBytes` (protecting Apple's ~4,096-token on-device context window).
+    public static func truncatePromptToUtf8Budget(
+        _ text: String,
+        maxBytes: Int = OnDeviceFoundationModelManager.maxOnDevicePromptBytes
+    ) -> String {
+        guard maxBytes > 0 else { return "" }
+        guard text.utf8.count > maxBytes else { return text }
+
+        var output = ""
+        output.reserveCapacity(min(text.count, maxBytes))
+        var usedBytes = 0
+        for character in text {
+            let charBytes = String(character).utf8.count
+            if usedBytes + charBytes > maxBytes {
+                break
+            }
+            output.append(character)
+            usedBytes += charBytes
+        }
+        return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func currentStatus() -> OnDeviceAiStatus {
@@ -91,7 +135,8 @@ public final class OnDeviceFoundationModelManager: @unchecked Sendable {
     }
 
     /// Runs Apple Intelligence on-device generation when `SystemLanguageModel.default.availability == .available`,
-    /// or returns `nil` when `FoundationModels` is unavailable so callers can seamlessly synthesize an offline answer.
+    /// or returns `nil` when `FoundationModels` is unavailable or rejects a prompt (guardrail/context overflow)
+    /// so callers can seamlessly fall back to Firebase Cloud (when online) or deterministic local synthesis.
     public func generateOnDevice(
         systemPrompt: String,
         userPrompt: String
@@ -106,7 +151,14 @@ public final class OnDeviceFoundationModelManager: @unchecked Sendable {
         }
 
         if let generatorOverride {
-            let generated = try await generatorOverride(systemPrompt, trimmedPrompt)
+            let boundedOverridePrompt = Self.truncatePromptToUtf8Budget(
+                trimmedPrompt,
+                maxBytes: Self.maxOnDevicePromptBytes
+            )
+            guard !boundedOverridePrompt.isEmpty else {
+                return nil
+            }
+            let generated = try await generatorOverride(systemPrompt, boundedOverridePrompt)
             if Task.isCancelled {
                 throw SafeError.of(.cancelled)
             }
@@ -119,17 +171,137 @@ public final class OnDeviceFoundationModelManager: @unchecked Sendable {
             guard case .available = SystemLanguageModel.default.availability else {
                 return nil
             }
-            let session = LanguageModelSession(instructions: systemPrompt)
-            let reply = try await session.respond(to: trimmedPrompt)
-            if Task.isCancelled {
-                throw SafeError.of(.cancelled)
+            let boundedPrompt = Self.truncatePromptToUtf8Budget(
+                trimmedPrompt,
+                maxBytes: Self.maxOnDevicePromptBytes
+            )
+            guard !boundedPrompt.isEmpty else {
+                return nil
             }
-            let trimmedReply = reply.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmedReply.isEmpty ? nil : trimmedReply
+            do {
+                let session = LanguageModelSession(instructions: systemPrompt)
+                let reply = try await session.respond(to: boundedPrompt)
+                if Task.isCancelled {
+                    throw SafeError.of(.cancelled)
+                }
+                let trimmedReply = reply.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmedReply.isEmpty ? nil : trimmedReply
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    throw SafeError.of(.cancelled)
+                }
+                if let safeErr = error as? SafeError, safeErr.code == .cancelled {
+                    throw safeErr
+                }
+                return nil
+            }
         }
         #endif
 
         return nil
+    }
+
+    /// Streams incremental cumulative snapshots from on-device `LanguageModelSession` when available on iOS 26+,
+    /// or delegates to `generateOnDevice` when `generatorOverride` is injected, finishing cleanly if unavailable.
+    public func streamOnDevice(
+        systemPrompt: String,
+        userPrompt: String
+    ) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { [self] continuation in
+            let streamTask = Task { [self] in
+                if Task.isCancelled {
+                    continuation.finish(throwing: SafeError.of(.cancelled))
+                    return
+                }
+
+                let trimmedPrompt = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedPrompt.isEmpty else {
+                    continuation.finish(throwing: SafeError.of(.invalidInput))
+                    return
+                }
+
+                if self.generatorOverride != nil {
+                    do {
+                        if let fullText = try await self.generateOnDevice(
+                            systemPrompt: systemPrompt,
+                            userPrompt: trimmedPrompt
+                        ), !fullText.isEmpty {
+                            continuation.yield(fullText)
+                        }
+                        continuation.finish()
+                    } catch {
+                        if Task.isCancelled || error is CancellationError {
+                            continuation.finish(throwing: SafeError.of(.cancelled))
+                        } else if let safeErr = error as? SafeError {
+                            continuation.finish(throwing: safeErr)
+                        } else {
+                            continuation.finish(throwing: SafeInferenceErrorMapper.map(error))
+                        }
+                    }
+                    return
+                }
+
+                #if canImport(FoundationModels)
+                if #available(iOS 26.0, *) {
+                    guard case .available = SystemLanguageModel.default.availability else {
+                        continuation.finish()
+                        return
+                    }
+                    let boundedPrompt = Self.truncatePromptToUtf8Budget(
+                        trimmedPrompt,
+                        maxBytes: Self.maxOnDevicePromptBytes
+                    )
+                    guard !boundedPrompt.isEmpty else {
+                        continuation.finish()
+                        return
+                    }
+                    do {
+                        let session = LanguageModelSession(instructions: systemPrompt)
+                        let responseStream = session.streamResponse(to: boundedPrompt)
+                        var lastSnapshot = ""
+                        for try await partial in responseStream {
+                            if Task.isCancelled {
+                                throw SafeError.of(.cancelled)
+                            }
+                            let snapshot = partial.content
+                            if !snapshot.isEmpty, snapshot != lastSnapshot {
+                                lastSnapshot = snapshot
+                                continuation.yield(snapshot)
+                            }
+                        }
+                        if Task.isCancelled {
+                            continuation.finish(throwing: SafeError.of(.cancelled))
+                            return
+                        }
+                        continuation.finish()
+                    } catch {
+                        if Task.isCancelled || error is CancellationError {
+                            continuation.finish(throwing: SafeError.of(.cancelled))
+                        } else if let safeErr = error as? SafeError, safeErr.code == .cancelled {
+                            continuation.finish(throwing: safeErr)
+                        } else {
+                            continuation.finish()
+                        }
+                    }
+                    return
+                }
+                #endif
+
+                continuation.finish()
+            }
+
+            continuation.onTermination = { _ in
+                streamTask.cancel()
+            }
+        }
+    }
+
+    /// Scrubs PII, credentials, URLs, and custom omissions locally on-device before user preview or cloud handoff.
+    public func redactProtectedContentLocally(
+        _ rawText: String,
+        omissions: [String] = []
+    ) -> RedactionResult {
+        RedactionEngine.redact(rawText, omissions: omissions)
     }
 
     /// Deterministic offline synthesis combining local FTS5 / Vault RAM evidence and exact `Decimal` CSV analytics.
