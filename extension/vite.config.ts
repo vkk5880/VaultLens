@@ -135,6 +135,7 @@ const mainRollupInputs = Object.fromEntries(
 
 export default defineConfig({
   root: extensionRoot,
+  envDir: resolve(extensionRoot, '..'),
   base: './',
   publicDir: false,
   plugins: [

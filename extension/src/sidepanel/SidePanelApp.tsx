@@ -201,15 +201,20 @@ function SidePanelWorkspaceBridge({
   return null;
 }
 
+function resolveDefaultEnv(): Readonly<Record<string, unknown>> {
+  return import.meta.env ?? {};
+}
+
 export function SidePanelApp({
   releaseBundle,
   coordinator: externalCoordinator,
   clipQueueOptions,
   env,
 }: SidePanelAppProps = {}) {
+  const resolvedEnv = useMemo(() => env ?? resolveDefaultEnv(), [env]);
   const resolvedRelease = useMemo(
-    () => releaseBundle ?? createExtensionWorkspaceRelease(env),
-    [releaseBundle, env],
+    () => releaseBundle ?? createExtensionWorkspaceRelease(resolvedEnv),
+    [releaseBundle, resolvedEnv],
   );
 
   const coordinator = useCrossViewCoordinator(externalCoordinator, {
@@ -414,6 +419,14 @@ export function SidePanelApp({
       if (snapshot.lockEpoch >= lastHandledLockEpochRef.current) {
         lastHandledLockEpochRef.current = snapshot.lockEpoch;
         setBusVaultLocked(snapshot.vaultLocked);
+        if (
+          !snapshot.vaultLocked &&
+          !prevLocalUnlockedRef.current &&
+          vaultRef.current &&
+          !vaultRef.current.snapshot().configured
+        ) {
+          setWorkspaceResetKey(prev => prev + 1);
+        }
       }
     };
 

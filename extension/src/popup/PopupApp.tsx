@@ -32,6 +32,7 @@ export interface PopupChromeTab {
   readonly windowId?: number | undefined;
   readonly url?: string | undefined;
   readonly title?: string | undefined;
+  readonly lastAccessed?: number | undefined;
 }
 
 export interface PopupChromeApi {
@@ -41,7 +42,7 @@ export interface PopupChromeApi {
   }) | undefined;
   readonly tabs?: {
     readonly query?: ((
-      queryInfo: { readonly active: true; readonly currentWindow: true },
+      queryInfo: { readonly active?: true; readonly currentWindow: true },
       callback?: (tabs: PopupChromeTab[]) => void,
     ) => Promise<PopupChromeTab[]> | void) | undefined;
     readonly create?: ((
@@ -122,43 +123,73 @@ function clampUtf8Text(text: string, maxBytes: number): string {
   return text.slice(0, end);
 }
 
+async function runTabsQuery(
+  queryFn: NonNullable<NonNullable<PopupChromeApi['tabs']>['query']>,
+  queryInfo: { readonly active?: true; readonly currentWindow: true },
+): Promise<PopupChromeTab[]> {
+  return new Promise<PopupChromeTab[]>((resolve, reject) => {
+    let settled = false;
+    const done = (items: PopupChromeTab[]) => {
+      if (!settled) {
+        settled = true;
+        resolve(items);
+      }
+    };
+    try {
+      const maybePromise = queryFn(queryInfo, result => {
+        done(Array.isArray(result) ? result : []);
+      });
+      if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === 'function') {
+        Promise.resolve(maybePromise).then(
+          result => done(Array.isArray(result) ? result : []),
+          err => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          },
+        );
+      }
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    }
+  });
+}
+
 async function queryActiveTab(chromeApi?: PopupChromeApi): Promise<PopupChromeTab | null> {
   const queryFn = chromeApi?.tabs?.query;
   if (typeof queryFn !== 'function') {
     return null;
   }
   try {
-    const tabs = await new Promise<PopupChromeTab[]>((resolve, reject) => {
-      let settled = false;
-      const done = (items: PopupChromeTab[]) => {
-        if (!settled) {
-          settled = true;
-          resolve(items);
-        }
-      };
-      try {
-        const maybePromise = queryFn({ active: true, currentWindow: true }, result => {
-          done(Array.isArray(result) ? result : []);
-        });
-        if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === 'function') {
-          Promise.resolve(maybePromise).then(
-            result => done(Array.isArray(result) ? result : []),
-            err => {
-              if (!settled) {
-                settled = true;
-                reject(err);
-              }
-            },
-          );
-        }
-      } catch (err) {
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
+    const tabs = await runTabsQuery(queryFn, { active: true, currentWindow: true });
+    const primary = tabs[0] ?? null;
+    const ownPrefix =
+      typeof chromeApi?.runtime?.getURL === 'function' ? chromeApi.runtime.getURL('') : '';
+    if (
+      primary &&
+      (primary.url === undefined ||
+        (ownPrefix.startsWith('chrome-extension://') && primary.url.startsWith(ownPrefix)))
+    ) {
+      const windowTabs = await runTabsQuery(queryFn, { currentWindow: true });
+      const peerTabs = windowTabs
+        .filter(
+          t =>
+            t.id !== primary.id &&
+            typeof t.url === 'string' &&
+            t.url.length > 0 &&
+            (!ownPrefix.startsWith('chrome-extension://') || !t.url.startsWith(ownPrefix)) &&
+            t.url !== 'about:blank',
+        )
+        .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
+      if (peerTabs[0]) {
+        return peerTabs[0];
       }
-    });
-    return tabs[0] ?? null;
+    }
+    return primary;
   } catch {
     return null;
   }
@@ -455,6 +486,10 @@ export function PopupApp({
     if (isRestrictedTab) {
       setStatus(RESTRICTED_TAB_HINT, 'warning');
       return;
+    }
+    if (kind !== 'table') {
+      // Preserve Chrome transient user gesture for sidePanel.open before async runtime awaits.
+      void openSidePanelFromGesture(resolvedChromeApi, activeTab);
     }
     setBusy(true);
     try {

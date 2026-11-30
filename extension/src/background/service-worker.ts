@@ -42,6 +42,7 @@ export interface BackgroundTabInfo {
   readonly windowId?: number | undefined;
   readonly url?: string | undefined;
   readonly pendingUrl?: string | undefined;
+  readonly lastAccessed?: number | undefined;
 }
 
 export interface BackgroundEventSource<TArgs extends readonly unknown[]> {
@@ -283,6 +284,12 @@ export function initBackgroundServiceWorker(
     return coordinator.broadcastVaultLock();
   };
 
+  const ownExtensionPrefix = resolveExtensionPageUrl(chromeApi, '');
+  const isOwnExtensionPageUrl = (candidateUrl: unknown): boolean =>
+    typeof candidateUrl === 'string' &&
+    ownExtensionPrefix.startsWith('chrome-extension://') &&
+    candidateUrl.startsWith(ownExtensionPrefix);
+
   const resolveActiveTab = async (
     explicitTab?: BackgroundTabInfo,
     explicitTabId?: number,
@@ -306,13 +313,38 @@ export function initBackgroundServiceWorker(
           active: true,
           lastFocusedWindow: true,
         });
-        const first = activeTabs[0];
-        if (first) return first;
-        const currentWindowTabs = await chromeApi.tabs.query({
-          active: true,
-          currentWindow: true,
-        });
-        return currentWindowTabs[0] ?? null;
+        let candidate: BackgroundTabInfo | null = activeTabs[0] ?? null;
+        if (!candidate) {
+          const currentWindowTabs = await chromeApi.tabs.query({
+            active: true,
+            currentWindow: true,
+          });
+          candidate = currentWindowTabs[0] ?? null;
+        }
+        const candidateUrl = candidate ? (candidate.url ?? candidate.pendingUrl) : undefined;
+        if (
+          candidate &&
+          (candidateUrl === undefined || isOwnExtensionPageUrl(candidateUrl))
+        ) {
+          const windowTabs = await chromeApi.tabs.query({ lastFocusedWindow: true });
+          const peerTabs = windowTabs
+            .filter(t => {
+              const u = t.url ?? t.pendingUrl;
+              return (
+                t.id !== undefined &&
+                t.id !== candidate.id &&
+                typeof u === 'string' &&
+                u.length > 0 &&
+                !isOwnExtensionPageUrl(u) &&
+                u !== 'about:blank'
+              );
+            })
+            .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
+          if (peerTabs[0]) {
+            return peerTabs[0];
+          }
+        }
+        return candidate;
       } catch {
         return null;
       }
@@ -486,10 +518,9 @@ export function initBackgroundServiceWorker(
         return { ok: false, errorCode: studioResult.errorCode, clip: staged };
       }
     } else if (params.openSurface === 'sidepanel') {
-      const panelResult = await openSidePanelSurface(targetTab.windowId, targetTab.id);
-      if (!panelResult.ok) {
-        return { ok: false, errorCode: panelResult.errorCode, clip: staged };
-      }
+      // Best-effort Side Panel open: after async extraction/storage awaits, Chrome may decline
+      // sidePanel.open without a synchronous user gesture even though the clip is already staged.
+      await openSidePanelSurface(targetTab.windowId, targetTab.id);
     }
 
     return { ok: true, clip: staged };
@@ -607,9 +638,9 @@ export function initBackgroundServiceWorker(
   ): boolean | void => {
     const senderRecord =
       typeof sender === 'object' && sender !== null
-        ? (sender as { tab?: unknown })
+        ? (sender as { tab?: unknown; url?: unknown })
         : undefined;
-    if (senderRecord?.tab !== undefined) {
+    if (senderRecord?.tab !== undefined && !isOwnExtensionPageUrl(senderRecord.url)) {
       sendResponse({ ok: false, errorCode: 'UNAUTHORIZED_SENDER' });
       return false;
     }

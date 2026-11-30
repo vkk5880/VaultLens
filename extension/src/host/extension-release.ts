@@ -52,7 +52,8 @@ export function createExtensionWorkspaceRelease(
   const needsExtensionOriginBridge =
     hostPolicy.state === 'ready' &&
     isExtensionRuntime &&
-    typeof env.VITE_FIREBASE_ORIGIN !== 'string';
+    (typeof env.VITE_FIREBASE_ORIGIN !== 'string' ||
+      env.VITE_FIREBASE_ORIGIN.trim().length === 0);
   const bridgeOrigin = needsExtensionOriginBridge
     ? `https://${hostPolicy.projectId}.web.app`
     : undefined;

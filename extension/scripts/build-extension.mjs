@@ -61,6 +61,7 @@ export async function buildExtensionBundle(options = {}) {
       logLevel: options.logLevel ?? 'info',
       define: {
         'import.meta.env.VITE_FIREBASE_APP_CHECK_DEBUG_TOKEN': JSON.stringify(''),
+        'import.meta.env.VITE_FIREBASE_APP_CHECK_SITE_KEY': JSON.stringify(''),
       },
       build: {
         outDir,

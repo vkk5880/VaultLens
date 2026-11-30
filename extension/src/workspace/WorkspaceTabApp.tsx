@@ -141,8 +141,7 @@ export function normalizeInitialStudioHash(
 }
 
 function resolveDefaultEnv(): Readonly<Record<string, unknown>> {
-  const meta = import.meta as { readonly env?: Readonly<Record<string, unknown>> };
-  return meta.env ?? {};
+  return import.meta.env ?? {};
 }
 
 function resolveWebClientId(
