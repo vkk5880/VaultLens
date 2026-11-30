@@ -344,9 +344,13 @@ public final class DurableSyncOutbox: @unchecked Sendable {
                 for row in active {
                     if row.uid == op.uid &&
                         row.recordId == op.recordId &&
-                        row.operationId != op.operationId &&
-                        !(try isUncertain(operationId: row.operationId)) {
-                        try database.removeOutbox(operationId: row.operationId)
+                        row.operationId != op.operationId {
+                        let uncertain = try isUncertain(operationId: row.operationId)
+                        if !uncertain {
+                            try database.removeOutbox(operationId: row.operationId)
+                        } else {
+                            retained.append(row)
+                        }
                     } else {
                         retained.append(row)
                     }

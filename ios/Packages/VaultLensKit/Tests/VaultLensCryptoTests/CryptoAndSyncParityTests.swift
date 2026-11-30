@@ -279,12 +279,24 @@ final class CryptoAndSyncParityTests: XCTestCase {
         XCTAssertFalse(session.isUnlocked)
         XCTAssertEqual(session.lockEpoch, 0)
 
-        var observedLockedEpochs: [Int64] = []
-        let listenerLock = NSLock()
-        _ = session.addLockListener { epoch in
-            listenerLock.withLock {
-                observedLockedEpochs.append(epoch)
+        final class LockedEpochsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var epochs: [Int64] = []
+
+            func append(_ epoch: Int64) {
+                lock.withLock {
+                    epochs.append(epoch)
+                }
             }
+
+            func snapshot() -> [Int64] {
+                lock.withLock { epochs }
+            }
+        }
+
+        let lockedEpochsBox = LockedEpochsBox()
+        _ = session.addLockListener { epoch in
+            lockedEpochsBox.append(epoch)
         }
 
         // Wrong passphrase increments failed unlock counter and keeps Vault locked
@@ -341,7 +353,7 @@ final class CryptoAndSyncParityTests: XCTestCase {
         XCTAssertNil(session.activeKeyId)
         XCTAssertNil(session.activeNamespace)
         XCTAssertNil(session.activeEnvelope)
-        XCTAssertEqual(listenerLock.withLock { observedLockedEpochs }, [1])
+        XCTAssertEqual(lockedEpochsBox.snapshot(), [1])
 
         XCTAssertThrowsError(
             try session.sealRecord(
