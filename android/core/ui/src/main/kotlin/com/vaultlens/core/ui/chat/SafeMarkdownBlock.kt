@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +45,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.contracts.DiagramKind
@@ -67,6 +70,7 @@ private val HEX_ENTITY = Regex("""&#x([0-9a-fA-F]+);?""")
 private val DEC_ENTITY = Regex("""&#([0-9]+);?""")
 private val TABLE_SEPARATOR_ROW = Regex("""^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$""")
 private val NUMBERED_LIST_ITEM = Regex("""^\s*(\d+)\.\s+(.*)$""")
+private val TASK_LIST_ITEM = Regex("""^[-*]\s+\[([ xX])\]\s+(.*)$""")
 private val HEADING_LINE = Regex("""^(#{1,6})\s+(.*)$""")
 private val HORIZONTAL_RULE = Regex("""^\s*(?:---+|\*\*\*+|___+)\s*$""")
 private val INLINE_TOKEN_REGEX = Regex("""(`[^`]+`|\*\*[^*]+\*\*|(?<!\*)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\*))""")
@@ -280,7 +284,6 @@ fun SafeMarkdownBlock(
 ) {
     val trust = LocalTrustColors.current
     var pendingExternalUrl by remember { mutableStateOf<String?>(null) }
-    var clipboardNotice by remember { mutableStateOf<String?>(null) }
 
     pendingExternalUrl?.let { targetUrl ->
         AlertDialog(
@@ -313,6 +316,7 @@ fun SafeMarkdownBlock(
     ) {
         var idx = 0
         var diagramBlockCount = 0
+        var codeBlockCount = 0
         while (idx < lines.size) {
             val line = lines[idx]
             val trimmed = line.trimStart()
@@ -350,60 +354,14 @@ fun SafeMarkdownBlock(
                         isCompactPreview = true,
                     )
                 } else {
-                    Surface(
-                        shape = MaterialTheme.shapes.extraSmall,
-                        color = trust.surfaceContainer,
-                        border = BorderStroke(1.dp, trust.outlineSubtle),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = codeBody,
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = trust.primaryInk,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = clipboardNotice ?: "OS clipboard retains copied text",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = trust.mutedMetadata,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(
-                                    onClick = {
-                                        val decision = evaluateClipboardPolicy?.invoke()
-                                            ?: SafeClipboardPolicyDecision(allowed = true, osClipboardRetentionWarning = true)
-                                        if (decision.allowed) {
-                                            onCopyCodeBlock(codeBody)
-                                            clipboardNotice = if (decision.osClipboardRetentionWarning) {
-                                                "Copied — OS clipboard retains copied text"
-                                            } else {
-                                                "Copied"
-                                            }
-                                        } else {
-                                            clipboardNotice = "Copy blocked (${decision.deniedReason ?: "POLICY_DENIED"})"
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                        .testTag("md_code_copy_btn"),
-                                ) {
-                                    Text("Copy")
-                                }
-                            }
-                        }
-                    }
+                    val currentCodeBlockIdx = codeBlockCount++
+                    FencedCodeBlockCard(
+                        blockKey = "code_${currentCodeBlockIdx}_${codeBody.hashCode()}",
+                        language = fenceLang,
+                        codeBody = codeBody,
+                        onCopyCodeBlock = onCopyCodeBlock,
+                        evaluateClipboardPolicy = evaluateClipboardPolicy,
+                    )
                 }
                 idx++
                 continue
@@ -465,10 +423,22 @@ fun SafeMarkdownBlock(
                 val level = headingMatch.groupValues[1].length
                 val heading = headingMatch.groupValues[2].trim()
                 val (cleanHeading, links) = parseSafeUiLinks(heading, isDeviceOnly, evaluateUrlPolicy)
+                val headingStyle = when (level) {
+                    1 -> MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
+                    2 -> MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
+                    3 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium)
+                }
+                val headingTopPadding = when (level) {
+                    1 -> 4.dp
+                    2 -> 2.dp
+                    else -> 0.dp
+                }
                 Text(
                     text = buildInlineMarkdownString(cleanHeading, trust.surfaceContainerHighest, trust.primaryInk),
-                    style = if (level <= 1) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
+                    style = headingStyle,
                     color = trust.primaryInk,
+                    modifier = Modifier.padding(top = headingTopPadding),
                 )
                 RenderExtractedLinks(
                     links = links,
@@ -481,26 +451,96 @@ fun SafeMarkdownBlock(
                     thickness = 1.dp,
                     modifier = Modifier.padding(vertical = 4.dp),
                 )
-            } else if (trimmed.startsWith("> ")) {
-                val quoteBody = trimmed.removePrefix("> ").trimStart()
-                val (cleanQuote, links) = parseSafeUiLinks(quoteBody, isDeviceOnly, evaluateUrlPolicy)
+            } else if (trimmed.startsWith("> ") || trimmed == ">") {
+                val groupedQuotes = mutableListOf<String>()
+                val groupedLinks = mutableListOf<SafeUiLink>()
+                while (idx < lines.size) {
+                    val candidateTrimmed = lines[idx].trimStart()
+                    if (!candidateTrimmed.startsWith("> ") && candidateTrimmed != ">") break
+                    val quoteBody = if (candidateTrimmed == ">") "" else candidateTrimmed.removePrefix("> ").trimStart()
+                    val (cleanQuote, links) = parseSafeUiLinks(quoteBody, isDeviceOnly, evaluateUrlPolicy)
+                    groupedQuotes.add(cleanQuote)
+                    groupedLinks.addAll(links)
+                    idx++
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(IntrinsicSize.Min)
-                        .background(trust.surfaceContainerLow, MaterialTheme.shapes.extraSmall),
+                        .background(trust.surfaceContainerLow, MaterialTheme.shapes.extraSmall)
+                        .testTag("md_blockquote_group"),
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(2.dp)
+                            .width(3.dp)
                             .fillMaxHeight()
                             .background(trust.onDeviceTeal),
                     )
-                    Text(
-                        text = buildInlineMarkdownString(cleanQuote, trust.surfaceContainerHighest, trust.primaryInk),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = trust.secondaryInk,
+                    Column(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        groupedQuotes.forEach { cleanQuote ->
+                            if (cleanQuote.isNotEmpty()) {
+                                Text(
+                                    text = buildInlineMarkdownString(cleanQuote, trust.surfaceContainerHighest, trust.primaryInk),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = trust.secondaryInk,
+                                )
+                            }
+                        }
+                    }
+                }
+                RenderExtractedLinks(
+                    links = groupedLinks,
+                    onInternalCitationClick = onInternalCitationClick,
+                    onRequestExternalConfirm = { pendingExternalUrl = it },
+                )
+                continue
+            } else if (TASK_LIST_ITEM.matches(trimmed)) {
+                val taskMatch = TASK_LIST_ITEM.matchEntire(trimmed)!!
+                val isChecked = taskMatch.groupValues[1].equals("x", ignoreCase = true)
+                val taskText = taskMatch.groupValues[2].trimStart()
+                val (cleanItem, links) = parseSafeUiLinks(taskText, isDeviceOnly, evaluateUrlPolicy)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 4.dp)
+                        .testTag("md_task_item_${if (isChecked) "checked" else "unchecked"}"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .padding(top = 3.dp)
+                            .size(18.dp)
+                            .background(
+                                color = if (isChecked) trust.onDeviceContainer else Color.Transparent,
+                                shape = RoundedCornerShape(4.dp),
+                            )
+                            .border(
+                                width = 1.5.dp,
+                                color = if (isChecked) trust.onDeviceTeal else trust.outlineStrong,
+                                shape = RoundedCornerShape(4.dp),
+                            ),
+                    ) {
+                        if (isChecked) {
+                            Text(
+                                text = "✓",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = trust.onDeviceTeal,
+                            )
+                        }
+                    }
+                    Text(
+                        text = buildInlineMarkdownString(cleanItem, trust.surfaceContainerHighest, trust.primaryInk),
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            textDecoration = if (isChecked) TextDecoration.LineThrough else TextDecoration.None,
+                        ),
+                        color = if (isChecked) trust.mutedMetadata else trust.primaryInk,
+                        modifier = Modifier.weight(1f),
                     )
                 }
                 RenderExtractedLinks(
@@ -569,6 +609,102 @@ fun SafeMarkdownBlock(
                 }
             }
             idx++
+        }
+    }
+}
+
+@Composable
+private fun FencedCodeBlockCard(
+    blockKey: String,
+    language: String,
+    codeBody: String,
+    onCopyCodeBlock: (String) -> Unit,
+    evaluateClipboardPolicy: (() -> SafeClipboardPolicyDecision)?,
+) {
+    val trust = LocalTrustColors.current
+    var clipboardNotice by remember(blockKey) { mutableStateOf<String?>(null) }
+    var isCopied by remember(blockKey) { mutableStateOf(false) }
+    val langBadge = language.trim().ifBlank { "CODE" }.uppercase()
+
+    Surface(
+        shape = MaterialTheme.shapes.extraSmall,
+        color = trust.surfaceContainer,
+        border = BorderStroke(1.dp, trust.outlineSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(trust.surfaceContainerHigh)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = trust.surfaceContainerHighest,
+                    border = BorderStroke(1.dp, trust.outlineSubtle),
+                    modifier = Modifier.testTag("md_code_lang_badge"),
+                ) {
+                    Text(
+                        text = langBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = trust.onDeviceTeal,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        val decision = evaluateClipboardPolicy?.invoke()
+                            ?: SafeClipboardPolicyDecision(allowed = true, osClipboardRetentionWarning = true)
+                        if (decision.allowed) {
+                            onCopyCodeBlock(codeBody)
+                            isCopied = true
+                            clipboardNotice = if (decision.osClipboardRetentionWarning) {
+                                "Copied — OS clipboard retains copied text"
+                            } else {
+                                "Copied"
+                            }
+                        } else {
+                            isCopied = false
+                            clipboardNotice = "Copy blocked (${decision.deniedReason ?: "POLICY_DENIED"})"
+                        }
+                    },
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("md_code_copy_btn"),
+                ) {
+                    Text(
+                        text = if (isCopied) "Copied" else "Copy",
+                        color = if (isCopied) trust.onDeviceTeal else trust.primaryInk,
+                    )
+                }
+            }
+            HorizontalDivider(color = trust.outlineSubtle, thickness = 1.dp)
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = codeBody,
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = trust.primaryInk,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                )
+                Text(
+                    text = clipboardNotice ?: "OS clipboard retains copied text",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = trust.mutedMetadata,
+                )
+            }
         }
     }
 }

@@ -1,6 +1,8 @@
 package com.vaultlens.core.ui.chat
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,12 +29,15 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -57,6 +62,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,14 +70,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -80,6 +89,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -99,6 +111,7 @@ data class ChatThreadSummaryUi(
     val isVault: Boolean,
     val updatedLabel: String,
     val dateBucket: String? = null,
+    val isPinned: Boolean = false,
 )
 
 @Immutable
@@ -131,6 +144,8 @@ data class ChatTurnUi(
     val attachedImageLabel: String? = null,
     val attemptId: String = "",
     val richBlocks: List<RichArtifactBlockUi> = emptyList(),
+    val attachedThumbnails: List<ByteArray> = emptyList(),
+    val attachedLabels: List<String> = emptyList(),
 )
 
 @Immutable
@@ -188,6 +203,13 @@ data class ChatUiState(
     val isLiveVoiceEnabled: Boolean = true,
     val isLiveVoiceActive: Boolean = false,
     val liveVoiceStatusLabel: String? = null,
+    val localAiProtectedAccessEnabled: Boolean = false,
+    val localAiProtectedExpiresLabel: String? = null,
+    val showProtectedAiPasswordPrompt: Boolean = false,
+    val protectedAiPasswordError: String? = null,
+    val isVaultInitialized: Boolean = true,
+    val thinkingMode: String = "AUTO",
+    val ttsSpeedLabel: String = "1.0x",
 )
 
 private val SafetyGreen = Color(0xFF10B981)
@@ -246,6 +268,13 @@ fun HybridChatScreen(
     onToggleAttachmentScanMode: (Boolean) -> Unit = {},
     onToggleSpeakTurn: (String, String) -> Unit = { _, _ -> },
     onToggleLiveVoiceSession: () -> Unit = {},
+    onToggleProtectedLocalAi: () -> Unit = {},
+    onConfirmProtectedLocalAiPassword: (passphrase: String, durationMinutes: Int) -> Unit = { _, _ -> },
+    onDismissProtectedLocalAiPrompt: () -> Unit = {},
+    onTogglePinThread: (String) -> Unit = {},
+    onThreadSearchQueryChange: ((String) -> Unit)? = null,
+    onSelectThinkingMode: (String) -> Unit = {},
+    onCycleTtsSpeed: () -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val density = LocalDensity.current
@@ -332,6 +361,102 @@ fun HybridChatScreen(
         SentPayloadBottomSheet(
             sentPayloads = state.sentPayloads,
             onDismiss = { showSentPayloadSheet = false },
+        )
+    }
+
+    if (state.showProtectedAiPasswordPrompt) {
+        var passphrase by remember(state.showProtectedAiPasswordPrompt) { mutableStateOf("") }
+        var selectedDurationMinutes by remember(state.showProtectedAiPasswordPrompt) { mutableIntStateOf(0) }
+        val durationOptions = remember {
+            listOf(
+                0 to "This Session",
+                15 to "15 min",
+                60 to "60 min",
+            )
+        }
+        AlertDialog(
+            onDismissRequest = onDismissProtectedLocalAiPrompt,
+            shape = MaterialTheme.shapes.large,
+            modifier = Modifier.testTag("protected_ai_password_dialog"),
+            title = {
+                Text(
+                    text = "Enable Protected Docs for Local AI",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = trust.primaryInk,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = if (state.isVaultInitialized) {
+                            "Enter your password to let Local AI search and read all password-protected & Vault documents with zero prompts for this session/time. Protected data stays 100% on-device and is never sent to Cloud."
+                        } else {
+                            "Create a Vault password to enable protected Local AI access. Protected data stays 100% on-device and is never sent to Cloud."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = trust.secondaryInk,
+                    )
+                    OutlinedTextField(
+                        value = passphrase,
+                        onValueChange = { passphrase = it },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done,
+                        ),
+                        label = {
+                            Text(if (state.isVaultInitialized) "Vault password" else "Create Vault password")
+                        },
+                        isError = state.protectedAiPasswordError != null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("protected_ai_password_input"),
+                    )
+                    state.protectedAiPasswordError?.let { errorMsg ->
+                        Text(
+                            text = errorMsg,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = trust.blockedCrimson,
+                            modifier = Modifier.testTag("protected_ai_password_error"),
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        durationOptions.forEach { (minutes, label) ->
+                            FilterChip(
+                                selected = selectedDurationMinutes == minutes,
+                                onClick = { selectedDurationMinutes = minutes },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("protected_ai_duration_$minutes"),
+                            )
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onDismissProtectedLocalAiPrompt,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("protected_ai_cancel_btn"),
+                ) {
+                    Text("Cancel")
+                }
+            },
+            confirmButton = {
+                FilledTonalButton(
+                    onClick = { onConfirmProtectedLocalAiPassword(passphrase, selectedDurationMinutes) },
+                    enabled = passphrase.isNotEmpty(),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("protected_ai_confirm_btn"),
+                ) {
+                    Text("Enable Local AI Access")
+                }
+            },
         )
     }
 
@@ -466,7 +591,7 @@ fun HybridChatScreen(
                     }
                 }
                 val groupedThreads = remember(visibleThreads) {
-                    val bucketOrder = listOf("Today", "Previous 7 Days", "Older", "Saved")
+                    val bucketOrder = listOf("Pinned", "Today", "Previous 7 Days", "Older", "Saved")
                     val grouped = visibleThreads.groupBy { resolveThreadDateBucket(it) }
                     val ordered = bucketOrder.mapNotNull { bucket ->
                         grouped[bucket]?.takeIf { it.isNotEmpty() }?.let { bucket to it }
@@ -540,7 +665,10 @@ fun HybridChatScreen(
 
                     OutlinedTextField(
                         value = threadQuery,
-                        onValueChange = { threadQuery = it },
+                        onValueChange = {
+                            threadQuery = it
+                            onThreadSearchQueryChange?.invoke(it)
+                        },
                         singleLine = true,
                         label = { Text("Filter chats") },
                         leadingIcon = {
@@ -553,7 +681,10 @@ fun HybridChatScreen(
                         trailingIcon = if (threadQuery.isNotEmpty()) {
                             {
                                 IconButton(
-                                    onClick = { threadQuery = "" },
+                                    onClick = {
+                                        threadQuery = ""
+                                        onThreadSearchQueryChange?.invoke("")
+                                    },
                                     modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                                 ) {
                                     Icon(
@@ -621,6 +752,18 @@ fun HybridChatScreen(
                                                     text = "${if (thread.isVault) "VAULT · " else ""}${thread.updatedLabel}",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     color = trust.mutedMetadata,
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onTogglePinThread(thread.chatId) },
+                                                modifier = Modifier
+                                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                    .testTag("pin_thread_${thread.chatId}"),
+                                            ) {
+                                                Icon(
+                                                    imageVector = ThreadPinIcon,
+                                                    contentDescription = if (thread.isPinned) "Unpin ${thread.title}" else "Pin ${thread.title}",
+                                                    tint = if (thread.isPinned) trust.onDeviceTeal else trust.mutedMetadata,
                                                 )
                                             }
                                             if (onDeleteThread != null) {
@@ -1100,6 +1243,8 @@ fun HybridChatScreen(
                                             artifactFocusRequesters = artifactFocusRequesters,
                                             isSpeakingThisTurn = state.speakingTurnId == turn.turnId,
                                             onToggleSpeak = { onToggleSpeakTurn(turn.turnId, turn.markdownBody) },
+                                            ttsSpeedLabel = state.ttsSpeedLabel,
+                                            onCycleTtsSpeed = onCycleTtsSpeed,
                                         )
                                     }
                                 }
@@ -1237,6 +1382,11 @@ fun HybridChatScreen(
                             isLiveVoiceEnabled = state.isLiveVoiceEnabled,
                             isLiveVoiceActive = state.isLiveVoiceActive,
                             onToggleLiveVoiceSession = onToggleLiveVoiceSession,
+                            localAiProtectedAccessEnabled = state.localAiProtectedAccessEnabled,
+                            localAiProtectedExpiresLabel = state.localAiProtectedExpiresLabel,
+                            onToggleProtectedLocalAi = onToggleProtectedLocalAi,
+                            thinkingMode = state.thinkingMode,
+                            onSelectThinkingMode = onSelectThinkingMode,
                             modifier = Modifier.widthIn(max = 760.dp),
                         )
                     }
@@ -1492,6 +1642,7 @@ private fun SentPayloadBottomSheet(
 }
 
 private fun resolveThreadDateBucket(thread: ChatThreadSummaryUi): String {
+    if (thread.isPinned) return "Pinned"
     thread.dateBucket?.takeIf { it.isNotBlank() }?.let { return it }
     val normalized = thread.updatedLabel.trim().lowercase()
     return when {
@@ -1634,6 +1785,7 @@ private data class QuadAction(
     val onClick: () -> Unit,
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun UserTurnBubble(turn: ChatTurnUi) {
     val trust = LocalTrustColors.current
@@ -1660,12 +1812,64 @@ private fun UserTurnBubble(turn: ChatTurnUi) {
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    turn.attachedImageLabel?.let { imgLabel ->
-                        Text(
-                            text = "Attached: $imgLabel",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = trust.onDeviceTeal,
-                        )
+                    if (turn.attachedThumbnails.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.testTag("user_turn_thumbnails_${turn.turnId}"),
+                        ) {
+                            turn.attachedThumbnails.forEachIndexed { idx, bytes ->
+                                val thumbBitmap = remember(bytes) {
+                                    bytes.takeIf { it.isNotEmpty() }?.let { raw ->
+                                        runCatching {
+                                            BitmapFactory.decodeByteArray(raw, 0, raw.size)?.asImageBitmap()
+                                        }.getOrNull()
+                                    }
+                                }
+                                if (thumbBitmap != null) {
+                                    Image(
+                                        bitmap = thumbBitmap,
+                                        contentDescription = turn.attachedLabels.getOrNull(idx) ?: "Attached image ${idx + 1}",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(RoundedCornerShape(10.dp)),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (turn.attachedLabels.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.testTag("user_turn_attached_labels_${turn.turnId}"),
+                        ) {
+                            turn.attachedLabels.forEach { label ->
+                                Surface(
+                                    shape = CircleShape,
+                                    color = trust.onDeviceContainer,
+                                    border = BorderStroke(1.dp, trust.onDeviceBorder),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = trust.onDeviceTeal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        turn.attachedImageLabel?.let { imgLabel ->
+                            Text(
+                                text = "Attached: $imgLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = trust.onDeviceTeal,
+                            )
+                        }
                     }
                     if (turn.markdownBody.isNotBlank()) {
                         Text(
@@ -1773,6 +1977,8 @@ private fun AssistantEditorialTurn(
     artifactFocusRequesters: MutableMap<String, FocusRequester>? = null,
     isSpeakingThisTurn: Boolean = false,
     onToggleSpeak: () -> Unit = {},
+    ttsSpeedLabel: String = "1.0x",
+    onCycleTtsSpeed: () -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val badgeStyle = resolveObservedSourceBadge(turn)
@@ -1940,6 +2146,28 @@ private fun AssistantEditorialTurn(
                 ) {
                     Text(if (isSpeakingThisTurn) "Stop Audio" else "Read Aloud")
                 }
+                if (isSpeakingThisTurn) {
+                    Surface(
+                        onClick = onCycleTtsSpeed,
+                        shape = CircleShape,
+                        color = trust.onDeviceContainer,
+                        border = BorderStroke(1.dp, trust.onDeviceBorder),
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("turn_tts_speed_pill_${turn.turnId}"),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = ttsSpeedLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = trust.onDeviceTeal,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1973,6 +2201,40 @@ private val HeaderAccountIcon: ImageVector by lazy {
             moveTo(5f, 19.5f)
             curveTo(5.8f, 16.3f, 8.6f, 14.5f, 12f, 14.5f)
             curveTo(15.4f, 14.5f, 18.2f, 16.3f, 19f, 19.5f)
+        }
+    }.build()
+}
+
+private val ThreadPinIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "ThreadPin",
+        defaultWidth = 20.dp,
+        defaultHeight = 20.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(
+            fill = null,
+            fillAlpha = 1f,
+            stroke = SolidColor(Color.Black),
+            strokeAlpha = 1f,
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+            strokeLineMiter = 4f,
+            pathFillType = PathFillType.NonZero,
+        ) {
+            moveTo(12f, 3.5f)
+            lineTo(14.6f, 8.8f)
+            lineTo(20.4f, 9.6f)
+            lineTo(16.2f, 13.7f)
+            lineTo(17.2f, 19.5f)
+            lineTo(12f, 16.8f)
+            lineTo(6.8f, 19.5f)
+            lineTo(7.8f, 13.7f)
+            lineTo(3.6f, 9.6f)
+            lineTo(9.4f, 8.8f)
+            close()
         }
     }.build()
 }
