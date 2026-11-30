@@ -1,11 +1,15 @@
 package com.vaultlens.android.ui
 
 import android.content.ContentResolver
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
+import androidx.core.content.FileProvider
 import com.vaultlens.core.contracts.SafeErrorCode
 import com.vaultlens.core.storage.AttachmentBlobStore
 import kotlinx.coroutines.CancellationException
@@ -20,7 +24,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.FileNotFoundException
 import java.io.FilterInputStream
 import java.io.IOException

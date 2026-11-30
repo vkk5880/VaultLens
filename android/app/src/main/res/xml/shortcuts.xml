@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="ask_local"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_ask_local_short"
+        android:shortcutLongLabel="@string/shortcut_ask_local_long"
+        android:shortcutDisabledMessage="@string/shortcut_ask_local_disabled">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.vaultlens.android"
+            android:targetClass="com.vaultlens.android.MainActivity"
+            android:data="vaultlens://shortcut/ask_local" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="new_note"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_new_note_short"
+        android:shortcutLongLabel="@string/shortcut_new_note_long"
+        android:shortcutDisabledMessage="@string/shortcut_new_note_disabled">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.vaultlens.android"
+            android:targetClass="com.vaultlens.android.MainActivity"
+            android:data="vaultlens://shortcut/new_note" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="vault"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_vault_short"
+        android:shortcutLongLabel="@string/shortcut_vault_long"
+        android:shortcutDisabledMessage="@string/shortcut_vault_disabled">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.vaultlens.android"
+            android:targetClass="com.vaultlens.android.MainActivity"
+            android:data="vaultlens://shortcut/vault" />
+    </shortcut>
+</shortcuts>
