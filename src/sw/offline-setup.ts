@@ -149,7 +149,7 @@ export class WorkspaceOnlineRuntime{
    return await controller.refreshConfig(true,combined);
   }finally{if(this.#inferenceLease===lease)await this.endInference().catch(()=>{});}
  }
- async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection,preferredModel?:string){
+ async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection,preferredModel?:string,chatOptions?:{readonly useWorkspaceData?:boolean;readonly visualTools?:import('../core/ai/chat-tools-synthesizer').VisualToolSelection}){
   const target=this.release?.target,release=this.release?.inference?.cloud;
   if(grounding&&(!release?.web||mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
   const web=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
@@ -192,7 +192,7 @@ export class WorkspaceOnlineRuntime{
    combined.addEventListener('abort',()=>{if(this.#inferenceLease===lease)void this.endInference().catch(()=>{});},{once:true});
    this.#cloud=new CloudWorkspace(this.db,this.#runtime,release,this.#adapters,controller,this.#quota);
    if(device)this.#cloud.attachDevice(device);
-   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate,parentId,regenerateUserId,web,preferredModel);
+   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate,parentId,regenerateUserId,web,preferredModel,chatOptions);
   }catch(error){if(this.#inferenceLease===lease)await this.endInference().catch(()=>{});throw error;}
  }
  editPublicQuestion(question:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.editPublic(question);}

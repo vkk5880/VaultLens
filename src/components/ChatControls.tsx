@@ -130,9 +130,7 @@ export function ChatControls({
 
   const effectiveOnlyDevice = Boolean(onlyDeviceMode && deviceSupported);
   const effectiveDeviceReady = Boolean(deviceSupported && deviceReady);
-  const lockedByStrictPending = !effectiveOnlyDevice && strictState === 'STRICT_PENDING';
-  const lockedByPrivacy =
-    lockedByStrictPending || (!effectiveOnlyDevice && !cloudAvailable && !deviceSupported);
+  const lockedByPrivacy = !effectiveOnlyDevice && !cloudAvailable && !deviceSupported;
 
   const baseModes =
     mode === 'sanitize-cloud'
@@ -157,9 +155,7 @@ export function ChatControls({
     }
     return {
       ...choice,
-      disabled:
-        choice.cloudCapable &&
-        (!cloudAvailable || effectiveOnlyDevice || strictState === 'STRICT_PENDING'),
+      disabled: Boolean(choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice)),
     };
   });
 
@@ -178,9 +174,7 @@ export function ChatControls({
   const activeMode =
     visibleModes.find(choice => choice.value === selected) ?? visibleModes[0]!;
   const lockedReason =
-    strictState === 'STRICT_PENDING'
-      ? 'Cloud routing modes disabled while Device Only verification is pending.'
-      : 'Cloud and on-device AI are unavailable in this browser environment.';
+    'Cloud and on-device AI are unavailable in this browser environment.';
 
   const serverModelOptions = serverModels.models.slice(0, 4);
   const resolvedSelectedModel =
@@ -228,8 +222,7 @@ export function ChatControls({
             disabled:
               Boolean(choice.disabled) ||
               (choice.value === 'prefer-device' && !deviceSupported) ||
-              (choice.cloudCapable &&
-                (!cloudAvailable || effectiveOnlyDevice || strictState === 'STRICT_PENDING')),
+              (choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice)),
           }))}
           onChange={event => {
             const nextValue = event.target.value;
@@ -291,24 +284,21 @@ export function ChatControls({
 
       {lockedByPrivacy ? (
         <UiBanner
-          tone={strictState === 'STRICT_PENDING' ? 'warning' : 'privacy'}
-          icon={strictState === 'STRICT_PENDING' ? 'warning' : 'shield'}
+          tone="privacy"
+          icon="shield"
           message={lockedReason}
           className="vl-mode-select__lock"
-          action={
-            strictState === 'STRICT_PENDING' && onVerifyDeviceOnly ? (
-              <UiButton
-                variant="outline"
-                icon="shield"
-                busy={verifying}
-                disabled={disabled || verifying}
-                onClick={() => void handleVerifyDeviceOnly()}
-              >
-                Verify Device Only
-              </UiButton>
-            ) : undefined
-          }
         />
+      ) : strictState === 'STRICT_PENDING' && onVerifyDeviceOnly && !effectiveOnlyDevice ? (
+        <UiButton
+          variant="outline"
+          icon="shield"
+          busy={verifying}
+          disabled={disabled || verifying}
+          onClick={() => void handleVerifyDeviceOnly()}
+        >
+          Verify Device Only
+        </UiButton>
       ) : null}
 
       {!compact ? (

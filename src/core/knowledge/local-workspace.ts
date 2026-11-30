@@ -676,7 +676,7 @@ export class LocalWorkspace {
  }
  endExportSession(){return this.online.endBackupSession();}
  refreshRoutingConfig(signal:AbortSignal){return this.openOnline('inference',signal,combined=>this.online.refreshRoutingConfig(combined));}
- async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:import('../ai/public-web-tools').GroundingSelection,preferredModel?:string){
+ async prepareCloudAI(thread:string,expected:number,text:string,mode:ComposerMode,signal:AbortSignal,media?:import('../ai/media-capability').CloudMediaSelection,aggregate?:import('../ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:import('../ai/public-web-tools').GroundingSelection,preferredModel?:string,chatOptions?:{readonly useWorkspaceData?:boolean;readonly visualTools?:import('../ai/chat-tools-synthesizer').VisualToolSelection}){
   if(grounding&&(mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
   const web=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
   return this.openOnline('inference',signal,async combined=>{
@@ -688,7 +688,7 @@ export class LocalWorkspace {
     const user=turns.find(turn=>turn.id===regenerateUserId);
     if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId||aggregate||media)throw new Error('STALE_OPERATION');
    }
-   return this.online.prepareInference(thread,expected,text,mode,combined,this.inference?.device,media,aggregate,parentId,regenerateUserId,web,preferredModel);
+   return this.online.prepareInference(thread,expected,text,mode,combined,this.inference?.device,media,aggregate,parentId,regenerateUserId,web,preferredModel,chatOptions);
   });
  }
  aggregateProposal(id:string){return this.online.aggregateProposal(id);}
@@ -901,6 +901,8 @@ export class LocalWorkspace {
    parentId?:string|null;
    regenerateUserId?:string;
    preferredModel?:string;
+   useWorkspaceData?:boolean;
+   visualTools?:import('../ai/chat-tools-synthesizer').VisualToolSelection;
    attachments?:{readonly files:readonly File[];readonly scanMode?:'none'|'scan'|undefined}|undefined;
    skipGate?:boolean|undefined;
   },
@@ -997,6 +999,10 @@ export class LocalWorkspace {
     options?.regenerateUserId,
     undefined,
     options?.preferredModel,
+    {
+     ...(options?.useWorkspaceData===undefined?{}:{useWorkspaceData:options.useWorkspaceData}),
+     ...(options?.visualTools===undefined?{}:{visualTools:options.visualTools}),
+    },
    );
    if(preview.kind!=='review'){
     throw new Error('POLICY_DENIED');
@@ -1043,9 +1049,41 @@ export class LocalWorkspace {
   if(!inference)throw new Error('MODEL_UNAVAILABLE');
   return this.withLocalAILease(signal,combined=>inference.device.prepare(combined,progress));
  }
- async answerChat(thread:string,expected:number,text:string,signal:AbortSignal,tools:boolean,onChunk?:(value:string)=>void,parentId?:string|null,regenerateUserId?:string):Promise<LocalAnswer>{
+ async answerChat(
+  thread:string,
+  expected:number,
+  text:string,
+  signal:AbortSignal,
+  tools:boolean,
+  onChunk?:(value:string)=>void,
+  parentId?:string|null,
+  regenerateUserId?:string,
+  options?:{
+   readonly useWorkspaceData?:boolean;
+   readonly visualTools?:import('../ai/chat-tools-synthesizer').VisualToolSelection;
+   readonly attachments?:readonly File[];
+  },
+ ):Promise<LocalAnswer>{
   const inference=this.inference;
   if(!inference)throw new Error('MODEL_UNAVAILABLE');
+  let effectiveText=text;
+  if(options?.attachments?.length){
+   const docBlocks:string[]=[];
+   for(const file of options.attachments){
+    if(signal.aborted||this.lifetime.signal.aborted)throw new Error('CANCELLED');
+    if(file.type.startsWith('text/')||/\.(txt|md|csv|json|ts|tsx|js|jsx|py|yml|yaml|xml|log)$/i.test(file.name)){
+     const content=(await file.text()).slice(0,12000);
+     if(signal.aborted||this.lifetime.signal.aborted)throw new Error('CANCELLED');
+     docBlocks.push(`[Attached Document: ${file.name}]\n${content}`);
+    }else{
+     docBlocks.push(`[Attached File: ${file.name} (${file.type||'binary'}, ${file.size} bytes)]`);
+    }
+   }
+   effectiveText=[text,...docBlocks].filter(Boolean).join('\n\n');
+   if(effectiveText.length>CHAT_PROMPT_LIMIT){
+    effectiveText=effectiveText.slice(0,CHAT_PROMPT_LIMIT);
+   }
+  }
   return this.withLocalAILease(signal,async combined=>{
    try{
     if(regenerateUserId!==undefined){
@@ -1053,7 +1091,10 @@ export class LocalWorkspace {
      const user=row?.metadata.kind==='chat'&&row.metadata.revision===expected?threadSchema.parse(row.payload.fields).turns.find(t=>t.id===regenerateUserId):undefined;
      if(!user||user.role!=='user'||user.text!==text||user.parentId!==parentId)throw new Error('STALE_OPERATION');
     }
-    const answer=await inference.answer(thread,expected,text,combined,tools,onChunk,parentId);
+    const answer=await inference.answer(thread,expected,effectiveText,combined,tools,onChunk,parentId,{
+     ...(options?.useWorkspaceData===undefined?{}:{useWorkspaceData:options.useWorkspaceData}),
+     ...(options?.visualTools===undefined?{}:{visualTools:options.visualTools}),
+    });
     if(combined.aborted||await readEpoch(this.db)!==answer.epoch||combined.aborted)throw new Error('STALE_OPERATION');
     // A pending mutation remains inert; saving the conversation would advance its epoch.
     if(answer.proposal){this.analyticsHandoff.clearAll();return answer;}

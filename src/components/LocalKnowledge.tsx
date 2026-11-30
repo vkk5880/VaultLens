@@ -1735,6 +1735,18 @@ export function LocalKnowledge({
                       onSelectCreatedThread={created => {
                         pendingCreatedChatIdRef.current = created.metadata.id;
                       }}
+                      onOpenWorkspace={(turnId, blockId, triggerEl) => {
+                        const targetId = pendingCreatedChatIdRef.current;
+                        if (!targetId) return;
+                        artifactTriggerRef.current = triggerEl;
+                        setInspectorOpen(false);
+                        setArtifactTarget({
+                          threadId: targetId,
+                          revision: 1,
+                          turnId,
+                          blockId,
+                        });
+                      }}
                       lockEpoch={vaultLockEpoch}
                       hideInspector
                     />

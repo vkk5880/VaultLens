@@ -657,7 +657,12 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
             className="vl-shell__split-pane"
             main={
               <div className="vl-shell__scroll">
-                <main id="workspace-main" tabIndex={-1} aria-label="VaultLens workspace">
+                <main
+                  id="workspace-main"
+                  className={active.activeSection === 'chats' ? 'vl-main--chat-full' : undefined}
+                  tabIndex={-1}
+                  aria-label="VaultLens workspace"
+                >
                   {children}
                 </main>
               </div>

@@ -31,7 +31,8 @@ import {normalizedSourceText,validateSourceLocator} from '../knowledge/provenanc
 import {authorizeResolved} from '../policy/engine';
 import {appendExchange} from '../knowledge/chats';
 import {bindOrdinaryResponseBlocks} from './chat-run';
-import type {SynthesizableWorkspaceItem} from './chat-tools-synthesizer';
+import {buildVisualToolsInstruction} from './chat-tools-synthesizer';
+import type {SynthesizableWorkspaceItem,VisualToolSelection} from './chat-tools-synthesizer';
 import type {HostRecordEvidence} from './response-evidence';
 import type {NormalRecord,ReceiptRow} from '../storage/schema';
 import {threadSchema} from '../storage/schema';
@@ -110,7 +111,7 @@ function boundApprovedSnippet(text:string,maxChars=MAX_APPROVED_SNIPPET_CHARS):{
 }
 
 type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudget;thread:string;revision:number;
- original:string;mode:PublicMode;parentId:string|null|undefined;regenerateUserId?:string;preferredModel?:string;media?:CloudMediaSelection;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession;webEvidence?:WebEvidence};
+ original:string;mode:PublicMode;parentId:string|null|undefined;regenerateUserId?:string;preferredModel?:string;useWorkspaceData?:boolean;visualTools?:VisualToolSelection;media?:CloudMediaSelection;payload?:Payload;reviewId?:string;adapterId?:string;adapter?:PreparedCloudTransport;redaction?:RedactionReviewSession;webEvidence?:WebEvidence};
 export class CloudWorkspace{
  #pending:Pending|undefined;
  #aggregate:CloudAggregateSession|undefined;
@@ -236,7 +237,7 @@ export class CloudWorkspace{
   return {independentPublic:true,nonPersonal:true,nonConfidential:true,providerTermsVerified:true,
    adapterVerified:true,dualEligible:dual,groundingVerified:false,mediaVerified:payload.attachments.length>0&&payload.config.mode==='ONLY_IN_CLOUD'&&payload.attachments.every(a=>this.release.media?.current(payload.model,a.mime)===true)};
  }
- async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal,media?:CloudMediaSelection,aggregate?:AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection,preferredModel?:string):Promise<CloudPreview>{
+ async prepare(thread:string,revision:number,question:string,mode:PublicMode,signal:AbortSignal,media?:CloudMediaSelection,aggregate?:AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection,preferredModel?:string,chatOptions?:{readonly useWorkspaceData?:boolean;readonly visualTools?:VisualToolSelection}):Promise<CloudPreview>{
   if(grounding&&(mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined||!this.release.web))throw new Error('POLICY_DENIED');
   const webSelection=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
   if(aggregate){if(media||mode!=='cloud-only'||parentId!==undefined||regenerateUserId!==undefined)throw new Error('POLICY_DENIED');return this.prepareAggregate(question,aggregate,signal,preferredModel);}
@@ -248,7 +249,7 @@ export class CloudWorkspace{
    const ctx=await this.runtime.operation('infer',120000,AbortSignal.any([signal,opening.signal]));context=ctx;
    if(this.#opening!==opening||opening.signal.aborted||ctx.signal.aborted)throw new Error('CANCELLED');
    const binding=this.runtime.binding(ctx,[]);
-   p={context:ctx,binding,budget:new InferenceBudget(ctx),thread,revision,original:question,mode,parentId,...(regenerateUserId===undefined?{}:{regenerateUserId}),...(preferredModel===undefined?{}:{preferredModel}),...(media===undefined?{}:{media})};
+   p={context:ctx,binding,budget:new InferenceBudget(ctx),thread,revision,original:question,mode,parentId,...(regenerateUserId===undefined?{}:{regenerateUserId}),...(preferredModel===undefined?{}:{preferredModel}),...(chatOptions?.useWorkspaceData===undefined?{}:{useWorkspaceData:chatOptions.useWorkspaceData}),...(chatOptions?.visualTools===undefined?{}:{visualTools:chatOptions.visualTools}),...(media===undefined?{}:{media})};
    this.#pending=p;
    const active=p;
    if(!await this.current(p)||binding.chatId!==thread)throw new Error('POLICY_DENIED');
@@ -367,12 +368,16 @@ export class CloudWorkspace{
   if(history.length>0){
    payload={...payload,history};
   }
-  const approved=await this.retrieveApprovedCloudContext(p,question,payload);
+  const approved=p.useWorkspaceData===false
+   ?{sources:[] as Source[],snippets:[] as string[],system:''}
+   :await this.retrieveApprovedCloudContext(p,question,payload);
   if(!await this.current(p)||!unchanged()||this.#sending===p)throw new Error('STALE_OPERATION');
   const useApprovedRag=approved.sources.length>0;
   p.binding=this.runtime.binding(p.context,useApprovedRag?approved.sources:[]);
-  if(useApprovedRag){
-   payload={...payload,system:approved.system,snippets:approved.snippets};
+  const toolGuidance=buildVisualToolsInstruction(p.visualTools);
+  const combinedSystem=[useApprovedRag?approved.system:'',toolGuidance].filter(Boolean).join(' ');
+  if(useApprovedRag||combinedSystem){
+   payload={...payload,...(combinedSystem?{system:combinedSystem}:{}),...(useApprovedRag?{snippets:approved.snippets}:{})};
   }
   if(media){
    const capability=this.release.media;if(!capability||mode!=='ONLY_IN_CLOUD')throw new Error('POLICY_DENIED');
@@ -645,7 +650,7 @@ export class CloudWorkspace{
        strict:'ONLINE_ALLOWED',vaultUnlocked:false,chatLocalOnly:false,humanConfirmed:true,publicReviewed:false,
        capabilityVerified:false,ciphertextVerified:false,ciphertextOptIn:false}},m,effective,op==='write'?'mutate':'local-read').allowed});
      const effectiveQuestion=p.mode==='sanitize-cloud'?p.original:p.payload!.query;
-     let blockOptions:Parameters<typeof bindOrdinaryResponseBlocks>[3]={question:effectiveQuestion};
+     let blockOptions:Parameters<typeof bindOrdinaryResponseBlocks>[3]={question:effectiveQuestion,...(p.visualTools?{forceTools:p.visualTools}:{})};
      if(p.binding.sources.length>0){
       const records=new Map<string,HostRecordEvidence>();
       const items:SynthesizableWorkspaceItem[]=[];
@@ -672,7 +677,7 @@ export class CloudWorkspace{
         vaultProtected:false,
        });
       }
-      blockOptions={question:effectiveQuestion,items,allowedSources:p.binding.sources,records};
+      blockOptions={question:effectiveQuestion,items,allowedSources:p.binding.sources,records,...(p.visualTools?{forceTools:p.visualTools}:{})};
      }
      if(!await this.current(p)||!guard.current(ctx))throw new Error('STALE_OPERATION');
      const blocks=p.payload!.purpose==='inference'?bindOrdinaryResponseBlocks(ctx,rawForBlocks,blockObserved,blockOptions):undefined;

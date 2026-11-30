@@ -191,12 +191,11 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
       const chatRegion = host.querySelector('section[aria-label="Local chat history"]');
       expect(chatRegion).not.toBeNull();
       expect(host.querySelector('[aria-label="Chat starter prompts"]')).not.toBeNull();
-      const policyGroup = host.querySelector('[aria-label="Chat privacy and sync settings"]');
-      expect(policyGroup).not.toBeNull();
-      expect(policyGroup?.textContent).toContain('AI: Only Nano 4');
-      expect(policyGroup?.textContent).toContain('AI: Any Model');
-      expect(policyGroup?.textContent).toContain('Sync: Local');
-      expect(policyGroup?.textContent).toContain('Sync: Encrypted Cloud');
+      const togglesGroup = host.querySelector('[aria-label="Chat data, scan, and sync toggles"]');
+      expect(togglesGroup).not.toBeNull();
+      expect(togglesGroup?.textContent).toContain('Saved data');
+      expect(togglesGroup?.textContent).toContain('Scan docs');
+      expect(togglesGroup?.textContent).toContain('Encrypted sync');
 
       const textarea = host.querySelector('textarea') as HTMLTextAreaElement;
       expect(textarea).not.toBeNull();
@@ -207,18 +206,18 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
       expect(workspace.loadDraft).not.toHaveBeenCalled();
       expect(workspace.draft).not.toHaveBeenCalled();
 
-      // Typing draft and choosing 2-axis privacy policy still does NOT materialize the thread
+      // Typing draft and toggling Encrypted sync switch still does NOT materialize the thread
       await act(async () => {
         setTextareaValue(textarea, '# Summarize my Q3 launch notes and next steps');
       });
 
-      const encryptedSyncBtn = Array.from(
-        policyGroup!.querySelectorAll('button'),
-      ).find(btn => btn.textContent?.includes('Sync: Encrypted Cloud'))!;
+      const encryptedSyncSwitch = Array.from(
+        togglesGroup!.querySelectorAll<HTMLInputElement>('input[role="switch"]'),
+      ).find(input => input.closest('label')?.textContent?.includes('Encrypted sync'))!;
       await act(async () => {
-        encryptedSyncBtn.click();
+        encryptedSyncSwitch.click();
       });
-      expect(encryptedSyncBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(encryptedSyncSwitch.checked).toBe(true);
       expect(workspace.newChat).not.toHaveBeenCalled();
       expect(workspace.loadDraft).not.toHaveBeenCalled();
       expect(workspace.draft).not.toHaveBeenCalled();
@@ -251,6 +250,10 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
         expect.any(Function),
         null,
         undefined,
+        {
+          useWorkspaceData: false,
+          visualTools: { diagram: false, graph: false, table: false },
+        },
       );
       expect(autoNameRecord).toHaveBeenCalledTimes(1);
       expect(autoNameRecord).toHaveBeenCalledWith(
@@ -622,8 +625,7 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
 
       const routingSelect = host.querySelector<HTMLSelectElement>('select')!;
       expect(routingSelect).not.toBeNull();
-      expect(routingSelect.disabled).toBe(true);
-      expect(host.textContent).toContain('Cloud routing modes disabled while Device Only');
+      expect(routingSelect.disabled).toBe(false);
       expect(host.querySelector('[aria-label="Optional reviewed cloud inference"]')).toBeNull();
 
       const useCloudBtn = Array.from(host.querySelectorAll('button')).find(btn =>

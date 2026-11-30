@@ -46,7 +46,8 @@ import {
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
 import { UiPasswordInput, UiTextarea } from './UiField';
 import { UiBanner, UiMenu, UiToastStatus } from './UiFeedback';
-import { UiChip, UiStatusPill } from './UiStatus';
+import { UiChip, UiStatusPill, UiSwitch } from './UiStatus';
+import type { VisualToolSelection } from '../core/ai/chat-tools-synthesizer';
 import type { VaultAskTarget } from './VaultRecords';
 import './chat.css';
 
@@ -294,6 +295,8 @@ interface DirectCloudSendOptions {
   readonly regenerateUserId?: string | undefined;
   readonly mode?: ComposerMode | undefined;
   readonly preferredModel?: string | undefined;
+  readonly useWorkspaceData?: boolean | undefined;
+  readonly visualTools?: VisualToolSelection | undefined;
   readonly attachments?:
     | {
         readonly files: readonly File[];
@@ -503,6 +506,11 @@ export function LocalChat({
   const [partial, setPartial] = useState('');
   const [setup, setSetup] = useState(false);
   const [tools, setTools] = useState(false);
+  const [visualTools, setVisualTools] = useState<{
+    graph: boolean;
+    diagram: boolean;
+    table: boolean;
+  }>({ graph: false, diagram: false, table: false });
   const [proposal, setProposal] = useState<MutationPreview | null>(null);
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const [returningLocal, setReturningLocal] = useState(false);
@@ -940,15 +948,14 @@ export function LocalChat({
     hasNano4 && (workspace.aiAvailable || workspace.localSynthesisAvailable === true);
   const normalizedMode: ComposerMode =
     !hasNano4 && mode === 'prefer-device' ? 'auto' : mode;
-  const cloudRoutingPermitted =
-    Boolean(workspace.cloudAIAvailable) && (strict !== 'STRICT_PENDING' || cloudActive);
+  const cloudRoutingPermitted = Boolean(workspace.cloudAIAvailable);
   const effectiveMode: ComposerMode = onlyDeviceMode
     ? normalizedMode === 'auto'
       ? 'auto'
       : 'prefer-device'
     : cloudRoutingPermitted
       ? normalizedMode
-      : !hasNano4 || strict === 'STRICT_PENDING'
+      : !hasNano4
         ? 'auto'
         : normalizedMode === 'prefer-device'
           ? 'prefer-device'
@@ -966,8 +973,7 @@ export function LocalChat({
     effectiveMode === 'auto' &&
     (!nano4Ready || hasAttachments) &&
     !onlyDeviceMode &&
-    Boolean(workspace.cloudAIAvailable) &&
-    strict !== 'STRICT_PENDING';
+    Boolean(workspace.cloudAIAvailable);
 
   const localRoute = autoCloudFallback
     ? false
@@ -980,25 +986,26 @@ export function LocalChat({
         !onlyDeviceMode && Boolean(workspace.cloudAIAvailable),
       );
   const selectedParent = visible.at(-1)?.id ?? null;
+  const canSwitchToDevice =
+    strict !== 'ONLINE_ALLOWED' || typeof workspace.enforceDeviceOnly === 'function';
   const localReady =
     localRoute &&
     ready &&
     (nano4Ready || (onlyDeviceMode && workspace.localSynthesisAvailable === true)) &&
-    strict !== 'ONLINE_ALLOWED' &&
+    canSwitchToDevice &&
     hostIdle;
   const canAnswerLocallyNow =
     canAnswerLocally &&
     ready &&
     (nano4Ready || workspace.localSynthesisAvailable === true) &&
-    strict !== 'ONLINE_ALLOWED' &&
+    canSwitchToDevice &&
     hostIdle;
   const hasDirectCloudApi =
     typeof (workspace as unknown as WorkspaceExtendedChatApi).sendDirectCloudChat === 'function';
   const isCloudRoute =
     !onlyDeviceMode &&
     !localRoute &&
-    Boolean(workspace.cloudAIAvailable) &&
-    strict !== 'STRICT_PENDING';
+    Boolean(workspace.cloudAIAvailable);
   const isDirectCloudMode =
     isCloudRoute &&
     hasDirectCloudApi &&
@@ -1271,6 +1278,11 @@ export function LocalChat({
       const desiredPolicy = policyChoice;
       const desiredSync = syncChoice;
 
+      if (strict === 'ONLINE_ALLOWED' && typeof workspace.enforceDeviceOnly === 'function') {
+        await workspace.enforceDeviceOnly();
+        if (!current()) return;
+      }
+
       if (isEphemeral) {
         const materialized = await materializeThread(question);
         if (!current()) return;
@@ -1279,18 +1291,44 @@ export function LocalChat({
         usedFallbackNewChat = materialized.usedFallbackNewChat;
       }
 
-      const answer = await workspace.answerChat(
-        targetId,
-        targetRevision,
-        question,
-        controller.signal,
-        toolsOverride ?? tools,
-        value => {
-          if (current()) setPartial(old => appendChatPreview(old, value));
-        },
-        parentId,
-        regenerateUserId,
-      );
+      const effectiveUseWorkspaceData = toolsOverride ?? tools;
+      const hasCustomLocalOptions =
+        !effectiveUseWorkspaceData ||
+        visualTools.graph ||
+        visualTools.diagram ||
+        visualTools.table ||
+        attachedFiles.length > 0;
+
+      const answer = hasCustomLocalOptions
+        ? await workspace.answerChat(
+            targetId,
+            targetRevision,
+            question,
+            controller.signal,
+            effectiveUseWorkspaceData,
+            value => {
+              if (current()) setPartial(old => appendChatPreview(old, value));
+            },
+            parentId,
+            regenerateUserId,
+            {
+              useWorkspaceData: effectiveUseWorkspaceData,
+              visualTools,
+              ...(attachedFiles.length > 0 ? { attachments: attachedFiles } : {}),
+            },
+          )
+        : await workspace.answerChat(
+            targetId,
+            targetRevision,
+            question,
+            controller.signal,
+            effectiveUseWorkspaceData,
+            value => {
+              if (current()) setPartial(old => appendChatPreview(old, value));
+            },
+            parentId,
+            regenerateUserId,
+          );
       if (!current()) return;
       if (answer.proposal) {
         setProposal(answer.proposal);
@@ -1299,6 +1337,7 @@ export function LocalChat({
         pendingFirstTurnRef.current = null;
         draftDirtyForRev.current = false;
         setDraft('');
+        if (attachedFiles.length > 0) setAttachedFiles([]);
         setFork(null);
         setBranchTip(null);
         onClearFollowUpRef.current?.();
@@ -1429,6 +1468,8 @@ export function LocalChat({
             regenerateUserId: options.regenerateUserId,
             mode: sendMode,
             preferredModel,
+            useWorkspaceData: tools,
+            visualTools,
             attachments: options.attachments,
             skipGate: options.skipGate,
           };
@@ -2119,14 +2160,14 @@ export function LocalChat({
       blocked ||
       !localReady ||
       !canAnswerLocally ||
-      !draft.trim() ||
-      draft.length > CHAT_PROMPT_LIMIT
+      !hasSendableInput ||
+      effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
     ) {
       return;
     }
     event.preventDefault();
     void ask(
-      draft,
+      effectiveDraftPrompt,
       fork ? fork.parentId : selectedParent === last?.id ? undefined : selectedParent,
       fork?.regenerateUserId,
     );
@@ -2283,24 +2324,16 @@ export function LocalChat({
 
   const handleMainToolAction = (action: (typeof MAIN_CHAT_TOOL_ACTIONS)[number]) => {
     if (blocked || !ready) return;
-    if (action.id === 'workspace-rag' && workspace.aiAvailable) {
+    if (action.id === 'workspace-rag') {
       setTools(prev => !prev);
-      if (draft.trim()) {
-        composerTextareaRef.current?.focus();
-        return;
-      }
-    } else if (workspace.aiAvailable && !tools) {
-      setTools(true);
+      composerTextareaRef.current?.focus();
+      return;
     }
-    if (!draft.trim()) {
-      updateDraft(action.emptyPrompt);
-    } else if (
-      action.appendHint &&
-      !draft.toLocaleLowerCase().includes(action.appendHint.toLocaleLowerCase())
-    ) {
-      updateDraft(`${draft.trimEnd()}\n\n${action.appendHint}`.slice(0, CHAT_DRAFT_LIMIT));
+    if (action.id === 'graph' || action.id === 'table' || action.id === 'diagram') {
+      const toolKey = action.id;
+      setVisualTools(prev => ({ ...prev, [toolKey]: !prev[toolKey] }));
+      composerTextareaRef.current?.focus();
     }
-    composerTextareaRef.current?.focus();
   };
 
   const handleToggleLiveChat = () => {
@@ -2957,87 +2990,39 @@ export function LocalChat({
           )}
 
           <div
-            className="vl-composer__policy-bar"
+            className="vl-composer__toggles"
             role="group"
-            aria-label="Chat privacy and sync settings"
+            aria-label="Chat data, scan, and sync toggles"
           >
-            <div
-              className="vl-composer__policy-axis"
-              role="group"
-              aria-label="Chat AI model access"
-            >
-              <button
-                type="button"
-                className={
-                  activeChatTwoAxis.aiAccess === 'NANO_ONLY'
-                    ? 'vl-chip vl-selected vl-composer__policy-pill'
-                    : 'vl-chip vl-composer__policy-pill'
-                }
-                aria-pressed={activeChatTwoAxis.aiAccess === 'NANO_ONLY'}
-                disabled={blocked || policySaving}
-                onClick={() =>
-                  void handleTwoAxisPolicyChange('NANO_ONLY', activeChatTwoAxis.syncMode)
-                }
-              >
-                <UiIcon name="shield" size={14} />
-                <span>AI: Only Nano 4</span>
-              </button>
-              <button
-                type="button"
-                className={
-                  activeChatTwoAxis.aiAccess === 'ANY_MODEL'
-                    ? 'vl-chip vl-selected vl-composer__policy-pill'
-                    : 'vl-chip vl-composer__policy-pill'
-                }
-                aria-pressed={activeChatTwoAxis.aiAccess === 'ANY_MODEL'}
-                disabled={blocked || policySaving}
-                onClick={() =>
-                  void handleTwoAxisPolicyChange('ANY_MODEL', activeChatTwoAxis.syncMode)
-                }
-              >
-                <UiIcon name="cloud" size={14} />
-                <span>AI: Any Model</span>
-              </button>
-            </div>
-
-            <div
-              className="vl-composer__policy-axis"
-              role="group"
-              aria-label="Chat sync privacy"
-            >
-              <button
-                type="button"
-                className={
-                  activeChatTwoAxis.syncMode === 'LOCAL_ONLY'
-                    ? 'vl-chip vl-selected vl-composer__policy-pill'
-                    : 'vl-chip vl-composer__policy-pill'
-                }
-                aria-pressed={activeChatTwoAxis.syncMode === 'LOCAL_ONLY'}
-                disabled={blocked || policySaving}
-                onClick={() =>
-                  void handleTwoAxisPolicyChange(activeChatTwoAxis.aiAccess, 'LOCAL_ONLY')
-                }
-              >
-                <UiIcon name="lock" size={14} />
-                <span>Sync: Local</span>
-              </button>
-              <button
-                type="button"
-                className={
-                  activeChatTwoAxis.syncMode === 'ENCRYPTED_CLOUD'
-                    ? 'vl-chip vl-selected vl-composer__policy-pill'
-                    : 'vl-chip vl-composer__policy-pill'
-                }
-                aria-pressed={activeChatTwoAxis.syncMode === 'ENCRYPTED_CLOUD'}
-                disabled={blocked || policySaving}
-                onClick={() =>
-                  void handleTwoAxisPolicyChange(activeChatTwoAxis.aiAccess, 'ENCRYPTED_CLOUD')
-                }
-              >
-                <UiIcon name="cloud" size={14} />
-                <span>Sync: Encrypted Cloud</span>
-              </button>
-            </div>
+            <UiSwitch
+              label="Saved data"
+              checked={tools}
+              disabled={!ready || blocked}
+              onCheckedChange={setTools}
+              className="vl-composer__switch"
+            />
+            <UiSwitch
+              label="Scan docs"
+              checked={docScanMode === 'scan'}
+              disabled={!ready || blocked}
+              onCheckedChange={checked => {
+                docScanTouchedRef.current = true;
+                setDocScanMode(checked ? 'scan' : 'none');
+              }}
+              className="vl-composer__switch"
+            />
+            <UiSwitch
+              label="Encrypted sync"
+              checked={syncChoice === 'CIPHERTEXT_OPT_IN'}
+              disabled={blocked || policySaving}
+              onCheckedChange={checked =>
+                void handleTwoAxisPolicyChange(
+                  activeChatTwoAxis.aiAccess,
+                  checked ? 'ENCRYPTED_CLOUD' : 'LOCAL_ONLY',
+                )
+              }
+              className="vl-composer__switch"
+            />
           </div>
 
           <div
@@ -3060,62 +3045,31 @@ export function LocalChat({
                 <span>Attach doc</span>
               </button>
 
-              <div
-                className="vl-composer__scan-pills"
-                role="group"
-                aria-label="Document attachment send mode"
-              >
-                <button
-                  type="button"
-                  className={
-                    docScanMode === 'none'
-                      ? 'vl-chip vl-selected vl-composer__scan-pill'
-                      : 'vl-chip vl-composer__scan-pill'
-                  }
-                  aria-pressed={docScanMode === 'none'}
-                  disabled={!ready || blocked}
-                  onClick={() => {
-                    docScanTouchedRef.current = true;
-                    setDocScanMode('none');
-                  }}
-                >
-                  <span>Send directly</span>
-                </button>
-                <button
-                  type="button"
-                  className={
-                    docScanMode === 'scan'
-                      ? 'vl-chip vl-selected vl-composer__scan-pill'
-                      : 'vl-chip vl-composer__scan-pill'
-                  }
-                  aria-pressed={docScanMode === 'scan'}
-                  disabled={!ready || blocked}
-                  onClick={() => {
-                    docScanTouchedRef.current = true;
-                    setDocScanMode('scan');
-                  }}
-                >
-                  <span>Scan first</span>
-                </button>
-              </div>
-
-              {MAIN_CHAT_TOOL_ACTIONS.map(action => (
-                <button
-                  key={action.id}
-                  type="button"
-                  aria-pressed={action.id === 'workspace-rag' ? tools : undefined}
-                  className={
-                    action.id === 'workspace-rag' && tools
-                      ? 'vl-chip vl-selected vl-composer__tool-action'
-                      : 'vl-chip vl-composer__tool-action'
-                  }
-                  disabled={!ready || blocked}
-                  onClick={() => handleMainToolAction(action)}
-                >
-                  <UiIcon name={action.icon} size={14} />
-                  <span>{action.label}</span>
-                </button>
-              ))}
+              {MAIN_CHAT_TOOL_ACTIONS.filter(action => action.id !== 'workspace-rag').map(
+                action => {
+                  const isActive =
+                    action.id === 'graph' || action.id === 'table' || action.id === 'diagram'
+                      ? visualTools[action.id]
+                      : false;
+                  return (
+                    <button
+                      key={action.id}
+                      type="button"
+                      aria-pressed={isActive}
+                      className={
+                        isActive
+                          ? 'vl-chip vl-selected vl-composer__tool-action'
+                          : 'vl-chip vl-composer__tool-action'
+                      }
+                      disabled={!ready || blocked}
+                      onClick={() => handleMainToolAction(action)}
+                    >
+                      <UiIcon name={action.icon} size={14} />
+                      <span>{action.label}</span>
+                    </button>
+                  );
+                },
+              )}
 
               <div className="vl-composer__voice-inline">
                 <VoiceControls
@@ -3177,6 +3131,14 @@ export function LocalChat({
                 onChange={nextMode => {
                   modeTouchedRef.current = true;
                   setMode(nextMode);
+                  if (nextMode === 'prefer-device' && activeChatTwoAxis.aiAccess !== 'NANO_ONLY') {
+                    void handleTwoAxisPolicyChange('NANO_ONLY', activeChatTwoAxis.syncMode);
+                  } else if (
+                    nextMode !== 'prefer-device' &&
+                    activeChatTwoAxis.aiAccess === 'NANO_ONLY'
+                  ) {
+                    void handleTwoAxisPolicyChange('ANY_MODEL', activeChatTwoAxis.syncMode);
+                  }
                 }}
                 onVerifyDeviceOnly={canVerifyDeviceOnly ? handleReturnToDeviceOnly : undefined}
               />
@@ -3224,15 +3186,6 @@ export function LocalChat({
             </div>
 
             <div className="vl-composer__right">
-              <UiButton
-                variant="outline"
-                icon="check"
-                disabled={!canSaveChatNow}
-                onClick={handleSaveChat}
-              >
-                Save chat
-              </UiButton>
-
               <UiMenu
                 label="More actions"
                 triggerVariant="outline"
@@ -3328,11 +3281,14 @@ export function LocalChat({
                   variant="primary"
                   icon="shield"
                   disabled={
-                    blocked || !localReady || !draft.trim() || draft.length > CHAT_PROMPT_LIMIT
+                    blocked ||
+                    !localReady ||
+                    !hasSendableInput ||
+                    effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
                   }
                   onClick={() =>
                     void ask(
-                      draft,
+                      effectiveDraftPrompt,
                       fork
                         ? fork.parentId
                         : selectedParent === last?.id

@@ -17,7 +17,7 @@ import {
  sanitizeSafeDescriptorText,
  synthesizeChatToolProposals,
 } from './chat-tools-synthesizer';
-import type {SynthesizableWorkspaceItem} from './chat-tools-synthesizer';
+import type {SynthesizableWorkspaceItem,VisualToolSelection} from './chat-tools-synthesizer';
 
 const finalSchema=z.object({text:z.string().max(CHAT_RESPONSE_BYTES).refine(text=>new TextEncoder().encode(text).length<=CHAT_RESPONSE_BYTES),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.string().max(64),blocked:z.boolean(),elapsedMs:z.number().int().nonnegative()}).strict();
@@ -37,6 +37,7 @@ export interface OrdinaryBlockBindOptions{
  readonly records?:ReadonlyMap<string,HostRecordEvidence>|Readonly<Record<string,HostRecordEvidence>>;
  readonly citations?:ReadonlyMap<string,Source>|Readonly<Record<string,Source>>;
  readonly toolResults?:ReadonlyMap<string,HostCapturedToolResult>|Readonly<Record<string,HostCapturedToolResult>>;
+ readonly forceTools?:VisualToolSelection;
 }
 
 /** Parse and bind inert illustrative or grounded response blocks for ordinary chat inference. */
@@ -54,6 +55,7 @@ export function bindOrdinaryResponseBlocks(
   ...(options?.records?{records:options.records}:{}),
   ...(options?.allowedSources?{allowedSources:options.allowedSources}:{}),
   ...(options?.citations?{existingCitations:options.citations}:{}),
+  ...(options?.forceTools?{forceTools:options.forceTools}:{}),
   existingProposals:presentation.proposals,
  });
  const mergedCitations=new Map<string,Source>(synthesized.citations);

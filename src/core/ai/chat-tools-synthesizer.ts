@@ -43,6 +43,27 @@ export interface SynthesizableWorkspaceItem {
   readonly sheetPreview?: HostSheetPreview;
 }
 
+export interface VisualToolSelection {
+  readonly graph?: boolean;
+  readonly diagram?: boolean;
+  readonly table?: boolean;
+}
+
+export function buildVisualToolsInstruction(tools?: VisualToolSelection): string {
+  if (!tools) return '';
+  const parts: string[] = [];
+  if (tools.graph) {
+    parts.push('Include labeled numeric values or a markdown table so a chart can be rendered.');
+  }
+  if (tools.table) {
+    parts.push('Present structured comparisons or lists as a clean markdown table.');
+  }
+  if (tools.diagram) {
+    parts.push('Include a fenced ```mermaid diagram block illustrating the flow or structure.');
+  }
+  return parts.join(' ');
+}
+
 export interface SynthesizeChatToolsInput {
   readonly question: string;
   readonly responseText?: string;
@@ -53,6 +74,7 @@ export interface SynthesizeChatToolsInput {
   readonly allowedSources?: readonly Source[];
   readonly existingCitations?: ReadonlyMap<string, Source> | Readonly<Record<string, Source>>;
   readonly existingProposals?: readonly ResponseBlockProposal[];
+  readonly forceTools?: VisualToolSelection;
 }
 
 export interface SynthesizedChatToolsResult {
@@ -697,12 +719,13 @@ export function synthesizeChatToolProposals(
   }
 
   const existingKinds = new Set((input.existingProposals ?? []).map(p => p.kind));
-  const wantChart = CHART_INTENT_RE.test(question);
+  const wantChart = CHART_INTENT_RE.test(question) || Boolean(input.forceTools?.graph);
   const wantTable =
     TABLE_EXPLICIT_RE.test(question) ||
+    Boolean(input.forceTools?.table) ||
     (items.length >= 2 && TABLE_MULTI_ITEM_RE.test(question));
   const wantMetrics = METRIC_INTENT_RE.test(question);
-  const wantDiagram = DIAGRAM_INTENT_RE.test(question);
+  const wantDiagram = DIAGRAM_INTENT_RE.test(question) || Boolean(input.forceTools?.diagram);
 
   const synthesized: ResponseBlockProposal[] = [];
   const points = wantChart || wantMetrics ? collectChartPoints(items, responseText) : [];
