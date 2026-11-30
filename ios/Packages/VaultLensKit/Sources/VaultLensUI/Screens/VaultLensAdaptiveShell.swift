@@ -18,10 +18,10 @@ public enum AdaptiveShellLayoutMode: String, Codable, CaseIterable, Sendable, Eq
 
 /// Root adaptive workspace shell for VaultLens on iOS & iPadOS:
 /// - **Compact (`iPhone` / compact split-view)**: 5-tab `TabView` (`Chat`, `Knowledge`, `Vault`, `Sync`, `Settings`)
-///   with sheet presentations for `ArtifactWorkspace`, `MarkdownNoteEditorScreen`, `SanitizeConsentSheet`,
-///   `ExecutionInspectorSheet`, and `SourceViewerSheet`.
-/// - **Regular (`iPad` landscape / regular split-view)**: `NavigationSplitView` sidebar + detail workspace +
-///   optional trailing `ArtifactWorkspace` `.inspector` column.
+///   with sheet presentations for `FirstTimeSetupWizardSheet`, `ArtifactWorkspace`, `MarkdownNoteEditorScreen`,
+///   `SanitizeConsentSheet`, `ExecutionInspectorSheet`, and `SourceViewerSheet`.
+/// - **Regular (`iPad` landscape / regular split-view)**: `NavigationSplitView` sidebar (including Google Sign-In /
+///   Profile row) + detail workspace + optional trailing `ArtifactWorkspace` `.inspector` column.
 public struct VaultLensAdaptiveShell: View {
     @Environment(\.horizontalSizeClass) private var environmentHorizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
@@ -74,6 +74,25 @@ public struct VaultLensAdaptiveShell: View {
         return viewModel.messages.last(where: { !$0.isUser && !$0.richArtifacts.isEmpty })?.observedSource ?? .onDevice
     }
 
+    private var sidebarProfileInitial: String {
+        let source = viewModel.syncScopeState.displayName
+            ?? viewModel.syncScopeState.email
+            ?? "G"
+        return source.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "G"
+    }
+
+    private var sidebarProfilePrimaryLabel: String {
+        if let name = viewModel.syncScopeState.displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        if let email = viewModel.syncScopeState.email?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !email.isEmpty {
+            return email
+        }
+        return "Google Account"
+    }
+
     public var body: some View {
         VaultLensTheme(preference: viewModel.themePreference) {
             Group {
@@ -83,6 +102,58 @@ public struct VaultLensAdaptiveShell: View {
                 case .regularSplitView:
                     regularSplitShell
                 }
+            }
+            .sheet(
+                isPresented: $viewModel.isSetupWizardPresented,
+                onDismiss: {
+                    viewModel.completeOrSkipSetupWizard()
+                }
+            ) {
+                FirstTimeSetupWizardSheet(
+                    isDeviceOnly: viewModel.isDeviceOnly,
+                    emergencyLocalOnly: viewModel.emergencyLocalOnly,
+                    onDeviceAiStatus: viewModel.onDeviceAiStatus,
+                    routingSnapshot: viewModel.routingSnapshot,
+                    selectedCloudModelId: viewModel.selectedCloudModelId,
+                    isGoogleSignedIn: viewModel.syncScopeState.isSignedIn,
+                    googleAccountLabel: viewModel.syncScopeState.accountLabel,
+                    isSyncOptIn: viewModel.syncScopeState.normalSyncOptIn,
+                    isVaultSetupComplete: viewModel.isVaultSetupComplete,
+                    biometryKind: viewModel.biometryKind,
+                    isBiometricUnlockAvailable: viewModel.isBiometricUnlockAvailable,
+                    themePreference: viewModel.themePreference,
+                    statusMessage: viewModel.settingsStatusMessage ?? viewModel.syncStatusMessage,
+                    onToggleDeviceOnly: { enabled in
+                        viewModel.setDeviceOnly(enabled)
+                    },
+                    onSelectCloudModel: { modelId in
+                        viewModel.selectedCloudModelId = modelId
+                    },
+                    onSignInWithGoogle: {
+                        let presenter = SyncHubScreen.activeRootViewController()
+                        Task { @MainActor in
+                            await viewModel.signInWithGoogleFromTopBar(presentingViewController: presenter)
+                        }
+                    },
+                    onSignOutGoogle: {
+                        viewModel.signOutOfSync()
+                    },
+                    onToggleSyncOptIn: { enabled in
+                        viewModel.setNormalSyncOptIn(enabled)
+                    },
+                    onSetupVault: { passphrase, enrollBiometrics in
+                        try viewModel.setupAndUnlockVault(
+                            passphrase: passphrase,
+                            enrollBiometrics: enrollBiometrics
+                        )
+                    },
+                    onSelectTheme: { preference in
+                        viewModel.setThemePreference(preference)
+                    },
+                    onSkipOrFinish: {
+                        viewModel.completeOrSkipSetupWizard()
+                    }
+                )
             }
             .sheet(item: $viewModel.activeNoteDraft) { draft in
                 MarkdownNoteEditorScreen(
@@ -101,6 +172,8 @@ public struct VaultLensAdaptiveShell: View {
                     originalPrompt: consent.originalPrompt,
                     redactionResult: consent.redactionResult,
                     targetModelName: consent.targetModelName,
+                    isProtectedSourceRedaction: consent.isProtectedSourceRedaction,
+                    protectedSourceLabel: consent.protectedSourceLabel,
                     onSendRedacted: { approvedPrompt in
                         viewModel.approvePendingRedaction(approvedPrompt)
                     },
@@ -263,7 +336,11 @@ public struct VaultLensAdaptiveShell: View {
         List {
             Section {
                 sidebarPostureCard(trust: trust)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8))
+                    .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 4, trailing: 8))
+                    .listRowBackground(Color.clear)
+
+                sidebarGoogleAccountCard(trust: trust)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 6, trailing: 8))
                     .listRowBackground(Color.clear)
             }
 
@@ -390,6 +467,101 @@ public struct VaultLensAdaptiveShell: View {
             }
         }
         .listStyle(.sidebar)
+    }
+
+    @ViewBuilder
+    private func sidebarGoogleAccountCard(trust: TrustColors) -> some View {
+        if viewModel.syncScopeState.isSignedIn {
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.selectedTab = .sync
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(sidebarProfileInitial)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color.white)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                Circle()
+                                    .fill(viewModel.isDeviceOnly ? trust.safetyGreen : trust.cloudBlue)
+                            )
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(sidebarProfilePrimaryLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(trust.primaryInk)
+                                .lineLimit(1)
+
+                            Text(
+                                viewModel.syncScopeState.normalSyncOptIn
+                                    ? "E2EE Sync Active"
+                                    : (viewModel.syncScopeState.email ?? "Tap for Sync Hub")
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(trust.secondaryInk)
+                            .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Google profile: \(sidebarProfilePrimaryLabel). Open Sync Hub.")
+
+                Button(role: .destructive) {
+                    viewModel.signOutOfSync()
+                } label: {
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(trust.secondaryInk)
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Sign out of Google")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(trust.surfaceCard)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(trust.outlineSubtle, lineWidth: 1)
+            )
+        } else {
+            Button {
+                let presenter = SyncHubScreen.activeRootViewController()
+                Task { @MainActor in
+                    await viewModel.signInWithGoogleFromTopBar(presentingViewController: presenter)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.crop.circle.badge.plus")
+                        .font(.caption.weight(.semibold))
+                    Text("Sign in with Google")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.bold))
+                }
+                .foregroundStyle(trust.cloudBlue)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(trust.cloudBlueContainer)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(trust.cloudBlueBorder, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.emergencyLocalOnly)
+            .accessibilityLabel("Sign in with Google")
+        }
     }
 
     @ViewBuilder
@@ -520,6 +692,29 @@ public struct VaultLensAdaptiveShell: View {
             },
             onSelectLocalSource: { sourceId in
                 viewModel.openSourceById(sourceId)
+            },
+            attachedDocument: $viewModel.attachedDocument,
+            selectedCloudModelId: $viewModel.selectedCloudModelId,
+            groundedSearchEnabled: $viewModel.groundedSearchEnabled,
+            onDeviceAiStatus: viewModel.onDeviceAiStatus,
+            cloudModelChoices: viewModel.cloudModelChoices,
+            isGoogleSignedIn: viewModel.syncScopeState.isSignedIn,
+            googleUserDisplayName: viewModel.syncScopeState.displayName,
+            googleUserEmail: viewModel.syncScopeState.email,
+            onGoogleSignIn: {
+                let presenter = SyncHubScreen.activeRootViewController()
+                Task { @MainActor in
+                    await viewModel.signInWithGoogleFromTopBar(presentingViewController: presenter)
+                }
+            },
+            onGoogleSignOut: {
+                viewModel.signOutOfSync()
+            },
+            onOpenSyncHub: {
+                viewModel.selectedTab = .sync
+            },
+            onAttachDocumentData: { data, fileName in
+                viewModel.attachDocumentForChat(data: data, fileName: fileName)
             }
         )
     }
@@ -652,6 +847,38 @@ public extension HybridChatScreen {
             },
             onSelectLocalSource: { sourceId in
                 viewModel.openSourceById(sourceId)
+            },
+            attachedDocument: Binding(
+                get: { viewModel.attachedDocument },
+                set: { viewModel.attachedDocument = $0 }
+            ),
+            selectedCloudModelId: Binding(
+                get: { viewModel.selectedCloudModelId },
+                set: { viewModel.selectedCloudModelId = $0 }
+            ),
+            groundedSearchEnabled: Binding(
+                get: { viewModel.groundedSearchEnabled },
+                set: { viewModel.groundedSearchEnabled = $0 }
+            ),
+            onDeviceAiStatus: viewModel.onDeviceAiStatus,
+            cloudModelChoices: viewModel.cloudModelChoices,
+            isGoogleSignedIn: viewModel.syncScopeState.isSignedIn,
+            googleUserDisplayName: viewModel.syncScopeState.displayName,
+            googleUserEmail: viewModel.syncScopeState.email,
+            onGoogleSignIn: {
+                let presenter = SyncHubScreen.activeRootViewController()
+                Task { @MainActor in
+                    await viewModel.signInWithGoogleFromTopBar(presentingViewController: presenter)
+                }
+            },
+            onGoogleSignOut: {
+                viewModel.signOutOfSync()
+            },
+            onOpenSyncHub: {
+                viewModel.selectedTab = .sync
+            },
+            onAttachDocumentData: { data, fileName in
+                viewModel.attachDocumentForChat(data: data, fileName: fileName)
             }
         )
     }
@@ -699,6 +926,9 @@ public extension KnowledgeBrowserScreen {
             },
             onAskAiAboutRecord: { record in
                 viewModel.askAiAboutRecord(record)
+            },
+            onImportDocumentWithPolicy: { data, fileName, policy in
+                _ = try? viewModel.ingestDocumentData(data, fileName: fileName, egressPolicy: policy)
             }
         )
     }
@@ -877,6 +1107,24 @@ public extension SettingsScreen {
             },
             onWipeAllLocalData: {
                 viewModel.wipeAllLocalWorkspaceData()
+            },
+            selectedCloudModelId: viewModel.selectedCloudModelId,
+            onSelectCloudModel: { modelId in
+                viewModel.selectedCloudModelId = modelId
+            },
+            isGoogleSignedIn: viewModel.syncScopeState.isSignedIn,
+            googleAccountLabel: viewModel.syncScopeState.accountLabel,
+            onGoogleSignIn: {
+                let presenter = SyncHubScreen.activeRootViewController()
+                Task { @MainActor in
+                    await viewModel.signInWithGoogleFromTopBar(presentingViewController: presenter)
+                }
+            },
+            onGoogleSignOut: {
+                viewModel.signOutOfSync()
+            },
+            onOpenSetupWizard: {
+                viewModel.openSetupWizard()
             }
         )
     }
