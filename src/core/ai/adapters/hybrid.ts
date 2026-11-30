@@ -73,10 +73,11 @@ export function responseSource(response:Pick<Response,'inferenceSource'>,mode:Mo
 export function normalizeResponse(response:Response,mode:Mode,started:number):ModelResult{
  const observed=responseSource(response,mode);
  if(observed==='UNKNOWN')throw new Error('MODEL_UNAVAILABLE');
- const finish=String(response.candidates?.[0]?.finishReason??'UNKNOWN');
- const blocked=Boolean(response.promptFeedback?.blockReason)||['SAFETY','RECITATION','BLOCKLIST','PROHIBITED_CONTENT','SPII'].includes(finish);
+ const rawFinish=String(response.candidates?.[0]?.finishReason??'UNKNOWN');
+ const blocked=Boolean(response.promptFeedback?.blockReason)||['SAFETY','RECITATION','BLOCKLIST','PROHIBITED_CONTENT','SPII','IMAGE_SAFETY','IMAGE_PROHIBITED_CONTENT','IMAGE_RECITATION'].includes(rawFinish);
  const text=blocked?'':safeResponseText(response);
  if(new TextEncoder().encode(text).length>CHAT_RESPONSE_BYTES)throw new Error('QUOTA');
+ const finish=!blocked&&(rawFinish==='STOP'||(rawFinish==='MAX_TOKENS'&&text.trim().length>0))?'STOP':rawFinish;
  return Object.freeze({text,observed,finish,blocked,elapsedMs:Math.max(0,Math.round(performance.now()-started))});
 }
 
