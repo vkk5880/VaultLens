@@ -6,10 +6,18 @@ import { DeviceStatus, type DeviceReadiness } from './DeviceStatus';
 import { LiveConsent } from './LiveConsent';
 import { LivePanel } from './LivePanel';
 import { OfflineSetup } from './OfflineSetup';
+import {
+  DEFAULT_DATA_SHARING_OPTIONS,
+  OnboardingWizard,
+  isDefaultDataSharingMode,
+  resolveDefaultSyncForEgress,
+  useSetupPreferences,
+  writeSetupPreferences,
+} from './OnboardingWizard';
 import { PrivacyActivity } from './PrivacyActivity';
 import { UiButton, type UiIconName } from './UiButton';
 import { UiSelect } from './UiField';
-import { UiStatusPill, UiTabs, type UiTabItem } from './UiStatus';
+import { UiStatusPill, UiSwitch, UiTabs, type UiTabItem } from './UiStatus';
 import { WorkspaceStorage } from './WorkspaceStorage';
 import { WorkspaceSync } from './WorkspaceSync';
 import './settings.css';
@@ -53,6 +61,8 @@ export interface SettingsProps {
   onOpenProductOverview?: (() => void) | undefined;
   theme?: ThemeOption | undefined;
   onThemeChange?: ((next: ThemeOption) => void) | undefined;
+  initialSection?: SettingsSectionId | undefined;
+  onOpenVault?: (() => void) | undefined;
 }
 
 function resolveSettingsDeviceReadiness(workspace: LocalWorkspace): DeviceReadiness {
@@ -82,9 +92,15 @@ export function Settings({
   onOpenProductOverview,
   theme: controlledTheme,
   onThemeChange,
+  initialSection,
+  onOpenVault,
 }: SettingsProps) {
   const baseId = useId();
-  const [activeSection, setActiveSection] = useState<SettingsSectionId>('general');
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>(
+    initialSection ?? 'general',
+  );
+  const [guidedSetupOpen, setGuidedSetupOpen] = useState(false);
+  const setupPrefs = useSetupPreferences();
   const [state, setState] = useState(workspace.strictState);
   const [busy, setBusy] = useState(false);
   const [config, setConfig] = useState<
@@ -131,6 +147,12 @@ export function Settings({
       await onChanged();
     }
   }, [onChanged]);
+
+  useEffect(() => {
+    if (initialSection !== undefined) {
+      setActiveSection(initialSection);
+    }
+  }, [initialSection]);
 
   useEffect(() => {
     setState(workspace.strictState);
@@ -222,6 +244,21 @@ export function Settings({
         : baseReadiness;
   const browserLocale =
     typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US';
+  const activeSharingMeta =
+    DEFAULT_DATA_SHARING_OPTIONS.find(opt => opt.value === setupPrefs.defaultEgress) ??
+    DEFAULT_DATA_SHARING_OPTIONS[0]!;
+  const sharingSelectOptions = DEFAULT_DATA_SHARING_OPTIONS.map(opt => ({
+    value: opt.value,
+    label: opt.label,
+  }));
+
+  const handleDefaultSharingChange = (rawValue: string) => {
+    if (!isDefaultDataSharingMode(rawValue)) return;
+    writeSetupPreferences({
+      defaultEgress: rawValue,
+      defaultSync: resolveDefaultSyncForEgress(rawValue),
+    });
+  };
 
   const handlePrepareDeviceModel =
     typeof workspace.prepareAI === 'function'
@@ -261,7 +298,38 @@ export function Settings({
     <section aria-label="Privacy and appearance settings" className="vl-settings">
       <div className="vl-settings__header">
         <h2 className="vl-heading-page">Settings</h2>
+        <div className="vl-settings__header-actions">
+          <UiButton
+            variant={guidedSetupOpen ? 'secondary' : 'outline'}
+            icon="shield"
+            aria-expanded={guidedSetupOpen}
+            onClick={() => {
+              if (!guidedSetupOpen) {
+                writeSetupPreferences({ dismissed: false, currentStep: 1 });
+                setGuidedSetupOpen(true);
+              } else {
+                setGuidedSetupOpen(false);
+              }
+            }}
+          >
+            Guided setup
+          </UiButton>
+        </div>
       </div>
+
+      {guidedSetupOpen ? (
+        <OnboardingWizard
+          workspace={workspace}
+          theme={theme}
+          onThemeChange={setTheme}
+          deviceReadiness={deviceReadiness}
+          onPrepareModel={handlePrepareDeviceModel}
+          onOpenVault={onOpenVault}
+          mode="settings"
+          onComplete={() => setGuidedSetupOpen(false)}
+          onDismiss={() => setGuidedSetupOpen(false)}
+        />
+      ) : null}
 
       <div className="vl-settings__layout">
         <div className="vl-settings__nav">
@@ -295,6 +363,23 @@ export function Settings({
                   { value: 'dark', label: 'Dark' },
                 ]}
               />
+              <div className="vl-settings__defaults">
+                <UiSwitch
+                  label="Auto-name notes & chats with AI"
+                  description="Automatically generate concise titles for newly captured notes and chat threads."
+                  checked={setupPrefs.autoNameNotesAndChats}
+                  onCheckedChange={checked => {
+                    writeSetupPreferences({ autoNameNotesAndChats: checked });
+                  }}
+                />
+                <UiSelect
+                  label="Default data sharing for new notes & chats"
+                  value={setupPrefs.defaultEgress}
+                  helperText={activeSharingMeta.description}
+                  onChange={event => handleDefaultSharingChange(event.target.value)}
+                  options={sharingSelectOptions}
+                />
+              </div>
               <dl className="vl-settings__facts">
                 <div className="vl-settings__fact-row">
                   <dt>Language</dt>
@@ -397,6 +482,24 @@ export function Settings({
                 Online access requires a separate explicit review or setup. Vault locking is
                 independent. Free quota: not verified here.
               </p>
+
+              <div className="vl-settings__defaults">
+                <UiSelect
+                  label="Default data sharing for new notes & chats"
+                  value={setupPrefs.defaultEgress}
+                  helperText={activeSharingMeta.description}
+                  onChange={event => handleDefaultSharingChange(event.target.value)}
+                  options={sharingSelectOptions}
+                />
+                <UiSwitch
+                  label="Auto-name notes & chats with AI"
+                  description="Automatically generate concise titles for newly captured notes and chat threads."
+                  checked={setupPrefs.autoNameNotesAndChats}
+                  onCheckedChange={checked => {
+                    writeSetupPreferences({ autoNameNotesAndChats: checked });
+                  }}
+                />
+              </div>
 
               <dl className="vl-settings__facts">
                 <div className="vl-settings__fact-row">
