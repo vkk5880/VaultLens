@@ -89,6 +89,7 @@ import com.vaultlens.core.ui.editor.MarkdownNoteEditorScreen
 import com.vaultlens.core.ui.inspector.ExecutionInspectorSheet
 import com.vaultlens.core.ui.knowledge.KnowledgeBrowserScreen
 import com.vaultlens.core.ui.onboarding.FirstTimeSetupDialog
+import com.vaultlens.core.ui.onboarding.VaultLensLandingScreen
 import com.vaultlens.core.ui.settings.SettingsScreen
 import com.vaultlens.core.ui.shell.ArtifactWorkspaceAdaptiveLayout
 import com.vaultlens.core.ui.shell.TopLevelDestination
@@ -285,6 +286,12 @@ private fun VaultLensRootContent(
     var deviceVaultPassphraseInput by remember { mutableStateOf("") }
     var showArchivePassphrase by remember { mutableStateOf(false) }
     var showDiscardNoteDialog by remember { mutableStateOf(false) }
+    val landingPrefs = remember(context) {
+        context.getSharedPreferences("vaultlens_landing_prefs", Context.MODE_PRIVATE)
+    }
+    var showFirstLaunchLanding by remember {
+        mutableStateOf(!landingPrefs.getBoolean("has_entered_main_app", false))
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     fun refreshBiometricStatus() {
@@ -773,21 +780,30 @@ private fun VaultLensRootContent(
         reducedMotion = state.settings.reducedMotion,
         appearanceMode = state.settings.appearanceMode,
     ) {
-        if (state.firstTimeSetup.isOpen) {
-            FirstTimeSetupDialog(
-                state = state.firstTimeSetup,
-                onToggleDeviceOnly = viewModel::onToggleDeviceOnly,
-                onSetupVaultPassphrase = viewModel::onUnlockVaultWithPassphrase,
-                onDownloadNano = viewModel::onDownloadNanoModel,
-                onSignInGoogle = { viewModel.onSyncSignInGoogle(context) },
-                onToggleSync = viewModel::onToggleSyncSetting,
-                onCompleteSetup = viewModel::onCompleteFirstTimeSetup,
-                onSkipSetup = viewModel::onSkipFirstTimeSetup,
-                onStepChange = viewModel::onFirstTimeSetupStep,
-                onDismiss = viewModel::onSkipFirstTimeSetup,
+        if (showFirstLaunchLanding) {
+            VaultLensLandingScreen(
+                onEnterMainApp = {
+                    landingPrefs.edit().putBoolean("has_entered_main_app", true).apply()
+                    showFirstLaunchLanding = false
+                },
+                reducedMotion = state.settings.reducedMotion,
             )
-        }
-        VaultLensAdaptiveShell(
+        } else {
+            if (state.firstTimeSetup.isOpen) {
+                FirstTimeSetupDialog(
+                    state = state.firstTimeSetup,
+                    onToggleDeviceOnly = viewModel::onToggleDeviceOnly,
+                    onSetupVaultPassphrase = viewModel::onUnlockVaultWithPassphrase,
+                    onDownloadNano = viewModel::onDownloadNanoModel,
+                    onSignInGoogle = { viewModel.onSyncSignInGoogle(context) },
+                    onToggleSync = viewModel::onToggleSyncSetting,
+                    onCompleteSetup = viewModel::onCompleteFirstTimeSetup,
+                    onSkipSetup = viewModel::onSkipFirstTimeSetup,
+                    onStepChange = viewModel::onFirstTimeSetupStep,
+                    onDismiss = viewModel::onSkipFirstTimeSetup,
+                )
+            }
+            VaultLensAdaptiveShell(
             currentDestination = state.currentDestination,
             onSelectDestination = viewModel::selectDestination,
             trustSummary = state.trustSummary,
@@ -1265,6 +1281,7 @@ private fun VaultLensRootContent(
                     }
                 }
             }
+        }
         }
     }
 }
