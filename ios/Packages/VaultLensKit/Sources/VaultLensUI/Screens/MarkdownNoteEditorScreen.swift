@@ -95,6 +95,302 @@ public struct NoteEditorDraft: Sendable, Equatable, Identifiable, Hashable {
             version: max(1, version)
         )) ?? RecordPolicy.defaultLocalOnly(tier: .normal, version: max(1, version))
     }
+
+    // MARK: - Smart Auto-Naming
+
+    private static let fencedCodeBlockRegex = try! NSRegularExpression(
+        pattern: #"(?:```|~~~)[\s\S]*?(?:```|~~~)"#,
+        options: []
+    )
+    private static let markdownImageInlineRegex = try! NSRegularExpression(
+        pattern: #"!\[([^\]]*)\]\([^)]*\)"#,
+        options: []
+    )
+    private static let markdownLinkInlineRegex = try! NSRegularExpression(
+        pattern: #"\[([^\]]+)\]\([^)]*\)"#,
+        options: []
+    )
+    private static let leadingListMarkerRegex = try! NSRegularExpression(
+        pattern: #"^(?:[-*+]\s+\[[ xX]\]\s+|[-*+]\s+|\d+[.)]\s+)"#,
+        options: []
+    )
+    private static let horizontalRuleOrTableSepRegex = try! NSRegularExpression(
+        pattern: #"^[\s|\-:_*]+$"#,
+        options: []
+    )
+
+    private static let conversationalPrefixes: [String] = [
+        "just a quick note about ",
+        "just a quick note on ",
+        "just a note about ",
+        "just a note on ",
+        "this is a quick note about ",
+        "this is a quick note on ",
+        "this is a note about ",
+        "this is a note on ",
+        "this note is about ",
+        "i need to remember to ",
+        "don't forget to ",
+        "do not forget to ",
+        "remember to ",
+        "i would like to ",
+        "i want to ",
+        "i need to ",
+        "can you please ",
+        "could you please ",
+        "can you ",
+        "could you ",
+        "here is a ",
+        "here is an ",
+        "here is the ",
+        "here is my ",
+        "here is ",
+        "here's a ",
+        "here's an ",
+        "here's the ",
+        "here's my ",
+        "here's ",
+        "here are the ",
+        "here are my ",
+        "here are ",
+        "this is a ",
+        "this is an ",
+        "this is the ",
+        "this is my ",
+        "this is ",
+        "quick note: ",
+        "quick note - ",
+        "quick note about ",
+        "quick note on ",
+        "notes about ",
+        "notes on ",
+        "note about ",
+        "note on ",
+        "untitled note: ",
+        "untitled note - ",
+        "notes: ",
+        "note: ",
+        "memo: ",
+        "draft: ",
+        "please ",
+        "hey, ",
+        "hey ",
+        "hi, ",
+        "hi ",
+        "hello, ",
+        "hello ",
+        "okay, ",
+        "okay ",
+        "ok, ",
+        "ok ",
+        "well, ",
+        "so, ",
+    ]
+
+    private static let minorTitleWords: Set<String> = [
+        "a", "an", "the", "and", "or", "but", "for", "nor",
+        "on", "at", "to", "from", "by", "of", "in", "with", "vs", "via",
+    ]
+
+    private static let trailingDanglingWords: Set<String> = [
+        "a", "an", "the", "and", "&", "or", "but", "for", "nor",
+        "of", "to", "in", "on", "at", "by", "with", "from", "about",
+    ]
+
+    private static let knownAcronyms: [String: String] = [
+        "ai": "AI",
+        "rag": "RAG",
+        "ocr": "OCR",
+        "csv": "CSV",
+        "tsv": "TSV",
+        "pdf": "PDF",
+        "sql": "SQL",
+        "api": "API",
+        "pii": "PII",
+        "e2ee": "E2EE",
+        "ram": "RAM",
+        "fts5": "FTS5",
+        "ios": "iOS",
+        "ipados": "iPadOS",
+        "macos": "macOS",
+    ]
+
+    /// Generates a crisp smart title from `markdownBody` (stripping Markdown `#`/`*`/fences/HTML,
+    /// removing conversational prefixes, taking up to 6 meaningful words / 56 chars, capitalizing cleanly,
+    /// with fallback `"Workspace Note"`).
+    public static func generateSmartTitle(from markdownBody: String) -> String {
+        let htmlStripped = SafeContentPolicy.stripHtmlAndScripts(markdownBody)
+        let outsideFences = replaceRegex(fencedCodeBlockRegex, in: htmlStripped, with: "\n")
+
+        if let proseTitle = extractSmartTitleCandidate(from: outsideFences) {
+            return proseTitle
+        }
+        if let codeFallbackTitle = extractSmartTitleCandidate(from: htmlStripped) {
+            return codeFallbackTitle
+        }
+        return "Workspace Note"
+    }
+
+    private static func extractSmartTitleCandidate(from text: String) -> String? {
+        let trimPunctuation = CharacterSet(charactersIn: ".,;:!?\"'()[]{}<>—–-")
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmedLine = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedLine.isEmpty else { continue }
+            if trimmedLine.hasPrefix("```") || trimmedLine.hasPrefix("~~~") {
+                continue
+            }
+            let fullRange = NSRange(trimmedLine.startIndex..<trimmedLine.endIndex, in: trimmedLine)
+            if horizontalRuleOrTableSepRegex.firstMatch(in: trimmedLine, options: [], range: fullRange) != nil {
+                continue
+            }
+
+            var cleaned = replaceRegex(markdownImageInlineRegex, in: trimmedLine, with: "$1")
+            cleaned = replaceRegex(markdownLinkInlineRegex, in: cleaned, with: "$1")
+
+            // Strip leading heading '#', blockquote '>', and list / checklist markers
+            while true {
+                let next = cleaned
+                    .drop(while: { $0 == "#" || $0 == ">" || $0.isWhitespace })
+                let candidate = String(next)
+                let listStripped = replaceRegex(leadingListMarkerRegex, in: candidate, with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if listStripped == cleaned {
+                    break
+                }
+                cleaned = listStripped
+            }
+
+            cleaned = cleaned
+                .replacingOccurrences(of: "|", with: " ")
+                .replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "__", with: "")
+                .replacingOccurrences(of: "~~", with: "")
+                .replacingOccurrences(of: "`", with: "")
+                .replacingOccurrences(of: "*", with: "")
+                .replacingOccurrences(of: " _", with: " ")
+                .replacingOccurrences(of: "_ ", with: " ")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "_ ").union(.whitespacesAndNewlines))
+
+            cleaned = stripConversationalPrefixes(from: cleaned)
+            guard !cleaned.isEmpty else { continue }
+            if cleaned.caseInsensitiveCompare("Untitled Note") == .orderedSame ||
+                cleaned.caseInsensitiveCompare("Untitled") == .orderedSame {
+                continue
+            }
+
+            let rawTokens = cleaned
+                .split(whereSeparator: { $0.isWhitespace })
+                .map { String($0).trimmingCharacters(in: trimPunctuation) }
+                .filter { token in
+                    token == "&" || token.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
+                }
+
+            guard !rawTokens.isEmpty else { continue }
+
+            var chosen: [String] = []
+            var charCount = 0
+            for token in rawTokens {
+                if chosen.count >= 6 { break }
+                if chosen.isEmpty {
+                    let first = token.count > 56 ? String(token.prefix(56)) : token
+                    chosen.append(first)
+                    charCount = first.count
+                } else {
+                    let candidateLength = charCount + 1 + token.count
+                    if candidateLength > 56 {
+                        break
+                    }
+                    chosen.append(token)
+                    charCount = candidateLength
+                }
+            }
+
+            while chosen.count > 1, let last = chosen.last, trailingDanglingWords.contains(last.lowercased()) {
+                chosen.removeLast()
+            }
+            while chosen.count > 1, let first = chosen.first, first == "&" {
+                chosen.removeFirst()
+            }
+
+            guard !chosen.isEmpty else { continue }
+
+            let formatted = chosen.enumerated().map { idx, word -> String in
+                let lower = word.lowercased()
+                let isEdgeWord = (idx == 0 || idx == chosen.count - 1)
+                if !isEdgeWord && minorTitleWords.contains(lower) {
+                    return lower
+                }
+                return smartCapitalizeWord(word)
+            }.joined(separator: " ")
+
+            let finalTitle = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !finalTitle.isEmpty {
+                return String(finalTitle.prefix(56)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        return nil
+    }
+
+    private static func stripConversationalPrefixes(from input: String) -> String {
+        var current = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        var strippedAny = false
+
+        while !current.isEmpty {
+            let lower = current.lowercased()
+            var matchedPrefix: String?
+            for prefix in conversationalPrefixes {
+                if lower.hasPrefix(prefix) {
+                    matchedPrefix = prefix
+                    break
+                }
+            }
+            guard let prefix = matchedPrefix else { break }
+            strippedAny = true
+            current = String(current.dropFirst(prefix.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: ":-—–, ").union(.whitespacesAndNewlines))
+        }
+
+        if strippedAny {
+            let lower = current.lowercased()
+            for article in ["a ", "an ", "the "] {
+                if lower.hasPrefix(article) {
+                    let remainder = String(current.dropFirst(article.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !remainder.isEmpty {
+                        current = remainder
+                    }
+                    break
+                }
+            }
+        }
+
+        return current
+    }
+
+    private static func smartCapitalizeWord(_ word: String) -> String {
+        guard !word.isEmpty else { return word }
+        let lower = word.lowercased()
+        if let acronym = knownAcronyms[lower] {
+            return acronym
+        }
+        // Preserve intentional internal uppercase (e.g., VaultLens, SQLite, Q3, AES-256-GCM)
+        if word.dropFirst().contains(where: { $0.isUppercase }) {
+            return word
+        }
+        guard let first = word.first else { return word }
+        return String(first).uppercased() + word.dropFirst()
+    }
+
+    private static func replaceRegex(
+        _ regex: NSRegularExpression,
+        in text: String,
+        with template: String
+    ) -> String {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
 }
 
 /// Markdown formatting toolbar snippets for `MarkdownNoteEditorScreen`.
@@ -175,8 +471,10 @@ public enum MarkdownEditorTabMode: String, CaseIterable, Sendable, Identifiable 
 }
 
 /// Full-height Markdown note editor featuring:
-/// - Compact collapsible single-row privacy summary pill (`Normal • Local Only` vs `Cloud AI Approved`
-///   vs `Ciphertext Sync Opt-In`) that expands on tap so the editor viewport preserves >70% vertical writing height!
+/// - Compact collapsible single-row privacy summary pill (`Vault • Strongly Protected (Local AI Only)` vs
+///   `Online-Allowed • Cloud & Local RAG` vs `Protected • Local AI RAG Only`) that expands on tap so the
+///   editor viewport preserves >70% vertical writing height!
+/// - Smart auto-naming when the note title is left blank or `"Untitled Note"`
 /// - Horizontal scrolling Markdown formatting toolbar (`H1`, `H2`, `Bold`, `Italic`, `Bullet`, `Checklist`, `Code`, `Table`)
 /// - `Write` / `Preview` segmented toggle (`SafeMarkdownView`) + `Save` button.
 public struct MarkdownNoteEditorScreen: View {
@@ -208,6 +506,10 @@ public struct MarkdownNoteEditorScreen: View {
         self.onCancel = onCancel
     }
 
+    public static func generateSmartTitle(from markdownBody: String) -> String {
+        NoteEditorDraft.generateSmartTitle(from: markdownBody)
+    }
+
     private var isDirty: Bool {
         draft != initialSnapshot || parsedTags != initialSnapshot.tags
     }
@@ -232,18 +534,14 @@ public struct MarkdownNoteEditorScreen: View {
 
     private var privacySummaryDescriptor: (label: String, icon: String, tone: TrustBadgeTone) {
         if draft.isVaultTier {
-            return ("Vault • Sealed E2EE", "lock.shield.fill", .vaultAmber)
-        }
-        if draft.allowCloudAi && draft.allowCiphertextSync {
-            return ("Cloud AI Approved • Ciphertext Sync Opt-In", "cloud.fill", .cloudBlue)
+            return ("Vault • Strongly Protected (Local AI Only)", "lock.shield.fill", .vaultAmber)
         }
         if draft.allowCloudAi {
-            return ("Cloud AI Approved", "cloud.fill", .cloudBlue)
+            let syncSuffix = draft.allowCiphertextSync ? " · E2EE Sync" : ""
+            return ("Online-Allowed • Cloud & Local RAG\(syncSuffix)", "cloud.fill", .cloudBlue)
         }
-        if draft.allowCiphertextSync {
-            return ("Ciphertext Sync Opt-In", "lock.icloud.fill", .vaultAmber)
-        }
-        return ("Normal • Local Only", "checkmark.shield.fill", .safetyGreen)
+        let syncSuffix = draft.allowCiphertextSync ? " · E2EE Sync" : ""
+        return ("Protected • Local AI RAG Only\(syncSuffix)", "checkmark.shield.fill", .safetyGreen)
     }
 
     public var body: some View {
@@ -347,7 +645,6 @@ public struct MarkdownNoteEditorScreen: View {
             // Single-row compact collapsible privacy summary pill + Write/Preview segmented toggle
             HStack(spacing: 8) {
                 Button {
-                    guard !draft.isVaultTier else { return }
                     withAnimation(.easeInOut(duration: 0.18)) {
                         isPrivacyPillExpanded.toggle()
                     }
@@ -358,10 +655,8 @@ public struct MarkdownNoteEditorScreen: View {
                         Text(summary.label)
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
-                        if !draft.isVaultTier {
-                            Image(systemName: isPrivacyPillExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                        }
+                        Image(systemName: isPrivacyPillExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
                     }
                     .foregroundStyle(pillStyle.foreground)
                     .padding(.horizontal, 10)
@@ -394,31 +689,69 @@ public struct MarkdownNoteEditorScreen: View {
             }
 
             // Expanded privacy policy drawer (collapsed by default so editor gets >70% height)
-            if isPrivacyPillExpanded && !draft.isVaultTier {
+            if isPrivacyPillExpanded {
                 VStack(alignment: .leading, spacing: 10) {
-                    Toggle(isOn: $draft.allowCloudAi) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Cloud AI Approved")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(trust.primaryInk)
-                            Text("Allow PII-scrubbed excerpts in Hybrid Cloud prompts when Device Only is OFF.")
-                                .font(.caption2)
+                    if draft.isVaultTier {
+                        ragTierRow(
+                            title: "Vault • Strongly Protected (Local AI Only)",
+                            subtitle: "Encrypted at rest (AES-256-GCM), RAM-only RAG for Local AI, never sent directly to cloud.",
+                            icon: "lock.shield.fill",
+                            tone: .vaultAmber,
+                            isSelected: true,
+                            trust: trust,
+                            onSelect: nil
+                        )
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("RAG Data Privacy Tier")
+                                .font(.caption2.weight(.bold))
                                 .foregroundStyle(trust.secondaryInk)
-                        }
-                    }
-                    .tint(trust.cloudBlue)
 
-                    Toggle(isOn: $draft.allowCiphertextSync) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Ciphertext Sync Opt-In")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(trust.primaryInk)
-                            Text("Sync AES-256-GCM encrypted ciphertext across your signed-in devices.")
-                                .font(.caption2)
-                                .foregroundStyle(trust.secondaryInk)
+                            ragTierRow(
+                                title: "Protected • Local AI RAG Only",
+                                subtitle: "Indexed locally for Local AI RAG; requires Local AI redaction + user preview confirmation before Cloud sharing.",
+                                icon: "checkmark.shield.fill",
+                                tone: .safetyGreen,
+                                isSelected: !draft.allowCloudAi,
+                                trust: trust
+                            ) {
+                                draft.allowCloudAi = false
+                            }
+
+                            ragTierRow(
+                                title: "Online-Allowed • Cloud & Local RAG",
+                                subtitle: "Indexed for both Local AI and direct Cloud AI RAG when Device-Only Shield is OFF.",
+                                icon: "cloud.fill",
+                                tone: .cloudBlue,
+                                isSelected: draft.allowCloudAi,
+                                trust: trust
+                            ) {
+                                draft.allowCloudAi = true
+                            }
+
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "lock.shield.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(trust.vaultAmber)
+                                Text("Vault • Strongly Protected (Local AI Only): encrypted at rest, RAM-only RAG for Local AI, never sent directly to cloud (seal via Move to Vault).")
+                                    .font(.caption2)
+                                    .foregroundStyle(trust.secondaryInk)
+                            }
+                            .padding(.top, 2)
                         }
+
+                        Toggle(isOn: $draft.allowCiphertextSync) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Ciphertext Sync Opt-In")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(trust.primaryInk)
+                                Text("Sync AES-256-GCM encrypted ciphertext across your signed-in devices.")
+                                    .font(.caption2)
+                                    .foregroundStyle(trust.secondaryInk)
+                            }
+                        }
+                        .tint(trust.vaultAmber)
                     }
-                    .tint(trust.vaultAmber)
 
                     HStack(spacing: 8) {
                         Text("Tags:")
@@ -428,8 +761,8 @@ public struct MarkdownNoteEditorScreen: View {
                             .font(.caption)
                             .textFieldStyle(.roundedBorder)
 
-                        if draft.allowCloudAi || draft.allowCiphertextSync {
-                            Button("Local Only") {
+                        if !draft.isVaultTier && (draft.allowCloudAi || draft.allowCiphertextSync) {
+                            Button("Protected Only") {
                                 draft.allowCloudAi = false
                                 draft.allowCiphertextSync = false
                             }
@@ -452,7 +785,7 @@ public struct MarkdownNoteEditorScreen: View {
             }
 
             // Compact Note Title Field
-            TextField("Note title…", text: $draft.title)
+            TextField("Note title (leave blank to auto-name with AI)…", text: $draft.title)
                 .font(.headline)
                 .foregroundStyle(trust.primaryInk)
                 .padding(.horizontal, 12)
@@ -467,6 +800,60 @@ public struct MarkdownNoteEditorScreen: View {
                 )
         }
         .padding(.horizontal, 12)
+    }
+
+    @ViewBuilder
+    private func ragTierRow(
+        title: String,
+        subtitle: String,
+        icon: String,
+        tone: TrustBadgeTone,
+        isSelected: Bool,
+        trust: TrustColors,
+        onSelect: (() -> Void)?
+    ) -> some View {
+        let style = trust.style(for: tone)
+        let rowContent = HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(style.foreground)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isSelected ? style.foreground : trust.primaryInk)
+                    Spacer()
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isSelected ? style.foreground : trust.secondaryInk)
+                }
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(trust.secondaryInk)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isSelected ? style.background : trust.surfaceCard)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(isSelected ? style.border : trust.outlineSubtle, lineWidth: 1)
+        )
+
+        if let onSelect {
+            Button(action: onSelect) {
+                rowContent
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+        } else {
+            rowContent
+        }
     }
 
     // MARK: - Horizontal Markdown Formatting Toolbar
@@ -510,13 +897,8 @@ public struct MarkdownNoteEditorScreen: View {
     private func commitSave() {
         var updated = draft
         let cleanTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanTitle.isEmpty {
-            let firstLine = updated.markdownBody
-                .split(separator: "\n")
-                .first
-                .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "# ").union(.whitespaces)) }
-                ?? ""
-            updated.title = firstLine.isEmpty ? "Untitled Note" : String(firstLine.prefix(120))
+        if cleanTitle.isEmpty || cleanTitle.caseInsensitiveCompare("Untitled Note") == .orderedSame {
+            updated.title = NoteEditorDraft.generateSmartTitle(from: updated.markdownBody)
         } else {
             updated.title = String(cleanTitle.prefix(256))
         }

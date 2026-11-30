@@ -132,9 +132,54 @@ public struct TierTransitionStepperBanner: View {
     }
 }
 
+/// Selectable RAG privacy tier applied to newly imported files when `Device-Only Shield` is OFF.
+public enum KnowledgeImportPrivacyTier: String, CaseIterable, Sendable, Identifiable, Codable, Equatable, Hashable {
+    case onlineAllowedRag = "ONLINE_ALLOWED_RAG"
+    case protectedLocalOnly = "PROTECTED_LOCAL_ONLY"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .onlineAllowedRag:
+            return "Online-Allowed RAG"
+        case .protectedLocalOnly:
+            return "Protected Local-Only"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .onlineAllowedRag:
+            return "cloud.fill"
+        case .protectedLocalOnly:
+            return "checkmark.shield.fill"
+        }
+    }
+
+    public var badgeTone: TrustBadgeTone {
+        switch self {
+        case .onlineAllowedRag:
+            return .cloudBlue
+        case .protectedLocalOnly:
+            return .safetyGreen
+        }
+    }
+
+    public var egressPolicy: EgressPolicy {
+        switch self {
+        case .onlineAllowedRag:
+            return .approvedCloud
+        case .protectedLocalOnly:
+            return .never
+        }
+    }
+}
+
 /// Workspace Knowledge Browser featuring:
 /// - Full-text FTS5 search bar (`NormalFtsIndex`)
 /// - Filter chips (`All`, `Notes`, `Datasets`, `Documents`, `Cloud-Approved`, `Local-Only`)
+/// - Compact file import privacy tier choice (`Online-Allowed RAG` vs `Protected Local-Only`) when `!isDeviceOnly`
 /// - Record cards with egress & sync policy badges
 /// - `"New Note"` button & `.fileImporter` button for PDF / CSV / Markdown / Image OCR import (`DocumentIngestor`)
 /// - `"Analyze CSV"` quick action, `"Move to Vault"` 4-stage `TierTransitionEngine` action, swipe-to-delete, and `SourceViewerSheet`.
@@ -159,9 +204,11 @@ public struct KnowledgeBrowserScreen: View {
     public let onDeleteRecord: (NormalRecordEntity) -> Void
     public let onImportFileURL: ((URL) -> Void)?
     public let onImportDocumentData: ((Data, String) -> Void)?
+    public let onImportDocumentWithPolicy: ((Data, String, EgressPolicy) -> Void)?
     public let onAskAiAboutRecord: ((NormalRecordEntity) -> Void)?
 
     @State private var showFileImporter: Bool = false
+    @State private var selectedImportTier: KnowledgeImportPrivacyTier = .onlineAllowedRag
     @State private var inspectedRecord: NormalRecordEntity?
     @State private var pendingDeleteRecord: NormalRecordEntity?
 
@@ -183,6 +230,19 @@ public struct KnowledgeBrowserScreen: View {
         return types
     }
 
+    /// Resolves the effective `EgressPolicy` for newly imported files:
+    /// defaults to `.approvedCloud` (`Online-Allowed RAG`) when `!isDeviceOnly`, and `.never` when `isDeviceOnly`.
+    public static func resolvedImportEgressPolicy(
+        isDeviceOnly: Bool,
+        selectedTier: KnowledgeImportPrivacyTier = .onlineAllowedRag
+    ) -> EgressPolicy {
+        isDeviceOnly ? .never : selectedTier.egressPolicy
+    }
+
+    private var effectiveImportEgressPolicy: EgressPolicy {
+        Self.resolvedImportEgressPolicy(isDeviceOnly: isDeviceOnly, selectedTier: selectedImportTier)
+    }
+
     public init(
         searchQuery: Binding<String>,
         selectedFilter: Binding<KnowledgeFilterChip>,
@@ -200,7 +260,8 @@ public struct KnowledgeBrowserScreen: View {
         onDeleteRecord: @escaping (NormalRecordEntity) -> Void = { _ in },
         onImportFileURL: ((URL) -> Void)? = nil,
         onImportDocumentData: ((Data, String) -> Void)? = nil,
-        onAskAiAboutRecord: ((NormalRecordEntity) -> Void)? = nil
+        onAskAiAboutRecord: ((NormalRecordEntity) -> Void)? = nil,
+        onImportDocumentWithPolicy: ((Data, String, EgressPolicy) -> Void)? = nil
     ) {
         self._searchQuery = searchQuery
         self._selectedFilter = selectedFilter
@@ -218,7 +279,50 @@ public struct KnowledgeBrowserScreen: View {
         self.onDeleteRecord = onDeleteRecord
         self.onImportFileURL = onImportFileURL
         self.onImportDocumentData = onImportDocumentData
+        self.onImportDocumentWithPolicy = onImportDocumentWithPolicy
         self.onAskAiAboutRecord = onAskAiAboutRecord
+    }
+
+    public init(
+        searchQuery: Binding<String>,
+        selectedFilter: Binding<KnowledgeFilterChip>,
+        records: [NormalRecordEntity],
+        searchSnippetsById: [String: String] = [:],
+        isDeviceOnly: Bool = true,
+        isVaultUnlocked: Bool = false,
+        activeTransitionStage: TransitionStage? = nil,
+        statusMessage: String? = nil,
+        blobStore: AttachmentBlobStore? = nil,
+        onNewNote: @escaping () -> Void,
+        onEditNote: @escaping (NormalRecordEntity) -> Void = { _ in },
+        onAnalyzeCsv: @escaping (NormalRecordEntity) -> Void = { _ in },
+        onMoveToVault: @escaping (NormalRecordEntity) -> Void = { _ in },
+        onDeleteRecord: @escaping (NormalRecordEntity) -> Void = { _ in },
+        onImportFileURL: ((URL) -> Void)? = nil,
+        onImportDocumentData: ((Data, String) -> Void)? = nil,
+        onImportDocumentWithPolicy: ((Data, String, EgressPolicy) -> Void)?,
+        onAskAiAboutRecord: ((NormalRecordEntity) -> Void)?
+    ) {
+        self.init(
+            searchQuery: searchQuery,
+            selectedFilter: selectedFilter,
+            records: records,
+            searchSnippetsById: searchSnippetsById,
+            isDeviceOnly: isDeviceOnly,
+            isVaultUnlocked: isVaultUnlocked,
+            activeTransitionStage: activeTransitionStage,
+            statusMessage: statusMessage,
+            blobStore: blobStore,
+            onNewNote: onNewNote,
+            onEditNote: onEditNote,
+            onAnalyzeCsv: onAnalyzeCsv,
+            onMoveToVault: onMoveToVault,
+            onDeleteRecord: onDeleteRecord,
+            onImportFileURL: onImportFileURL,
+            onImportDocumentData: onImportDocumentData,
+            onAskAiAboutRecord: onAskAiAboutRecord,
+            onImportDocumentWithPolicy: onImportDocumentWithPolicy
+        )
     }
 
     public var body: some View {
@@ -376,6 +480,10 @@ public struct KnowledgeBrowserScreen: View {
                 .controlSize(.small)
             }
 
+            if !isDeviceOnly {
+                importPrivacySegmentedBar(trust: trust)
+            }
+
             // Full-text FTS5 Search Bar
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -443,6 +551,60 @@ public struct KnowledgeBrowserScreen: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .liquidGlassHeader()
+    }
+
+    @ViewBuilder
+    private func importPrivacySegmentedBar(trust: TrustColors) -> some View {
+        HStack(spacing: 6) {
+            Text("Import:")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(trust.secondaryInk)
+
+            HStack(spacing: 4) {
+                ForEach(KnowledgeImportPrivacyTier.allCases) { tier in
+                    let isSelected = (selectedImportTier == tier)
+                    let style = trust.style(for: tier.badgeTone)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            selectedImportTier = tier
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: tier.systemImage)
+                                .font(.caption2.weight(.semibold))
+                            Text(tier.title)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                        }
+                        .foregroundStyle(isSelected ? style.foreground : trust.secondaryInk)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(isSelected ? style.background : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(isSelected ? style.border : Color.clear, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Import privacy tier: \(tier.title)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(3)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(trust.surfaceElevated)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(trust.outlineSubtle, lineWidth: 1)
+            )
+        }
     }
 
     // MARK: - Empty State
@@ -677,8 +839,19 @@ public struct KnowledgeBrowserScreen: View {
                 fileURL.stopAccessingSecurityScopedResource()
             }
         }
-        if let onImportDocumentData, let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]) {
-            onImportDocumentData(data, fileURL.lastPathComponent)
+        let importPolicy = effectiveImportEgressPolicy
+        if let onImportDocumentWithPolicy {
+            if let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]) {
+                onImportDocumentWithPolicy(data, fileURL.lastPathComponent, importPolicy)
+            } else {
+                onImportFileURL?(fileURL)
+            }
+        } else if let onImportDocumentData {
+            if let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]) {
+                onImportDocumentData(data, fileURL.lastPathComponent)
+            } else {
+                onImportFileURL?(fileURL)
+            }
         } else {
             onImportFileURL?(fileURL)
         }
