@@ -294,8 +294,12 @@ public final class SyncEngine: @unchecked Sendable {
 
         case .keepBothSiblings:
             let nowIso = formatUtcInstant()
-            let currentLocal = conflict.localRecord
-                ?? (try database.getNormalRecord(id: canonicalRecordId, profileId: resolvedProfile))
+            let currentLocal: NormalRecordEntity?
+            if let existingLocal = conflict.localRecord {
+                currentLocal = existingLocal
+            } else {
+                currentLocal = try database.getNormalRecord(id: canonicalRecordId, profileId: resolvedProfile)
+            }
 
             if let currentLocal, currentLocal.storageTier == .vault || currentLocal.kind == .secret {
                 throw SafeError.of(.policyDenied, message: SyncCrypto.vaultSyncDeniedMessage)
