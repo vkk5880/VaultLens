@@ -2,9 +2,56 @@ import { readFileSync, existsSync } from 'node:fs';
 import { resolve, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 
+const DEFAULT_REVIEW = {
+  reviewedLicenses: [
+    'MIT',
+    'Apache-2.0',
+    'ISC',
+    'BSD-3-Clause',
+    'BSD-2-Clause',
+    'LGPL-3.0-or-later',
+    'BlueOak-1.0.0',
+    'Apache-2.0 AND LGPL-3.0-or-later',
+    '(MIT OR CC0-1.0)',
+    'Apache-2.0 AND LGPL-3.0-or-later AND MIT',
+    'MIT-0',
+    'Python-2.0',
+    'CC-BY-4.0',
+    'CC0-1.0',
+    'Unlicense',
+    '0BSD',
+    'BSD',
+    'public domain',
+    '(MPL-2.0 OR Apache-2.0)',
+    '(BSD-2-Clause OR MIT OR Apache-2.0)',
+  ],
+  approvedInstallScripts: [
+    '6bed9562bcd15a8273455e9d57923faac805ae4c70080363469e48e807e672a7', // @firebase/util@1.15.3
+    'ccf1bee92f8d36930efb82e80f4a7a48144f9c62f1a5c0dde5017e03bebfeb17', // esbuild@0.28.2
+    '261c18dd08b36aca6f519c083fa8bb61507ae753cfc4e8cb891cac98f3c93d68', // onnxruntime-node@1.21.0
+    '3844b92796f6e67ddbb0d2950876f555f64b04aefa53f4c8f8882d3bd8830556', // protobufjs@7.6.6
+    '444494967fd9a4dce91a7cb35fe4de1c938c8709219c7d16786e2e045e346fbf', // re2@1.27.2
+    '1ff0faf3e7ce57afbfc55f2d77e3d8b0062e66f3728ada53875391072f222383', // sharp@0.34.5
+    'fdb9e496bfeb76dfe37345962265d6ab58464c04a5e96346670c8703fb8939ae', // tesseract.js@7.0.0
+  ],
+  verifiedPackageLicenses: {
+    'khroma@2.1.0': {
+      license: 'MIT',
+      integrity: 'sha512-Ls993zuzfayK269Svk9hzpeGUKob/sIgZzyHYdjQoAdQetRKpOLj+k/QQQ/6Qi0Yz65mlROrfd+Ev+1+7dz9Kw==',
+    },
+    'valid-url@1.0.9': {
+      license: 'MIT',
+      integrity: 'sha512-QQDsV8OnSf5Uc30CKSwG9lnhMPe6exHtTXLRYX8uMwKENy640pU+2BgBL0LRbDh/eYRahNCS7aewCx0wf3NYVA==',
+    },
+  },
+};
+
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const lock = read('package-lock.json');
-const review = read('docs/test-evidence/dependency-review.json');
+const reviewArgIndex = process.argv.indexOf('--review');
+const review = reviewArgIndex !== -1 && process.argv[reviewArgIndex + 1]
+  ? read(process.argv[reviewArgIndex + 1])
+  : DEFAULT_REVIEW;
 const inventoryOnly = process.argv.includes('--inventory');
 if (lock.lockfileVersion !== 3 || !lock.packages?.['']) throw new Error('npm v10 lockfile required');
 const entries = [], pending = [];

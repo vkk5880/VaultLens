@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>API_KEY</key>
+	<string>AIzaSyDemoIosKey10203040506070809010203</string>
+	<key>GCM_SENDER_ID</key>
+	<string>102030405060</string>
+	<key>PLIST_VERSION</key>
+	<string>1</string>
+	<key>BUNDLE_ID</key>
+	<string>com.vaultlens.ios</string>
+	<key>PROJECT_ID</key>
+	<string>demo-vaultlens</string>
+	<key>STORAGE_BUCKET</key>
+	<string>demo-vaultlens.firebasestorage.app</string>
+	<key>IS_ADS_ENABLED</key>
+	<false/>
+	<key>IS_ANALYTICS_ENABLED</key>
+	<false/>
+	<key>IS_APPINVITE_ENABLED</key>
+	<true/>
+	<key>IS_GCM_ENABLED</key>
+	<true/>
+	<key>IS_SIGNIN_ENABLED</key>
+	<true/>
+	<key>GOOGLE_APP_ID</key>
+	<string>1:102030405060:ios:a1b2c3d4e5f60102030405</string>
+	<key>CLIENT_ID</key>
+	<string>102030405060-demoiosclient1020304050607080901.apps.googleusercontent.com</string>
+	<key>REVERSED_CLIENT_ID</key>
+	<string>com.googleusercontent.apps.102030405060-demoiosclient1020304050607080901</string>
+	<key>ANDROID_CLIENT_ID</key>
+	<string>102030405060-demoandroidclient1020304050607.apps.googleusercontent.com</string>
+</dict>
+</plist>

@@ -14,4 +14,5 @@ build/
 # Never commit local debug secrets or environment overrides
 *.local.xcconfig
 AppCheckDebugToken.plist
+Config/GoogleService-Info.plist
 GoogleService-Info.local.plist

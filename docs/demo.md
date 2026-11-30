@@ -1,19 +1,19 @@
-# VaultLens — Demo & Judge Walkthrough Guide (`10.03` / `10.04`)
+# VaultLens — Web Demo & Walkthrough Guide
 
-**Target Release Profile:** `REDUCED_DEMO` (Core P0 Privacy-First Hybrid AI Workspace; `F09` Search Grounding / URL Context explicitly disabled/blocked per `D11-03`; optional `P1`/`P2` features disabled end-to-end).
+This guide walks through VaultLens's local-first knowledge capture, zero-egress CSV analytics, reviewed **Sanitize & Cloud** handoff, and **AES-256-GCM Vault** in under three minutes using synthetic sample data.
 
 ---
 
-## 1. Prerequisites & Judge Setup (Free Access, No Login Required)
+## 1. Prerequisites & Setup
 
-1. **Hosted App:** Open the verified HTTPS URL on `demo-vaultlens` (see `/docs/test-evidence/deployment.md`). No sign-in, credit card, or debug token is required.
-2. **Recommended Browser for On-Device Gemini Nano 4 (`ON_DEVICE`):**
+1. **Launch VaultLens:** Start locally (`npm run dev`) or open your deployed HTTPS Firebase Hosting instance. No sign-in or credit card is required for local workflows.
+2. **Recommended Browser for On-Device Gemini Nano (`ON_DEVICE`):**
    - Desktop Chrome `>=139` (Windows 10/11, macOS 13+, Linux, or Chromebook Plus) with `>=22 GB` free disk and `>4 GB` VRAM (or `>=16 GB` RAM + `>=4` CPU cores).
-   - Built-in AI model warmed via explicit user gesture inside Chrome (`chrome://flags/#optimization-guide-on-device-model` and `#prompt-api-for-gemini-nano`).
-   - **Unsupported / Mobile Browsers:** All local knowledge capture, lexical search, safe Markdown editing, Vault AES-256-GCM encryption, PDF/image import, and DuckDB-Wasm CSV analytics work without Gemini Nano; Device Status honestly reports `unavailable` with zero silent cloud fallback.
-3. **Synthetic Demo Fixtures Only:** Never enter real personal, medical, or confidential data during the Spark-tier demo. Use only the synthetic fixtures below.
+   - Built-in AI model enabled and warmed in Chrome (`chrome://flags/#optimization-guide-on-device-model` and `#prompt-api-for-gemini-nano`).
+   - **Other Browsers:** Local note capture, lexical search, safe Markdown editing, AES-256-GCM Vault encryption, PDF/image import, and DuckDB-Wasm CSV analytics work without Gemini Nano; Device Status reports `unavailable` with zero silent cloud fallback.
+3. **Synthetic Demo Fixtures:** Use the copy-pasteable synthetic fixtures below when testing or demonstrating cloud handoff.
 
-### Synthetic Demo Pack (Copy-Pasteable)
+### Synthetic Demo Pack
 
 - **Note 1 (`NEVER` / Device Only):**
   - Title: `Site Inspection Receipt 2026-11-20`
@@ -32,28 +32,20 @@
 
 ---
 
-## 2. Timed Walkthrough Script (Target `2:55` / Hard Cap `<=3:00`)
+## 2. Three-Minute Walkthrough (`<= 3:00`)
 
-| Window | Segment | Exact Steps & What Judges Observe |
+| Window | Segment | Steps & Expected Behavior |
 |---|---|---|
-| `0:00–0:20` | **Cold Boot & Strict Default** | Open VaultLens in a clean Chrome profile. Show `Device Only: on` by default, zero login wall, and zero outbound requests in DevTools Network tab. Capture synthetic Note 1 and Note 2 locally. |
-| `0:20–0:55` | **Reload, Retrieval & Exact Citations** | Reload the page (`Ctrl/Cmd+R`) to prove durable IndexedDB persistence. Search `Summit Field Supply` without manually attaching files; open the exact matching revision in the Source Viewer and edit/save a completed Markdown note in CodeMirror. |
-| `0:55–1:25` | **Offline Nano & Deterministic CSV Analytics** | Confirm warmed offline readiness (`DeviceStatus: ready`). Import `expenses-demo.csv`, confirm typed schema preview, run a local query/totals aggregation in the isolated DuckDB-Wasm worker (`meals` = `$110.00`, grand total = `$436.50`), view the deterministic SVG chart, and export formula-neutral CSV with zero network calls. |
-| `1:25–2:05` | **Reviewed Public Cloud Handoff (`Sanitize & Cloud`)** | Toggle `Device Only` OFF. Show the 5 routing controls (`Auto`, `Prefer Device`, `Sanitize & Cloud`, `Prefer Cloud`, `Cloud Only`). Run `Sanitize & Cloud` using the public per-diem question: show the exact payload review gate before send (confirming `CANARY-PRIVATE-FIELD-441` is absent), approve send, show `IN_CLOUD` (`GoogleAIBackend` + `gemini-3.5-flash-lite`) response via App Check, and local `ON_DEVICE` synthesis. Label clearly as ordinary public generation (not live web search). |
-| `2:05–2:35` | **Vault Encryption & Privacy Controls** | Create/unlock the password-protected AES-256-GCM Vault, move a private chat into the Vault, and click **Lock Vault** — showing titles, previews, and editor contents immediately disappear from the workspace. Show that disabled P1 features (Sync, Gemini Live, F09 Search Grounding) are visibly gated OFF. |
-| `2:35–2:55` | **Execution Inspector & Value Summary** | Open the Execution Inspector to show real observed engine source (`ON_DEVICE` / `IN_CLOUD` / `UNKNOWN`), latency, App Check / Firebase services used, and honest `REDUCED_DEMO` scope. |
+| `0:00–0:20` | **Cold Boot & Strict Default** | Open VaultLens in a clean browser profile. Confirm `Device Only: on` by default, no login wall, and zero external requests in the DevTools Network tab. Save synthetic Note 1 and Note 2 locally. |
+| `0:20–0:55` | **Reload, Retrieval & Citations** | Reload the page (`Ctrl/Cmd+R`) to confirm durable IndexedDB persistence. Search `Summit Field Supply`, open the matching source revision in the Source Viewer, and edit/save a Markdown note in CodeMirror. |
+| `0:55–1:25` | **Offline Nano & Deterministic CSV Analytics** | Import `expenses-demo.csv`, inspect the typed schema preview, run a local aggregation inside the isolated DuckDB-Wasm worker (`meals` = `$110.00`, grand total = `$436.50`), view the deterministic SVG chart, and export formula-neutral CSV offline. |
+| `1:25–2:05` | **Reviewed Cloud Handoff (`Sanitize & Cloud`)** | Toggle `Device Only` OFF (with Firebase configured). Inspect the 5 routing modes (`Auto`, `Prefer Device`, `Sanitize & Cloud`, `Prefer Cloud`, `Cloud Only`). Run `Sanitize & Cloud` on the per-diem question: verify the payload review modal confirms `CANARY-PRIVATE-FIELD-441` is excluded before approval, approve send, observe the `IN_CLOUD` response via Firebase AI Logic + App Check, and review local synthesis. |
+| `2:05–2:35` | **AES-256-GCM Vault & Privacy Controls** | Create/unlock the password-protected Vault, move a private chat into the Vault, and click **Lock Vault**—confirming titles, previews, and editor contents immediately clear from the workspace. |
+| `2:35–2:55` | **Execution Inspector** | Open the Execution Inspector to verify the observed execution source (`ON_DEVICE` / `IN_CLOUD`), latency, and active privacy policy gates. |
 
 ---
 
-## 3. Safe Reset Instructions (Synthetic Namespace Only)
+## 3. Resetting Demo Data
 
-1. In **Settings → Storage**, select and remove the synthetic demo notes/chats or use Chrome DevTools **Application → Storage → Clear site data** for the exact VaultLens origin only.
-2. Never run reset against non-synthetic user data.
-
----
-
-## 4. Explicit Limitations & Disclosures
-
-- **`F09` (Google Search Grounding & URL Context):** Disabled (`flags.f09 = "blocked"`) in this `REDUCED_DEMO` candidate pending `D11-03` legal/entitlement review (30-day server-side retention and mandatory unmodified widget rules).
-- **Optional `P1`/`P2` Features:** Cross-device encrypted Firestore sync (`firestore.rules` is baseline deny-all), portable encrypted backup export, Gemini Live voice, local speech/translation, Office/OCR, offline vector embeddings, and AI prompt/response monitoring are disabled end-to-end.
-- **Prototype Scope (`G08`):** Labeled hackathon prototype (`REDUCED_DEMO`), not a production-certified service; cloud prompts must remain synthetic/public on the Spark no-cost tier.
+1. In **Settings → Storage & maintenance**, delete the synthetic demo records, or clear site data for the local/demo origin via browser DevTools (**Application → Storage → Clear site data**).
+2. Export an encrypted backup first if you have non-demo local notes you want to keep.

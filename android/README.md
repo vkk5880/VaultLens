@@ -31,7 +31,13 @@ cd android
 
 ## Firebase & App Check Configuration (Bring Your Own Dev Project)
 
-Zero Firebase project credentials, `google-services.json`, or App Check debug tokens are committed to Git:
+Zero live Firebase project credentials, `google-services.json`, or App Check debug tokens are committed to Git. For quick local builds with synthetic demo placeholders, copy the example config from `android/`:
+
+```bash
+cp app/google-services.json.example app/google-services.json
+```
+
+To connect your own Firebase development project:
 
 1. Authenticate Firebase CLI and provision your dev project:
    ```bash
@@ -46,5 +52,5 @@ Zero Firebase project credentials, `google-services.json`, or App Check debug to
 
 - **Gemini Nano / AICore Offline (`ONLY_ON_DEVICE`)**: Verified on supported Pixel/AICore devices via `PhysicalHybridAcceptanceTest` / `HybridCapabilityProbeTest`. Unsupported devices and emulators gracefully fall back to deterministic local FTS5 search (`Device Only`) or explicit user-approved Cloud Hybrid mode — never mock-fabricated as `ON_DEVICE`.
 - **Disabled-by-Default P1 Features**:
-  - Multi-device Firestore ciphertext sync (`SyncEngine.syncReleaseEnabled = false`) stays off until `A09.03` cross-device & rules verification completes on physical targets.
+  - Multi-device Firestore ciphertext sync (`SyncEngine.syncReleaseEnabled = false`) stays off by default until Firebase configuration and cross-device security rules verification are enabled on target devices.
   - Offline Speech Dictation (`OfflineSpeechController.speechGateEnabled = false`), Cloud Search Grounding (`GroundedCloudAdapter.groundingGateEnabled = false`), and Live Voice (`LiveVoiceSessionController.liveGateEnabled = false`) remain disabled pending device/origin qualification.

@@ -19,8 +19,8 @@
 - Open **Sealed Vault**: show `FLAG_SECURE Active` screenshot block in Recents and tap **Lock Now** -> immediate memory zeroization & locked overlay.
 - Tap locked **Cloud Only** composer chip while `Device Only` is re-enabled -> show explicit policy lock explanation and zero network egress.
 
-## `1:55 – 2:35` — Optional P1 Encrypted Cross-Device Web ↔ Android Sync (Only After `A09.03` Sign-Off)
-- If `A09.03` hardware/Firestore integration gate is signed off (`syncReleaseEnabled = true`): open **Encrypted Sync Hub**, import Normal recovery envelope out-of-band, sync a note from Web to Android, inspect Firestore Console showing base64url ciphertext + digests only (zero plaintext). Otherwise explicitly note P1 sync stays gated OFF.
+## `1:55 – 2:35` — Optional P1 Encrypted Cross-Device Web ↔ Android Sync
+- When a live Firebase project is configured (`syncReleaseEnabled = true`): open **Encrypted Sync Hub**, import Normal recovery envelope out-of-band, sync a note from Web to Android, inspect Firestore Console showing base64url ciphertext + digests only (zero plaintext). Otherwise explicitly note P1 sync stays gated OFF in offline-only builds.
 
 ## `2:35 – 2:55` — Execution Inspector, App Check & OSS Recap
 - Open **Execution Inspector** showing scrubbed trace audit (`policyEpoch`, `requestedMode -> effectiveSdkMode`, `observedSource`, `redacted=true`).

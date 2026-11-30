@@ -10,7 +10,7 @@ class ReleasePackagingCheckTest {
     private fun resolveRepoRoot(): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".")
         while (dir != null) {
-            if (File(dir, "android-plans").exists() && File(dir, "firestore.rules").exists()) {
+            if (File(dir, "firestore.rules").exists() && File(dir, "android").exists()) {
                 return dir
             }
             dir = dir.parentFile

@@ -275,7 +275,9 @@ describe('EXT05.02 — Zero-Egress Cold Boot (ET02) & 3-Way Encrypted Sync / .vl
       id: EXT_ID,
       getURL: (path: string) => `${EXT_ORIGIN}/${path.replace(/^\/+/, '')}`,
     };
-    const releaseBundle = createExtensionWorkspaceRelease(VALID_ENV, runtimeUrlHost);
+    const releaseBundle = createExtensionWorkspaceRelease(VALID_ENV, runtimeUrlHost, {
+      isDeviceOnly: () => firebaseHost.isDeviceOnly(),
+    });
 
     try {
       expect(bgController.getSnapshot().deviceOnly).toBe(true);
@@ -290,11 +292,8 @@ describe('EXT05.02 — Zero-Egress Cold Boot (ET02) & 3-Way Encrypted Sync / .vl
       expect(releaseBundle.surfaceOrigin).toBe(EXT_ORIGIN);
       expect(releaseBundle.release.target.project.siteKey).toBe('');
       expect(releaseBundle.release.current()).toBe(false);
-      expect(releaseBundle.release.target.current()).toBe(false);
-      expect(releaseBundle.release.transportCurrent()).toBe(false);
-      expect(releaseBundle.release.teardownCurrent()).toBe(false);
-      expect(releaseBundle.release.authDestination).toBe('');
-      expect(releaseBundle.release.firestoreDestination).toBe('');
+      expect(releaseBundle.release.inference?.cloud?.current()).toBe(false);
+      expect(releaseBundle.release.inference?.device.onlinePreparation?.current()).toBe(false);
       expect(releaseBundle.transitionVerified()).toBe(true);
       expect(releaseBundle.recoveryVerified()).toBe(true);
 

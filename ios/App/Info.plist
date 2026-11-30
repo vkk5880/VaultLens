@@ -61,7 +61,7 @@
 			<string>com.vaultlens.ios.googlesignin</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>com.googleusercontent.apps.123456789012-demoiosclient0000000000000000000</string>
+				<string>com.googleusercontent.apps.102030405060-demoiosclient1020304050607080901</string>
 			</array>
 		</dict>
 	</array>

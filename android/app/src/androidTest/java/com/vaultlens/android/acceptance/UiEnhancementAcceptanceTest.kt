@@ -147,7 +147,7 @@ import java.util.UUID
 
 /**
  * End-to-end native visual, adaptive, accessibility, and zero-egress instrumentation acceptance
- * suite (`A10.18`) per `/android-plans/ANDROID_UI_DESIGN_SYSTEM.md` §6–7.
+ * suite for the Android adaptive UI design system.
  */
 @RunWith(AndroidJUnit4::class)
 class UiEnhancementAcceptanceTest {

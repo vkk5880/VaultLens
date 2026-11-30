@@ -6,7 +6,7 @@ A privacy-first, local-first hybrid AI workspace, active-tab webpage clipper, Du
 
 ## 1. Architecture Overview
 
-The extension lives strictly under `/extension/` and reuses **`~90%` of its domain logic, cryptography, IndexedDB persistence, analytics workers, and React 19 UI directly from `@web/*` (`../src/*`)** without duplicating core modules or modifying `/src/`, `/android/`, or `/package.json`.
+The extension lives in `extension/` and reuses **`~90%` of its domain logic, cryptography, IndexedDB persistence, analytics workers, and React 19 UI directly from `@web/*` (`../src/*`)** without duplicating core modules.
 
 ### Core Surfaces & Runtime Modules
 
@@ -31,7 +31,7 @@ The extension lives strictly under `/extension/` and reuses **`~90%` of its doma
 
 ## 2. Build, Audit & Verification Commands
 
-Run all commands from the repository root (`./`):
+Run all commands from the repository root:
 
 ```bash
 # 1. Build MV3 dist/ bundle, run Chrome Web Store compliance audit, and package dist-zip/vaultlens-extension-mv3.zip
@@ -47,8 +47,8 @@ npx tsc -p extension/tsconfig.json --noEmit
 npx vitest run --config extension/vitest.config.ts
 
 # 5. Real-Chromium loaded-extension (--load-extension) Playwright E2E suite
-VAULTLENS_CHROMIUM_PATH=/usr/bin/chromium \
-  npx playwright test --config extension/playwright.extension.config.ts
+# (Optional: set VAULTLENS_CHROMIUM_PATH=/custom/chromium to override bundled Playwright Chromium)
+npx playwright test --config extension/playwright.extension.config.ts
 
 # 6. Root Web non-regression verification
 npm run lint && npm run typecheck && npm test
@@ -64,7 +64,7 @@ npm run lint && npm run typecheck && npm test
    ```
 2. Open `chrome://extensions` in Google Chrome or Chromium.
 3. Enable **Developer mode** using the toggle in the top-right corner.
-4. Click **Load unpacked** and select `./extension/dist`.
+4. Click **Load unpacked** and select `extension/dist`.
 5. Pin **VaultLens — Private Hybrid AI Workspace** to the toolbar:
    - Click the toolbar icon to open the **Quick-Action Popup** (`popup.html`).
    - Use **Open Side Panel** (or `Alt+Shift+V`) to open the **Side Panel** (`sidepanel.html`).
@@ -81,5 +81,5 @@ The extension operates 100% offline in `Device Only` mode with zero OAuth config
 2. In Google Cloud Console (matching your Firebase project), create an **OAuth 2.0 Client ID**:
    - **Application type:** `Chrome Extension` (for `chrome.identity.getAuthToken`) using the stable Chrome Web Store Item ID, **or**
    - **Web Application** OAuth client ID with redirect URI `https://<EXTENSION_ID>.chromiumapp.org/` for the `chrome.identity.launchWebAuthFlow` OIDC fallback (`VITE_GOOGLE_OAUTH_WEB_CLIENT_ID`).
-3. If distributing via the Chrome Web Store with `chrome.identity.getAuthToken`, add an `"oauth2"` block (`"client_id"` and `"scopes": ["openid", "email", "profile"]`) to `/extension/manifest.json` and pin the Store public `"key"` before running `node extension/scripts/build-extension.mjs`.
+3. If distributing via the Chrome Web Store with `chrome.identity.getAuthToken`, add an `"oauth2"` block (`"client_id"` and `"scopes": ["openid", "email", "profile"]`) to `extension/manifest.json` and pin the Store public `"key"` before running `node extension/scripts/build-extension.mjs`.
 4. Rebuild and re-verify with `node extension/scripts/build-extension.mjs` before uploading `extension/dist-zip/vaultlens-extension-mv3.zip`.

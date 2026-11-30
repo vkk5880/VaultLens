@@ -90,6 +90,7 @@ describe('EXT01.01 — Chrome MV3 Scaffold, @web/* Alias, Vite & Vitest Config',
 
     expect(manifest.host_permissions).toEqual([
       'https://*.googleapis.com/*',
+      'wss://*.googleapis.com/*',
       'https://*.firebaseio.com/*',
       'https://*.firebaseapp.com/*',
     ]);

@@ -1,14 +1,40 @@
+# Dependencies & build outputs
 node_modules/
 dist/
 coverage/
 playwright-report/
 test-results/
+
+# Environment & Firebase local state
 .env*
 !.env.example
 .firebase/
 *.local
 *.log
+
+# Credentials & mobile platform configs
 *.pem
 *service-account*.json
 *serviceAccount*.json
+**/GoogleService-Info.plist
+!**/GoogleService-Info.plist.example
+**/google-services.json
+!**/google-services.json.example
+local.properties
+
+# Local agent & scratch workspaces
 .browser-profiles/
+.agents/
+AGENT.md
+AGENTS.md
+CLAUDE.md
+scratch/
+
+# OS, IDE & Xcode build artifacts
+.DS_Store
+.idea/
+.vscode/
+*.swp
+DerivedData/
+*.xcresult
+*.xcuserdata

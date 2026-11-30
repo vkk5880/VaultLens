@@ -1,4 +1,4 @@
-# VaultLens for iOS & iPadOS (`ios` Branch)
+# VaultLens for iOS & iPadOS
 
 Privacy-first **Hybrid AI Knowledge Vault** built natively for iOS & iPadOS with **SwiftUI (`@Observable`)**, **Firebase AI Logic (`firebase-ios-sdk` 13.2.0)**, **Apple `Swift Charts`**, **Apple `CryptoKit`**, **`SQLite3` FTS5**, **`PDFKit` + `Vision` OCR**, **`SFSpeechRecognizer`**, and **3-way byte-compatible E2EE Sync** with VaultLens Web & Android.
 
@@ -22,14 +22,32 @@ All domain, cryptographic, storage, policy, AI, sync, and UI code lives in the m
 
 ---
 
-## GitHub Actions Build & Gated Test Workflow
+## Local Build & Firebase Configuration (`XcodeGen`)
 
-> [!IMPORTANT]
-> **Temporary Normal-Directory Staging ([`ios/ci/ios-ci.yml`](ci/ios-ci.yml)):**
-> Because the current GitHub fine-grained Personal Access Token did not yet include **`Workflows: Read and write`** permission (`refusing to allow a Personal Access Token to create or update workflow .github/workflows/ios-ci.yml without workflow scope`), the GitHub Actions workflow is temporarily stored in the normal directory [`ios/ci/ios-ci.yml`](ci/ios-ci.yml) (with full activation instructions in [`ios/ci/README.md`](ci/README.md)).
-> Once **`Workflows: Read and write`** (and **`Actions: Read and write`**) is enabled on the token — and only after owner approval — copy `ios/ci/ios-ci.yml` to `.github/workflows/ios-ci.yml` to run the gated build/test pipeline.
+Zero live Firebase credentials or debug tokens are committed to Git (`ios/Config/GoogleService-Info.plist` is gitignored).
 
-CI targets `macos-26` (Xcode 26.6, Swift 6.2.3+) and uses **`workflow_dispatch` only** (never runs automatically on push/PR):
+1. From the repository root, copy the synthetic example configuration (or place your own Firebase iOS app's `GoogleService-Info.plist` for `com.vaultlens.ios` at `ios/Config/GoogleService-Info.plist`):
+   ```bash
+   cp ios/Config/GoogleService-Info.plist.example ios/Config/GoogleService-Info.plist
+   ```
+   *(If connecting your own Firebase project for Google Sign-In, also update the `REVERSED_CLIENT_ID` URL scheme in `ios/App/Info.plist`.)*
+2. Generate `VaultLens.xcodeproj` using [`XcodeGen`](https://github.com/yonaskolb/XcodeGen) and build for Simulator:
+   ```bash
+   cd ios
+   xcodegen generate --spec project.yml
+   xcodebuild build-for-testing \
+     -project VaultLens.xcodeproj \
+     -scheme VaultLensApp \
+     -destination "generic/platform=iOS Simulator" \
+     CODE_SIGNING_ALLOWED=NO \
+     CODE_SIGNING_REQUIRED=NO
+   ```
 
-1. **Build Only (`mode=build_only`):** Generates `VaultLens.xcodeproj` via `xcodegen`, resolves SPM packages, and runs `xcodebuild build-for-testing -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO` (100% compilation check with **zero Simulator boot and zero test execution**).
-2. **Build & Test (`mode=build_and_test` — requires explicit owner approval):** Boots a pinned iPhone Simulator, injects `APP_CHECK_DEBUG_TOKEN` from GitHub Secrets if configured, runs `xcodebuild test-without-building`, and uploads `.xcresult` artifacts.
+---
+
+## GitHub Actions Build & Gated Test Workflow (`.github/workflows/ios-ci.yml`)
+
+CI targets `macos-26` (Xcode 26.2+, Swift 6.2.3+) via [`.github/workflows/ios-ci.yml`](../.github/workflows/ios-ci.yml) on pushes to `main` (`ios/**`, `.github/workflows/ios-ci.yml`), pull requests (`ios/**`), and manual `workflow_dispatch`:
+
+1. **Build Verification (`build_only` — default on push/PR and `workflow_dispatch`):** Provisions `ios/Config/GoogleService-Info.plist` from `ios/Config/GoogleService-Info.plist.example` when absent, generates `VaultLens.xcodeproj` via `xcodegen`, resolves SPM packages, and runs `xcodebuild build-for-testing -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO` (full compilation check with zero Simulator boot).
+2. **Full Simulator Test Suite (`workflow_dispatch` with `mode=build_and_test`):** Boots an iPhone Simulator, injects `APP_CHECK_DEBUG_TOKEN` from GitHub Secrets if configured, runs `xcodebuild test-without-building` across `VaultLensAppTests` and `VaultLensKit`, and uploads `.xcresult` bundles.

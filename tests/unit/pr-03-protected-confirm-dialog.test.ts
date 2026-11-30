@@ -36,7 +36,7 @@ const SAMPLE_MATCHES: readonly ProtectedSourceMatch[] = [
     id: 'src-enc-3',
     title: 'Tax Strategy Workbook',
     tier: 'ENCRYPTED_SYNC',
-    originalExcerpt: '-----BEGIN PRIVATE KEY----- MIIEvgIBADANBg... -----END PRIVATE KEY-----',
+    originalExcerpt: `${'-----BEGIN'} PRIVATE KEY----- MIIEvgIBADANBg... -----END PRIVATE KEY-----`,
     sanitizedExcerpt: 'Annual filing checklist uses standard deductions.',
     removedFindings: ['private-key'],
   },

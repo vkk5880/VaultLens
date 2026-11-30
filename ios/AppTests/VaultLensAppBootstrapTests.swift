@@ -5,19 +5,22 @@ import XCTest
 
 final class VaultLensAppBootstrapTests: XCTestCase {
     private static let expectedBundleId = "com.vaultlens.ios"
-    private static let expectedGoogleAppId = "1:123456789012:ios:0000000000000000000000"
+    private static let expectedGoogleAppId = "1:102030405060:ios:a1b2c3d4e5f60102030405"
     private static let expectedProjectId = "demo-vaultlens"
     private static let expectedReversedClientId =
-        "com.googleusercontent.apps.123456789012-demoiosclient0000000000000000000"
+        "com.googleusercontent.apps.102030405060-demoiosclient1020304050607080901"
 
     // MARK: - 1. Bundled & Parsed GoogleService-Info.plist Validation Invariants
 
     func testBundledGoogleServiceInfoPlistAndInfoPlistUrlSchemeInvariants() throws {
+        let configDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Config")
+        let localPlistURL = configDir.appendingPathComponent("GoogleService-Info.plist")
+        let examplePlistURL = configDir.appendingPathComponent("GoogleService-Info.plist.example")
         let bundledURL = Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist")
-            ?? URL(fileURLWithPath: #filePath)
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .appendingPathComponent("Config/GoogleService-Info.plist")
+            ?? (FileManager.default.fileExists(atPath: localPlistURL.path) ? localPlistURL : examplePlistURL)
 
         let result = FirebaseConfigValidator.validate(
             plistURL: bundledURL,
@@ -67,7 +70,7 @@ final class VaultLensAppBootstrapTests: XCTestCase {
         // 1. Valid synthetic dictionary passes
         let validDict: [String: Any] = [
             "GOOGLE_APP_ID": Self.expectedGoogleAppId,
-            "API_KEY": "AIzaSyDummyIosKey0000000000000000000000",
+            "API_KEY": "AIzaSyDemoIosKey10203040506070809010203",
             "PROJECT_ID": Self.expectedProjectId,
             "BUNDLE_ID": Self.expectedBundleId,
             "REVERSED_CLIENT_ID": Self.expectedReversedClientId,
@@ -97,7 +100,7 @@ final class VaultLensAppBootstrapTests: XCTestCase {
 
         // 3. Non-iOS GOOGLE_APP_ID or mismatched BUNDLE_ID fails closed
         var wrongPlatformDict = validDict
-        wrongPlatformDict["GOOGLE_APP_ID"] = "1:123456789012:android:0000000000000000000000"
+        wrongPlatformDict["GOOGLE_APP_ID"] = "1:102030405060:android:a1b2c3d4e5f60102030405"
         XCTAssertFalse(FirebaseConfigValidator.validate(dictionary: wrongPlatformDict).isValid)
 
         let mismatchedBundleResult = FirebaseConfigValidator.validate(

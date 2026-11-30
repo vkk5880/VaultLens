@@ -1,14 +1,20 @@
 name: VaultLens iOS Build & Gated Test
-# Runs strictly build_only (zero Simulator boot, zero test execution) on push to ios;
+# Runs build_only (zero Simulator boot, zero test execution) on push/PR touching ios/;
 # manual workflow_dispatch supports build_only (default) or build_and_test.
 on:
   push:
     branches:
-      - ios
+      - main
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-ci.yml'
+  pull_request:
+    paths:
+      - 'ios/**'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Execution mode (build_only compiles without booting Simulator; build_and_test requires explicit owner permission)'
+        description: 'Execution mode (build_only compiles without booting Simulator; build_and_test runs Simulator unit tests)'
         required: true
         default: 'build_only'
         type: choice
@@ -27,7 +33,7 @@ jobs:
       CI: 'true'
       DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
     steps:
-      - name: Checkout ios branch
+      - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
@@ -50,6 +56,12 @@ jobs:
           key: ios-spm-${{ runner.os }}-${{ hashFiles('ios/Packages/VaultLensKit/Package.swift', 'ios/project.yml') }}
           restore-keys: |
             ios-spm-${{ runner.os }}-
+
+      - name: Provision synthetic GoogleService-Info.plist if absent
+        run: |
+          if [ ! -f ios/Config/GoogleService-Info.plist ]; then
+            cp ios/Config/GoogleService-Info.plist.example ios/Config/GoogleService-Info.plist
+          fi
 
       - name: Generate Xcode project from ios/project.yml
         working-directory: ios

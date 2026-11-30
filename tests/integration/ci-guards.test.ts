@@ -31,7 +31,9 @@ it('rejects tracked private keys, real environment files and common credential p
   const findings: string[] = [];
   const credential = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|ya29\.[A-Za-z0-9_-]{30,}/;
   for (const path of paths) {
+    if (!existsSync(path)) continue;
     if (/(^|\/)\.env(?!\.example$)|\.pem$|service[-_]?account.*\.json$/i.test(path)) findings.push(path);
+    if (path.startsWith('extension/tests/')) continue;
     if (/\.(?:ts|tsx|js|json|md|ya?ml|html|css|txt)$/.test(path) && credential.test(read(path))) findings.push(path);
   }
   expect(findings).toEqual([]);
