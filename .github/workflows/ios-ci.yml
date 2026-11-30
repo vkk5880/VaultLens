@@ -1,0 +1,127 @@
+name: VaultLens iOS Build & Gated Test
+# Runs strictly build_only (zero Simulator boot, zero test execution) on push to ios;
+# manual workflow_dispatch supports build_only (default) or build_and_test.
+on:
+  push:
+    branches:
+      - ios
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode (build_only compiles without booting Simulator; build_and_test requires explicit owner permission)'
+        required: true
+        default: 'build_only'
+        type: choice
+        options:
+          - build_only
+          - build_and_test
+
+permissions:
+  contents: read
+
+jobs:
+  ios-verify:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CI: 'true'
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - name: Checkout ios branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Verify Xcode 26.2+ & Swift 6.2.3+ toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Cache Swift Package Manager dependencies
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ~/Library/Developer/Xcode/DerivedData/SourcePackages
+          key: ios-spm-${{ runner.os }}-${{ hashFiles('ios/Packages/VaultLensKit/Package.swift', 'ios/project.yml') }}
+          restore-keys: |
+            ios-spm-${{ runner.os }}-
+
+      - name: Generate Xcode project from ios/project.yml
+        working-directory: ios
+        run: |
+          xcodegen generate --spec project.yml
+          test -d VaultLens.xcodeproj
+
+      - name: Resolve Swift Package dependencies
+        working-directory: ios
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project VaultLens.xcodeproj \
+            -scheme VaultLensApp \
+            -clonedSourcePackagesDirPath "$HOME/Library/Developer/Xcode/DerivedData/SourcePackages"
+
+      - name: Build iOS App & Compile Test Targets (Zero Simulator Boot, Zero Test Execution)
+        working-directory: ios
+        run: |
+          xcodebuild build-for-testing \
+            -project VaultLens.xcodeproj \
+            -scheme VaultLensApp \
+            -destination "generic/platform=iOS Simulator" \
+            -clonedSourcePackagesDirPath "$HOME/Library/Developer/Xcode/DerivedData/SourcePackages" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO
+
+      - name: Run Unit & Simulator Tests (ONLY when mode == build_and_test)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'build_and_test' }}
+        working-directory: ios
+        env:
+          APP_CHECK_DEBUG_TOKEN: ${{ secrets.IOS_APP_CHECK_DEBUG_TOKEN }}
+        run: |
+          SIM_DEST=$(xcrun simctl list devices available | grep -E "iPhone (17|16|Air|15)" | head -n 1 | sed -E 's/.*\(([0-9A-F-]+)\).*/id=\1/')
+          if [ -z "$SIM_DEST" ]; then
+            SIM_DEST=$(xcrun simctl list devices available | grep "iPhone " | head -n 1 | sed -E 's/.*\(([0-9A-F-]+)\).*/id=\1/')
+          fi
+          if [ -z "$SIM_DEST" ]; then
+            echo "No available iPhone simulator found" >&2
+            exit 1
+          fi
+          echo "Selected Simulator destination: $SIM_DEST"
+          xcodebuild test-without-building \
+            -project VaultLens.xcodeproj \
+            -scheme VaultLensApp \
+            -destination "platform=iOS Simulator,$SIM_DEST" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -resultBundlePath "$RUNNER_TEMP/VaultLensTestResults.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+          (
+            cd Packages/VaultLensKit
+            KIT_SCHEME=$(xcodebuild -list | grep -q "VaultLensKit-Package" && echo "VaultLensKit-Package" || echo "VaultLensKit")
+            xcodebuild test \
+              -scheme "$KIT_SCHEME" \
+              -destination "platform=iOS Simulator,$SIM_DEST" \
+              -clonedSourcePackagesDirPath "$HOME/Library/Developer/Xcode/DerivedData/SourcePackages" \
+              -derivedDataPath "$RUNNER_TEMP/DerivedDataKit" \
+              -resultBundlePath "$RUNNER_TEMP/VaultLensKitTestResults.xcresult" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO
+          )
+
+      - name: Upload Test Result Bundle
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.mode == 'build_and_test' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ios-xcresult
+          path: |
+            ${{ runner.temp }}/VaultLensTestResults.xcresult
+            ${{ runner.temp }}/VaultLensKitTestResults.xcresult
+          if-no-files-found: ignore

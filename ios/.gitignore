@@ -1,0 +1,17 @@
+# Xcode & SwiftPM generated artifacts
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+.build/
+.swiftpm/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.xcresult
+
+# Never commit local debug secrets or environment overrides
+*.local.xcconfig
+AppCheckDebugToken.plist
+GoogleService-Info.local.plist
