@@ -282,6 +282,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     internal var scopedContextIsVault: Boolean = false
     internal var scopedContextForbidsPublicEgress: Boolean = false
     internal var lastObservedAccountGeneration: Long = container.accountScopeManager.state.value.accountGeneration
+    internal var onboardingExplicitlyDismissed: Boolean = false
 
     internal fun isClosedDbException(e: IllegalStateException): Boolean {
         val msg = e.message.orEmpty()
@@ -393,9 +394,13 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     isVaultUnlocked = cur.vault.isUnlocked,
                 )
             } else if (!strictAtBoot && !cur.vault.isUnlocked && !nanoReadyAtBoot &&
-                cur.chat.selectedModeId in setOf("AUTO", "PREFER_DEVICE")
+                cur.chat.selectedModeId in setOf("AUTO", "PREFER_DEVICE", "ONLY_DEVICE")
             ) {
-                "CLOUD_FAST"
+                "PREFER_CLOUD"
+            } else if (!strictAtBoot && !cur.vault.isUnlocked && nanoReadyAtBoot &&
+                cur.chat.selectedModeId in setOf("PREFER_DEVICE", "ONLY_DEVICE")
+            ) {
+                "AUTO"
             } else {
                 bootModes.firstOrNull { it.id == cur.chat.selectedModeId && !it.isLocked }?.id
                     ?: bootModes.first().id
@@ -553,16 +558,16 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val nextModes = buildComposerModes(strict, cur.vault.isUnlocked)
                 val nextSelectedModeId = when {
                     leftStrict && !cur.vault.isUnlocked && !cur.chat.nanoReady &&
-                        cur.chat.selectedModeId in setOf("AUTO", "PREFER_DEVICE") -> "CLOUD_FAST"
+                        cur.chat.selectedModeId in setOf("AUTO", "PREFER_DEVICE", "ONLY_DEVICE") -> "PREFER_CLOUD"
                     leftStrict && !cur.vault.isUnlocked && cur.chat.nanoReady &&
-                        cur.chat.selectedModeId == "AUTO" -> "PREFER_DEVICE"
+                        cur.chat.selectedModeId in setOf("PREFER_DEVICE", "ONLY_DEVICE") -> "AUTO"
                     nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false ->
                         cur.chat.selectedModeId
                     strict || cur.vault.isUnlocked ->
                         nextModes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
                             ?: nextModes.first().id
-                    !cur.chat.nanoReady -> "CLOUD_FAST"
-                    else -> "PREFER_DEVICE"
+                    !cur.chat.nanoReady -> "PREFER_CLOUD"
+                    else -> "AUTO"
                 }
                 if (leftStrict && cur.chat.activeChatId.isNotBlank()) {
                     threadSelectedModeByChatId[cur.chat.activeChatId] = nextSelectedModeId
@@ -588,7 +593,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val acct = container.accountScopeManager.state.value
                 val syncAvailable = container.syncEngine.syncReleaseEnabled
                 val syncEnabled = acct.normalSyncOptIn && syncAvailable && !strict
-                _state.value = cur.copy(
+                val updated = cur.copy(
                     chat = syncChatDerivedFields(
                         cur.chat.copy(
                             isDeviceOnly = strict,
@@ -596,6 +601,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                             composerModes = nextModes,
                             selectedModeId = nextSelectedModeId,
                             scopedContext = nextScoped,
+                            signedInEmail = acct.accountLabel,
                             isGenerating = if (wasConsentOpen) false else cur.chat.isGenerating,
                         ),
                         isVaultUnlocked = cur.vault.isUnlocked,
@@ -622,6 +628,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     requireSecureWindow = container.vaultLockCoordinator.requireSecureWindow.value ||
                         hasVaultRichArtifacts(cur.richBlocksByTurnId, nextWs),
                 )
+                _state.value = updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
             }
         }
 
@@ -630,6 +637,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 if (acctState.accountGeneration != lastObservedAccountGeneration) {
                     lastObservedAccountGeneration = acctState.accountGeneration
                     teardownAllRichArtifacts("Account switched — protected artifact workspace cleared.")
+                }
+                _state.update { cur ->
+                    val next = cur.copy(
+                        chat = cur.chat.copy(signedInEmail = acctState.accountLabel),
+                    )
+                    next.copy(firstTimeSetup = syncFirstTimeSetupState(next))
                 }
             }
         }
@@ -846,12 +859,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val nextSelectedMode = nextModes
                     .firstOrNull { it.id == cur.chat.selectedModeId && !it.isLocked }?.id
                     ?: if (!cur.chat.isDeviceOnly && !unlocked && !cur.chat.nanoReady) {
-                        "CLOUD_FAST"
+                        "PREFER_CLOUD"
                     } else {
                         nextModes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
                             ?: nextModes.first().id
                     }
-                _state.value = cur.copy(
+                val updated = cur.copy(
                     chat = syncChatDerivedFields(
                         cur.chat.copy(
                             activeChatId = nextActiveChatId,
@@ -890,6 +903,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     artifactWorkspace = nextWorkspace,
                     requireSecureWindow = secureNow,
                 )
+                _state.value = updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
                 if (unlocked) {
                     val access = container.vaultSession.currentAccess(container.epochStore.epoch.value)
                     if (access != null) {
@@ -969,6 +983,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onClearScopedContext() = onClearScopedContextImpl()
     fun onSelectChatThread(chatId: String) = onSelectChatThreadImpl(chatId)
     fun onSelectComposerMode(modeId: String) = onSelectComposerModeImpl(modeId)
+    fun onSelectCloudModel(modelId: String?) = onSelectCloudModelImpl(modelId)
     fun dismissModeExplanation() = dismissModeExplanationImpl()
     fun onToggleDeviceOnly(enabled: Boolean) = onToggleDeviceOnlyImpl(enabled)
     fun onSendChat() = onSendChatImpl()
@@ -1077,6 +1092,11 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onStartDictation() = onStartDictationImpl()
     fun onStopDictation() = onStopDictationImpl()
     fun onDictationPermissionDenied() = onDictationPermissionDeniedImpl()
+    fun onOpenFirstTimeSetup() = onOpenFirstTimeSetupImpl()
+    fun onFirstTimeSetupStep(step: Int) = onFirstTimeSetupStepImpl(step)
+    fun onSkipFirstTimeSetup() = onSkipFirstTimeSetupImpl()
+    fun onCompleteFirstTimeSetup() = onCompleteFirstTimeSetupImpl()
+    fun checkAutoOpenFirstTimeSetup() = checkAutoOpenFirstTimeSetupImpl()
 
     internal fun recordUserActivity() {
         container.vaultLockCoordinator.onUserActivity()
@@ -1108,43 +1128,47 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             if (isDeviceOnly || isVaultUnlocked) {
                 return listOf(
                     ComposerModeOptionUi(
-                        id = "PREFER_DEVICE",
-                        label = "Gemini Nano 4 (On-Device)",
+                        id = "ONLY_DEVICE",
+                        label = "On-Device Only (Nano 4)",
                         isCloudCapable = false,
                         isLocked = false,
-                        lockReason = null,
-                    ),
-                    ComposerModeOptionUi(
-                        id = "AUTO",
-                        label = "Local Auto (On-Device)",
-                        isCloudCapable = false,
-                        isLocked = false,
-                        lockReason = null,
                     ),
                 )
             }
             return listOf(
-                ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Gemini Cloud", isCloudCapable = true, isLocked = false),
-                ComposerModeOptionUi("CLOUD_FAST", "Gemini 4 Hydrogen (Fast)", isCloudCapable = true, isLocked = false),
-                ComposerModeOptionUi("CLOUD_ONLY", "Gemini 4 Neon (Balanced)", isCloudCapable = true, isLocked = false),
-                ComposerModeOptionUi("CLOUD_PRO", "Gemini 4 Carbon (Pro)", isCloudCapable = true, isLocked = false),
-                ComposerModeOptionUi("PREFER_DEVICE", "Gemini Nano 4 (On-Device)", isCloudCapable = false, isLocked = false),
+                ComposerModeOptionUi("AUTO", "Auto (Prefer On-Device)", isCloudCapable = true, isLocked = false),
+                ComposerModeOptionUi("ONLY_DEVICE", "On-Device Only (Nano 4)", isCloudCapable = false, isLocked = false),
+                ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud (Hybrid)", isCloudCapable = true, isLocked = false),
+                ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only (Gemini)", isCloudCapable = true, isLocked = false),
             )
         }
 
+        @JvmOverloads
         fun resolveActiveModelShortLabel(
             isDeviceOnly: Boolean,
             isVaultUnlocked: Boolean,
             selectedModeId: String,
-        ): String = when {
-            isDeviceOnly -> "Device Only Shield"
-            isVaultUnlocked -> "Gemini Nano 4"
-            else -> when (selectedModeId) {
+            selectedCloudModelId: String? = null,
+        ): String {
+            if (isDeviceOnly) return "Device Only Shield"
+            if (isVaultUnlocked) return "Gemini Nano 4"
+            if (selectedModeId in setOf("ONLY_DEVICE", "PREFER_DEVICE", "ON_DEVICE")) {
+                return "Gemini Nano 4"
+            }
+            val explicitCloudLabel = when (selectedCloudModelId) {
+                "gemini-4-hydrogen" -> "Gemini 4 Hydrogen"
+                "gemini-4-neon" -> "Gemini 4 Neon"
+                "gemini-4-carbon" -> "Gemini 4 Carbon"
+                null, "" -> null
+                else -> selectedCloudModelId
+            }
+            if (explicitCloudLabel != null) return explicitCloudLabel
+            return when (selectedModeId) {
                 "SANITIZE_CLOUD" -> "Sanitize & Gemini"
                 "CLOUD_FAST" -> "Gemini 4 Hydrogen"
                 "CLOUD_ONLY", "PREFER_CLOUD" -> "Gemini 4 Neon"
                 "CLOUD_PRO" -> "Gemini 4 Carbon"
-                "PREFER_DEVICE", "AUTO", "ON_DEVICE" -> "Gemini Nano 4"
+                "AUTO" -> "Gemini Nano 4"
                 else -> "Gemini 4 Neon"
             }
         }
@@ -1159,7 +1183,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         ): String? {
             val isOnDeviceSelected = isDeviceOnly ||
                 isVaultUnlocked ||
-                selectedModeId in setOf("AUTO", "PREFER_DEVICE", "ON_DEVICE")
+                selectedModeId in setOf("ONLY_DEVICE", "PREFER_DEVICE", "ON_DEVICE")
             val hasLocalDatasetOrScopedContext = scopedContext != null ||
                 pendingAttachments.any { !it.isImage }
             return if (isOnDeviceSelected && !nanoReady && !hasLocalDatasetOrScopedContext) {

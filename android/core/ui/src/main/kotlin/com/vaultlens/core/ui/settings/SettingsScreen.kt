@@ -92,6 +92,7 @@ fun SettingsScreen(
     onOpenSyncHub: (() -> Unit)? = null,
     onToggleBiometric: ((Boolean) -> Unit)? = null,
     onImportBackup: (() -> Unit)? = null,
+    onOpenSetupWizard: () -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -148,6 +149,50 @@ fun SettingsScreen(
                         .semantics { liveRegion = LiveRegionMode.Polite }
                         .testTag("settings_action_status"),
                 )
+            }
+        }
+
+        // Guided Setup Walkthrough
+        Card(
+            shape = MaterialTheme.shapes.medium,
+            colors = CardDefaults.cardColors(containerColor = trust.surfaceContainer),
+            border = BorderStroke(1.dp, trust.outlineSubtle),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Setup & Privacy Walkthrough",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = trust.primaryInk,
+                    )
+                    Text(
+                        text = "Re-run AI routing, Protected Vault, Nano 4, and sync setup.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = trust.mutedMetadata,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenSetupWizard,
+                    enabled = !state.isBusy,
+                    modifier = Modifier
+                        .align(Alignment.CenterVertically)
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("settings_open_setup_wizard_btn"),
+                ) {
+                    Text("First-Time Setup Guide")
+                }
             }
         }
 

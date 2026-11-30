@@ -66,7 +66,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -76,6 +81,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.contracts.RichProposalCaps
@@ -141,6 +147,13 @@ data class SentPayloadItemUi(
 )
 
 @Immutable
+data class CloudModelChoiceUi(
+    val modelId: String?,
+    val label: String,
+    val subtitle: String = "",
+)
+
+@Immutable
 data class ChatUiState(
     val isDeviceOnly: Boolean = true,
     val isVaultUnlocked: Boolean = false,
@@ -165,6 +178,10 @@ data class ChatUiState(
     val sendDisabledReason: String? = null,
     val activeModelShortLabel: String? = null,
     val sentPayloads: List<SentPayloadItemUi> = emptyList(),
+    val selectedCloudModelId: String? = null,
+    val cloudModelChoices: List<CloudModelChoiceUi> = emptyList(),
+    val signedInEmail: String? = null,
+    val isGoogleAuthAvailable: Boolean = true,
 )
 
 private val SafetyGreen = Color(0xFF10B981)
@@ -216,6 +233,9 @@ fun HybridChatScreen(
     onStopDictation: () -> Unit = {},
     onDeleteThread: ((String) -> Unit)? = null,
     activeArtifactTurnId: String? = null,
+    onGoogleSignInClick: () -> Unit = {},
+    onOpenAccountProfile: () -> Unit = {},
+    onSelectCloudModel: (String?) -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val density = LocalDensity.current
@@ -649,162 +669,293 @@ fun HybridChatScreen(
                     val canBackToThreads = navigator.canNavigateBack()
                     val selectedModeOpt = state.composerModes.firstOrNull { it.id == state.selectedModeId }
                     val isOnDeviceHybridMode = state.selectedModeId == "ON_DEVICE" ||
+                        state.selectedModeId == "ONLY_DEVICE" ||
                         state.selectedModeId == "PREFER_DEVICE" ||
                         (selectedModeOpt != null && !selectedModeOpt.isCloudCapable && selectedModeOpt.id != "AUTO")
                     val isSanitizeHybridMode = state.selectedModeId == "SANITIZE_CLOUD"
                     val isGreenTrustPill = state.isDeviceOnly || isOnDeviceHybridMode || isSanitizeHybridMode
+                    val selectedCloudChoiceLabel = if (
+                        !state.isDeviceOnly &&
+                        !state.isVaultUnlocked &&
+                        state.selectedModeId in setOf("PREFER_CLOUD", "CLOUD_ONLY") &&
+                        state.selectedCloudModelId != null
+                    ) {
+                        state.cloudModelChoices.firstOrNull { it.modelId == state.selectedCloudModelId }?.label
+                            ?: when (state.selectedCloudModelId) {
+                                "gemini-4-hydrogen" -> "Gemini 4 Hydrogen (Fast)"
+                                "gemini-4-neon" -> "Gemini 4 Neon (Balanced)"
+                                "gemini-4-carbon" -> "Gemini 4 Carbon (Pro)"
+                                else -> state.selectedCloudModelId
+                            }
+                    } else {
+                        null
+                    }
                     val primaryTrustLabel = when {
                         state.isDeviceOnly -> "Device Only Shield"
                         isOnDeviceHybridMode -> "Hybrid · On-Device Nano"
                         isSanitizeHybridMode -> state.activeModelShortLabel ?: "Hybrid · Sanitize & Cloud"
-                        else -> state.activeModelShortLabel ?: "Hybrid Online"
+                        else -> state.activeModelShortLabel ?: selectedCloudChoiceLabel ?: "Hybrid Online"
                     }
 
-                    // Clean 3-slot Top Header: [Threads] · [Trust / Model Pill] · [Sent Inspector]
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (canBackToThreads) {
-                            Surface(
-                                onClick = {
-                                    focusManager.clearFocus()
-                                    scope.launch {
-                                        navigator.navigateBack()
-                                    }
-                                },
-                                shape = CircleShape,
-                                color = trust.surfaceContainerHigh,
-                                border = BorderStroke(1.dp, trust.outlineSubtle),
-                                modifier = Modifier
-                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                    .testTag("chat_threads_btn"),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = VaultIcons.Chats,
-                                        contentDescription = null,
-                                        tint = trust.primaryInk,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Text(
-                                        text = "Threads",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = trust.primaryInk,
-                                    )
-                                }
-                            }
-                        }
+                    // Compact 4-slot Top Header: [Threads] · [Privacy / Model Pill] · [Sent Inspector] · [Google Profile]
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val isCompactHeader = maxWidth < 420.dp
+                        val activeEmail = state.signedInEmail?.trim()?.takeIf { it.isNotEmpty() }
+                        val chipHorizontalPadding = if (isCompactHeader) 8.dp else 10.dp
 
-                        Surface(
-                            onClick = { showTrustSheet = true },
-                            shape = CircleShape,
-                            color = if (isGreenTrustPill) trust.onDeviceContainer else trust.approvedCloudContainer,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isGreenTrustPill) trust.onDeviceBorder else trust.approvedCloudBorder,
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .sizeIn(minHeight = 48.dp)
-                                .testTag("trust_pill"),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(if (isCompactHeader) 6.dp else 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                if (state.isDeviceOnly) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .background(SafetyGreen, CircleShape)
-                                            .testTag("trust_pill_safety_dot"),
-                                    )
-                                    Icon(
-                                        imageVector = VaultIcons.Shield,
-                                        contentDescription = null,
-                                        tint = trust.onDeviceTeal,
-                                        modifier = Modifier
-                                            .size(16.dp)
-                                            .testTag("trust_pill_shield_icon"),
-                                    )
-                                } else {
-                                    val onlineIcon = when {
-                                        isOnDeviceHybridMode -> VaultIcons.Shield
-                                        isSanitizeHybridMode -> VaultIcons.Sparkle
-                                        else -> VaultIcons.Cloud
-                                    }
-                                    val onlineTint = if (isGreenTrustPill) trust.onDeviceTeal else trust.approvedCloudSky
-                                    Icon(
-                                        imageVector = onlineIcon,
-                                        contentDescription = null,
-                                        tint = onlineTint,
-                                        modifier = Modifier
-                                            .size(16.dp)
-                                            .testTag("trust_pill_mode_icon"),
-                                    )
-                                }
-
-                                FlowRow(
-                                    modifier = Modifier.weight(1f),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                            if (canBackToThreads) {
+                                Surface(
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        scope.launch {
+                                            navigator.navigateBack()
+                                        }
+                                    },
+                                    shape = CircleShape,
+                                    color = trust.surfaceContainerHigh,
+                                    border = BorderStroke(1.dp, trust.outlineSubtle),
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("chat_threads_btn"),
                                 ) {
-                                    Text(
-                                        text = primaryTrustLabel,
-                                        color = if (isGreenTrustPill) trust.onDeviceTeal else trust.approvedCloudSky,
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
-                                    if (state.isDeviceOnly) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = chipHorizontalPadding, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = VaultIcons.Chats,
+                                            contentDescription = null,
+                                            tint = trust.primaryInk,
+                                            modifier = Modifier.size(16.dp),
+                                        )
                                         Text(
-                                            text = if (state.nanoReady) "Nano Ready" else "Local Only",
-                                            color = if (state.nanoReady) trust.onDeviceTeal else trust.mutedMetadata,
-                                            style = MaterialTheme.typography.labelSmall,
+                                            text = "Threads",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = trust.primaryInk,
+                                            maxLines = 1,
                                         )
                                     }
                                 }
                             }
-                        }
 
-                        val sentLabel = if (state.sentPayloads.isEmpty()) {
-                            "Sent"
-                        } else {
-                            "Sent (${state.sentPayloads.size})"
-                        }
-                        Surface(
-                            onClick = { showSentPayloadSheet = true },
-                            shape = CircleShape,
-                            color = if (state.sentPayloads.isNotEmpty()) trust.onDeviceContainer else trust.surfaceContainerHigh,
-                            border = BorderStroke(
-                                1.dp,
-                                if (state.sentPayloads.isNotEmpty()) trust.onDeviceBorder else trust.outlineSubtle,
-                            ),
-                            modifier = Modifier
-                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                .testTag("chat_inspect_sent_btn"),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .testTag("chat_header_privacy_pill"),
                             ) {
-                                Icon(
-                                    imageVector = VaultIcons.Eye,
-                                    contentDescription = null,
-                                    tint = if (state.sentPayloads.isNotEmpty()) trust.onDeviceTeal else trust.primaryInk,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = sentLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = trust.primaryInk,
-                                )
+                                Surface(
+                                    onClick = { showTrustSheet = true },
+                                    shape = CircleShape,
+                                    color = if (isGreenTrustPill) trust.onDeviceContainer else trust.approvedCloudContainer,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isGreenTrustPill) trust.onDeviceBorder else trust.approvedCloudBorder,
+                                    ),
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("trust_pill"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(
+                                            horizontal = if (isCompactHeader) 9.dp else 12.dp,
+                                            vertical = if (isCompactHeader) 6.dp else 8.dp,
+                                        ),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        if (state.isDeviceOnly) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .background(SafetyGreen, CircleShape)
+                                                    .testTag("trust_pill_safety_dot"),
+                                            )
+                                            Icon(
+                                                imageVector = VaultIcons.Shield,
+                                                contentDescription = null,
+                                                tint = trust.onDeviceTeal,
+                                                modifier = Modifier
+                                                    .size(16.dp)
+                                                    .testTag("trust_pill_shield_icon"),
+                                            )
+                                        } else {
+                                            val onlineIcon = when {
+                                                isOnDeviceHybridMode -> VaultIcons.Shield
+                                                isSanitizeHybridMode -> VaultIcons.Sparkle
+                                                else -> VaultIcons.Cloud
+                                            }
+                                            val onlineTint = if (isGreenTrustPill) trust.onDeviceTeal else trust.approvedCloudSky
+                                            Icon(
+                                                imageVector = onlineIcon,
+                                                contentDescription = null,
+                                                tint = onlineTint,
+                                                modifier = Modifier
+                                                    .size(16.dp)
+                                                    .testTag("trust_pill_mode_icon"),
+                                            )
+                                        }
+
+                                        if (isCompactHeader) {
+                                            Column(
+                                                modifier = Modifier.weight(1f, fill = false),
+                                                verticalArrangement = Arrangement.spacedBy(1.dp),
+                                            ) {
+                                                Text(
+                                                    text = primaryTrustLabel,
+                                                    color = if (isGreenTrustPill) trust.onDeviceTeal else trust.approvedCloudSky,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (state.isDeviceOnly) {
+                                                    Text(
+                                                        text = if (state.nanoReady) "Nano Ready" else "Local Only",
+                                                        color = if (state.nanoReady) trust.onDeviceTeal else trust.mutedMetadata,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            FlowRow(
+                                                modifier = Modifier.weight(1f, fill = false),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Text(
+                                                    text = primaryTrustLabel,
+                                                    color = if (isGreenTrustPill) trust.onDeviceTeal else trust.approvedCloudSky,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (state.isDeviceOnly) {
+                                                    Text(
+                                                        text = if (state.nanoReady) "Nano Ready" else "Local Only",
+                                                        color = if (state.nanoReady) trust.onDeviceTeal else trust.mutedMetadata,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            val sentLabel = if (state.sentPayloads.isEmpty()) {
+                                "Sent"
+                            } else {
+                                "Sent (${state.sentPayloads.size})"
+                            }
+                            Surface(
+                                onClick = { showSentPayloadSheet = true },
+                                shape = CircleShape,
+                                color = if (state.sentPayloads.isNotEmpty()) trust.onDeviceContainer else trust.surfaceContainerHigh,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (state.sentPayloads.isNotEmpty()) trust.onDeviceBorder else trust.outlineSubtle,
+                                ),
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("chat_inspect_sent_btn"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = chipHorizontalPadding, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = VaultIcons.Eye,
+                                        contentDescription = null,
+                                        tint = if (state.sentPayloads.isNotEmpty()) trust.onDeviceTeal else trust.primaryInk,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = sentLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = trust.primaryInk,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+
+                            if (activeEmail == null) {
+                                Surface(
+                                    onClick = onGoogleSignInClick,
+                                    shape = CircleShape,
+                                    color = trust.surfaceContainerHigh,
+                                    border = BorderStroke(1.dp, trust.outlineSubtle),
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("chat_top_google_profile_btn"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = chipHorizontalPadding, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = HeaderAccountIcon,
+                                            contentDescription = null,
+                                            tint = if (state.isGoogleAuthAvailable) trust.primaryInk else trust.mutedMetadata,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Text(
+                                            text = "Sign in",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (state.isGoogleAuthAvailable) trust.primaryInk else trust.mutedMetadata,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            } else {
+                                val initial = activeEmail.first().uppercase()
+                                val shortPrefix = activeEmail.substringBefore('@').ifBlank { activeEmail }
+                                Surface(
+                                    onClick = onOpenAccountProfile,
+                                    shape = CircleShape,
+                                    color = trust.surfaceContainerHigh,
+                                    border = BorderStroke(1.dp, trust.approvedCloudBorder),
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .widthIn(max = if (isCompactHeader) 104.dp else 160.dp)
+                                        .testTag("chat_top_google_profile_btn"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = chipHorizontalPadding, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .background(trust.approvedCloudContainer, CircleShape),
+                                        ) {
+                                            Text(
+                                                text = initial,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = trust.approvedCloudSky,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        Text(
+                                            text = shortPrefix,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = trust.primaryInk,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -861,7 +1012,11 @@ fun HybridChatScreen(
                                     if (onQuickActionAskLocal != null) {
                                         onQuickActionAskLocal()
                                     } else {
-                                        onSelectMode("PREFER_DEVICE")
+                                        val localModeId = state.composerModes
+                                            .firstOrNull { it.id == "ONLY_DEVICE" || it.id == "PREFER_DEVICE" }
+                                            ?.id
+                                            ?: "PREFER_DEVICE"
+                                        onSelectMode(localModeId)
                                     }
                                 },
                                 onAddDocument = onPickDocument,
@@ -976,6 +1131,9 @@ fun HybridChatScreen(
                             onStopDictation = onStopDictation,
                             dictationStatusLabel = state.dictationStatusLabel,
                             sendDisabledReason = state.sendDisabledReason,
+                            selectedCloudModelId = state.selectedCloudModelId,
+                            cloudModelChoices = state.cloudModelChoices,
+                            onSelectCloudModel = onSelectCloudModel,
                             modifier = Modifier.widthIn(max = 760.dp),
                         )
                     }
@@ -1672,4 +1830,36 @@ private fun AssistantEditorialTurn(
             }
         }
     }
+}
+
+private val HeaderAccountIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "HeaderAccount",
+        defaultWidth = 20.dp,
+        defaultHeight = 20.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(
+            fill = null,
+            fillAlpha = 1f,
+            stroke = SolidColor(Color.Black),
+            strokeAlpha = 1f,
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+            strokeLineMiter = 4f,
+            pathFillType = PathFillType.NonZero,
+        ) {
+            moveTo(12f, 4.5f)
+            curveTo(14.2f, 4.5f, 16f, 6.3f, 16f, 8.5f)
+            curveTo(16f, 10.7f, 14.2f, 12.5f, 12f, 12.5f)
+            curveTo(9.8f, 12.5f, 8f, 10.7f, 8f, 8.5f)
+            curveTo(8f, 6.3f, 9.8f, 4.5f, 12f, 4.5f)
+            close()
+            moveTo(5f, 19.5f)
+            curveTo(5.8f, 16.3f, 8.6f, 14.5f, 12f, 14.5f)
+            curveTo(15.4f, 14.5f, 18.2f, 16.3f, 19f, 19.5f)
+        }
+    }.build()
 }

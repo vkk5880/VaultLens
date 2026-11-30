@@ -8,6 +8,7 @@ enum class ComposerMode {
     SANITIZE_CLOUD,
     PREFER_CLOUD,
     CLOUD_ONLY,
+    ONLY_DEVICE,
 }
 
 enum class RouteNextAction {
@@ -26,7 +27,7 @@ data class RouteInput(
     val vaultActive: Boolean,
     val publicEligible: Boolean,
     val exactApproval: Boolean,
-    val fallbackVerified: Boolean,
+    val fallbackVerified: Boolean = true,
     val nanoReady: Boolean,
     val cloudReady: Boolean,
     val config: RemoteRoutingConfig,
@@ -62,6 +63,10 @@ object RoutePolicyEngine {
                 RouteDecision(input.mode, null, RouteNextAction.LOCAL_ALTERNATIVE, "local-unavailable", false)
             }
 
+        if (input.mode == ComposerMode.ONLY_DEVICE) {
+            return onlyLocal()
+        }
+
         if (input.strictDeviceOnly || input.chatLocalOnly || input.vaultActive || input.config.emergencyLocalOnly) {
             if (input.strictDeviceOnly && input.mode == ComposerMode.CLOUD_ONLY) {
                 return RouteDecision(input.mode, null, RouteNextAction.BLOCKED, "cloud-locked-device-only", false)
@@ -91,25 +96,27 @@ object RoutePolicyEngine {
             }
 
         return when (input.mode) {
+            ComposerMode.ONLY_DEVICE -> onlyLocal()
             ComposerMode.CLOUD_ONLY -> online(RequestedSdkMode.ONLY_IN_CLOUD)
-            ComposerMode.AUTO -> when {
-                localAvailable -> onlyLocal()
-                cloudAvailable -> online(RequestedSdkMode.ONLY_IN_CLOUD, unapprovedReason = "cloud-suggestion")
-                else -> onlyLocal()
-            }
+            ComposerMode.AUTO,
             ComposerMode.PREFER_DEVICE -> {
-                if (localAvailable && (!cloudAvailable || !dualCapable || !input.exactApproval || !input.fallbackVerified)) {
-                    onlyLocal()
-                } else if (localAvailable && cloudAvailable && dualCapable && input.exactApproval && input.fallbackVerified) {
+                if (localAvailable && cloudAvailable && dualCapable && input.exactApproval) {
                     online(RequestedSdkMode.PREFER_ON_DEVICE)
+                } else if (localAvailable) {
+                    onlyLocal()
                 } else if (cloudAvailable) {
-                    online(RequestedSdkMode.ONLY_IN_CLOUD)
+                    val unapprovedReason = if (input.mode == ComposerMode.AUTO) {
+                        "cloud-suggestion"
+                    } else {
+                        "approval-required"
+                    }
+                    online(RequestedSdkMode.ONLY_IN_CLOUD, unapprovedReason = unapprovedReason)
                 } else {
                     onlyLocal()
                 }
             }
             ComposerMode.PREFER_CLOUD -> {
-                if (localAvailable && cloudAvailable && dualCapable && input.exactApproval && input.fallbackVerified) {
+                if (cloudAvailable && localAvailable && dualCapable && input.exactApproval) {
                     online(RequestedSdkMode.PREFER_IN_CLOUD)
                 } else if (cloudAvailable) {
                     online(RequestedSdkMode.ONLY_IN_CLOUD)

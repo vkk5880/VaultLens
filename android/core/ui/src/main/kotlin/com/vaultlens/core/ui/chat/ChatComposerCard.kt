@@ -112,6 +112,9 @@ fun ChatComposerCard(
     onStopDictation: () -> Unit = {},
     dictationStatusLabel: String = "Listening on-device — tap mic to stop",
     sendDisabledReason: String? = null,
+    selectedCloudModelId: String? = null,
+    cloudModelChoices: List<CloudModelChoiceUi> = emptyList(),
+    onSelectCloudModel: (String?) -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val motion = LocalVaultMotion.current
@@ -153,13 +156,25 @@ fun ChatComposerCard(
             isVaultUnlocked = isVaultUnlocked,
             onSelectMode = { modeId ->
                 val option = composerModes.firstOrNull { it.id == modeId }
+                val lockedByState = (isDeviceOnly || isVaultUnlocked) &&
+                    (option?.isCloudCapable == true || modeId in setOf("PREFER_CLOUD", "CLOUD_ONLY", "SANITIZE_CLOUD"))
+                val isLocked = option?.isLocked == true || lockedByState
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onSelectMode(modeId)
-                if (option?.isLocked != true) {
+                val expandsCloudModels = modeId in setOf("PREFER_CLOUD", "CLOUD_ONLY") &&
+                    !isDeviceOnly &&
+                    !isVaultUnlocked
+                if (!isLocked && !expandsCloudModels) {
                     showModeSheet = false
                 }
             },
             onDismiss = { showModeSheet = false },
+            selectedCloudModelId = selectedCloudModelId,
+            cloudModelChoices = cloudModelChoices,
+            onSelectCloudModel = { modelId ->
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onSelectCloudModel(modelId)
+            },
         )
     }
 
@@ -556,13 +571,16 @@ fun ChatComposerCard(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RouteModeBottomSheet(
+internal fun RouteModeBottomSheet(
     modes: List<ComposerModeOptionUi>,
     selectedModeId: String,
     isDeviceOnly: Boolean,
     isVaultUnlocked: Boolean,
     onSelectMode: (String) -> Unit,
     onDismiss: () -> Unit,
+    selectedCloudModelId: String? = null,
+    cloudModelChoices: List<CloudModelChoiceUi> = emptyList(),
+    onSelectCloudModel: (String?) -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val fallbackLockReason = when {
@@ -570,13 +588,17 @@ private fun RouteModeBottomSheet(
         isVaultUnlocked -> "Cloud modes are disabled while Vault is unlocked."
         else -> null
     }
+    val localDeviceMode = if (selectedModeId == "PREFER_DEVICE") {
+        ComposerModeOptionUi("PREFER_DEVICE", "Prefer Device", false, false, null)
+    } else {
+        ComposerModeOptionUi("ONLY_DEVICE", "On-Device Only", false, false, null)
+    }
     val baseModes = if (modes.isNotEmpty()) {
         modes
     } else {
         listOf(
             ComposerModeOptionUi("AUTO", "Auto", false, false, null),
-            ComposerModeOptionUi("PREFER_DEVICE", "Prefer Device", false, false, null),
-            ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Cloud", true, fallbackLockReason != null, fallbackLockReason),
+            localDeviceMode,
             ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", true, fallbackLockReason != null, fallbackLockReason),
             ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", true, fallbackLockReason != null, fallbackLockReason),
         )
@@ -585,6 +607,123 @@ private fun RouteModeBottomSheet(
         baseModes.filterNot { it.isCloudCapable }
     } else {
         baseModes
+    }
+    val showCloudModelSelector = selectedModeId in setOf("PREFER_CLOUD", "CLOUD_ONLY") &&
+        !isDeviceOnly &&
+        !isVaultUnlocked
+    val effectiveCloudChoices = remember(cloudModelChoices) {
+        cloudModelChoices.ifEmpty {
+            listOf(
+                CloudModelChoiceUi(
+                    modelId = null,
+                    label = "Default Cloud (Remote Config)",
+                    subtitle = "Managed default via Firebase Remote Config",
+                ),
+                CloudModelChoiceUi(
+                    modelId = "gemini-4-hydrogen",
+                    label = "Gemini 4 Hydrogen (Fast)",
+                    subtitle = "Low-latency everyday cloud reasoning",
+                ),
+                CloudModelChoiceUi(
+                    modelId = "gemini-4-neon",
+                    label = "Gemini 4 Neon (Balanced)",
+                    subtitle = "Balanced speed and multimodal depth",
+                ),
+                CloudModelChoiceUi(
+                    modelId = "gemini-4-carbon",
+                    label = "Gemini 4 Carbon (Pro)",
+                    subtitle = "Deepest analytical and synthesis quality",
+                ),
+            )
+        }
+    }
+
+    @Composable
+    fun CloudModelsNestedSection() {
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = trust.surfaceContainerHigh,
+            border = BorderStroke(1.dp, trust.approvedCloudBorder),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp)
+                .testTag("route_mode_cloud_models_section"),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp)
+                    .selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = VaultIcons.Cloud,
+                        contentDescription = null,
+                        tint = trust.approvedCloudSky,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Cloud Model (Firebase AI Logic)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = trust.approvedCloudSky,
+                    )
+                }
+
+                effectiveCloudChoices.forEach { choice ->
+                    val isModelSelected = choice.modelId == selectedCloudModelId
+                    val optionTag = "cloud_model_option_${choice.modelId ?: "default"}"
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = if (isModelSelected) trust.approvedCloudContainer else trust.surfaceContainer,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isModelSelected) trust.approvedCloudBorder else trust.outlineSubtle,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 48.dp)
+                            .selectable(
+                                selected = isModelSelected,
+                                onClick = { onSelectCloudModel(choice.modelId) },
+                                role = Role.RadioButton,
+                            )
+                            .testTag(optionTag),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            RadioButton(
+                                selected = isModelSelected,
+                                onClick = null,
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(1.dp),
+                            ) {
+                                Text(
+                                    text = choice.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = trust.primaryInk,
+                                )
+                                if (choice.subtitle.isNotBlank()) {
+                                    Text(
+                                        text = choice.subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = trust.mutedMetadata,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -716,6 +855,12 @@ private fun RouteModeBottomSheet(
                         }
                     }
                 }
+                if (isSelected && showCloudModelSelector) {
+                    CloudModelsNestedSection()
+                }
+            }
+            if (showCloudModelSelector && resolvedModes.none { it.id == selectedModeId }) {
+                CloudModelsNestedSection()
             }
             Spacer(modifier = Modifier.height(12.dp))
         }
@@ -723,16 +868,16 @@ private fun RouteModeBottomSheet(
 }
 
 private fun modePrivacyDescription(mode: ComposerModeOptionUi): String = when (mode.id) {
-    "AUTO" -> "Prefers on-device Gemini Nano & local FTS5; cloud requires explicit approval."
-    "ON_DEVICE" -> "Runs 100% locally on-device with zero cloud egress."
-    "PREFER_DEVICE" -> "Runs locally first; cloud fallback remains fenced unless verified."
-    "SANITIZE_CLOUD" -> "Rewrites and strips private identifiers on-device before cloud review."
-    "PREFER_CLOUD" -> "Uses approved cloud reasoning when online and public-eligible."
-    "CLOUD_ONLY" -> "Requires online mode and per-turn human consent before egress."
+    "AUTO" -> "Firebase AI Logic AUTO: prefers on-device Gemini Nano with cloud fallback; protected notes always ask before sanitized cloud sharing."
+    "ONLY_DEVICE", "ON_DEVICE" -> "Firebase AI Logic ONLY_DEVICE: runs 100% locally on Gemini Nano with zero cloud egress."
+    "PREFER_DEVICE" -> "Firebase AI Logic local-first: prefers on-device Gemini Nano; protected notes always ask before sanitized cloud sharing."
+    "SANITIZE_CLOUD" -> "Strips sensitive identifiers on-device; protected notes always ask before sanitized cloud sharing."
+    "PREFER_CLOUD" -> "Firebase AI Logic PREFER_CLOUD: uses Gemini Cloud with local fallback; protected notes always ask before sanitized cloud sharing."
+    "CLOUD_ONLY" -> "Firebase AI Logic CLOUD_ONLY: routes directly to Gemini Cloud; protected notes always ask before sanitized cloud sharing."
     else -> if (mode.isCloudCapable) {
-        "Approved Gemini Cloud model with per-turn privacy broker inspection."
+        "Firebase AI Logic cloud model; protected notes always ask before sanitized cloud sharing."
     } else {
-        "Runs locally within the active VaultLens privacy boundary."
+        "Runs locally on-device within the active VaultLens privacy boundary."
     }
 }
 

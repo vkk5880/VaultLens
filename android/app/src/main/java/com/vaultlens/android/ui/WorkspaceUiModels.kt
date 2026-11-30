@@ -101,6 +101,7 @@ import com.vaultlens.core.ui.chat.ChatThreadSummaryUi
 import com.vaultlens.core.ui.chat.ChatTurnUi
 import com.vaultlens.core.ui.chat.ChatUiState
 import com.vaultlens.core.ui.chat.CitationChipUi
+import com.vaultlens.core.ui.chat.CloudModelChoiceUi
 import com.vaultlens.core.ui.chat.ComposerModeOptionUi
 import com.vaultlens.core.ui.chat.PendingAttachmentChipUi
 import com.vaultlens.core.ui.chat.SafeClipboardPolicyDecision
@@ -116,6 +117,7 @@ import com.vaultlens.core.ui.inspector.ExecutionTraceUi
 import com.vaultlens.core.ui.knowledge.KnowledgeBrowserUiState
 import com.vaultlens.core.ui.knowledge.KnowledgeFilterUi
 import com.vaultlens.core.ui.knowledge.KnowledgeSourceUi
+import com.vaultlens.core.ui.onboarding.FirstTimeSetupUiState
 import com.vaultlens.core.ui.settings.SettingsUiState
 import com.vaultlens.core.ui.shell.TopLevelDestination
 import com.vaultlens.core.ui.shell.TrustHeaderSummary
@@ -173,10 +175,17 @@ data class WorkspaceUiState(
         base.copy(
             composerModes = modes,
             selectedModeId = selectedId,
+            cloudModelChoices = listOf(
+                CloudModelChoiceUi(null, "Default Cloud (Remote Config)", "Recommended automatic cloud model"),
+                CloudModelChoiceUi("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Fastest everyday responses"),
+                CloudModelChoiceUi("gemini-4-neon", "Gemini 4 Neon", "Balanced reasoning & speed"),
+                CloudModelChoiceUi("gemini-4-carbon", "Gemini 4 Carbon", "Deepest reasoning & coding"),
+            ),
             activeModelShortLabel = VaultLensWorkspaceViewModel.resolveActiveModelShortLabel(
                 isDeviceOnly = true,
                 isVaultUnlocked = false,
                 selectedModeId = selectedId,
+                selectedCloudModelId = base.selectedCloudModelId,
             ),
             sendDisabledReason = VaultLensWorkspaceViewModel.computeSendDisabledReason(
                 isDeviceOnly = true,
@@ -188,6 +197,7 @@ data class WorkspaceUiState(
             ),
         )
     },
+    val firstTimeSetup: FirstTimeSetupUiState = FirstTimeSetupUiState(),
     val pendingConsent: SanitizeConsentUiState = SanitizeConsentUiState(
         isOpen = false,
         originalQuestion = "",
@@ -332,6 +342,7 @@ internal const val VAULT_BIOMETRIC_ENVELOPE_KEY = "vault:biometric_envelope"
 internal const val SYNC_DEVICE_ID_KEY = "sync:device_id"
 internal const val APPEARANCE_MODE_KEY = "ui:appearance_mode"
 internal const val REDUCED_MOTION_KEY = "ui:reduced_motion"
+internal const val ONBOARDING_COMPLETED_KEY = "ui:onboarding_completed"
 internal const val VAULT_TIMEOUT_MINUTES_KEY = "vault:timeout_minutes"
 internal val VALID_VAULT_TIMEOUTS = setOf(1, 5, 15)
 internal const val NANO_UNAVAILABLE_SEND_DISABLED_REASON =

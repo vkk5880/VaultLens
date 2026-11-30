@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -85,6 +86,7 @@ import com.vaultlens.core.ui.consent.SanitizeConsentSheet
 import com.vaultlens.core.ui.editor.MarkdownNoteEditorScreen
 import com.vaultlens.core.ui.inspector.ExecutionInspectorSheet
 import com.vaultlens.core.ui.knowledge.KnowledgeBrowserScreen
+import com.vaultlens.core.ui.onboarding.FirstTimeSetupDialog
 import com.vaultlens.core.ui.settings.SettingsScreen
 import com.vaultlens.core.ui.shell.ArtifactWorkspaceAdaptiveLayout
 import com.vaultlens.core.ui.shell.TopLevelDestination
@@ -206,6 +208,12 @@ private fun VaultLensRootContent(
 
     LaunchedEffect(context) {
         refreshBiometricStatus()
+    }
+
+    LaunchedEffect(Unit) {
+        if (!Build.FINGERPRINT.contains("robolectric", ignoreCase = true)) {
+            viewModel.checkAutoOpenFirstTimeSetup()
+        }
     }
 
     DisposableEffect(lifecycleOwner, context) {
@@ -576,6 +584,20 @@ private fun VaultLensRootContent(
         reducedMotion = state.settings.reducedMotion,
         appearanceMode = state.settings.appearanceMode,
     ) {
+        if (state.firstTimeSetup.isOpen) {
+            FirstTimeSetupDialog(
+                state = state.firstTimeSetup,
+                onToggleDeviceOnly = viewModel::onToggleDeviceOnly,
+                onSetupVaultPassphrase = viewModel::onUnlockVaultWithPassphrase,
+                onDownloadNano = viewModel::onDownloadNanoModel,
+                onSignInGoogle = { viewModel.onSyncSignInGoogle(context) },
+                onToggleSync = viewModel::onToggleSyncSetting,
+                onCompleteSetup = viewModel::onCompleteFirstTimeSetup,
+                onSkipSetup = viewModel::onSkipFirstTimeSetup,
+                onStepChange = viewModel::onFirstTimeSetupStep,
+                onDismiss = viewModel::onSkipFirstTimeSetup,
+            )
+        }
         VaultLensAdaptiveShell(
             currentDestination = state.currentDestination,
             onSelectDestination = viewModel::selectDestination,
@@ -842,6 +864,9 @@ private fun VaultLensRootContent(
                                             isArtifactWorkspaceOpen = state.artifactWorkspace.isOpen,
                                             activeArtifactBlockId = state.artifactWorkspace.activeBlock?.blockId,
                                             activeArtifactTurnId = state.artifactWorkspace.selection?.turnId,
+                                            onSelectCloudModel = viewModel::onSelectCloudModel,
+                                            onGoogleSignInClick = { viewModel.onSyncSignInGoogle(context) },
+                                            onOpenAccountProfile = { viewModel.onToggleShowSyncHub(true) },
                                         )
                                     }
                                 },
@@ -962,6 +987,7 @@ private fun VaultLensRootContent(
                                 onSelectAppearanceMode = viewModel::onSelectAppearanceMode,
                                 onToggleReducedMotion = viewModel::onToggleReducedMotion,
                                 onOpenSyncHub = { viewModel.onToggleShowSyncHub(true) },
+                                onOpenSetupWizard = viewModel::onOpenFirstTimeSetup,
                                 onToggleBiometric = { enabled ->
                                     if (!enabled || !state.vault.isUnlocked || !state.vault.biometricAvailable) {
                                         viewModel.onToggleVaultBiometric(enabled)

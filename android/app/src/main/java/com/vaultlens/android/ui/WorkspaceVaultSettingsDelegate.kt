@@ -116,6 +116,7 @@ import com.vaultlens.core.ui.inspector.ExecutionTraceUi
 import com.vaultlens.core.ui.knowledge.KnowledgeBrowserUiState
 import com.vaultlens.core.ui.knowledge.KnowledgeFilterUi
 import com.vaultlens.core.ui.knowledge.KnowledgeSourceUi
+import com.vaultlens.core.ui.onboarding.FirstTimeSetupUiState
 import com.vaultlens.core.ui.settings.SettingsUiState
 import com.vaultlens.core.ui.shell.TopLevelDestination
 import com.vaultlens.core.ui.shell.TrustHeaderSummary
@@ -496,23 +497,29 @@ internal fun VaultLensWorkspaceViewModel.onUnlockVaultWithPassphraseImpl(passphr
                 )
             }
             vaultLockFailures = 0
-            _state.value = _state.value.copy(
-                vault = _state.value.vault.copy(
-                    isBusy = false,
-                    isVaultInitialized = true,
-                    unlockAttemptsRemaining = 5,
-                    errorMessage = null,
+            _state.update { cur ->
+                val updated = cur.copy(
+                    vault = cur.vault.copy(
+                        isBusy = false,
+                        isVaultInitialized = true,
+                        unlockAttemptsRemaining = 5,
+                        errorMessage = null,
+                    ),
                 )
-            )
+                updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
+            }
         } catch (_: Exception) {
             vaultLockFailures++
-            _state.value = _state.value.copy(
-                vault = _state.value.vault.copy(
-                    isBusy = false,
-                    unlockAttemptsRemaining = (5 - vaultLockFailures).coerceAtLeast(0),
-                    errorMessage = "Incorrect passphrase or backoff active.",
+            _state.update { cur ->
+                val updated = cur.copy(
+                    vault = cur.vault.copy(
+                        isBusy = false,
+                        unlockAttemptsRemaining = (5 - vaultLockFailures).coerceAtLeast(0),
+                        errorMessage = "Incorrect passphrase or backoff active.",
+                    ),
                 )
-            )
+                updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
+            }
         }
     }
 }
@@ -1269,10 +1276,10 @@ internal fun VaultLensWorkspaceViewModel.refreshPrivacyHeaders(status: String? =
         strict || cur.vault.isUnlocked ->
             nextModes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
                 ?: nextModes.first().id
-        !cur.chat.nanoReady -> "CLOUD_FAST"
-        else -> "PREFER_DEVICE"
+        !cur.chat.nanoReady -> "PREFER_CLOUD"
+        else -> "AUTO"
     }
-    _state.value = cur.copy(
+    val updated = cur.copy(
         chat = syncChatDerivedFields(
             cur.chat.copy(
                 isDeviceOnly = strict,
@@ -1281,6 +1288,7 @@ internal fun VaultLensWorkspaceViewModel.refreshPrivacyHeaders(status: String? =
                 composerModes = nextModes,
                 selectedModeId = nextSelectedModeId,
                 speechGateEnabled = speechReady,
+                signedInEmail = acct.accountLabel,
                 statusAnnouncement = status ?: cur.chat.statusAnnouncement,
             ),
             isVaultUnlocked = cur.vault.isUnlocked,
@@ -1307,6 +1315,7 @@ internal fun VaultLensWorkspaceViewModel.refreshPrivacyHeaders(status: String? =
             recentActionStatus = status ?: cur.settings.recentActionStatus,
         ),
     )
+    _state.value = updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
 }
 
 internal suspend fun VaultLensWorkspaceViewModel.refreshKnowledgeAndVault() {
@@ -1455,7 +1464,7 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshKnowledgeAndVault() {
                 applyPdfPageSlice(fresh, selectedPageByRecordId[fresh.sourceId] ?: sel.currentPage ?: 1)
             }
         }
-        cur.copy(
+        val updated = cur.copy(
             knowledge = cur.knowledge.copy(
                 hasAnyCorpus = allKnowledgeSources.isNotEmpty(),
                 selectedSource = updatedSelected,
@@ -1467,6 +1476,7 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshKnowledgeAndVault() {
                 secrets = if (access != null) loaded.vaultSecrets else emptyList(),
             ),
         )
+        updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
     }
     applyKnowledgeFilter()
 }
@@ -1514,7 +1524,10 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshSyncState() {
             remoteSnippet = "Remote cloud record updated concurrently",
         )
     }
-    _state.value = cur.copy(
+    val updated = cur.copy(
+        chat = cur.chat.copy(
+            signedInEmail = acct.accountLabel,
+        ),
         syncHub = cur.syncHub.copy(
             signedInAccountEmail = acct.accountLabel,
             syncGateReady = syncAvailable,
@@ -1536,6 +1549,7 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshSyncState() {
             liveGateReason = buildLiveGateReason(cur.settings.isDeviceOnly),
         ),
     )
+    _state.value = updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
 }
 
 internal fun VaultLensWorkspaceViewModel.applyNanoState(nano: NanoReadinessState) {
@@ -1548,7 +1562,7 @@ internal fun VaultLensWorkspaceViewModel.applyNanoState(nano: NanoReadinessState
         NanoReadinessState.Unsupported -> Triple(NanoUiStatus.UNSUPPORTED, "Unsupported on device", "Local FTS5 + approved Cloud Hybrid available.")
     }
     val cur = _state.value
-    _state.value = cur.copy(
+    val updated = cur.copy(
         chat = syncChatDerivedFields(
             cur.chat.copy(nanoReady = ready),
             isVaultUnlocked = cur.vault.isUnlocked,
@@ -1561,6 +1575,7 @@ internal fun VaultLensWorkspaceViewModel.applyNanoState(nano: NanoReadinessState
         ),
         settings = cur.settings.copy(nanoStatusLabel = label),
     )
+    _state.value = updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
 }
 
 
@@ -1601,6 +1616,120 @@ internal fun VaultLensWorkspaceViewModel.buildSyncGateReason(strictDeviceOnly: B
             "Firebase verified — enable Encrypted Sync in Sync Hub"
         else ->
             "Encrypted Firestore sync ready"
+    }
+}
+
+internal fun VaultLensWorkspaceViewModel.syncFirstTimeSetupState(base: WorkspaceUiState): FirstTimeSetupUiState {
+    val acct = container.accountScopeManager.state.value
+    val syncAvailable = container.syncEngine.syncReleaseEnabled
+    val strict = base.settings.isDeviceOnly
+    val syncEnabled = acct.normalSyncOptIn && syncAvailable && !strict
+    val vaultMsg = when {
+        base.vault.errorMessage != null -> base.vault.errorMessage
+        base.vault.isUnlocked && base.vault.isVaultInitialized -> "Protected Vault initialized and unlocked."
+        base.vault.isVaultInitialized -> "Protected Vault initialized."
+        else -> null
+    }
+    return base.firstTimeSetup.copy(
+        isDeviceOnly = strict,
+        isVaultInitialized = base.vault.isVaultInitialized,
+        isVaultUnlocked = base.vault.isUnlocked,
+        nanoStatusLabel = base.settings.nanoStatusLabel,
+        nanoCanDownload = base.nanoSetup.status == NanoUiStatus.DOWNLOADABLE,
+        signedInEmail = acct.accountLabel,
+        isSyncEnabled = syncEnabled,
+        isSyncAvailable = syncAvailable,
+        vaultSetupMessage = vaultMsg,
+    )
+}
+
+internal fun VaultLensWorkspaceViewModel.onOpenFirstTimeSetupImpl() {
+    recordUserActivity()
+    onboardingExplicitlyDismissed = false
+    _state.update { cur ->
+        val synced = syncFirstTimeSetupState(cur)
+        cur.copy(
+            firstTimeSetup = synced.copy(
+                isOpen = true,
+                currentStep = 0,
+            ),
+        )
+    }
+}
+
+internal fun VaultLensWorkspaceViewModel.onFirstTimeSetupStepImpl(step: Int) {
+    recordUserActivity()
+    _state.update { cur ->
+        cur.copy(
+            firstTimeSetup = cur.firstTimeSetup.copy(
+                currentStep = step.coerceIn(0, 2),
+            ),
+        )
+    }
+}
+
+internal fun VaultLensWorkspaceViewModel.dismissAndPersistFirstTimeSetup(statusMessage: String? = null) {
+    recordUserActivity()
+    onboardingExplicitlyDismissed = true
+    _state.update { cur ->
+        cur.copy(
+            firstTimeSetup = cur.firstTimeSetup.copy(isOpen = false),
+            settings = if (statusMessage != null) {
+                cur.settings.copy(recentActionStatus = statusMessage)
+            } else {
+                cur.settings
+            },
+        )
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+        try {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                container.db.settingDao().upsert(
+                    SettingEntity(
+                        key = ONBOARDING_COMPLETED_KEY,
+                        valueType = "boolean",
+                        booleanValue = true,
+                    )
+                )
+            }
+        } catch (e: IllegalStateException) {
+            if (!isClosedDbException(e)) throw e
+        }
+    }
+}
+
+internal fun VaultLensWorkspaceViewModel.onSkipFirstTimeSetupImpl() {
+    dismissAndPersistFirstTimeSetup()
+}
+
+internal fun VaultLensWorkspaceViewModel.onCompleteFirstTimeSetupImpl() {
+    dismissAndPersistFirstTimeSetup(statusMessage = "First-time setup completed.")
+}
+
+internal fun VaultLensWorkspaceViewModel.checkAutoOpenFirstTimeSetupImpl() {
+    viewModelScope.launch {
+        val completed = withContext(Dispatchers.IO) {
+            try {
+                container.db.settingDao().get(ONBOARDING_COMPLETED_KEY)?.booleanValue == true
+            } catch (e: IllegalStateException) {
+                if (!isClosedDbException(e)) throw e
+                true
+            }
+        }
+        if (!completed && !onboardingExplicitlyDismissed) {
+            _state.update { cur ->
+                if (cur.firstTimeSetup.isOpen || onboardingExplicitlyDismissed) {
+                    cur
+                } else {
+                    cur.copy(
+                        firstTimeSetup = syncFirstTimeSetupState(cur).copy(
+                            isOpen = true,
+                            currentStep = 0,
+                        ),
+                    )
+                }
+            }
+        }
     }
 }
 

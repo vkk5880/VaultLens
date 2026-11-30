@@ -153,7 +153,7 @@ data class ChatTurnRequest(
     val vaultActive: Boolean,
     val publicEligible: Boolean,
     val exactApproval: Boolean,
-    val fallbackVerified: Boolean,
+    val fallbackVerified: Boolean = true,
     val cloudReady: Boolean,
     val routingConfig: RemoteRoutingConfig = RemoteRoutingConfig(),
     val imageInput: LocalImageInput? = null,
@@ -254,6 +254,8 @@ class HybridChatOrchestrator(
 
                     emitIfCurrent(key, ChatRunEvent.Planning(key))
 
+                    val modeAllowsCloud = allowsCloudEgress(request.mode)
+                    val effectiveChatLocalOnly = request.chatLocalOnly || !modeAllowsCloud
                     val effectivePublicEligible = request.publicEligible && (request.imageInput?.isPrivateOrVault != true)
                     val classification = LocalRequestClassifier.classify(
                         prompt = request.prompt,
@@ -265,7 +267,7 @@ class HybridChatOrchestrator(
                             mode = request.mode,
                             kind = classification.intent,
                             strictDeviceOnly = request.strictDeviceOnly,
-                            chatLocalOnly = request.chatLocalOnly,
+                            chatLocalOnly = effectiveChatLocalOnly,
                             vaultActive = request.vaultActive,
                             publicEligible = effectivePublicEligible,
                             exactApproval = request.exactApproval,
@@ -279,7 +281,7 @@ class HybridChatOrchestrator(
                     if (decision.nextAction == RouteNextAction.LOCAL_ALTERNATIVE ||
                         decision.nextAction == RouteNextAction.BLOCKED
                     ) {
-                        val draftId = if (request.strictDeviceOnly && request.mode == ComposerMode.CLOUD_ONLY) {
+                        val draftId = if (shouldSaveOfflineCloudDraft(request.mode, request.strictDeviceOnly)) {
                             saveOfflineCloudDraft(request.profileId, request.chatId, epoch, request.prompt)
                         } else {
                             null
@@ -426,6 +428,12 @@ class HybridChatOrchestrator(
                         ?.takeIf { it in HybridInferenceAdapter.ALLOWED_CLOUD_MODELS }
                         ?: request.routingConfig.cloudModelId
 
+                    val effectiveGrant = if (modeAllowsCloud && selectedSdkMode != RequestedSdkMode.ONLY_ON_DEVICE) {
+                        request.cloudGrant
+                    } else {
+                        null
+                    }
+
                     adapter.stream(
                         request = HybridInferenceRequest(
                             context = ctx,
@@ -436,7 +444,7 @@ class HybridChatOrchestrator(
                             isSecret = false,
                             imageInput = request.imageInput,
                         ),
-                        grant = request.cloudGrant,
+                        grant = effectiveGrant,
                     ).collect { chunk ->
                         if (!isActiveAttempt(key, runJob)) {
                             throw CancellationException("Stopped or superseded")
@@ -842,6 +850,24 @@ class HybridChatOrchestrator(
 
         private val EVIDENCE_BRACKET_NEWLINE_REGEX = Regex("""[\r\n\[\]]+""")
         private val WHITESPACE_REGEX = Regex("""\s+""")
+
+        internal fun allowsCloudEgress(mode: ComposerMode): Boolean = when (mode) {
+            ComposerMode.ONLY_DEVICE -> false
+            ComposerMode.AUTO,
+            ComposerMode.PREFER_DEVICE,
+            ComposerMode.SANITIZE_CLOUD,
+            ComposerMode.PREFER_CLOUD,
+            ComposerMode.CLOUD_ONLY -> true
+        }
+
+        internal fun shouldSaveOfflineCloudDraft(mode: ComposerMode, strictDeviceOnly: Boolean): Boolean = when (mode) {
+            ComposerMode.CLOUD_ONLY -> strictDeviceOnly
+            ComposerMode.ONLY_DEVICE,
+            ComposerMode.AUTO,
+            ComposerMode.PREFER_DEVICE,
+            ComposerMode.SANITIZE_CLOUD,
+            ComposerMode.PREFER_CLOUD -> false
+        }
 
         /**
          * Maps runtime exceptions from Firebase AI Logic, AICore, and Android network stacks to
