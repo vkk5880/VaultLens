@@ -1,0 +1,1011 @@
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { LocalKnowledge } from '@web/components/LocalKnowledge';
+import { UiButton, UiIcon } from '@web/components/UiButton';
+import {
+  WorkspaceFrame,
+  WorkspaceSidebarContext,
+} from '@web/components/WorkspaceFrame';
+import type { LocalWorkspace } from '@web/core/knowledge/local-workspace';
+import type { VaultWorkspace } from '@web/core/knowledge/vault-workspace';
+import type { ClipPayload } from '../contracts/clip-payload';
+import {
+  EXTENSION_BUS_CHANNEL_NAME,
+  EXTENSION_MESSAGE_SCHEMA_VERSION,
+  parseExtensionBusEvent,
+} from '../contracts/messages';
+import {
+  ingestClipPayload,
+  type ChatDraftClipHandoff,
+  type CsvDatasetClipHandoff,
+} from '../host/clip-ingest';
+import {
+  consumeClip,
+  enqueueClip,
+  peekPendingClips,
+  type ClipQueueOptions,
+} from '../host/clip-queue';
+import {
+  createCrossViewCoordinator,
+  type CrossViewCoordinator,
+  type CrossViewSnapshot,
+} from '../host/cross-view-sync';
+import {
+  createExtensionWorkspaceRelease,
+  type ExtensionWorkspaceReleaseBundle,
+} from '../host/extension-release';
+import {
+  ExtensionSurfaceBar,
+  type ExtensionStatusTone,
+} from '../ui/ExtensionSurfaceBar';
+
+const KNOWLEDGE_CHANGED_CHANNEL = 'vaultlens:knowledge-changed';
+
+export type ActiveSidePanelClipHandoff =
+  | {
+      readonly kind: 'chat-draft';
+      readonly handoff: ChatDraftClipHandoff;
+      readonly rawPayload: ClipPayload;
+    }
+  | {
+      readonly kind: 'csv-dataset';
+      readonly handoff: CsvDatasetClipHandoff;
+      readonly rawPayload: ClipPayload;
+    };
+
+export interface SidePanelAppProps {
+  readonly releaseBundle?: ExtensionWorkspaceReleaseBundle | undefined;
+  readonly coordinator?: CrossViewCoordinator | undefined;
+  readonly clipQueueOptions?: ClipQueueOptions | undefined;
+  readonly env?: Readonly<Record<string, unknown>> | undefined;
+}
+
+interface StatusAnnouncement {
+  readonly message: string;
+  readonly tone: ExtensionStatusTone;
+}
+
+interface ChromeRuntimeHostLike {
+  readonly id?: string | undefined;
+  readonly getURL?: ((path: string) => string) | undefined;
+  readonly sendMessage?: ((message: unknown) => unknown) | undefined;
+  readonly openOptionsPage?: (() => unknown) | undefined;
+  readonly onMessage?:
+    | {
+        addListener(callback: (message: unknown) => void): void;
+        removeListener(callback: (message: unknown) => void): void;
+      }
+    | undefined;
+}
+
+interface ChromeTabsHostLike {
+  readonly create?: ((props: { url: string }) => unknown) | undefined;
+}
+
+function readChromeApis(): {
+  runtime?: ChromeRuntimeHostLike | undefined;
+  tabs?: ChromeTabsHostLike | undefined;
+} {
+  const chromeGlobal = (
+    globalThis as {
+      chrome?: {
+        runtime?: ChromeRuntimeHostLike;
+        tabs?: ChromeTabsHostLike;
+      };
+    }
+  ).chrome;
+  return {
+    runtime: chromeGlobal?.runtime,
+    tabs: chromeGlobal?.tabs,
+  };
+}
+
+function notifyKnowledgeChanged(): void {
+  if (typeof BroadcastChannel !== 'function') return;
+  const channel = new BroadcastChannel(KNOWLEDGE_CHANGED_CHANNEL);
+  try {
+    channel.postMessage({
+      type: 'invalidate',
+      senderId: `ext-sidepanel-${crypto.randomUUID()}`,
+    });
+  } finally {
+    channel.close();
+  }
+}
+
+async function ensureFileArrayBuffer(file: File): Promise<File> {
+  if (typeof file.arrayBuffer === 'function') {
+    return file;
+  }
+  const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('INVALID_FILE_BUFFER'));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('FILE_READ_FAILED'));
+    reader.readAsArrayBuffer(file);
+  });
+
+  return Object.assign(file, {
+    arrayBuffer: () => Promise.resolve(buffer),
+  });
+}
+
+function SidePanelWorkspaceBridge({
+  onWorkspaceChange,
+  onVaultStateChange,
+}: {
+  readonly onWorkspaceChange: (workspace: LocalWorkspace | null) => void;
+  readonly onVaultStateChange: (
+    vault: VaultWorkspace | null,
+    unlocked: boolean,
+  ) => void;
+}) {
+  const sidebarContext = useContext(WorkspaceSidebarContext);
+  const workspace = sidebarContext?.workspace ?? null;
+
+  useEffect(() => {
+    onWorkspaceChange(workspace);
+    return () => {
+      onWorkspaceChange(null);
+    };
+  }, [workspace, onWorkspaceChange]);
+
+  useEffect(() => {
+    if (!workspace) {
+      onVaultStateChange(null, false);
+      return;
+    }
+
+    let disposed = false;
+    let unsubscribeVault: (() => void) | undefined;
+
+    void workspace
+      .openVault()
+      .then(vaultInstance => {
+        if (disposed) return;
+        const publishVault = () => {
+          if (disposed) return;
+          const snap = vaultInstance.snapshot();
+          onVaultStateChange(vaultInstance, Boolean(snap.unlocked && !snap.pending));
+        };
+        publishVault();
+        unsubscribeVault = vaultInstance.subscribe(publishVault);
+      })
+      .catch(() => {
+        if (!disposed) {
+          onVaultStateChange(null, false);
+        }
+      });
+
+    return () => {
+      disposed = true;
+      unsubscribeVault?.();
+      onVaultStateChange(null, false);
+    };
+  }, [workspace, onVaultStateChange]);
+
+  return null;
+}
+
+export function SidePanelApp({
+  releaseBundle,
+  coordinator: externalCoordinator,
+  clipQueueOptions,
+  env,
+}: SidePanelAppProps = {}) {
+  const resolvedRelease = useMemo(
+    () => releaseBundle ?? createExtensionWorkspaceRelease(env),
+    [releaseBundle, env],
+  );
+
+  const ownedCoordinator = useMemo(
+    () =>
+      externalCoordinator
+        ? null
+        : createCrossViewCoordinator({ surface: 'sidepanel' }),
+    [externalCoordinator],
+  );
+  const coordinator = externalCoordinator ?? ownedCoordinator!;
+
+  const initialSnapshot = coordinator.getSnapshot();
+  const [deviceOnly, setDeviceOnly] = useState<boolean>(initialSnapshot.deviceOnly);
+  const [busVaultLocked, setBusVaultLocked] = useState<boolean>(
+    initialSnapshot.vaultLocked,
+  );
+  const [localVaultUnlocked, setLocalVaultUnlocked] = useState<boolean>(false);
+  const [workspaceResetKey, setWorkspaceResetKey] = useState<number>(0);
+  const [workspaceReadyTick, setWorkspaceReadyTick] = useState<number>(0);
+  const [clipBusy, setClipBusy] = useState<boolean>(false);
+  const [handoffBusy, setHandoffBusy] = useState<boolean>(false);
+  const [activeHandoff, setActiveHandoff] =
+    useState<ActiveSidePanelClipHandoff | null>(null);
+  const [status, setStatus] = useState<StatusAnnouncement>({
+    message: '',
+    tone: 'neutral',
+  });
+
+  const workspaceRef = useRef<LocalWorkspace | null>(null);
+  const vaultRef = useRef<VaultWorkspace | null>(null);
+  const prevDeviceOnlyRef = useRef<boolean>(initialSnapshot.deviceOnly);
+  const prevLocalUnlockedRef = useRef<boolean>(false);
+  const lastHandledLockEpochRef = useRef<number>(initialSnapshot.lockEpoch);
+  const clipQueueOptionsRef = useRef<ClipQueueOptions | undefined>(clipQueueOptions);
+  clipQueueOptionsRef.current = clipQueueOptions;
+
+  const drainingRef = useRef<boolean>(false);
+  const redrainRequestedRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      ownedCoordinator?.dispose();
+    };
+  }, [ownedCoordinator]);
+
+  const effectiveVaultLocked = busVaultLocked && !localVaultUnlocked;
+
+  const applyExternalVaultLock = useCallback((incomingEpoch: number) => {
+    lastHandledLockEpochRef.current = Math.max(
+      lastHandledLockEpochRef.current,
+      incomingEpoch,
+    );
+    const activeVault = vaultRef.current;
+    vaultRef.current = null;
+    workspaceRef.current = null;
+    prevLocalUnlockedRef.current = false;
+    if (activeVault?.snapshot().unlocked) {
+      void activeVault.lock().catch(() => {});
+    }
+    setLocalVaultUnlocked(false);
+    setBusVaultLocked(true);
+    setWorkspaceResetKey(prev => prev + 1);
+    setStatus({
+      message: 'Vault locked across all extension views.',
+      tone: 'privacy',
+    });
+  }, []);
+
+  const drainStagedClips = useCallback(async (): Promise<boolean> => {
+    if (drainingRef.current) {
+      redrainRequestedRef.current = true;
+      return false;
+    }
+
+    drainingRef.current = true;
+    let ingestedAny = false;
+
+    try {
+      do {
+        redrainRequestedRef.current = false;
+        const pending = await peekPendingClips(clipQueueOptionsRef.current);
+        for (const candidate of pending) {
+          if (!mountedRef.current) return ingestedAny;
+
+          if (candidate.intent === 'save-note') {
+            const ws = workspaceRef.current;
+            if (!ws) {
+              // Wait until LocalKnowledge finishes opening LocalWorkspace so zero clips are lost.
+              continue;
+            }
+            const claimed = await consumeClip(
+              candidate.id,
+              clipQueueOptionsRef.current,
+            );
+            if (!claimed) continue;
+
+            const saved = await ingestClipPayload(claimed, { workspace: ws });
+            ingestedAny = true;
+            notifyKnowledgeChanged();
+            if (mountedRef.current && saved.kind === 'saved-note') {
+              setStatus({
+                message: `Saved clipped note locally: "${saved.title}".`,
+                tone: 'privacy',
+              });
+            }
+            continue;
+          }
+
+          const claimed = await consumeClip(
+            candidate.id,
+            clipQueueOptionsRef.current,
+          );
+          if (!claimed) continue;
+
+          const result = await ingestClipPayload(claimed);
+          ingestedAny = true;
+          if (!mountedRef.current) return ingestedAny;
+
+          if (result.kind === 'chat-draft') {
+            setActiveHandoff({
+              kind: 'chat-draft',
+              handoff: result,
+              rawPayload: claimed,
+            });
+            setStatus({
+              message: `Clipped context ready for local chat: "${result.groundedTitle}".`,
+              tone: 'privacy',
+            });
+          } else if (result.kind === 'csv-dataset') {
+            setActiveHandoff({
+              kind: 'csv-dataset',
+              handoff: result,
+              rawPayload: claimed,
+            });
+            setStatus({
+              message: `Clipped table ready (${result.rowCount} rows): "${result.sourceTitle}".`,
+              tone: 'privacy',
+            });
+          }
+        }
+      } while (redrainRequestedRef.current && mountedRef.current);
+    } catch {
+      if (mountedRef.current) {
+        setStatus({
+          message: 'Clipped content could not be imported.',
+          tone: 'warning',
+        });
+      }
+    } finally {
+      drainingRef.current = false;
+    }
+
+    return ingestedAny;
+  }, []);
+
+  // Subscribe to CrossViewCoordinator (EXT02.02)
+  useEffect(() => {
+    const syncFromSnapshot = (snapshot: CrossViewSnapshot) => {
+      const transitionedToDeviceOnly =
+        !prevDeviceOnlyRef.current && snapshot.deviceOnly;
+      prevDeviceOnlyRef.current = snapshot.deviceOnly;
+      setDeviceOnly(snapshot.deviceOnly);
+
+      if (
+        snapshot.deviceOnly &&
+        workspaceRef.current &&
+        (transitionedToDeviceOnly || workspaceRef.current.onlineAllowed)
+      ) {
+        void workspaceRef.current.enforceDeviceOnly().catch(() => {});
+      }
+
+      if (
+        snapshot.vaultLocked &&
+        snapshot.lockEpoch > lastHandledLockEpochRef.current
+      ) {
+        applyExternalVaultLock(snapshot.lockEpoch);
+        return;
+      }
+
+      if (snapshot.lockEpoch >= lastHandledLockEpochRef.current) {
+        lastHandledLockEpochRef.current = snapshot.lockEpoch;
+        setBusVaultLocked(snapshot.vaultLocked);
+      }
+    };
+
+    syncFromSnapshot(coordinator.getSnapshot());
+    return coordinator.subscribe(syncFromSnapshot);
+  }, [coordinator, applyExternalVaultLock]);
+
+  // Subscribe to EC01 bus events (CLIP_STAGED & VAULT_STATE_CHANGED with `locked` field)
+  useEffect(() => {
+    const handleBusMessage = (raw: unknown) => {
+      const parsed = parseExtensionBusEvent(raw);
+      if (!parsed.ok) return;
+      const event = parsed.event;
+
+      if (event.type === 'CLIP_STAGED') {
+        void drainStagedClips();
+        return;
+      }
+
+      if (event.type === 'VAULT_STATE_CHANGED') {
+        if (event.lockEpoch < lastHandledLockEpochRef.current) {
+          return;
+        }
+        if (
+          event.locked &&
+          (event.lockEpoch > lastHandledLockEpochRef.current ||
+            prevLocalUnlockedRef.current ||
+            !busVaultLocked)
+        ) {
+          applyExternalVaultLock(
+            Math.max(lastHandledLockEpochRef.current + 1, event.lockEpoch),
+          );
+        } else if (!event.locked) {
+          lastHandledLockEpochRef.current = event.lockEpoch;
+          setBusVaultLocked(false);
+        }
+        return;
+      }
+
+      if (event.type === 'DEVICE_ONLY_CHANGED') {
+        const transitionedToDeviceOnly =
+          !prevDeviceOnlyRef.current && event.deviceOnly;
+        prevDeviceOnlyRef.current = event.deviceOnly;
+        setDeviceOnly(event.deviceOnly);
+        if (
+          event.deviceOnly &&
+          workspaceRef.current &&
+          (transitionedToDeviceOnly || workspaceRef.current.onlineAllowed)
+        ) {
+          void workspaceRef.current.enforceDeviceOnly().catch(() => {});
+        }
+      }
+    };
+
+    const channel =
+      typeof BroadcastChannel === 'function'
+        ? new BroadcastChannel(EXTENSION_BUS_CHANNEL_NAME)
+        : null;
+    if (channel) {
+      channel.onmessage = (msgEvent: MessageEvent<unknown>) => {
+        handleBusMessage(msgEvent.data);
+      };
+    }
+
+    const { runtime } = readChromeApis();
+    if (runtime?.onMessage) {
+      runtime.onMessage.addListener(handleBusMessage);
+    }
+
+    return () => {
+      if (channel) {
+        channel.onmessage = null;
+        channel.close();
+      }
+      if (runtime?.onMessage) {
+        try {
+          runtime.onMessage.removeListener(handleBusMessage);
+        } catch {
+          // Ignore teardown listener removal errors.
+        }
+      }
+    };
+  }, [applyExternalVaultLock, busVaultLocked, drainStagedClips]);
+
+  // Automatically drain staged clips on mount and whenever LocalWorkspace finishes opening
+  useEffect(() => {
+    void drainStagedClips();
+  }, [drainStagedClips, workspaceReadyTick]);
+
+  const handleWorkspaceChange = useCallback((nextWorkspace: LocalWorkspace | null) => {
+    workspaceRef.current = nextWorkspace;
+    if (nextWorkspace) {
+      setWorkspaceReadyTick(prev => prev + 1);
+    }
+  }, []);
+
+  const handleVaultStateChange = useCallback(
+    (vaultInstance: VaultWorkspace | null, unlocked: boolean) => {
+      vaultRef.current = vaultInstance;
+      if (!vaultInstance) {
+        prevLocalUnlockedRef.current = false;
+        setLocalVaultUnlocked(false);
+        return;
+      }
+
+      const wasUnlocked = prevLocalUnlockedRef.current;
+      prevLocalUnlockedRef.current = unlocked;
+      setLocalVaultUnlocked(unlocked);
+
+      if (!wasUnlocked && unlocked) {
+        setBusVaultLocked(false);
+        coordinator.broadcastVaultUnlocked();
+      } else if (wasUnlocked && !unlocked) {
+        const nextSnap = coordinator.broadcastVaultLock();
+        lastHandledLockEpochRef.current = nextSnap.lockEpoch;
+        setBusVaultLocked(true);
+        setStatus({
+          message: 'Vault locked across all extension views.',
+          tone: 'privacy',
+        });
+      }
+    },
+    [coordinator],
+  );
+
+  const handleToggleDeviceOnly = useCallback(
+    (nextDeviceOnly: boolean) => {
+      const transitionedToDeviceOnly =
+        !prevDeviceOnlyRef.current && nextDeviceOnly;
+      prevDeviceOnlyRef.current = nextDeviceOnly;
+      const nextSnap = coordinator.broadcastDeviceOnly(nextDeviceOnly);
+      setDeviceOnly(nextSnap.deviceOnly);
+      if (
+        nextDeviceOnly &&
+        workspaceRef.current &&
+        (transitionedToDeviceOnly || workspaceRef.current.onlineAllowed)
+      ) {
+        void workspaceRef.current.enforceDeviceOnly().catch(() => {});
+      }
+      setStatus({
+        message: nextDeviceOnly
+          ? 'Device Only enforced. Zero external network requests.'
+          : 'Hybrid Ready enabled across extension surfaces.',
+        tone: nextDeviceOnly ? 'privacy' : 'warning',
+      });
+    },
+    [coordinator],
+  );
+
+  const handleLockVault = useCallback(() => {
+    const activeVault = vaultRef.current;
+    vaultRef.current = null;
+    workspaceRef.current = null;
+    prevLocalUnlockedRef.current = false;
+
+    if (activeVault?.snapshot().unlocked) {
+      void activeVault.lock().catch(() => {});
+    }
+
+    const nextSnap = coordinator.broadcastVaultLock();
+    lastHandledLockEpochRef.current = nextSnap.lockEpoch;
+
+    const { runtime } = readChromeApis();
+    if (typeof runtime?.sendMessage === 'function') {
+      try {
+        const maybePromise = runtime.sendMessage({
+          schemaVersion: EXTENSION_MESSAGE_SCHEMA_VERSION,
+          type: 'VAULT_LOCK_NOW',
+          reason: 'sidepanel-lock-button',
+        });
+        if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === 'function') {
+          void Promise.resolve(maybePromise).catch(() => {});
+        }
+      } catch {
+        // Absorb disconnected receiver errors.
+      }
+    }
+
+    setLocalVaultUnlocked(false);
+    setBusVaultLocked(true);
+    setWorkspaceResetKey(prev => prev + 1);
+    setStatus({
+      message: 'Vault locked across all extension views.',
+      tone: 'privacy',
+    });
+  }, [coordinator]);
+
+  const dispatchActiveTabClip = useCallback(
+    async (kind: 'article-markdown' | 'table-csv', intent: 'save-note' | 'analyze-csv') => {
+      if (clipBusy) return;
+      setClipBusy(true);
+      setStatus({
+        message:
+          kind === 'table-csv'
+            ? 'Clipping active webpage table locally…'
+            : 'Clipping active webpage locally…',
+        tone: 'neutral',
+      });
+
+      try {
+        const { runtime } = readChromeApis();
+        if (typeof runtime?.sendMessage !== 'function') {
+          setStatus({
+            message: 'Extension background clipper unavailable in this environment.',
+            tone: 'warning',
+          });
+          return;
+        }
+
+        const response = await Promise.resolve(
+          runtime.sendMessage({
+            schemaVersion: EXTENSION_MESSAGE_SCHEMA_VERSION,
+            type: 'CLIP_ACTIVE_TAB',
+            kind,
+            intent,
+            openSurface: 'sidepanel',
+          }),
+        );
+
+        const responseRecord =
+          response && typeof response === 'object'
+            ? (response as { ok?: unknown })
+            : null;
+        if (responseRecord?.ok === false) {
+          setStatus({
+            message:
+              'Unable to clip this tab. Open a standard http(s) webpage and try again.',
+            tone: 'warning',
+          });
+          return;
+        }
+
+        const ingested = await drainStagedClips();
+        if (!ingested && mountedRef.current) {
+          setStatus({
+            message:
+              kind === 'table-csv'
+                ? 'Active webpage table clipped for local CSV analysis.'
+                : 'Active webpage clipped locally.',
+            tone: 'privacy',
+          });
+        }
+      } catch {
+        if (mountedRef.current) {
+          setStatus({
+            message:
+              'Unable to clip this tab. Open a standard http(s) webpage and try again.',
+            tone: 'warning',
+          });
+        }
+      } finally {
+        if (mountedRef.current) {
+          setClipBusy(false);
+        }
+      }
+    },
+    [clipBusy, drainStagedClips],
+  );
+
+  const handleClipPage = useCallback(() => {
+    void dispatchActiveTabClip('article-markdown', 'save-note');
+  }, [dispatchActiveTabClip]);
+
+  const handleClipTable = useCallback(() => {
+    void dispatchActiveTabClip('table-csv', 'analyze-csv');
+  }, [dispatchActiveTabClip]);
+
+  const handleOpenStudio = useCallback(
+    async (options?: { route?: string; clipId?: string }) => {
+      const { runtime, tabs } = readChromeApis();
+      const targetPath = options?.route ?? 'workspace.html';
+      let handledByBackground = false;
+
+      if (typeof runtime?.sendMessage === 'function') {
+        try {
+          const response = await Promise.resolve(
+            runtime.sendMessage({
+              schemaVersion: EXTENSION_MESSAGE_SCHEMA_VERSION,
+              type: 'OPEN_STUDIO_TAB',
+              ...(options?.route ? { route: options.route } : {}),
+              ...(options?.clipId ? { clipId: options.clipId } : {}),
+            }),
+          );
+          if (
+            response &&
+            typeof response === 'object' &&
+            (response as { ok?: unknown }).ok === true
+          ) {
+            handledByBackground = true;
+          }
+        } catch {
+          handledByBackground = false;
+        }
+      }
+
+      if (!handledByBackground) {
+        const resolvedUrl =
+          typeof runtime?.getURL === 'function'
+            ? runtime.getURL(targetPath)
+            : targetPath;
+        if (typeof tabs?.create === 'function') {
+          try {
+            await Promise.resolve(tabs.create({ url: resolvedUrl }));
+          } catch {
+            // Fall through to openOptionsPage if tabs.create fails.
+          }
+        } else if (typeof runtime?.openOptionsPage === 'function') {
+          try {
+            await Promise.resolve(runtime.openOptionsPage());
+          } catch {
+            // Ignore navigation errors in headless test contexts.
+          }
+        }
+      }
+
+      if (mountedRef.current) {
+        setStatus({
+          message: 'Opened Full Studio workspace tab.',
+          tone: 'privacy',
+        });
+      }
+    },
+    [],
+  );
+
+  const handleStartChatFromHandoff = useCallback(async () => {
+    if (!activeHandoff || activeHandoff.kind !== 'chat-draft' || handoffBusy) {
+      return;
+    }
+    const ws = workspaceRef.current;
+    if (!ws) {
+      setStatus({
+        message: 'Local workspace is still opening. Try again in a moment.',
+        tone: 'warning',
+      });
+      return;
+    }
+
+    setHandoffBusy(true);
+    try {
+      const { handoff } = activeHandoff;
+      const chatTitle = `Clip: ${handoff.groundedTitle.slice(0, 80)}`;
+      const receipt = await ws.newChat(chatTitle);
+      await ws.draft(receipt.id, receipt.revision, handoff.prefillPrompt);
+      notifyKnowledgeChanged();
+      if (mountedRef.current) {
+        setActiveHandoff(null);
+        setStatus({
+          message: `Loaded "${handoff.groundedTitle}" into a new local chat draft.`,
+          tone: 'privacy',
+        });
+      }
+    } catch {
+      if (mountedRef.current) {
+        setStatus({
+          message: 'Unable to create local chat draft from clip.',
+          tone: 'warning',
+        });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setHandoffBusy(false);
+      }
+    }
+  }, [activeHandoff, handoffBusy]);
+
+  const handleSaveHandoffAsNote = useCallback(async () => {
+    if (!activeHandoff || handoffBusy) return;
+    const ws = workspaceRef.current;
+    if (!ws) {
+      setStatus({
+        message: 'Local workspace is still opening. Try again in a moment.',
+        tone: 'warning',
+      });
+      return;
+    }
+
+    setHandoffBusy(true);
+    try {
+      const notePayload: ClipPayload = {
+        ...activeHandoff.rawPayload,
+        intent: 'save-note',
+      };
+      const saved = await ingestClipPayload(notePayload, { workspace: ws });
+      notifyKnowledgeChanged();
+      if (mountedRef.current && saved.kind === 'saved-note') {
+        setActiveHandoff(null);
+        setStatus({
+          message: `Saved clipped note locally: "${saved.title}".`,
+          tone: 'privacy',
+        });
+      }
+    } catch {
+      if (mountedRef.current) {
+        setStatus({
+          message: 'Unable to save clipped note locally.',
+          tone: 'warning',
+        });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setHandoffBusy(false);
+      }
+    }
+  }, [activeHandoff, handoffBusy]);
+
+  const handleLoadCsvDataset = useCallback(async () => {
+    if (!activeHandoff || activeHandoff.kind !== 'csv-dataset' || handoffBusy) {
+      return;
+    }
+    const ws = workspaceRef.current;
+    if (!ws) {
+      setStatus({
+        message: 'Local workspace is still opening. Try again in a moment.',
+        tone: 'warning',
+      });
+      return;
+    }
+
+    setHandoffBusy(true);
+    try {
+      const { handoff } = activeHandoff;
+      const safeFile = await ensureFileArrayBuffer(handoff.file);
+      const captured = await ws.capture({
+        kind: 'document',
+        title: handoff.sourceTitle,
+        tags: ['web-clip', 'table-csv'],
+        fields: {
+          text: `Source: ${handoff.sourceUrl}`,
+          attachmentIds: [],
+        },
+      });
+      await ws.attachOriginal(
+        captured.receipt.id,
+        captured.receipt.revision,
+        safeFile,
+        AbortSignal.timeout(30_000),
+      );
+      notifyKnowledgeChanged();
+      if (mountedRef.current) {
+        setActiveHandoff(null);
+        setStatus({
+          message: `Loaded CSV table "${handoff.sourceTitle}" (${handoff.rowCount} rows) into local Knowledge.`,
+          tone: 'privacy',
+        });
+      }
+    } catch {
+      if (mountedRef.current) {
+        setStatus({
+          message: 'Unable to import clipped CSV table locally.',
+          tone: 'warning',
+        });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setHandoffBusy(false);
+      }
+    }
+  }, [activeHandoff, handoffBusy]);
+
+  const handleOpenCsvInStudio = useCallback(async () => {
+    if (!activeHandoff || activeHandoff.kind !== 'csv-dataset' || handoffBusy) {
+      return;
+    }
+    setHandoffBusy(true);
+    try {
+      await enqueueClip(activeHandoff.rawPayload, clipQueueOptionsRef.current);
+      const clipId = activeHandoff.handoff.clipId;
+      setActiveHandoff(null);
+      await handleOpenStudio({
+        route: 'workspace.html#analytics',
+        clipId,
+      });
+    } finally {
+      if (mountedRef.current) {
+        setHandoffBusy(false);
+      }
+    }
+  }, [activeHandoff, handoffBusy, handleOpenStudio]);
+
+  return (
+    <div
+      className="vl-ext-sidepanel-root"
+      data-ext-surface="sidepanel"
+      data-device-only={deviceOnly ? 'true' : 'false'}
+      data-vault-locked={effectiveVaultLocked ? 'true' : 'false'}
+    >
+      <a className="skip-link" href="#workspace-main">
+        Skip to workspace content
+      </a>
+
+      <ExtensionSurfaceBar
+        surface="sidepanel"
+        deviceOnly={deviceOnly}
+        vaultLocked={effectiveVaultLocked}
+        statusMessage={status.message}
+        statusTone={status.tone}
+        busy={clipBusy}
+        onToggleDeviceOnly={handleToggleDeviceOnly}
+        onClipPage={handleClipPage}
+        onClipTable={handleClipTable}
+        onLockVault={handleLockVault}
+        onOpenStudio={() => {
+          void handleOpenStudio();
+        }}
+      />
+
+      {activeHandoff ? (
+        <section
+          aria-label="Staged web clip handoff"
+          data-testid="ext-clip-handoff-banner"
+          className="vl-ext-handoff-banner"
+        >
+          <div className="vl-ext-handoff-banner__meta">
+            <span className="vl-ext-handoff-banner__icon" aria-hidden="true">
+              <UiIcon
+                name={activeHandoff.kind === 'csv-dataset' ? 'table' : 'chat'}
+                size={16}
+              />
+            </span>
+            <div className="vl-ext-handoff-banner__copy">
+              <strong className="vl-ext-handoff-banner__title">
+                {activeHandoff.kind === 'chat-draft'
+                  ? activeHandoff.handoff.groundedTitle
+                  : activeHandoff.handoff.sourceTitle}
+              </strong>
+              <span className="vl-ext-handoff-banner__detail">
+                {activeHandoff.kind === 'chat-draft'
+                  ? `Ready for grounded local chat · ${activeHandoff.handoff.sourceUrl}`
+                  : `${activeHandoff.handoff.rowCount} rows × ${activeHandoff.handoff.columns.length} cols · ${activeHandoff.handoff.fileName}`}
+              </span>
+            </div>
+          </div>
+
+          <div className="vl-ext-handoff-banner__actions">
+            {activeHandoff.kind === 'chat-draft' ? (
+              <>
+                <UiButton
+                  variant="primary"
+                  icon="chat"
+                  data-testid="ext-handoff-start-chat-btn"
+                  busy={handoffBusy}
+                  disabled={handoffBusy}
+                  onClick={() => {
+                    void handleStartChatFromHandoff();
+                  }}
+                >
+                  Start Local Chat
+                </UiButton>
+                <UiButton
+                  variant="outline"
+                  icon="note"
+                  data-testid="ext-handoff-save-note-btn"
+                  disabled={handoffBusy}
+                  onClick={() => {
+                    void handleSaveHandoffAsNote();
+                  }}
+                >
+                  Save as Note
+                </UiButton>
+              </>
+            ) : (
+              <>
+                <UiButton
+                  variant="primary"
+                  icon="table"
+                  data-testid="ext-handoff-load-csv-btn"
+                  busy={handoffBusy}
+                  disabled={handoffBusy}
+                  onClick={() => {
+                    void handleLoadCsvDataset();
+                  }}
+                >
+                  Load CSV Dataset
+                </UiButton>
+                <UiButton
+                  variant="outline"
+                  icon="expand"
+                  data-testid="ext-handoff-open-studio-btn"
+                  disabled={handoffBusy}
+                  onClick={() => {
+                    void handleOpenCsvInStudio();
+                  }}
+                >
+                  Open in Full Studio
+                </UiButton>
+              </>
+            )}
+            <UiButton
+              variant="ghost"
+              data-testid="ext-handoff-dismiss-btn"
+              disabled={handoffBusy}
+              aria-label="Dismiss staged clip banner"
+              onClick={() => setActiveHandoff(null)}
+            >
+              Dismiss
+            </UiButton>
+          </div>
+        </section>
+      ) : null}
+
+      <div className="vl-ext-sidepanel-workspace">
+        <WorkspaceFrame key={workspaceResetKey}>
+          <SidePanelWorkspaceBridge
+            onWorkspaceChange={handleWorkspaceChange}
+            onVaultStateChange={handleVaultStateChange}
+          />
+          <LocalKnowledge
+            release={resolvedRelease.release}
+            transitionVerified={resolvedRelease.transitionVerified}
+            recoveryVerified={resolvedRelease.recoveryVerified}
+          />
+        </WorkspaceFrame>
+      </div>
+    </div>
+  );
+}
