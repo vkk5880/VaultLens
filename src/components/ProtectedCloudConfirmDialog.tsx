@@ -284,7 +284,7 @@ export function ProtectedCloudConfirmDialog({
   const utf8Bytes = utf8ByteLength(sanitizedText);
   const overByteLimit = utf8Bytes > MAX_CLOUD_PROMPT_BYTES;
   const trimmedSanitized = sanitizedText.trim();
-  const isPublicSafe = publicQuestion(sanitizedText, extraOmissions);
+  const isPublicSafe = !overByteLimit && publicQuestion(sanitizedText, extraOmissions);
   const needsAutoClean = trimmedSanitized.length > 0 && !isPublicSafe;
 
   let inlineWarningMessage: string | null = null;
@@ -308,9 +308,11 @@ export function ProtectedCloudConfirmDialog({
     result: string,
     nextOmissions: readonly string[],
   ) {
-    const normalizedResult = publicQuestion(result, nextOmissions)
-      ? result
-      : redactSensitiveText(result, nextOmissions).redacted;
+    const normalizedResult =
+      utf8ByteLength(result) <= MAX_CLOUD_PROMPT_BYTES &&
+      publicQuestion(result, nextOmissions)
+        ? result
+        : cleanToPublicSafe(result, nextOmissions);
     setSanitizedText(normalizedResult);
     setHasManualEdits(false);
   }
