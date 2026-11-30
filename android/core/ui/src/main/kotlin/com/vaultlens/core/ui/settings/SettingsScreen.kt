@@ -24,6 +24,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -35,9 +36,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -368,25 +371,104 @@ fun SettingsScreen(
         // 6. On-Device AI & Capabilities
         SettingsSectionCard(title = "On-Device AI & Capabilities") {
             Text("Gemini Nano: ${state.nanoStatusLabel}", style = MaterialTheme.typography.labelMedium, color = trust.onDeviceTeal)
-            GatedCapabilityRow(
+
+            val speechSubtitle = if (state.speechGateEnabled) {
+                if (state.speechGateReason.isBlank() || state.speechGateReason.contains("ready", ignoreCase = true)) {
+                    "Available via Mic button in Chat"
+                } else {
+                    state.speechGateReason
+                }
+            } else {
+                state.speechGateReason.ifBlank { "Offline voice dictation unavailable on this device" }
+            }
+            InformationalCapabilityRow(
                 title = "Offline Dictation",
-                checked = state.speechGateEnabled,
-                enabled = false,
-                reason = state.speechGateReason,
+                subtitle = speechSubtitle,
+                badgeLabel = if (state.speechGateEnabled) "Ready in Chat" else "Unavailable",
+                isReadyOrEligible = state.speechGateEnabled,
+                badgeFg = if (state.speechGateEnabled) trust.onDeviceTeal else trust.mutedMetadata,
+                badgeBg = if (state.speechGateEnabled) trust.onDeviceContainer else trust.surfaceContainerLow,
+                badgeBorder = if (state.speechGateEnabled) trust.onDeviceBorder else trust.outlineSubtle,
                 testTag = "settings_speech_switch",
             )
-            GatedCapabilityRow(
+
+            val groundingActive = state.groundingGateEnabled && !state.isDeviceOnly
+            val groundingSubtitle = when {
+                !state.groundingGateEnabled -> {
+                    if (state.groundingGateReason.isBlank() || state.groundingGateReason == "Grounded search unavailable") {
+                        "Grounded search unavailable — policy gate disabled"
+                    } else {
+                        state.groundingGateReason
+                    }
+                }
+                state.isDeviceOnly -> "Paused while Device Only Shield is active — zero cloud egress"
+                else -> "Per-query approval gate in Sanitize & Cloud mode"
+            }
+            val groundingBadge = when {
+                !state.groundingGateEnabled -> "Unavailable"
+                state.isDeviceOnly -> "Shield Active"
+                else -> "Approval Gated"
+            }
+            InformationalCapabilityRow(
                 title = "Grounded Search",
-                checked = state.groundingGateEnabled,
-                enabled = false,
-                reason = state.groundingGateReason,
+                subtitle = groundingSubtitle,
+                badgeLabel = groundingBadge,
+                isReadyOrEligible = groundingActive,
+                badgeFg = when {
+                    !state.groundingGateEnabled -> trust.mutedMetadata
+                    state.isDeviceOnly -> trust.deviceOnlyAmber
+                    else -> trust.approvedCloudSky
+                },
+                badgeBg = when {
+                    !state.groundingGateEnabled -> trust.surfaceContainerLow
+                    state.isDeviceOnly -> trust.deviceOnlyContainer
+                    else -> trust.approvedCloudContainer
+                },
+                badgeBorder = when {
+                    !state.groundingGateEnabled -> trust.outlineSubtle
+                    state.isDeviceOnly -> trust.deviceOnlyBorder
+                    else -> trust.approvedCloudBorder
+                },
                 testTag = "settings_grounding_switch",
             )
-            GatedCapabilityRow(
+
+            val liveActive = state.liveGateEnabled && !state.isDeviceOnly
+            val liveSubtitle = when {
+                !state.liveGateEnabled -> {
+                    if (state.liveGateReason.isBlank() || state.liveGateReason == "Live voice session unavailable") {
+                        "Live voice session unavailable — policy gate disabled"
+                    } else {
+                        state.liveGateReason
+                    }
+                }
+                state.isDeviceOnly -> "Paused while Device Only Shield is active — zero cloud audio egress"
+                else -> "Per-session approval gate with explicit mic consent"
+            }
+            val liveBadge = when {
+                !state.liveGateEnabled -> "Unavailable"
+                state.isDeviceOnly -> "Shield Active"
+                else -> "Approval Gated"
+            }
+            InformationalCapabilityRow(
                 title = "Live Voice Session",
-                checked = state.liveGateEnabled,
-                enabled = false,
-                reason = state.liveGateReason,
+                subtitle = liveSubtitle,
+                badgeLabel = liveBadge,
+                isReadyOrEligible = liveActive,
+                badgeFg = when {
+                    !state.liveGateEnabled -> trust.mutedMetadata
+                    state.isDeviceOnly -> trust.deviceOnlyAmber
+                    else -> trust.approvedCloudSky
+                },
+                badgeBg = when {
+                    !state.liveGateEnabled -> trust.surfaceContainerLow
+                    state.isDeviceOnly -> trust.deviceOnlyContainer
+                    else -> trust.approvedCloudContainer
+                },
+                badgeBorder = when {
+                    !state.liveGateEnabled -> trust.outlineSubtle
+                    state.isDeviceOnly -> trust.deviceOnlyBorder
+                    else -> trust.approvedCloudBorder
+                },
                 testTag = "settings_live_switch",
             )
         }
@@ -442,5 +524,54 @@ private fun GatedCapabilityRow(
                 .semantics { contentDescription = title }
                 .testTag(testTag),
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InformationalCapabilityRow(
+    title: String,
+    subtitle: String,
+    badgeLabel: String,
+    isReadyOrEligible: Boolean,
+    badgeFg: Color,
+    badgeBg: Color,
+    badgeBorder: Color,
+    testTag: String,
+) {
+    val trust = LocalTrustColors.current
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Column(
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = trust.primaryInk)
+            Text(subtitle, style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
+        }
+        Surface(
+            shape = MaterialTheme.shapes.extraSmall,
+            color = badgeBg,
+            border = BorderStroke(1.dp, badgeBorder),
+            modifier = Modifier
+                .align(Alignment.CenterVertically)
+                .semantics {
+                    contentDescription = "$title: $badgeLabel"
+                    if (!isReadyOrEligible) {
+                        disabled()
+                    }
+                }
+                .testTag(testTag),
+        ) {
+            Text(
+                text = badgeLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = badgeFg,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
     }
 }

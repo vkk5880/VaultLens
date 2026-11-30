@@ -39,14 +39,18 @@ import androidx.compose.material3.adaptive.layout.calculatePaneScaffoldDirective
 import androidx.compose.material3.adaptive.navigation.rememberListDetailPaneScaffoldNavigator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -134,9 +138,23 @@ fun KnowledgeBrowserScreen(
     onAskAboutSource: ((KnowledgeSourceUi) -> Unit)? = null,
 ) {
     val trust = LocalTrustColors.current
+    val focusManager = LocalFocusManager.current
     val shellPosture = LocalAdaptiveShellPosture.current
     val effectiveWidthDp = windowWidthDpOverride ?: LocalConfiguration.current.screenWidthDp
     val isSplitPane = effectiveWidthDp >= 600
+
+    LaunchedEffect(Unit) {
+        focusManager.clearFocus()
+    }
+    var lastObservedSourceCount by remember { mutableIntStateOf(state.sources.size) }
+    LaunchedEffect(state.sources.size) {
+        if (state.sources.size != lastObservedSourceCount) {
+            lastObservedSourceCount = state.sources.size
+            if (state.query.isEmpty()) {
+                focusManager.clearFocus()
+            }
+        }
+    }
 
     val baseDirective = calculatePaneScaffoldDirective(currentWindowAdaptiveInfo())
     val directive = baseDirective.copy(
@@ -178,7 +196,9 @@ fun KnowledgeBrowserScreen(
                             text = "Knowledge Corpus",
                             style = MaterialTheme.typography.headlineMedium,
                             color = trust.primaryInk,
-                            modifier = Modifier.align(Alignment.CenterVertically),
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .focusTarget(),
                         )
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -204,13 +224,19 @@ fun KnowledgeBrowserScreen(
                                 }
                             }
                             OutlinedButton(
-                                onClick = onImportFile,
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    onImportFile()
+                                },
                                 modifier = Modifier
                                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                     .testTag("knowledge_import_file_btn"),
                             ) { Text("Import") }
                             OutlinedButton(
-                                onClick = onImportCsv,
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    onImportCsv()
+                                },
                                 modifier = Modifier
                                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                     .testTag("knowledge_import_csv_btn"),
@@ -256,6 +282,15 @@ fun KnowledgeBrowserScreen(
                             .sizeIn(minHeight = 56.dp)
                             .testTag("knowledge_search_input"),
                     )
+
+                    LaunchedEffect(Unit) {
+                        focusManager.clearFocus()
+                    }
+                    LaunchedEffect(state.sources.size) {
+                        if (state.query.isEmpty()) {
+                            focusManager.clearFocus()
+                        }
+                    }
 
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
@@ -387,25 +422,35 @@ fun KnowledgeBrowserScreen(
                         ) {
                             items(state.sources, key = { it.sourceId }) { source ->
                                 val isSealedSource = source.isVault && !state.isVaultUnlocked
+                                val isLocalOnlySource = !source.isVault && (
+                                    source.sensitivity.equals("NEVER", ignoreCase = true) ||
+                                        source.sensitivity.equals("LOCAL_ONLY", ignoreCase = true)
+                                )
                                 val badgeFg = when {
-                                    source.sensitivity == "NEVER" -> trust.blockedCrimson
+                                    isLocalOnlySource -> trust.onDeviceTeal
                                     source.isVault -> trust.vaultIndigo
                                     else -> trust.approvedCloudSky
                                 }
                                 val badgeBg = when {
-                                    source.sensitivity == "NEVER" -> trust.blockedContainer
+                                    isLocalOnlySource -> trust.onDeviceContainer
                                     source.isVault -> trust.vaultContainer
                                     else -> trust.approvedCloudContainer
                                 }
                                 val badgeBorder = when {
-                                    source.sensitivity == "NEVER" -> trust.blockedBorder
+                                    isLocalOnlySource -> trust.onDeviceBorder
                                     source.isVault -> trust.vaultBorder
                                     else -> trust.approvedCloudBorder
                                 }
+                                val badgeIcon = when {
+                                    isLocalOnlySource -> VaultIcons.Shield
+                                    isSealedSource -> VaultIcons.VaultLocked
+                                    source.isVault -> VaultIcons.VaultUnlocked
+                                    else -> VaultIcons.Cloud
+                                }
                                 val badgeText = when {
-                                    source.sensitivity == "NEVER" -> "Never Egress"
+                                    isLocalOnlySource -> "Never Egress"
                                     source.isVault -> "VAULT"
-                                    else -> "NORMAL"
+                                    else -> "Cloud Eligible"
                                 }
                                 val isSelected = state.selectedSource?.sourceId == source.sourceId
 
@@ -434,7 +479,7 @@ fun KnowledgeBrowserScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Row(
-                                                modifier = Modifier.weight(1f),
+                                                modifier = Modifier.weight(1f).padding(end = 8.dp),
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
@@ -445,7 +490,11 @@ fun KnowledgeBrowserScreen(
                                                         sourceKindIcon(source.sourceKind)
                                                     },
                                                     contentDescription = null,
-                                                    tint = if (isSealedSource) trust.vaultIndigo else trust.mutedMetadata,
+                                                    tint = when {
+                                                        isSealedSource -> trust.vaultIndigo
+                                                        isLocalOnlySource -> trust.onDeviceTeal
+                                                        else -> trust.mutedMetadata
+                                                    },
                                                     modifier = Modifier.size(20.dp),
                                                 )
                                                 Text(
@@ -460,13 +509,25 @@ fun KnowledgeBrowserScreen(
                                                 shape = MaterialTheme.shapes.extraSmall,
                                                 color = badgeBg,
                                                 border = BorderStroke(1.dp, badgeBorder),
+                                                modifier = Modifier.testTag("source_posture_badge_${source.sourceId}"),
                                             ) {
-                                                Text(
-                                                    text = badgeText,
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = badgeFg,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                                )
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Icon(
+                                                        imageVector = badgeIcon,
+                                                        contentDescription = null,
+                                                        tint = badgeFg,
+                                                        modifier = Modifier.size(14.dp),
+                                                    )
+                                                    Text(
+                                                        text = badgeText,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = badgeFg,
+                                                    )
+                                                }
                                             }
                                         }
                                         if (!isSealedSource && source.rawContentPreview.isNotBlank()) {
