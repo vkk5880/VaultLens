@@ -992,13 +992,105 @@
 
 @media (max-width: 767px), (pointer: coarse) {
   .vl-mode-select__cloud-model-control,
-  .vl-composer__tool-action {
+  .vl-composer__tool-action,
+  .vl-composer__scan-pill,
+  .vl-composer__attachments-clear {
     min-height: var(--touch-target-min);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .vl-composer__tool-action {
+  .vl-composer__tool-action,
+  .vl-composer__scan-pill {
     transition: none;
   }
+}
+
+/* Hybrid Routing Unavailable Option & Document Attachment Bar (UB-07) */
+
+.vl-mode-select__item--disabled {
+  opacity: 0.6;
+}
+
+.vl-composer__attachments {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  border: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-composer__attachments-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-composer__attachments-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.vl-composer__attachments-clear {
+  min-height: 30px;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--font-size-meta);
+}
+
+.vl-composer__scan-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.vl-composer__scan-label {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-nav);
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+
+.vl-composer__scan-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.vl-composer__scan-pill {
+  min-height: 30px;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--font-size-meta);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.vl-composer__scan-pill.vl-selected {
+  border-color: var(--color-primary);
+  font-weight: var(--font-weight-button);
+}
+
+.vl-composer__scan-pill:hover:not(:disabled) {
+  border-color: var(--color-primary);
+}
+
+.vl-composer__scan-pill:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
 }
