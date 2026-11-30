@@ -8,7 +8,10 @@ import { LivePanel } from './LivePanel';
 import { OfflineSetup } from './OfflineSetup';
 import {
   DEFAULT_DATA_SHARING_OPTIONS,
+  FIREBASE_CLOUD_MODEL_OPTIONS,
   OnboardingWizard,
+  SETUP_COMPOSER_MODE_OPTIONS,
+  isCloudComposerMode,
   isDefaultDataSharingMode,
   resolveDefaultSyncForEgress,
   useSetupPreferences,
@@ -365,6 +368,14 @@ export function Settings({
               />
               <div className="vl-settings__defaults">
                 <UiSwitch
+                  label="Only Device mode"
+                  description="Keep all AI strictly on this device and hide Cloud AI modes and Cloud model selection everywhere."
+                  checked={setupPrefs.onlyDeviceMode}
+                  onCheckedChange={checked => {
+                    writeSetupPreferences({ onlyDeviceMode: checked });
+                  }}
+                />
+                <UiSwitch
                   label="Auto-name notes & chats with AI"
                   description="Automatically generate concise titles for newly captured notes and chat threads."
                   checked={setupPrefs.autoNameNotesAndChats}
@@ -532,9 +543,134 @@ export function Settings({
 
           {activeSection === 'ai' && (
             <div className="vl-settings__panel">
+              <section
+                aria-label="AI mode and Firebase AI Logic model"
+                className="vl-card vl-settings__card"
+              >
+                <div className="vl-settings__card-header">
+                  <h3 className="vl-heading-section">AI mode &amp; Firebase AI Logic</h3>
+                  <UiStatusPill
+                    label={
+                      setupPrefs.onlyDeviceMode
+                        ? 'Only Device mode'
+                        : isCloudComposerMode(setupPrefs.preferredComposerMode)
+                          ? 'Cloud routing'
+                          : setupPrefs.preferredComposerMode === 'prefer-device'
+                            ? 'Device only routing'
+                            : 'Auto routing'
+                    }
+                    tone={
+                      !setupPrefs.onlyDeviceMode &&
+                      isCloudComposerMode(setupPrefs.preferredComposerMode)
+                        ? 'cloud'
+                        : 'privacy'
+                    }
+                    icon={
+                      !setupPrefs.onlyDeviceMode &&
+                      isCloudComposerMode(setupPrefs.preferredComposerMode)
+                        ? 'cloud'
+                        : 'shield'
+                    }
+                  />
+                </div>
+
+                <UiSwitch
+                  label="Only Device mode"
+                  description="Keep all AI strictly on this device. When enabled, Cloud AI modes and Cloud model selection are hidden everywhere."
+                  checked={setupPrefs.onlyDeviceMode}
+                  onCheckedChange={checked => {
+                    writeSetupPreferences({ onlyDeviceMode: checked });
+                  }}
+                />
+
+                {!setupPrefs.onlyDeviceMode ? (
+                  <div
+                    className="vl-onboarding__choice-list"
+                    role="radiogroup"
+                    aria-label="Default AI routing mode"
+                  >
+                    {SETUP_COMPOSER_MODE_OPTIONS.map(option => {
+                      const checked =
+                        option.value === 'prefer-cloud'
+                          ? isCloudComposerMode(setupPrefs.preferredComposerMode)
+                          : setupPrefs.preferredComposerMode === option.value;
+                      const radioId = `${baseId}-settings-composer-${option.value}`;
+                      const showCloudModel =
+                        option.value === 'prefer-cloud' &&
+                        isCloudComposerMode(setupPrefs.preferredComposerMode);
+
+                      return (
+                        <div
+                          key={option.value}
+                          className={
+                            checked
+                              ? 'vl-onboarding__choice-group vl-onboarding__choice-group--selected'
+                              : 'vl-onboarding__choice-group'
+                          }
+                        >
+                          <label
+                            htmlFor={radioId}
+                            className={
+                              checked
+                                ? 'vl-onboarding__choice vl-onboarding__choice--selected'
+                                : 'vl-onboarding__choice'
+                            }
+                          >
+                            <input
+                              id={radioId}
+                              type="radio"
+                              name={`${baseId}-settings-preferred-composer-mode`}
+                              value={option.value}
+                              checked={checked}
+                              onChange={() =>
+                                writeSetupPreferences({ preferredComposerMode: option.value })
+                              }
+                              className="vl-onboarding__choice-radio"
+                            />
+                            <span className="vl-onboarding__choice-body">
+                              <span className="vl-onboarding__choice-top">
+                                <span className="vl-onboarding__choice-title">{option.label}</span>
+                                <UiStatusPill label={option.pillLabel} tone={option.pillTone} />
+                              </span>
+                              <span className="vl-onboarding__choice-desc">
+                                {option.description}
+                              </span>
+                            </span>
+                          </label>
+
+                          {showCloudModel ? (
+                            <div className="vl-onboarding__nested-field">
+                              <UiSelect
+                                label="Firebase AI Logic Cloud model"
+                                value={setupPrefs.preferredCloudModel}
+                                helperText="Select which Gemini model Firebase AI Logic uses for Cloud responses."
+                                onChange={event =>
+                                  writeSetupPreferences({
+                                    preferredCloudModel: event.target.value,
+                                  })
+                                }
+                                options={[...FIREBASE_CLOUD_MODEL_OPTIONS]}
+                              />
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="vl-settings__lead">
+                    Only Device mode is enabled. Cloud AI routing modes and Firebase AI Logic model
+                    selection are hidden across the workspace.
+                  </p>
+                )}
+              </section>
+
               <DeviceStatus
                 readiness={deviceReadiness}
-                deviceOnly={state !== 'ONLINE_ALLOWED' && !workspace.aiAvailable}
+                deviceOnly={
+                  setupPrefs.onlyDeviceMode ||
+                  (state !== 'ONLINE_ALLOWED' && !workspace.aiAvailable)
+                }
                 onPrepare={handlePrepareDeviceModel}
               />
               {config && (

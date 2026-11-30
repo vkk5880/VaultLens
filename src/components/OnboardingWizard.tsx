@@ -3,10 +3,26 @@ import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { DeviceStatus, type DeviceReadiness } from './DeviceStatus';
 import { OfflineSetup } from './OfflineSetup';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
+import { UiSelect } from './UiField';
+import { UiDialog } from './UiOverlay';
 import { UiStatusPill, UiSwitch, type UiStatusTone } from './UiStatus';
 import './settings.css';
 
 export type DefaultDataSharingMode = 'NEVER' | 'CIPHERTEXT_ONLY' | 'APPROVED_CLOUD';
+
+export type PreferredComposerMode =
+  | 'auto'
+  | 'prefer-device'
+  | 'sanitize-cloud'
+  | 'prefer-cloud'
+  | 'cloud-only';
+
+export const FIREBASE_CLOUD_MODEL_OPTIONS = [
+  { value: '', label: 'Default Cloud (Firebase AI Logic)' },
+  { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash' },
+  { value: 'gemini-3.1-flash-lite-preview', label: 'Gemini 3.1 Flash Lite' },
+  { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro' },
+] as const;
 
 export interface WorkspaceSetupPreferences {
   completed: boolean;
@@ -15,13 +31,16 @@ export interface WorkspaceSetupPreferences {
   defaultEgress: DefaultDataSharingMode;
   defaultSync: 'NEVER' | 'CIPHERTEXT_OPT_IN';
   autoNameNotesAndChats: boolean;
+  onlyDeviceMode: boolean;
+  preferredComposerMode: PreferredComposerMode;
+  preferredCloudModel: string;
 }
 
 export type OnboardingThemeOption = 'system' | 'light' | 'dark';
 
 export interface OnboardingStepMeta {
-  readonly step: 1 | 2 | 3 | 4 | 5;
-  readonly id: 'appearance' | 'privacy' | 'sync' | 'vault' | 'offline';
+  readonly step: 1 | 2 | 3 | 4 | 5 | 6;
+  readonly id: 'appearance' | 'ai-model' | 'privacy' | 'sync' | 'vault' | 'offline';
   readonly shortLabel: string;
   readonly title: string;
   readonly icon: UiIconName;
@@ -31,37 +50,76 @@ export const ONBOARDING_STEPS: readonly OnboardingStepMeta[] = [
   {
     step: 1,
     id: 'appearance',
-    shortLabel: 'Appearance & Workspace',
-    title: 'Appearance & Workspace',
+    shortLabel: 'Appearance & AI Auto-Naming',
+    title: 'Appearance & AI Auto-Naming',
     icon: 'info',
   },
   {
     step: 2,
-    id: 'privacy',
-    shortLabel: 'AI & Data Privacy Default',
-    title: 'AI & Data Privacy Default',
-    icon: 'shield',
+    id: 'ai-model',
+    shortLabel: 'AI Mode & Cloud Model',
+    title: 'AI Mode & Firebase AI Logic Model',
+    icon: 'chat',
   },
   {
     step: 3,
-    id: 'sync',
-    shortLabel: 'Google Account & Cloud Sync',
-    title: 'Google Account & Cloud Sync',
-    icon: 'cloud',
+    id: 'privacy',
+    shortLabel: 'Data Privacy & RAG Default',
+    title: 'Data Privacy & RAG Sharing Default',
+    icon: 'shield',
   },
   {
     step: 4,
-    id: 'vault',
-    shortLabel: 'Strongly Secure Vault',
-    title: 'Strongly Secure Vault',
-    icon: 'lock',
+    id: 'sync',
+    shortLabel: 'Google Sign-In & Sync',
+    title: 'Google Sign-In & Cloud Sync',
+    icon: 'cloud',
   },
   {
     step: 5,
+    id: 'vault',
+    shortLabel: 'Protected Vault',
+    title: 'Strongly Secure Protected Vault',
+    icon: 'lock',
+  },
+  {
+    step: 6,
     id: 'offline',
-    shortLabel: 'Offline App & On-Device AI',
-    title: 'Offline App & On-Device AI',
+    shortLabel: 'Offline & On-Device AI',
+    title: 'Offline App & On-Device AI Readiness',
     icon: 'refresh',
+  },
+] as const;
+
+export interface ComposerModeChoiceMeta {
+  readonly value: 'auto' | 'prefer-device' | 'prefer-cloud';
+  readonly label: string;
+  readonly description: string;
+  readonly pillLabel: string;
+  readonly pillTone: UiStatusTone;
+}
+
+export const SETUP_COMPOSER_MODE_OPTIONS: readonly ComposerModeChoiceMeta[] = [
+  {
+    value: 'auto',
+    label: 'Auto',
+    description: 'Uses on-device AI when ready and routes to Cloud AI only when approved.',
+    pillLabel: 'Adaptive',
+    pillTone: 'privacy',
+  },
+  {
+    value: 'prefer-device',
+    label: 'Device only',
+    description: 'Prefers on-device inference and keeps prompts off Cloud AI unless overridden.',
+    pillLabel: 'Local first',
+    pillTone: 'privacy',
+  },
+  {
+    value: 'prefer-cloud',
+    label: 'Cloud',
+    description: 'Routes eligible non-Vault prompts to Firebase AI Logic with your chosen Gemini model.',
+    pillLabel: 'Firebase AI Logic',
+    pillTone: 'cloud',
   },
 ] as const;
 
@@ -107,6 +165,9 @@ export const DEFAULT_SETUP_PREFERENCES: Readonly<WorkspaceSetupPreferences> = {
   defaultEgress: 'NEVER',
   defaultSync: 'NEVER',
   autoNameNotesAndChats: true,
+  onlyDeviceMode: false,
+  preferredComposerMode: 'auto',
+  preferredCloudModel: '',
 };
 
 const setupPreferenceListeners = new Set<() => void>();
@@ -115,13 +176,34 @@ let cachedParsedPrefs: WorkspaceSetupPreferences = { ...DEFAULT_SETUP_PREFERENCE
 
 function clampSetupStep(value: unknown): number {
   if (typeof value === 'number' && Number.isFinite(value)) {
-    return Math.min(5, Math.max(1, Math.trunc(value)));
+    return Math.min(6, Math.max(1, Math.trunc(value)));
   }
   return 1;
 }
 
 export function isDefaultDataSharingMode(value: unknown): value is DefaultDataSharingMode {
   return value === 'NEVER' || value === 'CIPHERTEXT_ONLY' || value === 'APPROVED_CLOUD';
+}
+
+export function isPreferredComposerMode(value: unknown): value is PreferredComposerMode {
+  return (
+    value === 'auto' ||
+    value === 'prefer-device' ||
+    value === 'sanitize-cloud' ||
+    value === 'prefer-cloud' ||
+    value === 'cloud-only'
+  );
+}
+
+export function isCloudComposerMode(mode: PreferredComposerMode): boolean {
+  return mode === 'prefer-cloud' || mode === 'cloud-only';
+}
+
+function normalizePreferredCloudModel(value: unknown): string {
+  if (typeof value !== 'string') {
+    return DEFAULT_SETUP_PREFERENCES.preferredCloudModel;
+  }
+  return value.trim();
 }
 
 function isValidDefaultSync(value: unknown): value is 'NEVER' | 'CIPHERTEXT_OPT_IN' {
@@ -181,6 +263,14 @@ function parseSetupPreferencesJson(raw: string | null): WorkspaceSetupPreference
         typeof record.autoNameNotesAndChats === 'boolean'
           ? record.autoNameNotesAndChats
           : DEFAULT_SETUP_PREFERENCES.autoNameNotesAndChats,
+      onlyDeviceMode:
+        typeof record.onlyDeviceMode === 'boolean'
+          ? record.onlyDeviceMode
+          : DEFAULT_SETUP_PREFERENCES.onlyDeviceMode,
+      preferredComposerMode: isPreferredComposerMode(record.preferredComposerMode)
+        ? record.preferredComposerMode
+        : DEFAULT_SETUP_PREFERENCES.preferredComposerMode,
+      preferredCloudModel: normalizePreferredCloudModel(record.preferredCloudModel),
     };
   } catch {
     return { ...DEFAULT_SETUP_PREFERENCES };
@@ -247,6 +337,16 @@ export function writeSetupPreferences(
       patch.autoNameNotesAndChats !== undefined
         ? Boolean(patch.autoNameNotesAndChats)
         : current.autoNameNotesAndChats,
+    onlyDeviceMode:
+      patch.onlyDeviceMode !== undefined ? Boolean(patch.onlyDeviceMode) : current.onlyDeviceMode,
+    preferredComposerMode:
+      patch.preferredComposerMode !== undefined && isPreferredComposerMode(patch.preferredComposerMode)
+        ? patch.preferredComposerMode
+        : current.preferredComposerMode,
+    preferredCloudModel:
+      patch.preferredCloudModel !== undefined
+        ? normalizePreferredCloudModel(patch.preferredCloudModel)
+        : current.preferredCloudModel,
   };
 
   const serialized = JSON.stringify(next);
@@ -367,13 +467,16 @@ export interface OnboardingWizardProps {
   onOpenVault?: (() => void) | undefined;
   onComplete?: ((prefs: WorkspaceSetupPreferences) => void) | undefined;
   onDismiss?: ((prefs: WorkspaceSetupPreferences) => void) | undefined;
+  onClose?: (() => void) | undefined;
+  presentation?: 'dialog' | 'inline' | undefined;
+  open?: boolean | undefined;
   collapsible?: boolean | undefined;
   defaultCollapsed?: boolean | undefined;
   mode?: 'welcome' | 'settings' | undefined;
   className?: string | undefined;
 }
 
-export function OnboardingWizard({
+function OnboardingWizardInner({
   workspace,
   theme: controlledTheme,
   onThemeChange,
@@ -382,14 +485,16 @@ export function OnboardingWizard({
   onOpenVault,
   onComplete,
   onDismiss,
+  onClose,
+  embeddedInDialog = false,
   collapsible = false,
   defaultCollapsed = false,
   mode = 'welcome',
   className,
-}: OnboardingWizardProps) {
+}: OnboardingWizardProps & { embeddedInDialog?: boolean }) {
   const baseId = useId();
   const prefs = useSetupPreferences();
-  const activeStep = clampSetupStep(prefs.currentStep) as 1 | 2 | 3 | 4 | 5;
+  const activeStep = clampSetupStep(prefs.currentStep) as 1 | 2 | 3 | 4 | 5 | 6;
 
   const [collapsed, setCollapsed] = useState<boolean>(defaultCollapsed);
   const [uncontrolledTheme, setUncontrolledTheme] =
@@ -397,6 +502,11 @@ export function OnboardingWizard({
   const currentTheme = controlledTheme ?? uncontrolledTheme;
 
   const [draftAutoName, setDraftAutoName] = useState<boolean>(prefs.autoNameNotesAndChats);
+  const [draftOnlyDeviceMode, setDraftOnlyDeviceMode] = useState<boolean>(prefs.onlyDeviceMode);
+  const [draftComposerMode, setDraftComposerMode] = useState<PreferredComposerMode>(
+    prefs.preferredComposerMode,
+  );
+  const [draftCloudModel, setDraftCloudModel] = useState<string>(prefs.preferredCloudModel);
   const [draftEgress, setDraftEgress] = useState<DefaultDataSharingMode>(prefs.defaultEgress);
   const [syncBusy, setSyncBusy] = useState<boolean>(false);
   const [syncMessage, setSyncMessage] = useState<string>('');
@@ -410,6 +520,18 @@ export function OnboardingWizard({
   useEffect(() => {
     setDraftAutoName(prefs.autoNameNotesAndChats);
   }, [prefs.autoNameNotesAndChats]);
+
+  useEffect(() => {
+    setDraftOnlyDeviceMode(prefs.onlyDeviceMode);
+  }, [prefs.onlyDeviceMode]);
+
+  useEffect(() => {
+    setDraftComposerMode(prefs.preferredComposerMode);
+  }, [prefs.preferredComposerMode]);
+
+  useEffect(() => {
+    setDraftCloudModel(prefs.preferredCloudModel);
+  }, [prefs.preferredCloudModel]);
 
   useEffect(() => {
     setDraftEgress(prefs.defaultEgress);
@@ -442,6 +564,7 @@ export function OnboardingWizard({
   );
 
   const goToStep = useCallback((step: number) => {
+    setSyncBusy(false);
     setSyncMessage('');
     setVaultMessage('');
     writeSetupPreferences({ currentStep: clampSetupStep(step) });
@@ -453,26 +576,41 @@ export function OnboardingWizard({
   }, [activeStep, goToStep]);
 
   const handleSkipStep = useCallback(() => {
+    setSyncBusy(false);
     setSyncMessage('');
     setVaultMessage('');
     if (activeStep === 1) {
       setDraftAutoName(prefs.autoNameNotesAndChats);
     } else if (activeStep === 2) {
+      setDraftOnlyDeviceMode(prefs.onlyDeviceMode);
+      setDraftComposerMode(prefs.preferredComposerMode);
+      setDraftCloudModel(prefs.preferredCloudModel);
+    } else if (activeStep === 3) {
       setDraftEgress(prefs.defaultEgress);
     }
-    if (activeStep < 5) {
+    if (activeStep < 6) {
       writeSetupPreferences({ currentStep: activeStep + 1 });
     } else {
       const next = writeSetupPreferences({
-        completed: true,
-        dismissed: false,
-        currentStep: 5,
+        dismissed: true,
+        currentStep: 6,
       });
-      onComplete?.(next);
+      onDismiss?.(next);
+      onClose?.();
     }
-  }, [activeStep, onComplete, prefs.autoNameNotesAndChats, prefs.defaultEgress]);
+  }, [
+    activeStep,
+    onClose,
+    onDismiss,
+    prefs.autoNameNotesAndChats,
+    prefs.defaultEgress,
+    prefs.onlyDeviceMode,
+    prefs.preferredCloudModel,
+    prefs.preferredComposerMode,
+  ]);
 
   const handleSaveAndContinue = useCallback(() => {
+    setSyncBusy(false);
     setSyncMessage('');
     setVaultMessage('');
     if (activeStep === 1) {
@@ -484,34 +622,58 @@ export function OnboardingWizard({
     }
     if (activeStep === 2) {
       writeSetupPreferences({
-        defaultEgress: draftEgress,
-        defaultSync: resolveDefaultSyncForEgress(draftEgress),
+        onlyDeviceMode: draftOnlyDeviceMode,
+        preferredComposerMode: draftComposerMode,
+        preferredCloudModel: draftCloudModel,
         currentStep: 3,
       });
       return;
     }
-    if (activeStep < 5) {
+    if (activeStep === 3) {
+      writeSetupPreferences({
+        defaultEgress: draftEgress,
+        defaultSync: resolveDefaultSyncForEgress(draftEgress),
+        currentStep: 4,
+      });
+      return;
+    }
+    if (activeStep < 6) {
       writeSetupPreferences({ currentStep: activeStep + 1 });
       return;
     }
     const next = writeSetupPreferences({
       completed: true,
       dismissed: false,
-      currentStep: 5,
+      currentStep: 6,
       autoNameNotesAndChats: draftAutoName,
+      onlyDeviceMode: draftOnlyDeviceMode,
+      preferredComposerMode: draftComposerMode,
+      preferredCloudModel: draftCloudModel,
       defaultEgress: draftEgress,
       defaultSync: resolveDefaultSyncForEgress(draftEgress),
     });
     onComplete?.(next);
-  }, [activeStep, draftAutoName, draftEgress, onComplete]);
+    onClose?.();
+  }, [
+    activeStep,
+    draftAutoName,
+    draftCloudModel,
+    draftComposerMode,
+    draftEgress,
+    draftOnlyDeviceMode,
+    onClose,
+    onComplete,
+  ]);
 
   const handleSkipAll = useCallback(() => {
+    setSyncBusy(false);
     const next = writeSetupPreferences({
       dismissed: true,
       currentStep: activeStep,
     });
     onDismiss?.(next);
-  }, [activeStep, onDismiss]);
+    onClose?.();
+  }, [activeStep, onClose, onDismiss]);
 
   const handleConnectGoogle = useCallback(async () => {
     if (syncBusy || !workspace.syncEnabled || typeof workspace.connectSync !== 'function') {
@@ -520,7 +682,7 @@ export function OnboardingWizard({
     setSyncBusy(true);
     setSyncMessage('');
     try {
-      const outcome = await workspace.connectSync(true);
+      const outcome = await Promise.resolve(workspace.connectSync(true));
       setSyncMessage(describeConnectOutcome(outcome, workspace.syncAccountLabel ?? null));
     } catch {
       setSyncMessage(
@@ -589,33 +751,44 @@ export function OnboardingWizard({
   const syncEnabled = Boolean(workspace.syncEnabled);
   const syncSelected = Boolean(workspace.syncSelected);
   const syncAccountLabel = workspace.syncAccountLabel ?? null;
-  const wrapperClass = ['vl-card', 'vl-onboarding', className ?? ''].filter(Boolean).join(' ');
+  const wrapperClass = [
+    embeddedInDialog ? 'vl-onboarding vl-onboarding--in-dialog' : 'vl-card vl-onboarding',
+    className ?? '',
+  ]
+    .filter(Boolean)
+    .join(' ');
   const bodyId = `${baseId}-wizard-body`;
+  const cloudModeSelected = !draftOnlyDeviceMode && isCloudComposerMode(draftComposerMode);
 
   return (
     <section
       aria-label="First-time quick setup"
       className={wrapperClass}
       data-setup-mode={mode}
+      data-setup-presentation={embeddedInDialog ? 'dialog' : 'inline'}
       data-current-step={activeStep}
     >
       <div className="vl-onboarding__header">
         <div className="vl-onboarding__title-group">
           <div className="vl-onboarding__title-row">
-            <h2 className="vl-heading-section">First-Time Quick Setup</h2>
+            {!embeddedInDialog ? (
+              <h2 className="vl-heading-section">First-Time Quick Setup</h2>
+            ) : null}
             <UiStatusPill
-              label={`Step ${activeStep} of 5`}
+              label={`Step ${activeStep} of 6`}
               tone="privacy"
               icon={stepMeta.icon}
             />
           </div>
-          <p className="vl-onboarding__subtitle">
-            Configure essentials in five optional steps—skip any step or revisit anytime in Settings.
-          </p>
+          {!embeddedInDialog ? (
+            <p className="vl-onboarding__subtitle">
+              Configure essentials in six optional steps—skip any step or revisit anytime in Settings.
+            </p>
+          ) : null}
         </div>
 
         <div className="vl-onboarding__header-actions">
-          {collapsible ? (
+          {collapsible && !embeddedInDialog ? (
             <UiButton
               variant="ghost"
               icon="chevron"
@@ -628,12 +801,20 @@ export function OnboardingWizard({
             </UiButton>
           ) : null}
           <UiButton variant="ghost" onClick={handleSkipAll}>
-            Skip setup for now
+            Skip all for now
           </UiButton>
+          {!embeddedInDialog ? (
+            <UiButton
+              variant="icon"
+              icon="close"
+              aria-label="Close setup"
+              onClick={handleSkipAll}
+            />
+          ) : null}
         </div>
       </div>
 
-      {!collapsed ? (
+      {!collapsed || embeddedInDialog ? (
         <div id={bodyId} className="vl-onboarding__body">
           <div
             className="vl-onboarding__steps"
@@ -679,8 +860,8 @@ export function OnboardingWizard({
             {activeStep === 1 && (
               <div className="vl-onboarding__step-content">
                 <p className="vl-settings__lead">
-                  Pick how VaultLens looks on this device and whether AI helps name new threads and
-                  notes automatically.
+                  Pick how VaultLens looks on this device and whether AI automatically names new
+                  chats and notes after your first prompt or save.
                 </p>
 
                 <div
@@ -717,7 +898,7 @@ export function OnboardingWizard({
 
                 <UiSwitch
                   label="Auto-name chats and notes with AI"
-                  description="Generate concise titles locally or via approved AI instead of generic untitled names."
+                  description="Generate concise titles automatically after your first prompt or save instead of generic untitled names."
                   checked={draftAutoName}
                   onCheckedChange={setDraftAutoName}
                 />
@@ -727,8 +908,98 @@ export function OnboardingWizard({
             {activeStep === 2 && (
               <div className="vl-onboarding__step-content">
                 <p className="vl-settings__lead">
-                  Choose how newly saved non-Vault notes and chats behave by default. You can still
-                  override any individual record later.
+                  Choose whether VaultLens stays strictly on-device or can route eligible prompts to
+                  Firebase AI Logic Cloud models.
+                </p>
+
+                <UiSwitch
+                  label="Only Device Mode"
+                  description="Stay strictly on-device. When enabled, Cloud AI modes and Cloud model selection are hidden everywhere in the workspace."
+                  checked={draftOnlyDeviceMode}
+                  onCheckedChange={setDraftOnlyDeviceMode}
+                />
+
+                {draftOnlyDeviceMode ? (
+                  <div className="vl-onboarding__status-row">
+                    <UiStatusPill
+                      label="Strict Only Device Mode active · Cloud AI hidden"
+                      tone="privacy"
+                      icon="shield"
+                    />
+                  </div>
+                ) : (
+                  <div
+                    className="vl-onboarding__choice-list"
+                    role="radiogroup"
+                    aria-label="Default AI routing mode"
+                  >
+                    {SETUP_COMPOSER_MODE_OPTIONS.map(option => {
+                      const checked =
+                        option.value === 'prefer-cloud'
+                          ? isCloudComposerMode(draftComposerMode)
+                          : draftComposerMode === option.value;
+                      const radioId = `${baseId}-composer-${option.value}`;
+                      return (
+                        <div
+                          key={option.value}
+                          className={
+                            checked
+                              ? 'vl-onboarding__choice-group vl-onboarding__choice-group--selected'
+                              : 'vl-onboarding__choice-group'
+                          }
+                        >
+                          <label
+                            htmlFor={radioId}
+                            className={
+                              checked
+                                ? 'vl-onboarding__choice vl-onboarding__choice--selected'
+                                : 'vl-onboarding__choice'
+                            }
+                          >
+                            <input
+                              id={radioId}
+                              type="radio"
+                              name={`${baseId}-preferred-composer-mode`}
+                              value={option.value}
+                              checked={checked}
+                              onChange={() => setDraftComposerMode(option.value)}
+                              className="vl-onboarding__choice-radio"
+                            />
+                            <span className="vl-onboarding__choice-body">
+                              <span className="vl-onboarding__choice-top">
+                                <span className="vl-onboarding__choice-title">{option.label}</span>
+                                <UiStatusPill label={option.pillLabel} tone={option.pillTone} />
+                              </span>
+                              <span className="vl-onboarding__choice-desc">
+                                {option.description}
+                              </span>
+                            </span>
+                          </label>
+
+                          {option.value === 'prefer-cloud' && cloudModeSelected ? (
+                            <div className="vl-onboarding__nested-field">
+                              <UiSelect
+                                label="Firebase AI Logic Cloud model"
+                                value={draftCloudModel}
+                                helperText="Choose which Gemini model Firebase AI Logic uses when Cloud routing is selected."
+                                onChange={event => setDraftCloudModel(event.target.value)}
+                                options={[...FIREBASE_CLOUD_MODEL_OPTIONS]}
+                              />
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeStep === 3 && (
+              <div className="vl-onboarding__step-content">
+                <p className="vl-settings__lead">
+                  Choose how newly saved non-Vault notes and chats behave by default for RAG and
+                  sync. You can still override any individual record later.
                 </p>
 
                 <div
@@ -772,11 +1043,11 @@ export function OnboardingWizard({
               </div>
             )}
 
-            {activeStep === 3 && (
+            {activeStep === 4 && (
               <div className="vl-onboarding__step-content">
                 <p className="vl-settings__lead">
                   Optionally link your Google account for end-to-end encrypted backup and cross-device
-                  sync, or keep everything strictly on this device.
+                  sync, or skip to keep everything strictly on this device.
                 </p>
 
                 <div className="vl-onboarding__status-row">
@@ -812,7 +1083,7 @@ export function OnboardingWizard({
                     }
                     onClick={() => void handleConnectGoogle()}
                   >
-                    {syncSelected ? 'Switch Google account' : 'Connect Google account'}
+                    {syncSelected ? 'Switch Google account' : 'Sign in with Google'}
                   </UiButton>
                   <UiButton variant="outline" onClick={handleSkipStep}>
                     Skip — stay local
@@ -827,16 +1098,24 @@ export function OnboardingWizard({
               </div>
             )}
 
-            {activeStep === 4 && (
+            {activeStep === 5 && (
               <div className="vl-onboarding__step-content">
                 <p className="vl-settings__lead">
                   Sensitive passwords, recovery keys, API tokens, and private notes belong in the{' '}
-                  <strong>Encrypted Vault</strong>—protected by an independent passphrase-derived
-                  AES-256-GCM lock with <strong>zero cloud model access</strong>.
+                  <strong>Protected Vault</strong>—secured by an independent passphrase-derived
+                  AES-256-GCM lock with full <strong>Local AI RAG access when unlocked</strong> and{' '}
+                  <strong>zero unapproved Cloud access</strong>.
                 </p>
 
                 <ul className="vl-onboarding__feature-list">
-                  <li>Zero Cloud AI access: Vault secrets are never sent to cloud models or RAG.</li>
+                  <li>
+                    Local AI RAG when unlocked: search and ask your local AI about Vault items
+                    without data ever leaving your device.
+                  </li>
+                  <li>
+                    Zero unapproved Cloud access: Vault secrets are never sent to cloud models or
+                    remote RAG.
+                  </li>
                   <li>Independent lock: Vault stays locked even while normal notes are open.</li>
                 </ul>
 
@@ -854,21 +1133,24 @@ export function OnboardingWizard({
               </div>
             )}
 
-            {activeStep === 5 && (
+            {activeStep === 6 && (
               <div className="vl-onboarding__step-content">
                 <p className="vl-settings__lead">
                   Prepare the static offline shell or local on-device model if supported, or start
-                  immediately—<strong>Live Cloud AI is ready in Chats even without local model setup</strong>{' '}
-                  {workspace.cloudAIAvailable
-                    ? '(configured and available whenever you approve a cloud prompt).'
-                    : '(whenever cloud routing is enabled, while local notes, search, Vault, and spreadsheet math work offline right away).'}
+                  immediately—
+                  {draftOnlyDeviceMode
+                    ? 'Only Device Mode is active, keeping all AI, notes, search, Vault, and spreadsheet math strictly on this device.'
+                    : workspace.cloudAIAvailable
+                      ? 'Cloud AI is ready whenever approved, while local notes, search, Vault, and spreadsheet math work offline right away.'
+                      : 'local notes, search, Vault, and spreadsheet math work offline right away.'}
                 </p>
 
                 <div className="vl-onboarding__readiness-stack">
                   <DeviceStatus
                     readiness={effectiveDeviceReadiness}
                     deviceOnly={
-                      workspace.strictState !== 'ONLINE_ALLOWED' && !workspace.aiAvailable
+                      draftOnlyDeviceMode ||
+                      (workspace.strictState !== 'ONLINE_ALLOWED' && !workspace.aiAvailable)
                     }
                     onPrepare={handlePrepareDeviceModel}
                     compact
@@ -881,11 +1163,7 @@ export function OnboardingWizard({
 
           <div className="vl-onboarding__footer">
             <div className="vl-onboarding__footer-left">
-              <UiButton
-                variant="outline"
-                disabled={activeStep === 1}
-                onClick={handleBack}
-              >
+              <UiButton variant="outline" disabled={activeStep === 1} onClick={handleBack}>
                 Back
               </UiButton>
             </div>
@@ -895,15 +1173,122 @@ export function OnboardingWizard({
               </UiButton>
               <UiButton
                 variant="primary"
-                icon={activeStep === 5 ? 'check' : undefined}
+                icon={activeStep === 6 ? 'check' : undefined}
                 onClick={handleSaveAndContinue}
               >
-                {activeStep === 5 ? 'Finish setup' : 'Save & continue'}
+                {activeStep === 6 ? 'Finish setup' : 'Save & continue'}
               </UiButton>
             </div>
           </div>
         </div>
       ) : null}
     </section>
+  );
+}
+
+export function OnboardingWizard({
+  presentation = 'inline',
+  open,
+  onClose,
+  onDismiss,
+  onComplete,
+  ...rest
+}: OnboardingWizardProps) {
+  const prefs = useSetupPreferences();
+
+  if (presentation === 'dialog') {
+    const isOpen = open ?? true;
+    const handleDialogClose = () => {
+      const next = writeSetupPreferences({
+        dismissed: true,
+        currentStep: clampSetupStep(prefs.currentStep),
+      });
+      onDismiss?.(next);
+      onClose?.();
+    };
+    return (
+      <UiDialog
+        open={isOpen}
+        onClose={handleDialogClose}
+        title="First-Time Quick Setup"
+        description="Configure essentials in six optional steps—skip any step or revisit anytime in Settings."
+        size="wide"
+        closeLabel="Skip all for now"
+        className="vl-onboarding-dialog"
+      >
+        <OnboardingWizardInner
+          {...rest}
+          embeddedInDialog
+          onComplete={next => {
+            onComplete?.(next);
+            onClose?.();
+          }}
+          onDismiss={next => {
+            onDismiss?.(next);
+            onClose?.();
+          }}
+        />
+      </UiDialog>
+    );
+  }
+
+  if (open === false) {
+    return null;
+  }
+
+  return (
+    <OnboardingWizardInner
+      {...rest}
+      onComplete={onComplete}
+      onDismiss={onDismiss}
+      onClose={onClose}
+    />
+  );
+}
+
+export interface FirstTimeSetupModalProps extends Omit<OnboardingWizardProps, 'presentation'> {}
+
+export function FirstTimeSetupModal({
+  open,
+  onClose,
+  onComplete,
+  onDismiss,
+  ...rest
+}: FirstTimeSetupModalProps) {
+  const prefs = useSetupPreferences();
+  const isOpen = open ?? (!prefs.completed && !prefs.dismissed);
+
+  const handleDialogClose = () => {
+    const next = writeSetupPreferences({
+      dismissed: true,
+      currentStep: clampSetupStep(prefs.currentStep),
+    });
+    onDismiss?.(next);
+    onClose?.();
+  };
+
+  return (
+    <UiDialog
+      open={isOpen}
+      onClose={handleDialogClose}
+      title="First-Time Quick Setup"
+      description="Configure essentials in six optional steps—skip any step or revisit anytime in Settings."
+      size="wide"
+      closeLabel="Skip all for now"
+      className="vl-onboarding-dialog"
+    >
+      <OnboardingWizardInner
+        {...rest}
+        embeddedInDialog
+        onComplete={next => {
+          onComplete?.(next);
+          onClose?.();
+        }}
+        onDismiss={next => {
+          onDismiss?.(next);
+          onClose?.();
+        }}
+      />
+    </UiDialog>
   );
 }
