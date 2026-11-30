@@ -40,6 +40,7 @@ export interface WorkspaceRelease extends SyncRelease {
  localSpeech?:import('../core/tools/local-speech').LocalSpeechAuthority;
  localLanguage?:import('../core/tools/local-language').LocalLanguageAuthority;
  attachments?:import('../core/knowledge/attachment-workspace').AttachmentRelease;
+ ftsCapability?:()=>import('../core/contracts/capabilities').Capability|undefined;
  /** Host evidence for local editor assets and the deployed style policy. */
  markdownEditor?:{current():boolean;styleNonce():string|null};
  transportCurrent():boolean;
@@ -94,7 +95,7 @@ export class WorkspaceOnlineRuntime{
  get busy(){return this.#running||this.#connecting||!!this.#inferenceLease||!!this.#inferenceClosing||!!this.#backupSession||!!this.#backupClosing||!!this.sync.selection||!!this.#liveLease||!!this.#liveTask||this.#liveState==='CONSENT';}
  get modelSetupAvailable(){return this.release?.inference?.device.onlinePreparation?.current()===true;}
  async openModelSetup(signal:AbortSignal){
-  if(!this.modelSetupAvailable||!this.release||this.#closed||this.busy||this.onlineAllowed||signal.aborted||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+  if(!this.modelSetupAvailable||!this.release||this.#closed||this.busy||this.onlineAllowed||signal.aborted)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#inferenceLease=lease;this.#modelSetup=true;
   const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(120000)]);
   try{
@@ -107,7 +108,7 @@ export class WorkspaceOnlineRuntime{
  }
  async downloadDevice(device:DeviceHost,signal:AbortSignal,progress:(n:number)=>void){
   const lease=this.#inferenceLease,setup=this.release?.inference?.device.onlinePreparation;
-  if(!lease||!this.#modelSetup||!setup?.current()||!this.release||!this.onlineAllowed||!navigator.userActivation?.isActive||signal.aborted)throw new Error('POLICY_DENIED');
+  if(!lease||!this.#modelSetup||!setup?.current()||!this.release||!this.onlineAllowed||signal.aborted)throw new Error('POLICY_DENIED');
   const ctx=await this.#runtime.operation('probe',120000,AbortSignal.any([lease.signal,signal]));
   try{
    const binding=this.#runtime.binding(ctx,[]);
@@ -124,7 +125,7 @@ export class WorkspaceOnlineRuntime{
  async refreshRoutingConfig(signal:AbortSignal){
   const target=this.release?.target;
   if(!target||!this.configRefreshAvailable||this.#closed||this.busy||this.onlineAllowed||
-   signal.aborted||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+   signal.aborted)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#inferenceLease=lease;
   const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(30000)]);
   try{
@@ -149,7 +150,7 @@ export class WorkspaceOnlineRuntime{
   const web=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
   if(aggregate&&!this.cloudAggregateAvailable)throw new Error('POLICY_DENIED');
   if(!target||!release||!this.cloudAvailable||this.#closed||this.busy||this.onlineAllowed||
-   signal.aborted||!navigator.userActivation?.isActive||release.project!==target.project.projectId)throw new Error('POLICY_DENIED');
+   signal.aborted||release.project!==target.project.projectId)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#inferenceLease=lease;
   const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(120000)]);
   try{
@@ -293,7 +294,7 @@ export class WorkspaceOnlineRuntime{
  }
  async confirmLiveSession(confirmed:boolean,signal:AbortSignal):Promise<void>{
   const target=this.release?.target,spec=this.liveSpec();
-  if(!confirmed||!target||!spec||!this.liveAvailable||this.#closed||this.#liveState!=='CONSENT'||this.#liveLease||this.#liveTask||this.onlineAllowed||signal.aborted||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
+  if(!confirmed||!target||!spec||!this.liveAvailable||this.#closed||this.#liveState!=='CONSENT'||this.#liveLease||this.#liveTask||this.onlineAllowed||signal.aborted)throw new Error('POLICY_DENIED');
   const lease=new AbortController();this.#liveLease=lease;
   const combined=AbortSignal.any([lease.signal,signal,AbortSignal.timeout(spec.durationMs+15000)]);
   this.#liveDetail='Connecting to Gemini Live…';
