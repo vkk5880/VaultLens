@@ -2,7 +2,7 @@ import { cpSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
-import { defineConfig, type Plugin } from 'vite';
+import { build as viteBuild, defineConfig, type Plugin } from 'vite';
 
 const extensionRoot = dirname(fileURLToPath(import.meta.url));
 const webSrcDir = resolve(extensionRoot, '../src');
@@ -75,13 +75,72 @@ function extensionStaticAssetsPlugin(sourceExtensionDir: string): Plugin {
   };
 }
 
+function extensionContentClipperIifePlugin(
+  sourceExtensionDir: string,
+  contentClipperEntry: string | undefined,
+): Plugin {
+  let resolvedOutDir = resolve(sourceExtensionDir, 'dist');
+  return {
+    name: 'vaultlens-extension-content-clipper-iife',
+    apply: 'build',
+    configResolved(config) {
+      resolvedOutDir = resolve(config.root, config.build.outDir);
+    },
+    writeBundle: {
+      order: 'post',
+      sequential: true,
+      async handler(options) {
+        if (!contentClipperEntry || !existsSync(contentClipperEntry)) {
+          return;
+        }
+        const targetOutDir = options.dir ?? resolvedOutDir;
+        await viteBuild({
+          configFile: false,
+          root: sourceExtensionDir,
+          base: './',
+          publicDir: false,
+          logLevel: 'silent',
+          resolve: {
+            alias: {
+              '@web': webSrcDir,
+            },
+          },
+          build: {
+            outDir: targetOutDir,
+            emptyOutDir: false,
+            sourcemap: false,
+            target: 'es2022',
+            rollupOptions: {
+              input: contentClipperEntry,
+              output: {
+                format: 'iife',
+                name: 'VaultLensPageClipper',
+                entryFileNames: 'content-clipper.js',
+                inlineDynamicImports: true,
+              },
+            },
+          },
+        });
+      },
+    },
+  };
+}
+
 const discoveredInputs = resolveExtensionRollupInputs(extensionRoot);
+const contentClipperInput = discoveredInputs['content-clipper'];
+const mainRollupInputs = Object.fromEntries(
+  Object.entries(discoveredInputs).filter(([name]) => name !== 'content-clipper'),
+);
 
 export default defineConfig({
   root: extensionRoot,
   base: './',
   publicDir: false,
-  plugins: [react(), extensionStaticAssetsPlugin(extensionRoot)],
+  plugins: [
+    react(),
+    extensionStaticAssetsPlugin(extensionRoot),
+    extensionContentClipperIifePlugin(extensionRoot, contentClipperInput),
+  ],
   resolve: {
     alias: {
       '@web': webSrcDir,
@@ -96,7 +155,7 @@ export default defineConfig({
     sourcemap: false,
     target: 'es2022',
     rollupOptions: {
-      ...(Object.keys(discoveredInputs).length > 0 ? { input: discoveredInputs } : {}),
+      ...(Object.keys(mainRollupInputs).length > 0 ? { input: mainRollupInputs } : {}),
       output: {
         entryFileNames: resolveExtensionEntryFileName,
         chunkFileNames: 'assets/[name]-[hash].js',
