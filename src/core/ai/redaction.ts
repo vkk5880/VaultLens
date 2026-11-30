@@ -41,7 +41,7 @@ export function redactSensitiveText(value:string,omissions:readonly string[]=[])
  return Object.freeze({redacted:trimmed,findings:Object.freeze(findings),changed:trimmed!==value.trim()});
 }
 export function publicQuestion(value:string,omissions:readonly string[]):boolean{
- if(typeof value!=='string'||!value.trim()||new TextEncoder().encode(value).length>2048||sensitive.test(value))return false;
+ if(typeof value!=='string'||!value.trim()||new TextEncoder().encode(value).length>32768||sensitive.test(value))return false;
  const normalized=value.normalize('NFKC');
  if(sensitive.test(normalized)||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cf}]/u.test(normalized)||/https?:\/\/[^\s/]+@/i.test(normalized))return false;
  const lower=normalized.toLocaleLowerCase('und');
