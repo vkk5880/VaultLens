@@ -45,8 +45,13 @@ object CsvDatasetParser {
     const val MAX_CELL_BYTES = 4096
 
     private val DATE_REGEX = Regex("""^\d{4}-\d{2}-\d{2}$""")
+    private val ISO_TIMESTAMP_REGEX = Regex("""^(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$""")
+    private val SLASH_DATE_REGEX = Regex("""^(\d{1,2})/(\d{1,2})/(\d{4})$""")
     private val STANDARD_GROUPED_DIGITS = Regex("""^\d{1,3}(?:,\d{3})+(?:\.\d+)?$""")
     private val INDIAN_GROUPED_DIGITS = Regex("""^\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?$""")
+    private val EUROPEAN_GROUPED_DECIMAL_DIGITS = Regex("""^\d{1,3}(?:\.\d{3})+,\d+$""")
+    private val EUROPEAN_GROUPED_INTEGER_DIGITS = Regex("""^\d{1,3}(?:\.\d{3}){2,}$""")
+    private val EUROPEAN_PLAIN_DECIMAL_DIGITS = Regex("""^\d+,\d{1,2}$""")
     private val PLAIN_DIGITS = Regex("""^\d+(?:\.\d+)?$""")
     private val LEADING_ISO_CODE = Regex("""^([A-Z]{3})(?:\s+|(?=[(\-+]))(.+)$""")
     private val TRAILING_ISO_CODE = Regex("""^(.+?)\s+([A-Z]{3})$""")
@@ -128,14 +133,32 @@ object CsvDatasetParser {
             }
         }
 
-        val schemas = cleanHeaders.indices.map { colIdx ->
-            inferColumn(cleanHeaders[colIdx], boundedRows.map { it[colIdx] }, defaultZone)
+        val inferredColumns = cleanHeaders.indices.map { colIdx ->
+            inferColumnWithDateOrder(cleanHeaders[colIdx], boundedRows.map { it[colIdx] }, defaultZone)
+        }
+        val schemas = inferredColumns.map { it.first }
+        val dateDayFirstByCol = inferredColumns.map { it.second }
+        val hasNormalizableDateColumn = schemas.indices.any { idx ->
+            schemas[idx].type == CsvColumnType.DATE_ONLY
+        }
+        val normalizedRows = if (hasNormalizableDateColumn) {
+            boundedRows.map { row ->
+                row.mapIndexed { colIdx, cell ->
+                    if (cell != null && schemas[colIdx].type == CsvColumnType.DATE_ONLY) {
+                        parseFlexibleLocalDate(cell, preferDayFirst = dateDayFirstByCol[colIdx])?.toString() ?: cell
+                    } else {
+                        cell
+                    }
+                }
+            }
+        } else {
+            boundedRows
         }
 
         return CsvParsedTable(
             columns = schemas,
-            rows = boundedRows,
-            totalRowCount = boundedRows.size,
+            rows = normalizedRows,
+            totalRowCount = normalizedRows.size,
             truncated = truncated,
         )
     }
@@ -182,7 +205,11 @@ object CsvDatasetParser {
         }
     }
 
-    private fun inferColumn(name: String, values: List<String?>, defaultZone: String): CsvColumnSchema {
+    private fun inferColumnWithDateOrder(
+        name: String,
+        values: List<String?>,
+        defaultZone: String,
+    ): Pair<CsvColumnSchema, Boolean> {
         var nullCount = 0
         var zeroCount = 0
         val nonNull = mutableListOf<String>()
@@ -194,7 +221,7 @@ object CsvDatasetParser {
             }
         }
         if (nonNull.isEmpty()) {
-            return CsvColumnSchema(name, CsvColumnType.TEXT, nullCount = nullCount, zeroCount = 0)
+            return CsvColumnSchema(name, CsvColumnType.TEXT, nullCount = nullCount, zeroCount = 0) to false
         }
 
         val moneyMatches = nonNull.map { parseMoneyCell(it) }
@@ -211,7 +238,7 @@ object CsvDatasetParser {
                 currency = singleCurrency,
                 nullCount = nullCount,
                 zeroCount = zeroCount,
-            )
+            ) to false
         }
 
         val percentMatches = nonNull.map { parsePercentageCell(it) }
@@ -223,7 +250,7 @@ object CsvDatasetParser {
                 nullCount = nullCount,
                 zeroCount = zeroCount,
                 isPercentage = true,
-            )
+            ) to false
         }
 
         val numericMatches = nonNull.map { parsePlainNumericCell(it) }
@@ -235,16 +262,48 @@ object CsvDatasetParser {
                 type = if (allIntegers) CsvColumnType.INTEGER else CsvColumnType.DECIMAL,
                 nullCount = nullCount,
                 zeroCount = zeroCount,
-            )
+            ) to false
         }
 
-        if (nonNull.all { DATE_REGEX.matches(it) && runCatching { DateOnly(it, defaultZone); LocalDate.parse(it) }.isSuccess }) {
-            return CsvColumnSchema(name, CsvColumnType.DATE_ONLY, nullCount = nullCount, zeroCount = 0)
+        val resolvedDayFirst = resolveDateColumnOrder(nonNull, defaultZone)
+        if (resolvedDayFirst != null) {
+            return CsvColumnSchema(name, CsvColumnType.DATE_ONLY, nullCount = nullCount, zeroCount = 0) to resolvedDayFirst
         }
         if (nonNull.all { it.equals("true", true) || it.equals("false", true) }) {
-            return CsvColumnSchema(name, CsvColumnType.BOOLEAN, nullCount = nullCount, zeroCount = 0)
+            return CsvColumnSchema(name, CsvColumnType.BOOLEAN, nullCount = nullCount, zeroCount = 0) to false
         }
-        return CsvColumnSchema(name, CsvColumnType.TEXT, nullCount = nullCount, zeroCount = 0)
+        return CsvColumnSchema(name, CsvColumnType.TEXT, nullCount = nullCount, zeroCount = 0) to false
+    }
+
+    private fun resolveDateColumnOrder(nonNull: List<String>, defaultZone: String): Boolean? {
+        val monthFirstOk = nonNull.all { raw ->
+            val parsed = parseFlexibleLocalDate(raw, preferDayFirst = false)
+            parsed != null && runCatching { DateOnly(parsed.toString(), defaultZone) }.isSuccess
+        }
+        if (monthFirstOk) return false
+        val dayFirstOk = nonNull.all { raw ->
+            val parsed = parseFlexibleLocalDate(raw, preferDayFirst = true)
+            parsed != null && runCatching { DateOnly(parsed.toString(), defaultZone) }.isSuccess
+        }
+        return if (dayFirstOk) true else null
+    }
+
+    internal fun parseFlexibleLocalDate(raw: String, preferDayFirst: Boolean = false): LocalDate? {
+        val trimmed = normalizeCellWhitespace(raw)
+        if (DATE_REGEX.matches(trimmed)) {
+            return runCatching { LocalDate.parse(trimmed) }.getOrNull()
+        }
+        ISO_TIMESTAMP_REGEX.matchEntire(trimmed)?.let { match ->
+            return runCatching { LocalDate.parse(match.groupValues[1]) }.getOrNull()
+        }
+        SLASH_DATE_REGEX.matchEntire(trimmed)?.let { match ->
+            val first = match.groupValues[1].toIntOrNull() ?: return null
+            val second = match.groupValues[2].toIntOrNull() ?: return null
+            val year = match.groupValues[3].toIntOrNull() ?: return null
+            val (month, day) = if (preferDayFirst) second to first else first to second
+            return runCatching { LocalDate.of(year, month, day) }.getOrNull()
+        }
+        return null
     }
 
     /**
@@ -419,14 +478,20 @@ object CsvDatasetParser {
         rawDigits: String,
         allowLeadingZeroMultiDigit: Boolean,
     ): Pair<BigDecimal, Boolean>? {
-        val matchesGrouping = if (rawDigits.contains(',')) {
-            STANDARD_GROUPED_DIGITS.matches(rawDigits) || INDIAN_GROUPED_DIGITS.matches(rawDigits)
-        } else {
-            PLAIN_DIGITS.matches(rawDigits)
+        val cleanDigits = when {
+            EUROPEAN_GROUPED_DECIMAL_DIGITS.matches(rawDigits) ->
+                rawDigits.replace(".", "").replace(',', '.')
+            EUROPEAN_GROUPED_INTEGER_DIGITS.matches(rawDigits) ->
+                rawDigits.replace(".", "")
+            STANDARD_GROUPED_DIGITS.matches(rawDigits) || INDIAN_GROUPED_DIGITS.matches(rawDigits) ->
+                rawDigits.replace(",", "")
+            EUROPEAN_PLAIN_DECIMAL_DIGITS.matches(rawDigits) ->
+                rawDigits.replace(',', '.')
+            PLAIN_DIGITS.matches(rawDigits) ->
+                rawDigits
+            else -> return null
         }
-        if (!matchesGrouping) return null
 
-        val cleanDigits = rawDigits.replace(",", "")
         val hasDecimal = cleanDigits.contains('.')
         if (!hasDecimal && !allowLeadingZeroMultiDigit && cleanDigits.length > 1 && cleanDigits.startsWith('0')) {
             return null
