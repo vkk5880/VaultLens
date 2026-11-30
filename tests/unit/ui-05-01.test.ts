@@ -223,7 +223,7 @@ describe('UI-05.01 chat transcript layout', () => {
       });
 
       const askButton = Array.from(host.querySelectorAll('button')).find(
-        btn => btn.textContent?.includes('Ask on device') || btn.textContent?.includes('Send privately'),
+        btn => btn.textContent?.trim() === 'Send',
       );
       expect(askButton).toBeDefined();
 
