@@ -24,7 +24,12 @@ All domain, cryptographic, storage, policy, AI, sync, and UI code lives in the m
 
 ## GitHub Actions Build & Gated Test Workflow
 
-CI is staged at [`ci/ios-ci.yml`](ci/ios-ci.yml) (copy to `/.github/workflows/ios-ci.yml` once the GitHub fine-grained PAT includes `Workflows: Read and write` scope) targeting `macos-26` (Xcode 26.6, Swift 6.2.3+) and uses **`workflow_dispatch` only** (never runs automatically on push/PR):
+> [!IMPORTANT]
+> **Temporary Normal-Directory Staging ([`ios/ci/ios-ci.yml`](ci/ios-ci.yml)):**
+> Because the current GitHub fine-grained Personal Access Token did not yet include **`Workflows: Read and write`** permission (`refusing to allow a Personal Access Token to create or update workflow .github/workflows/ios-ci.yml without workflow scope`), the GitHub Actions workflow is temporarily stored in the normal directory [`ios/ci/ios-ci.yml`](ci/ios-ci.yml) (with full activation instructions in [`ios/ci/README.md`](ci/README.md)).
+> Once **`Workflows: Read and write`** (and **`Actions: Read and write`**) is enabled on the token — and only after owner approval — copy `ios/ci/ios-ci.yml` to `.github/workflows/ios-ci.yml` to run the gated build/test pipeline.
+
+CI targets `macos-26` (Xcode 26.6, Swift 6.2.3+) and uses **`workflow_dispatch` only** (never runs automatically on push/PR):
 
 1. **Build Only (`mode=build_only`):** Generates `VaultLens.xcodeproj` via `xcodegen`, resolves SPM packages, and runs `xcodebuild build-for-testing -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO` (100% compilation check with **zero Simulator boot and zero test execution**).
 2. **Build & Test (`mode=build_and_test` — requires explicit owner approval):** Boots a pinned iPhone Simulator, injects `APP_CHECK_DEBUG_TOKEN` from GitHub Secrets if configured, runs `xcodebuild test-without-building`, and uploads `.xcresult` artifacts.
