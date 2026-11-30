@@ -1,0 +1,249 @@
+/* Chrome MV3 Side Panel (360px) & Popup (400px) responsive + WCAG 2.2 AA overrides (EXT04.04) */
+
+[data-ext-surface="sidepanel"],
+[data-ext-surface="popup"] {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  background-color: var(--color-canvas, #f7f8fc);
+  color: var(--color-text, #172033);
+}
+
+[data-ext-surface="sidepanel"] {
+  min-height: 100dvh;
+  height: 100dvh;
+}
+
+[data-ext-surface="sidepanel"] .vl-ext-sidepanel-workspace {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Force collapsible single-column shell & drawer inside narrow Side Panel without html/body overflow-x: hidden */
+[data-ext-surface="sidepanel"] .vl-shell,
+[data-ext-surface="sidepanel"] .vl-shell[data-has-studio="true"],
+[data-ext-surface="sidepanel"] .vl-shell[data-sidebar-collapsed="true"],
+[data-ext-surface="sidepanel"] .vl-shell[data-sidebar-collapsed="true"][data-has-studio="true"],
+[data-ext-surface="sidepanel"] .vl-shell[data-studio-layout="split"] {
+  flex: 1 1 0%;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 0;
+}
+
+[data-ext-surface="sidepanel"] .vl-shell__sidebar {
+  display: none;
+}
+
+/* Match Web ChatGPT/NexusAI chat shell in narrow 360px Side Panel */
+[data-ext-surface="sidepanel"] .vl-shell,
+[data-ext-surface="sidepanel"] .vl-shell[data-active-section="chats"] {
+  height: auto;
+  max-height: none;
+  overflow: visible;
+}
+
+[data-ext-surface="sidepanel"] .vl-main--chat-full {
+  padding-inline: var(--space-2, 8px);
+}
+
+[data-ext-surface="sidepanel"] .vl-composer-dock {
+  padding: 6px 0 8px;
+}
+
+[data-ext-surface="sidepanel"] .vl-composer-shell {
+  max-width: 100%;
+}
+
+[data-ext-surface="sidepanel"] .vl-plus-popover,
+[data-ext-surface="sidepanel"] .vl-model-popover {
+  max-width: calc(100vw - 24px);
+  width: min(336px, calc(100vw - 24px));
+}
+
+[data-ext-surface="sidepanel"] .vl-starter-pills {
+  justify-content: flex-start;
+}
+
+[data-ext-surface="sidepanel"] .vl-shell__mobile-toggle {
+  display: inline-flex;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+[data-ext-surface="sidepanel"] .vl-shell__nav-drawer {
+  width: min(88vw, 300px);
+  max-width: 100%;
+}
+
+[data-ext-surface="sidepanel"] .vl-shell__topbar {
+  height: auto;
+  min-height: 52px;
+  flex-wrap: wrap;
+  gap: var(--space-2, 8px);
+  padding: var(--space-2, 8px) var(--space-3, 12px);
+  max-width: 100%;
+  min-width: 0;
+}
+
+[data-ext-surface="sidepanel"] .vl-shell__scroll,
+[data-ext-surface="sidepanel"] #workspace-main,
+[data-ext-surface="sidepanel"] .vl-section,
+[data-ext-surface="sidepanel"] .vl-card,
+[data-ext-surface="sidepanel"] .vl-record-card__btn,
+[data-ext-surface="popup"] .vl-card {
+  max-width: 100%;
+  min-width: 0;
+}
+
+[data-ext-surface="sidepanel"] #workspace-main,
+[data-ext-surface="sidepanel"] .vl-section {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+[data-ext-surface="sidepanel"] .vl-tooltip,
+[data-ext-surface="sidepanel"] .vl-menu {
+  max-width: calc(100vw - 24px);
+  min-width: 0;
+}
+
+[data-ext-surface="sidepanel"] #workspace-main {
+  padding-inline: var(--space-3, 12px);
+}
+
+[data-ext-surface="sidepanel"] .vl-welcome {
+  padding-top: var(--space-4, 16px);
+  padding-bottom: var(--space-4, 16px);
+  gap: var(--space-4, 16px);
+  max-width: 100%;
+  min-width: 0;
+}
+
+[data-ext-surface="sidepanel"] .vl-welcome__grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3, 12px);
+  min-width: 0;
+}
+
+/* Actionable staged-clip handoff banner wrapping & hit targets */
+[data-ext-surface="sidepanel"] .vl-ext-handoff-banner,
+[data-ext-surface="popup"] .vl-ext-handoff-banner {
+  display: flex;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2, 8px);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: var(--space-2, 8px) var(--space-3, 12px);
+  background-color: var(--color-surface-muted, #f4f6fb);
+  border-bottom: 1px solid var(--color-border, #e2e6ef);
+}
+
+[data-ext-surface="sidepanel"] .vl-ext-handoff-banner__meta,
+[data-ext-surface="popup"] .vl-ext-handoff-banner__meta {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2, 8px);
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+[data-ext-surface="sidepanel"] .vl-ext-handoff-banner__copy,
+[data-ext-surface="popup"] .vl-ext-handoff-banner__copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+[data-ext-surface="sidepanel"] .vl-ext-handoff-banner__title,
+[data-ext-surface="popup"] .vl-ext-handoff-banner__title {
+  font-size: var(--font-size-button, 0.875rem);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+[data-ext-surface="sidepanel"] .vl-ext-handoff-banner__detail,
+[data-ext-surface="popup"] .vl-ext-handoff-banner__detail {
+  font-size: var(--font-size-meta, 0.75rem);
+  color: var(--color-muted, #647084);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+[data-ext-surface="sidepanel"] .vl-ext-handoff-banner__actions,
+[data-ext-surface="popup"] .vl-ext-handoff-banner__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2, 8px);
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* Compact extension surface bar wrapping & WCAG 2.2 AA >= 36px-44px hit targets */
+[data-ext-surface="sidepanel"] .vl-ext-surface-bar,
+[data-ext-surface="popup"] .vl-ext-surface-bar {
+  max-width: 100%;
+  min-width: 0;
+}
+
+[data-ext-surface="sidepanel"] .vl-ext-pill,
+[data-ext-surface="sidepanel"] .vl-ext-action-btn,
+[data-ext-surface="popup"] .vl-ext-pill,
+[data-ext-surface="popup"] .vl-ext-action-btn {
+  min-height: 36px;
+  min-width: 36px;
+}
+
+[data-ext-surface="sidepanel"] .vl-nav-item,
+[data-ext-surface="sidepanel"] .vl-chat-history__item,
+[data-ext-surface="popup"] .vl-btn {
+  min-height: 40px;
+}
+
+[data-ext-surface="sidepanel"] input,
+[data-ext-surface="sidepanel"] select,
+[data-ext-surface="sidepanel"] textarea,
+[data-ext-surface="popup"] input,
+[data-ext-surface="popup"] select,
+[data-ext-surface="popup"] textarea {
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* WCAG 2.2 AA high-contrast 2px focus-visible outlines */
+[data-ext-surface="sidepanel"] :is(button, a, input, select, textarea, summary, [tabindex]):focus-visible,
+[data-ext-surface="popup"] :is(button, a, input, select, textarea, summary, [tabindex]):focus-visible,
+[data-ext-surface="workspace"] :is(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-focus, #6154e8);
+  outline-offset: 2px;
+}
+
+/* Instant transitions when user requests reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  [data-ext-surface="sidepanel"] *,
+  [data-ext-surface="sidepanel"] *::before,
+  [data-ext-surface="sidepanel"] *::after,
+  [data-ext-surface="popup"] *,
+  [data-ext-surface="popup"] *::before,
+  [data-ext-surface="popup"] *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}

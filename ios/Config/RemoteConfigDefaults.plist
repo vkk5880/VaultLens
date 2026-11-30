@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>emergency_local_only</key>
+	<false/>
+	<key>cloud_enabled</key>
+	<true/>
+	<key>search_enabled</key>
+	<true/>
+	<key>google_search_enabled</key>
+	<true/>
+	<key>cloud_model</key>
+	<string>gemini-3-flash-preview</string>
+	<key>cloud_default_model</key>
+	<string>gemini-4-neon</string>
+	<key>cloud_lightweight_model</key>
+	<string>gemini-4-hydrogen</string>
+	<key>cloud_advanced_model</key>
+	<string>gemini-4-carbon</string>
+</dict>
+</plist>

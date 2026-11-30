@@ -1,0 +1,64 @@
+{
+  "manifest_version": 3,
+  "name": "VaultLens — Private Hybrid AI Workspace",
+  "version": "0.1.0",
+  "description": "Private local-first hybrid AI workspace, webpage clipper, CSV table analyzer, and encrypted vault.",
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "alarms",
+    "idle",
+    "contextMenus",
+    "activeTab",
+    "scripting",
+    "sidePanel",
+    "identity"
+  ],
+  "host_permissions": [
+    "https://*.googleapis.com/*",
+    "wss://*.googleapis.com/*",
+    "https://*.firebaseio.com/*",
+    "https://*.firebaseapp.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "VaultLens",
+    "default_popup": "popup.html"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "options_page": "workspace.html",
+  "commands": {
+    "open-side-panel": {
+      "suggested_key": {
+        "default": "Alt+Shift+V"
+      },
+      "description": "Open VaultLens Side Panel"
+    },
+    "quick-clip-selection": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Clip active selection to VaultLens"
+    },
+    "lock-vault-now": {
+      "suggested_key": {
+        "default": "Alt+Shift+L"
+      },
+      "description": "Lock VaultLens Vault immediately"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

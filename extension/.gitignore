@@ -1,0 +1,5 @@
+dist/
+dist-zip/
+.vite/
+*.tsbuildinfo
+*.log
