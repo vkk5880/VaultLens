@@ -4,6 +4,33 @@ import FirebaseRemoteConfig
 import VaultLensContracts
 import VaultLensPolicy
 
+/// Metadata descriptor for an allowlisted Gemini 3 / Gemini 4 cloud model in the VaultLens picker & catalog.
+public struct CloudModelDescriptor: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { modelId }
+    public let modelId: String
+    public let displayName: String
+    public let family: String
+    public let badge: String
+    public let summary: String
+    public let isQuickPick: Bool
+
+    public init(
+        modelId: String,
+        displayName: String,
+        family: String,
+        badge: String,
+        summary: String,
+        isQuickPick: Bool = false
+    ) {
+        self.modelId = modelId
+        self.displayName = displayName
+        self.family = family
+        self.badge = badge
+        self.summary = summary
+        self.isQuickPick = isQuickPick
+    }
+}
+
 /// Strict allowlist of supported Gemini 3 / Gemini 4 cloud models across Web, Android, and iOS.
 public enum CloudModelAllowlist {
     public static let fallbackModel = "gemini-3-flash-preview"
@@ -11,19 +38,110 @@ public enum CloudModelAllowlist {
     public static let defaultLightweightModel = "gemini-4-hydrogen"
     public static let defaultAdvancedModel = "gemini-4-carbon"
 
-    public static let allowedModels: [String] = [
-        "gemini-4-hydrogen",
-        "gemini-4-neon",
-        "gemini-4-carbon",
-        "gemini-4-argon",
-        "gemini-3.8-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-3.1-pro-preview",
-        "gemini-3.1-flash-lite-preview",
+    public static let gemini4SeriesFamily = "Gemini 4 Series"
+    public static let gemini38And35SeriesFamily = "Gemini 3.8 & 3.5 Series"
+    public static let gemini3PreviewSeriesFamily = "Gemini 3 Preview Series"
+
+    public static let catalog: [CloudModelDescriptor] = [
+        CloudModelDescriptor(
+            modelId: "gemini-4-neon",
+            displayName: "Gemini 4 Neon",
+            family: gemini4SeriesFamily,
+            badge: "Balanced",
+            summary: "Default flagship hybrid model balancing fast streaming, reasoning, and grounded citations.",
+            isQuickPick: true
+        ),
+        CloudModelDescriptor(
+            modelId: "gemini-4-carbon",
+            displayName: "Gemini 4 Carbon",
+            family: gemini4SeriesFamily,
+            badge: "Deep Reasoning",
+            summary: "Advanced analytical reasoning for complex multi-document synthesis, code, and structured charts.",
+            isQuickPick: true
+        ),
+        CloudModelDescriptor(
+            modelId: "gemini-4-hydrogen",
+            displayName: "Gemini 4 Hydrogen",
+            family: gemini4SeriesFamily,
+            badge: "Ultra-Fast",
+            summary: "Lightweight low-latency Gemini 4 model ideal for quick answers, summaries, and smart titles.",
+            isQuickPick: true
+        ),
+        CloudModelDescriptor(
+            modelId: "gemini-4-argon",
+            displayName: "Gemini 4 Argon",
+            family: gemini4SeriesFamily,
+            badge: "Extended Context",
+            summary: "High-stability Gemini 4 model tuned for long structured reports and dense workspace tables.",
+            isQuickPick: false
+        ),
+        CloudModelDescriptor(
+            modelId: "gemini-3.8-flash",
+            displayName: "Gemini 3.8 Flash",
+            family: gemini38And35SeriesFamily,
+            badge: "Fast Multimodal",
+            summary: "High-throughput multimodal Flash model for responsive text, vision, and grounded web queries.",
+            isQuickPick: false
+        ),
+        CloudModelDescriptor(
+            modelId: "gemini-3.5-flash-lite",
+            displayName: "Gemini 3.5 Flash-Lite",
+            family: gemini38And35SeriesFamily,
+            badge: "Compact",
+            summary: "Cost-efficient compact Flash-Lite model for concise lookups and lightweight formatting.",
+            isQuickPick: false
+        ),
+        CloudModelDescriptor(
+            modelId: "gemini-3-flash-preview",
+            displayName: "Gemini 3 Flash Preview",
+            family: gemini3PreviewSeriesFamily,
+            badge: "Universal Fallback",
+            summary: "Reliable cross-platform baseline Flash model with broad availability and fast response times.",
+            isQuickPick: true
+        ),
+        CloudModelDescriptor(
+            modelId: "gemini-3.1-pro-preview",
+            displayName: "Gemini 3.1 Pro Preview",
+            family: gemini3PreviewSeriesFamily,
+            badge: "Pro Preview",
+            summary: "Preview Pro-tier model for nuanced synthesis, structured extraction, and technical analysis.",
+            isQuickPick: false
+        ),
+        CloudModelDescriptor(
+            modelId: "gemini-3.1-flash-lite-preview",
+            displayName: "Gemini 3.1 Flash-Lite Preview",
+            family: gemini3PreviewSeriesFamily,
+            badge: "Lite Preview",
+            summary: "Preview lightweight Flash-Lite tier optimized for rapid single-turn responses.",
+            isQuickPick: false
+        ),
     ]
 
+    public static let allowedModels: [String] = catalog.map(\.modelId)
+
     public static let allowedSet: Set<String> = Set(allowedModels)
+
+    private static let descriptorsById: [String: CloudModelDescriptor] = Dictionary(
+        uniqueKeysWithValues: catalog.map { ($0.modelId, $0) }
+    )
+
+    public static var groupedCatalog: [(family: String, models: [CloudModelDescriptor])] {
+        let orderedFamilies = [
+            gemini4SeriesFamily,
+            gemini38And35SeriesFamily,
+            gemini3PreviewSeriesFamily,
+        ]
+        return orderedFamilies.compactMap { family in
+            let models = catalog.filter { $0.family == family }
+            return models.isEmpty ? nil : (family: family, models: models)
+        }
+    }
+
+    public static func descriptor(for modelId: String) -> CloudModelDescriptor? {
+        let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return descriptorsById[trimmed]
+    }
 
     public static func isAllowed(_ modelName: String?) -> Bool {
         guard let trimmed = modelName?.trimmingCharacters(in: .whitespacesAndNewlines),
