@@ -315,8 +315,6 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
       updateReport: vi.fn(),
     } as unknown as LocalWorkspace;
 
-    const confirmSpy = vi.spyOn(window, 'confirm');
-
     const offlineView = renderIntoBody(createElement(OfflineSetup, { workspace }));
     try {
       await act(async () => {
@@ -324,22 +322,14 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
         await Promise.resolve();
       });
 
+      // Read-only mount probe must NOT trigger prepareOffline without explicit user click
       expect(prepareOffline).not.toHaveBeenCalled();
       const prepOfflineBtn = Array.from(offlineView.host.querySelectorAll('button')).find(b =>
         b.textContent?.includes('Prepare offline application'),
       ) as HTMLButtonElement;
       expect(prepOfflineBtn).toBeDefined();
 
-      // Declining confirmation does not start prepareOffline
-      confirmSpy.mockReturnValueOnce(false);
-      await act(async () => {
-        prepOfflineBtn.click();
-        await Promise.resolve();
-      });
-      expect(prepareOffline).not.toHaveBeenCalled();
-
-      // Accepting confirmation starts setup and exposes indeterminate progress + Cancel setup
-      confirmSpy.mockReturnValueOnce(true);
+      // Explicit click starts setup and exposes indeterminate progress + Cancel setup
       await act(async () => {
         prepOfflineBtn.click();
         await Promise.resolve();
@@ -363,7 +353,6 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
 
       // Surfacing specific content-free diagnostic on INVALID_ASSET (e.g., dev server)
       prepareOffline.mockRejectedValueOnce(new Error('INVALID_ASSET'));
-      confirmSpy.mockReturnValueOnce(true);
       const retryOfflineBtn = Array.from(offlineView.host.querySelectorAll('button')).find(b =>
         b.textContent?.includes('Prepare offline application'),
       ) as HTMLButtonElement;

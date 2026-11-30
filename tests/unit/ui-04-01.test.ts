@@ -180,37 +180,35 @@ describe('UI-04.01 welcome and new chat entry', () => {
         await Promise.resolve();
       });
 
-      expect(view.host.textContent).toContain('Your knowledge. Your control.');
+      const chatsSection = view.host.querySelector('#workspace-chats');
+      expect(chatsSection).not.toBeNull();
+      expect(chatsSection!.textContent).toContain('Start a private conversation');
+      expect(chatsSection!.textContent).not.toContain('Your knowledge. Your control.');
       expect(newChat).not.toHaveBeenCalled();
       expect(prepareCloudAI).not.toHaveBeenCalled();
       expect(answerChat).not.toHaveBeenCalled();
 
-      // Clicking "Ask your knowledge" focuses the ephemeral composer without persisting an empty chat
-      const askBtn = Array.from(view.host.querySelectorAll('button')).find(b =>
-        b.textContent?.includes('Ask your knowledge'),
+      // Clicking a starter prompt populates the ephemeral composer without persisting an empty chat
+      const starterBtn = Array.from(chatsSection!.querySelectorAll('button')).find(b =>
+        b.textContent?.includes('Summarize my recent notes'),
       ) as HTMLButtonElement;
       await act(async () => {
-        askBtn.click();
+        starterBtn.click();
         await Promise.resolve();
       });
       expect(newChat).not.toHaveBeenCalled();
       expect(prepareCloudAI).not.toHaveBeenCalled();
       expect(answerChat).not.toHaveBeenCalled();
-      expect(view.host.querySelector('#workspace-chats textarea')).not.toBeNull();
+      const composer = view.host.querySelector('#workspace-chats textarea') as HTMLTextAreaElement;
+      expect(composer).not.toBeNull();
+      expect(composer.value).toContain('Summarize the key points');
 
-      // Clicking "Analyze a spreadsheet" switches to Analytics
-      const chatsNav = Array.from(
+      // Switching to Analytics via workspace navigation renders Analytics workspace
+      const analyticsNav = Array.from(
         view.host.querySelectorAll('nav[aria-label="Workspace sections"] button'),
-      ).find(b => b.textContent?.includes('Chats')) as HTMLButtonElement;
+      ).find(b => b.textContent?.includes('Analytics')) as HTMLButtonElement;
       act(() => {
-        chatsNav.click();
-      });
-
-      const analyzeBtn = Array.from(view.host.querySelectorAll('button')).find(b =>
-        b.textContent?.includes('Analyze a spreadsheet'),
-      ) as HTMLButtonElement;
-      act(() => {
-        analyzeBtn.click();
+        analyticsNav.click();
       });
       expect(view.host.querySelector('[aria-label="Analytics workspace"]')).not.toBeNull();
     } finally {
