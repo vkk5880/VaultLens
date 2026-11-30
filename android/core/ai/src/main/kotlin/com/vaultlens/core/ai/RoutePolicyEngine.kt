@@ -48,10 +48,7 @@ data class RouteDecision(
 object RoutePolicyEngine {
     fun decideRoute(input: RouteInput): RouteDecision {
         val localAvailable = input.nanoReady
-        val cloudAvailable = input.config.cloudEnabled &&
-            input.cloudReady &&
-            (input.kind != RequestKind.CURRENT_INFO || input.config.searchGroundingEnabled) &&
-            (input.kind != RequestKind.URL_INSPECTION || input.config.urlContextEnabled)
+        val cloudAvailable = input.config.cloudEnabled && input.cloudReady
         val dualCapable = input.kind != RequestKind.VAULT_SYNTHESIS &&
             input.kind != RequestKind.CURRENT_INFO &&
             input.kind != RequestKind.URL_INSPECTION
@@ -102,15 +99,39 @@ object RoutePolicyEngine {
             ComposerMode.PREFER_DEVICE -> {
                 if (localAvailable && cloudAvailable && dualCapable && input.exactApproval) {
                     online(RequestedSdkMode.PREFER_ON_DEVICE)
+                } else if (
+                    localAvailable &&
+                    cloudAvailable &&
+                    input.exactApproval &&
+                    (input.kind == RequestKind.CURRENT_INFO || input.kind == RequestKind.URL_INSPECTION)
+                ) {
+                    online(RequestedSdkMode.ONLY_IN_CLOUD)
                 } else if (localAvailable) {
                     onlyLocal()
                 } else if (cloudAvailable) {
-                    val unapprovedReason = if (input.mode == ComposerMode.AUTO) {
-                        "cloud-suggestion"
+                    if (input.exactApproval) {
+                        online(RequestedSdkMode.ONLY_IN_CLOUD)
+                    } else if (
+                        input.mode == ComposerMode.AUTO &&
+                        input.publicEligible &&
+                        !input.strictDeviceOnly &&
+                        !input.vaultActive
+                    ) {
+                        RouteDecision(
+                            requestedMode = input.mode,
+                            effectiveSdkMode = RequestedSdkMode.ONLY_IN_CLOUD,
+                            nextAction = RouteNextAction.GENERATE,
+                            reason = "auto-cloud-no-nano",
+                            approvalRequired = false,
+                        )
                     } else {
-                        "approval-required"
+                        val unapprovedReason = if (input.mode == ComposerMode.AUTO) {
+                            "cloud-suggestion"
+                        } else {
+                            "approval-required"
+                        }
+                        online(RequestedSdkMode.ONLY_IN_CLOUD, unapprovedReason = unapprovedReason)
                     }
-                    online(RequestedSdkMode.ONLY_IN_CLOUD, unapprovedReason = unapprovedReason)
                 } else {
                     onlyLocal()
                 }

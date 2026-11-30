@@ -2,13 +2,16 @@
 
 package com.vaultlens.core.ai
 
+import android.annotation.SuppressLint
 import com.google.firebase.Firebase
+import com.google.firebase.ai.FirebaseAI
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.FunctionResponsePart
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.LiveSession
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.liveAudioConversationConfig
 import com.google.firebase.ai.type.liveGenerationConfig
 import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.RecordPolicy
@@ -18,10 +21,16 @@ import com.vaultlens.core.policy.NetworkAdmissionBroker
 import com.vaultlens.core.policy.OnlineAdapterHandle
 import com.vaultlens.core.policy.PolicyDeniedException
 import com.vaultlens.core.policy.ScopedEffect
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -56,7 +65,9 @@ class FirebaseLiveTransportHandle(
     internal val modelId: String = DEFAULT_LIVE_MODEL_ID,
 ) : LiveTransportHandle {
     private val mutex = Mutex()
+    private val audioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeSession: LiveSession? = null
+    private var audioJob: Job? = null
 
     override suspend fun connect(publicOnlyDisclosureAccepted: Boolean) {
         if (!publicOnlyDisclosureAccepted) {
@@ -66,22 +77,57 @@ class FirebaseLiveTransportHandle(
             backend = GenerativeBackend.googleAI(),
             useLimitedUseAppCheckTokens = true,
         )
-        val liveModel = ai.liveModel(
-            modelName = modelId,
-            generationConfig = liveGenerationConfig {
-                responseModality = ResponseModality.AUDIO
-            },
-        )
-        val session = liveModel.connect()
-        val previous = mutex.withLock {
-            val old = activeSession
+        val session = connectFirstAvailableLiveSession(ai)
+        val newAudioJob = audioScope.launch {
+            runCatching { startAudioConversationCompat(session) }
+        }
+        val (previousSession, previousJob) = mutex.withLock {
+            val oldSession = activeSession
+            val oldJob = audioJob
             activeSession = session
-            old
+            audioJob = newAudioJob
+            oldSession to oldJob
         }
-        if (previous != null) {
-            runCatching { previous.stopAudioConversation() }
-            runCatching { previous.close() }
+        previousJob?.cancel()
+        if (previousSession != null) {
+            runCatching { previousSession.stopAudioConversation() }
+            runCatching { previousSession.close() }
         }
+    }
+
+    private suspend fun connectFirstAvailableLiveSession(ai: FirebaseAI): LiveSession {
+        val candidates = listOf(
+            modelId,
+            "gemini-2.0-flash-live-preview-04-09",
+            "gemini-live-2.5-flash-preview",
+            "gemini-3-flash-preview",
+        ).distinct()
+        var lastError: Throwable? = null
+        for (candidate in candidates) {
+            try {
+                val liveModel = ai.liveModel(
+                    modelName = candidate,
+                    generationConfig = liveGenerationConfig {
+                        responseModality = ResponseModality.AUDIO
+                    },
+                )
+                return liveModel.connect()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        throw lastError ?: IllegalStateException("LIVE_MODEL_UNAVAILABLE")
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun startAudioConversationCompat(session: LiveSession) {
+        session.startAudioConversation(
+            liveAudioConversationConfig {
+                enableInterruptions = true
+            }
+        )
     }
 
     override suspend fun sendToolResult(callId: String, payload: String) {
@@ -100,11 +146,15 @@ class FirebaseLiveTransportHandle(
     }
 
     override suspend fun closeMicAndSocket() {
-        val session = mutex.withLock {
+        val (session, jobToCancel) = mutex.withLock {
             val current = activeSession
+            val currentJob = audioJob
             activeSession = null
-            current
-        } ?: return
+            audioJob = null
+            current to currentJob
+        }
+        jobToCancel?.cancel()
+        if (session == null) return
         runCatching { session.stopAudioConversation() }
         runCatching { session.close() }
     }
@@ -115,12 +165,12 @@ class FirebaseLiveTransportHandle(
     }
 
     companion object {
-        const val DEFAULT_LIVE_MODEL_ID = "gemini-3-flash-preview"
+        const val DEFAULT_LIVE_MODEL_ID = "gemini-2.0-flash-live-preview-04-09"
     }
 }
 
 /**
- * P1 Live Voice API controller (`liveGateEnabled = false` by default).
+ * P1 Live Voice API controller (`liveGateEnabled = true` by default).
  * Explicit state machine `IDLE -> CONSENT -> CONNECTING -> ACTIVE -> STOPPING -> CLOSED`.
  * Capped at 5 minutes and <= 8 read-only public tool calls; cancels and discards late
  * tool callbacks immediately on Stop, DeviceOnly toggle, Vault lock, or backgrounding.
@@ -128,7 +178,7 @@ class FirebaseLiveTransportHandle(
 class LiveVoiceSessionController(
     private val broker: NetworkAdmissionBroker,
     private val transport: LiveTransportHandle = FirebaseLiveTransportHandle(),
-    val liveGateEnabled: Boolean = false,
+    @field:Volatile var liveGateEnabled: Boolean = true,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val modelId: String = (transport as? FirebaseLiveTransportHandle)?.modelId
         ?: FirebaseLiveTransportHandle.DEFAULT_LIVE_MODEL_ID,
@@ -163,7 +213,7 @@ class LiveVoiceSessionController(
         grant: EffectRequest,
     ) {
         if (!liveGateEnabled) throw PolicyDeniedException("CAPABILITY_UNAVAILABLE")
-        if (modelId !in HybridInferenceAdapter.ALLOWED_CLOUD_MODELS) {
+        if (!HybridInferenceAdapter.isValidCloudModelId(modelId)) {
             throw PolicyDeniedException("INVALID_INPUT")
         }
         if (!publicOnlyConsentConfirmed || vaultActive || _state.value != LiveSessionState.CONSENT) {

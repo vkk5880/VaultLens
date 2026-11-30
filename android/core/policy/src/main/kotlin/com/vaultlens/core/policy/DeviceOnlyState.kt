@@ -20,21 +20,24 @@ enum class StrictState {
 
 /**
  * Durable DeviceOnly posture backed by Room `settings`.
- * Defaults to `deviceOnly = true` (`STRICT_READY`) on first run and must be read
- * before any network Firebase service initialization.
+ * Defaults to `deviceOnly = false` (`ONLINE_ALLOWED` / AUTO hybrid routing) on first run,
+ * while honoring any persisted user choice in Room `settings`.
  */
 class DeviceOnlyStore(
     private val db: VaultLensDatabase,
     private val writerLock: ProfileWriterLock,
+    initialStrict: Boolean = false,
 ) {
     private val stateMutex = Mutex()
-    private val _state = MutableStateFlow(StrictState.STRICT_READY)
+    private val _state = MutableStateFlow(
+        if (initialStrict) StrictState.STRICT_READY else StrictState.ONLINE_ALLOWED,
+    )
     val state: StateFlow<StrictState> = _state.asStateFlow()
 
     suspend fun load(): StrictState = stateMutex.withLock {
         withContext(Dispatchers.IO) {
             val setting = db.settingDao().get(KEY_DEVICE_ONLY)
-            val deviceOnly = setting?.booleanValue ?: true
+            val deviceOnly = setting?.booleanValue ?: false
             val resolved = if (deviceOnly) StrictState.STRICT_READY else StrictState.ONLINE_ALLOWED
             _state.value = resolved
             resolved

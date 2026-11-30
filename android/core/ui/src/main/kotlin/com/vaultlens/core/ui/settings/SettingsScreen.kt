@@ -1,6 +1,7 @@
 package com.vaultlens.core.ui.settings
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -21,6 +23,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -39,11 +42,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.vaultlens.core.ui.chat.CloudModelChoiceUi
 import com.vaultlens.core.ui.theme.AppearanceMode
 import com.vaultlens.core.ui.theme.LocalTrustColors
 
@@ -71,6 +76,11 @@ data class SettingsUiState(
     val syncGateReason: String = "Sync unavailable until Firebase is configured",
     val isBiometricEnabled: Boolean = false,
     val isSyncReadyToToggle: Boolean = true,
+    val nanoReady: Boolean = false,
+    val urlContextGateEnabled: Boolean = true,
+    val urlContextGateReason: String = "Public HTTPS link inspection active",
+    val selectedCloudModelId: String? = null,
+    val cloudModelChoices: List<CloudModelChoiceUi> = emptyList(),
 )
 
 /**
@@ -93,6 +103,10 @@ fun SettingsScreen(
     onToggleBiometric: ((Boolean) -> Unit)? = null,
     onImportBackup: (() -> Unit)? = null,
     onOpenSetupWizard: () -> Unit = {},
+    onSelectCloudModel: (String?) -> Unit = {},
+    onToggleGrounding: (Boolean) -> Unit = {},
+    onToggleUrlContext: (Boolean) -> Unit = {},
+    onToggleLiveVoice: (Boolean) -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -198,6 +212,11 @@ fun SettingsScreen(
 
         // 1. Privacy & Security
         SettingsSectionCard(title = "Privacy & Security") {
+            val deviceOnlySubtitle = if (!state.nanoReady && !state.isDeviceOnly) {
+                "Unavailable — Gemini Nano 4 not supported on this device (Auto Cloud active)"
+            } else {
+                state.privacyAuditSummary
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -205,11 +224,11 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Device Only Shield", style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
-                    Text(state.privacyAuditSummary, style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
+                    Text(deviceOnlySubtitle, style = MaterialTheme.typography.labelMedium, color = trust.mutedMetadata)
                 }
                 Switch(
                     checked = state.isDeviceOnly,
-                    enabled = !state.isStrictPending && !state.isBusy,
+                    enabled = !state.isStrictPending && !state.isBusy && (state.nanoReady || state.isDeviceOnly),
                     onCheckedChange = onToggleDeviceOnly,
                     modifier = Modifier
                         .semantics { contentDescription = "Device Only Shield" }
@@ -382,7 +401,18 @@ fun SettingsScreen(
             }
         }
 
-        // 5. Vault Auto-Lock
+        // 5. Cloud AI Models (All Available — Deep Nested Catalog)
+        SettingsSectionCard(title = "Cloud AI Models") {
+            CloudAiModelsSectionContent(
+                selectedCloudModelId = state.selectedCloudModelId,
+                cloudModelChoices = state.cloudModelChoices,
+                isDeviceOnly = state.isDeviceOnly,
+                isBusy = state.isBusy,
+                onSelectCloudModel = onSelectCloudModel,
+            )
+        }
+
+        // 6. Vault Auto-Lock
         SettingsSectionCard(title = "Vault Auto-Lock") {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -413,7 +443,7 @@ fun SettingsScreen(
             )
         }
 
-        // 6. On-Device AI & Capabilities
+        // 7. On-Device AI & Capabilities
         SettingsSectionCard(title = "On-Device AI & Capabilities") {
             Text("Gemini Nano: ${state.nanoStatusLabel}", style = MaterialTheme.typography.labelMedium, color = trust.onDeviceTeal)
 
@@ -437,85 +467,503 @@ fun SettingsScreen(
                 testTag = "settings_speech_switch",
             )
 
-            val groundingActive = state.groundingGateEnabled && !state.isDeviceOnly
-            val groundingSubtitle = when {
-                !state.groundingGateEnabled -> {
-                    if (state.groundingGateReason.isBlank() || state.groundingGateReason == "Grounded search unavailable") {
-                        "Grounded search unavailable — policy gate disabled"
-                    } else {
-                        state.groundingGateReason
-                    }
-                }
-                state.isDeviceOnly -> "Paused while Device Only Shield is active — zero cloud egress"
-                else -> "Per-query approval gate in Sanitize & Cloud mode"
-            }
-            val groundingBadge = when {
-                !state.groundingGateEnabled -> "Unavailable"
-                state.isDeviceOnly -> "Shield Active"
-                else -> "Approval Gated"
-            }
-            InformationalCapabilityRow(
+            GatedCapabilityRow(
                 title = "Grounded Search",
-                subtitle = groundingSubtitle,
-                badgeLabel = groundingBadge,
-                isReadyOrEligible = groundingActive,
-                badgeFg = when {
-                    !state.groundingGateEnabled -> trust.mutedMetadata
-                    state.isDeviceOnly -> trust.deviceOnlyAmber
-                    else -> trust.approvedCloudSky
-                },
-                badgeBg = when {
-                    !state.groundingGateEnabled -> trust.surfaceContainerLow
-                    state.isDeviceOnly -> trust.deviceOnlyContainer
-                    else -> trust.approvedCloudContainer
-                },
-                badgeBorder = when {
-                    !state.groundingGateEnabled -> trust.outlineSubtle
-                    state.isDeviceOnly -> trust.deviceOnlyBorder
-                    else -> trust.approvedCloudBorder
+                checked = state.groundingGateEnabled && !state.isDeviceOnly,
+                enabled = !state.isDeviceOnly && !state.isBusy,
+                reason = if (state.isDeviceOnly) {
+                    "Paused while Device Only Shield is active"
+                } else if (state.groundingGateEnabled) {
+                    "Active — live Google Search grounding in Cloud chat"
+                } else {
+                    "Turn on to ground current-events answers with Google Search"
                 },
                 testTag = "settings_grounding_switch",
+                onCheckedChange = onToggleGrounding,
             )
 
-            val liveActive = state.liveGateEnabled && !state.isDeviceOnly
-            val liveSubtitle = when {
-                !state.liveGateEnabled -> {
-                    if (state.liveGateReason.isBlank() || state.liveGateReason == "Live voice session unavailable") {
-                        "Live voice session unavailable — policy gate disabled"
-                    } else {
-                        state.liveGateReason
-                    }
-                }
-                state.isDeviceOnly -> "Paused while Device Only Shield is active — zero cloud audio egress"
-                else -> "Per-session approval gate with explicit mic consent"
-            }
-            val liveBadge = when {
-                !state.liveGateEnabled -> "Unavailable"
-                state.isDeviceOnly -> "Shield Active"
-                else -> "Approval Gated"
-            }
-            InformationalCapabilityRow(
+            GatedCapabilityRow(
+                title = "URL Context & Link Inspection",
+                checked = state.urlContextGateEnabled && !state.isDeviceOnly,
+                enabled = !state.isDeviceOnly && !state.isBusy,
+                reason = if (state.isDeviceOnly) {
+                    "Paused while Device Only Shield is active"
+                } else if (state.urlContextGateEnabled) {
+                    "Active — inspect public HTTPS URLs directly in Cloud chat"
+                } else {
+                    "Turn on to allow URL inspection in Cloud chat"
+                },
+                testTag = "settings_url_context_switch",
+                onCheckedChange = onToggleUrlContext,
+            )
+
+            GatedCapabilityRow(
                 title = "Live Voice Session",
-                subtitle = liveSubtitle,
-                badgeLabel = liveBadge,
-                isReadyOrEligible = liveActive,
-                badgeFg = when {
-                    !state.liveGateEnabled -> trust.mutedMetadata
-                    state.isDeviceOnly -> trust.deviceOnlyAmber
-                    else -> trust.approvedCloudSky
-                },
-                badgeBg = when {
-                    !state.liveGateEnabled -> trust.surfaceContainerLow
-                    state.isDeviceOnly -> trust.deviceOnlyContainer
-                    else -> trust.approvedCloudContainer
-                },
-                badgeBorder = when {
-                    !state.liveGateEnabled -> trust.outlineSubtle
-                    state.isDeviceOnly -> trust.deviceOnlyBorder
-                    else -> trust.approvedCloudBorder
+                checked = state.liveGateEnabled && !state.isDeviceOnly,
+                enabled = !state.isDeviceOnly && !state.isBusy,
+                reason = if (state.isDeviceOnly) {
+                    "Paused while Device Only Shield is active"
+                } else if (state.liveGateEnabled) {
+                    "Active — real-time Gemini Live voice available in Chat"
+                } else {
+                    "Turn on to enable Gemini Live voice sessions in Chat"
                 },
                 testTag = "settings_live_switch",
+                onCheckedChange = onToggleLiveVoice,
             )
+        }
+    }
+}
+
+private val BUILT_IN_CLOUD_MODEL_CATALOG: List<CloudModelChoiceUi> = listOf(
+    CloudModelChoiceUi(
+        modelId = null,
+        label = "Auto Default (Remote Config · Gemini 3 Flash)",
+        subtitle = "Follows Remote Config default cloud model",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-3-flash-preview",
+        label = "Gemini 3 Flash Preview (Fast & Balanced)",
+        subtitle = "Fast multimodal & everyday reasoning",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-3.1-pro-preview",
+        label = "Gemini 3.1 Pro Preview (Deep Reasoning)",
+        subtitle = "Complex analysis, coding & deep synthesis",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-3.1-flash-lite-preview",
+        label = "Gemini 3.1 Flash-Lite Preview (Ultra-Fast)",
+        subtitle = "Lowest latency high-throughput cloud responses",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-3.1-flash-tts-preview",
+        label = "Gemini 3.1 Flash TTS Preview",
+        subtitle = "Expressive speech & audio synthesis preview",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-3.5-flash-lite",
+        label = "Gemini 3.5 Flash-Lite",
+        subtitle = "Next-generation lightweight cloud reasoning",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-3.8-flash",
+        label = "Gemini 3.8 Flash",
+        subtitle = "High-speed frontier multimodal reasoning",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-4-hydrogen",
+        label = "Gemini 4 Hydrogen",
+        subtitle = "Gemini 4 ultra-lightweight frontier tier",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-4-neon",
+        label = "Gemini 4 Neon",
+        subtitle = "Gemini 4 fast interactive multimodal tier",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-4-carbon",
+        label = "Gemini 4 Carbon",
+        subtitle = "Gemini 4 balanced reasoning & synthesis tier",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-4-argon",
+        label = "Gemini 4 Argon",
+        subtitle = "Gemini 4 deep frontier intelligence tier",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-2.0-flash-live-preview-04-09",
+        label = "Gemini 2.0 Flash Live Preview (04-09)",
+        subtitle = "Low-latency bidirectional voice session preview",
+    ),
+    CloudModelChoiceUi(
+        modelId = "gemini-live-2.5-flash-preview",
+        label = "Gemini Live 2.5 Flash Preview",
+        subtitle = "Real-time conversational Gemini Live audio",
+    ),
+)
+
+private val QUICK_MODEL_IDS: List<String?> = listOf(
+    null,
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
+    "gemini-3.1-flash-lite-preview",
+)
+
+private fun resolveModelFamily(choice: CloudModelChoiceUi): String {
+    val id = choice.modelId ?: return "Automatic"
+    return when {
+        id.contains("live", ignoreCase = true) -> "Gemini Live Audio"
+        id.startsWith("gemini-4", ignoreCase = true) -> "Gemini 4 Family"
+        id.startsWith("gemini-3", ignoreCase = true) -> "Gemini 3 Family"
+        else -> "Other Cloud Models"
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CloudAiModelsSectionContent(
+    selectedCloudModelId: String?,
+    cloudModelChoices: List<CloudModelChoiceUi>,
+    isDeviceOnly: Boolean,
+    isBusy: Boolean,
+    onSelectCloudModel: (String?) -> Unit,
+) {
+    val trust = LocalTrustColors.current
+    var showModelCatalog by remember { mutableStateOf(false) }
+    var expandGemini3 by remember { mutableStateOf(false) }
+    var expandGemini4 by remember { mutableStateOf(false) }
+    var expandLiveModels by remember { mutableStateOf(false) }
+    var expandOtherModels by remember { mutableStateOf(false) }
+
+    val effectiveChoices = remember(cloudModelChoices) {
+        if (cloudModelChoices.isEmpty()) {
+            BUILT_IN_CLOUD_MODEL_CATALOG
+        } else {
+            val providedIds = cloudModelChoices.map { it.modelId }.toSet()
+            buildList {
+                addAll(cloudModelChoices)
+                for (builtIn in BUILT_IN_CLOUD_MODEL_CATALOG) {
+                    if (builtIn.modelId !in providedIds) {
+                        add(builtIn)
+                    }
+                }
+            }
+        }
+    }
+
+    val selectedLabel = effectiveChoices
+        .firstOrNull { it.modelId == selectedCloudModelId }
+        ?.label
+        ?: (selectedCloudModelId ?: "Auto Default (Gemini 3 Flash)")
+
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = "Active Cloud Model",
+                style = MaterialTheme.typography.bodyLarge,
+                color = trust.primaryInk,
+            )
+            Text(
+                text = if (isDeviceOnly) {
+                    "Saved preference — paused while Device Only Shield is active"
+                } else {
+                    "Used for Hybrid & Cloud AI chat requests"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = trust.mutedMetadata,
+            )
+        }
+        Surface(
+            shape = MaterialTheme.shapes.extraSmall,
+            color = if (isDeviceOnly) trust.deviceOnlyContainer else trust.approvedCloudContainer,
+            border = BorderStroke(
+                1.dp,
+                if (isDeviceOnly) trust.deviceOnlyBorder else trust.approvedCloudBorder,
+            ),
+            modifier = Modifier
+                .align(Alignment.CenterVertically)
+                .testTag("settings_active_cloud_model_pill"),
+        ) {
+            Text(
+                text = selectedLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (isDeviceOnly) trust.deviceOnlyAmber else trust.approvedCloudSky,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
+    }
+
+    // Level 1: Expandable catalog header
+    Card(
+        shape = MaterialTheme.shapes.small,
+        colors = CardDefaults.cardColors(containerColor = trust.surfaceContainerLow),
+        border = BorderStroke(1.dp, trust.outlineSubtle),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = !isBusy) { showModelCatalog = !showModelCatalog }
+            .testTag("settings_cloud_models_expand_btn"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .sizeIn(minHeight = 48.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "Browse & Select All Cloud Models",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = trust.primaryInk,
+                )
+                Text(
+                    text = "${effectiveChoices.size} models available across Gemini 3, Gemini 4 & Live",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = trust.mutedMetadata,
+                )
+            }
+            Text(
+                text = if (showModelCatalog) "Hide ▴" else "Browse ▾",
+                style = MaterialTheme.typography.labelMedium,
+                color = trust.approvedCloudSky,
+            )
+        }
+    }
+
+    // Level 2: Deep Nested Catalog
+    if (showModelCatalog) {
+        val quickChoices = remember(effectiveChoices) {
+            QUICK_MODEL_IDS.mapNotNull { quickId ->
+                val builtInQuick = BUILT_IN_CLOUD_MODEL_CATALOG.firstOrNull { it.modelId == quickId }
+                val match = effectiveChoices.firstOrNull { it.modelId == quickId }
+                when {
+                    builtInQuick != null && match != null -> CloudModelChoiceUi(
+                        modelId = quickId,
+                        label = builtInQuick.label,
+                        subtitle = match.subtitle.ifBlank { builtInQuick.subtitle },
+                    )
+                    match != null -> match
+                    else -> builtInQuick
+                }
+            }
+        }
+        val gemini3Models = remember(effectiveChoices) {
+            effectiveChoices.filter { resolveModelFamily(it) == "Gemini 3 Family" }
+        }
+        val gemini4Models = remember(effectiveChoices) {
+            effectiveChoices.filter { resolveModelFamily(it) == "Gemini 4 Family" }
+        }
+        val liveVoiceModels = remember(effectiveChoices) {
+            effectiveChoices.filter { resolveModelFamily(it) == "Gemini Live Audio" }
+        }
+        val otherModels = remember(effectiveChoices) {
+            effectiveChoices.filter { resolveModelFamily(it) == "Other Cloud Models" }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Quick Select",
+                style = MaterialTheme.typography.labelMedium,
+                color = trust.mutedMetadata,
+            )
+            quickChoices.forEach { choice ->
+                val isGemini3Duplicate = choice.modelId != null && expandGemini3 &&
+                    resolveModelFamily(choice) == "Gemini 3 Family"
+                val optionTag = if (isGemini3Duplicate) {
+                    "settings_quick_cloud_model_${choice.modelId}"
+                } else {
+                    "settings_cloud_model_${choice.modelId ?: "default"}"
+                }
+                CloudModelRadioRow(
+                    choice = choice,
+                    selected = selectedCloudModelId == choice.modelId,
+                    enabled = !isBusy,
+                    testTag = optionTag,
+                    onSelect = { onSelectCloudModel(choice.modelId) },
+                )
+            }
+
+            Text(
+                text = "All Model Families",
+                style = MaterialTheme.typography.labelMedium,
+                color = trust.mutedMetadata,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+
+            // Level 3 Family Accordion: Gemini 3 Series
+            ModelFamilyAccordion(
+                title = "All Gemini 3 Series Models",
+                count = gemini3Models.size,
+                expanded = expandGemini3,
+                enabled = !isBusy,
+                headerTestTag = "settings_models_family_gemini3",
+                onToggleExpand = { expandGemini3 = !expandGemini3 },
+                models = gemini3Models,
+                selectedCloudModelId = selectedCloudModelId,
+                onSelectCloudModel = onSelectCloudModel,
+            )
+
+            // Level 3 Family Accordion: Gemini 4 Series
+            ModelFamilyAccordion(
+                title = "All Gemini 4 Series Models",
+                count = gemini4Models.size,
+                expanded = expandGemini4,
+                enabled = !isBusy,
+                headerTestTag = "settings_models_family_gemini4",
+                onToggleExpand = { expandGemini4 = !expandGemini4 },
+                models = gemini4Models,
+                selectedCloudModelId = selectedCloudModelId,
+                onSelectCloudModel = onSelectCloudModel,
+            )
+
+            // Level 3 Family Accordion: Gemini Live Voice Models
+            ModelFamilyAccordion(
+                title = "Gemini Live Voice Models",
+                count = liveVoiceModels.size,
+                expanded = expandLiveModels,
+                enabled = !isBusy,
+                headerTestTag = "settings_models_family_live",
+                onToggleExpand = { expandLiveModels = !expandLiveModels },
+                models = liveVoiceModels,
+                selectedCloudModelId = selectedCloudModelId,
+                onSelectCloudModel = onSelectCloudModel,
+            )
+
+            if (otherModels.isNotEmpty()) {
+                ModelFamilyAccordion(
+                    title = "Other Cloud Models",
+                    count = otherModels.size,
+                    expanded = expandOtherModels,
+                    enabled = !isBusy,
+                    headerTestTag = "settings_models_family_other",
+                    onToggleExpand = { expandOtherModels = !expandOtherModels },
+                    models = otherModels,
+                    selectedCloudModelId = selectedCloudModelId,
+                    onSelectCloudModel = onSelectCloudModel,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelFamilyAccordion(
+    title: String,
+    count: Int,
+    expanded: Boolean,
+    enabled: Boolean,
+    headerTestTag: String,
+    onToggleExpand: () -> Unit,
+    models: List<CloudModelChoiceUi>,
+    selectedCloudModelId: String?,
+    onSelectCloudModel: (String?) -> Unit,
+) {
+    val trust = LocalTrustColors.current
+    Card(
+        shape = MaterialTheme.shapes.small,
+        colors = CardDefaults.cardColors(containerColor = trust.surfaceContainerLow),
+        border = BorderStroke(1.dp, trust.outlineSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = enabled, onClick = onToggleExpand)
+                    .sizeIn(minHeight = 48.dp)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag(headerTestTag),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "$title ($count)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = trust.primaryInk,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = if (expanded) "▴" else "▾",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = trust.mutedMetadata,
+                )
+            }
+            if (expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    models.forEach { choice ->
+                        CloudModelRadioRow(
+                            choice = choice,
+                            selected = selectedCloudModelId == choice.modelId,
+                            enabled = enabled,
+                            testTag = "settings_cloud_model_${choice.modelId ?: "default"}",
+                            onSelect = { onSelectCloudModel(choice.modelId) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudModelRadioRow(
+    choice: CloudModelChoiceUi,
+    selected: Boolean,
+    enabled: Boolean,
+    testTag: String,
+    onSelect: () -> Unit,
+) {
+    val trust = LocalTrustColors.current
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = if (selected) trust.approvedCloudContainer else trust.surfaceContainer,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) trust.approvedCloudBorder else trust.outlineSubtle,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .selectable(
+                selected = selected,
+                enabled = enabled,
+                role = Role.RadioButton,
+                onClick = onSelect,
+            )
+            .testTag(testTag),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .sizeIn(minHeight = 48.dp)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(
+                selected = selected,
+                enabled = enabled,
+                onClick = null,
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = choice.label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = trust.primaryInk,
+                )
+                val subtitleText = choice.subtitle.ifBlank { choice.modelId ?: "Remote Config Default" }
+                Text(
+                    text = subtitleText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = trust.mutedMetadata,
+                )
+            }
         }
     }
 }

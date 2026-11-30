@@ -18,6 +18,7 @@ import com.vaultlens.core.ai.LocalImageInput
 import com.vaultlens.core.ai.LocalRequestClassifier
 import com.vaultlens.core.ai.NanoReadinessState
 import com.vaultlens.core.ai.RedactionReviewSession
+import com.vaultlens.core.ai.RemoteRoutingConfig
 import com.vaultlens.core.ai.RequestKind
 import com.vaultlens.core.ai.TraceStatus
 import com.vaultlens.core.contracts.ChartGeometryKind
@@ -162,33 +163,52 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 
+internal fun buildDefaultCloudModelChoices(): List<CloudModelChoiceUi> =
+    listOf(
+        CloudModelChoiceUi(
+            modelId = null,
+            label = "Auto Default (Gemini 3 Flash)",
+            subtitle = "Managed default via Firebase AI Logic",
+            family = "Primary",
+        ),
+    ) + RemoteRoutingConfig.ALL_CLOUD_MODEL_CATALOG.map { entry ->
+        CloudModelChoiceUi(
+            modelId = entry.modelId,
+            label = entry.label,
+            subtitle = entry.subtitle,
+            family = entry.family,
+        )
+    }
+
 @Immutable
 data class WorkspaceUiState(
     val currentDestination: TopLevelDestination = TopLevelDestination.CHATS,
     val showSyncHub: Boolean = false,
     val showInspector: Boolean = false,
     val showNanoCard: Boolean = false,
-    val chat: ChatUiState = ChatViewModel.buildInitialState(isDeviceOnly = true, policyEpoch = 0L).let { base ->
-        val modes = VaultLensWorkspaceViewModel.buildComposerModes(isDeviceOnly = true, isVaultUnlocked = false)
-        val selectedId = modes.firstOrNull { it.id == base.selectedModeId && !it.isLocked }?.id
+    val chat: ChatUiState = ChatViewModel.buildInitialState(isDeviceOnly = false, policyEpoch = 0L).let { base ->
+        val modes = VaultLensWorkspaceViewModel.buildComposerModes(
+            isDeviceOnly = false,
+            isVaultUnlocked = false,
+            nanoReady = base.nanoReady,
+        )
+        val selectedId = modes.firstOrNull { it.id == "AUTO" && !it.isLocked }?.id
+            ?: modes.firstOrNull { !it.isLocked }?.id
             ?: modes.first().id
         base.copy(
+            isDeviceOnly = false,
             composerModes = modes,
             selectedModeId = selectedId,
-            cloudModelChoices = listOf(
-                CloudModelChoiceUi(null, "Default Cloud (Remote Config)", "Recommended automatic cloud model"),
-                CloudModelChoiceUi("gemini-4-hydrogen", "Gemini 4 Hydrogen", "Fastest everyday responses"),
-                CloudModelChoiceUi("gemini-4-neon", "Gemini 4 Neon", "Balanced reasoning & speed"),
-                CloudModelChoiceUi("gemini-4-carbon", "Gemini 4 Carbon", "Deepest reasoning & coding"),
-            ),
+            cloudModelChoices = buildDefaultCloudModelChoices(),
             activeModelShortLabel = VaultLensWorkspaceViewModel.resolveActiveModelShortLabel(
-                isDeviceOnly = true,
+                isDeviceOnly = false,
                 isVaultUnlocked = false,
                 selectedModeId = selectedId,
                 selectedCloudModelId = base.selectedCloudModelId,
+                nanoReady = base.nanoReady,
             ),
             sendDisabledReason = VaultLensWorkspaceViewModel.computeSendDisabledReason(
-                isDeviceOnly = true,
+                isDeviceOnly = false,
                 isVaultUnlocked = false,
                 selectedModeId = selectedId,
                 nanoReady = base.nanoReady,
@@ -197,7 +217,10 @@ data class WorkspaceUiState(
             ),
         )
     },
-    val firstTimeSetup: FirstTimeSetupUiState = FirstTimeSetupUiState(),
+    val firstTimeSetup: FirstTimeSetupUiState = FirstTimeSetupUiState(
+        isDeviceOnly = false,
+        nanoReady = false,
+    ),
     val pendingConsent: SanitizeConsentUiState = SanitizeConsentUiState(
         isOpen = false,
         originalQuestion = "",
@@ -223,7 +246,7 @@ data class WorkspaceUiState(
         signedInAccountEmail = null,
         syncGateReady = false,
         isSyncEnabled = false,
-        isDeviceOnly = true,
+        isDeviceOnly = false,
         pendingCount = 0,
         uncertainCount = 0,
         conflictCount = 0,
@@ -236,16 +259,21 @@ data class WorkspaceUiState(
         ),
     ),
     val settings: SettingsUiState = SettingsUiState(
-        isDeviceOnly = true,
+        isDeviceOnly = false,
         nanoStatusLabel = "Checking on-device status...",
         vaultTimeoutMinutes = 5,
         isSyncAvailable = false,
         isSyncEnabled = false,
         speechGateEnabled = false,
-        groundingGateEnabled = false,
-        liveGateEnabled = false,
-        privacyAuditSummary = "Device Only Shield — Zero cloud egress",
+        groundingGateEnabled = true,
+        liveGateEnabled = true,
+        privacyAuditSummary = "Hybrid Online — Auto Cloud ready",
         isSyncReadyToToggle = false,
+        nanoReady = false,
+        urlContextGateEnabled = true,
+        urlContextGateReason = "Active — URL Context grounding ready in Hybrid Online",
+        selectedCloudModelId = null,
+        cloudModelChoices = buildDefaultCloudModelChoices(),
     ),
     val traces: List<ExecutionTraceUi> = emptyList(),
     val pendingImageName: String? = null,

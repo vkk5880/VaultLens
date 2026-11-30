@@ -151,11 +151,12 @@ data class CloudModelChoiceUi(
     val modelId: String?,
     val label: String,
     val subtitle: String = "",
+    val family: String = "Primary",
 )
 
 @Immutable
 data class ChatUiState(
-    val isDeviceOnly: Boolean = true,
+    val isDeviceOnly: Boolean = false,
     val isVaultUnlocked: Boolean = false,
     val nanoReady: Boolean = false,
     val policyEpoch: Long = 0L,
@@ -182,6 +183,11 @@ data class ChatUiState(
     val cloudModelChoices: List<CloudModelChoiceUi> = emptyList(),
     val signedInEmail: String? = null,
     val isGoogleAuthAvailable: Boolean = true,
+    val scanBeforeCloudSend: Boolean = false,
+    val speakingTurnId: String? = null,
+    val isLiveVoiceEnabled: Boolean = true,
+    val isLiveVoiceActive: Boolean = false,
+    val liveVoiceStatusLabel: String? = null,
 )
 
 private val SafetyGreen = Color(0xFF10B981)
@@ -236,6 +242,10 @@ fun HybridChatScreen(
     onGoogleSignInClick: () -> Unit = {},
     onOpenAccountProfile: () -> Unit = {},
     onSelectCloudModel: (String?) -> Unit = {},
+    onTakeCameraPhoto: (() -> Unit)? = null,
+    onToggleAttachmentScanMode: (Boolean) -> Unit = {},
+    onToggleSpeakTurn: (String, String) -> Unit = { _, _ -> },
+    onToggleLiveVoiceSession: () -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val density = LocalDensity.current
@@ -370,11 +380,19 @@ fun HybridChatScreen(
                     }
                     Switch(
                         checked = state.isDeviceOnly,
-                        enabled = !state.isStrictPending,
+                        enabled = !state.isStrictPending && (state.nanoReady || state.isDeviceOnly),
                         onCheckedChange = { onToggleDeviceOnly(it) },
                         modifier = Modifier
                             .semantics { contentDescription = "Device Only Mode" }
                             .testTag("trust_sheet_device_only_switch"),
+                    )
+                }
+                if (!state.nanoReady) {
+                    Text(
+                        text = "On-Device Mode disabled — Gemini Nano 4 is not supported on this device. Routing directly to Cloud.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = trust.deviceOnlyAmber,
+                        modifier = Modifier.testTag("trust_sheet_nano_unavailable_helper"),
                     )
                 }
                 Text("Security Policy v${state.policyEpoch}", style = MaterialTheme.typography.labelMedium)
@@ -677,11 +695,14 @@ fun HybridChatScreen(
                     val selectedCloudChoiceLabel = if (
                         !state.isDeviceOnly &&
                         !state.isVaultUnlocked &&
-                        state.selectedModeId in setOf("PREFER_CLOUD", "CLOUD_ONLY") &&
+                        (state.selectedModeId in setOf("PREFER_CLOUD", "CLOUD_ONLY") || (state.selectedModeId == "AUTO" && !state.nanoReady)) &&
                         state.selectedCloudModelId != null
                     ) {
                         state.cloudModelChoices.firstOrNull { it.modelId == state.selectedCloudModelId }?.label
                             ?: when (state.selectedCloudModelId) {
+                                "gemini-3-flash-preview" -> "Gemini 3 Flash"
+                                "gemini-3.1-pro-preview" -> "Gemini 3.1 Pro"
+                                "gemini-3.1-flash-lite-preview" -> "Gemini 3.1 Flash-Lite"
                                 "gemini-4-hydrogen" -> "Gemini 4 Hydrogen (Fast)"
                                 "gemini-4-neon" -> "Gemini 4 Neon (Balanced)"
                                 "gemini-4-carbon" -> "Gemini 4 Carbon (Pro)"
@@ -694,6 +715,8 @@ fun HybridChatScreen(
                         state.isDeviceOnly -> "Device Only Shield"
                         isOnDeviceHybridMode -> "Hybrid · On-Device Nano"
                         isSanitizeHybridMode -> state.activeModelShortLabel ?: "Hybrid · Sanitize & Cloud"
+                        !state.nanoReady && state.selectedModeId == "AUTO" ->
+                            state.activeModelShortLabel ?: selectedCloudChoiceLabel ?: "Auto · Cloud"
                         else -> state.activeModelShortLabel ?: selectedCloudChoiceLabel ?: "Hybrid Online"
                     }
 
@@ -749,8 +772,10 @@ fun HybridChatScreen(
                                     .weight(1f, fill = false)
                                     .testTag("chat_header_privacy_pill"),
                             ) {
+                                val canToggleTrustPill = state.nanoReady || state.isDeviceOnly
                                 Surface(
-                                    onClick = { showTrustSheet = true },
+                                    onClick = { if (canToggleTrustPill) showTrustSheet = true },
+                                    enabled = canToggleTrustPill,
                                     shape = CircleShape,
                                     color = if (isGreenTrustPill) trust.onDeviceContainer else trust.approvedCloudContainer,
                                     border = BorderStroke(
@@ -845,6 +870,15 @@ fun HybridChatScreen(
                                                     )
                                                 }
                                             }
+                                        }
+
+                                        if (!state.nanoReady && !state.isDeviceOnly) {
+                                            Icon(
+                                                imageVector = VaultIcons.VaultLocked,
+                                                contentDescription = null,
+                                                tint = trust.mutedMetadata,
+                                                modifier = Modifier.size(14.dp),
+                                            )
                                         }
                                     }
                                 }
@@ -1064,6 +1098,8 @@ fun HybridChatScreen(
                                             },
                                             onOpenNote = onOpenNote,
                                             artifactFocusRequesters = artifactFocusRequesters,
+                                            isSpeakingThisTurn = state.speakingTurnId == turn.turnId,
+                                            onToggleSpeak = { onToggleSpeakTurn(turn.turnId, turn.markdownBody) },
                                         )
                                     }
                                 }
@@ -1103,6 +1139,66 @@ fun HybridChatScreen(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
+                    if (state.isLiveVoiceActive || !state.liveVoiceStatusLabel.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (state.isLiveVoiceActive) trust.approvedCloudContainer else trust.surfaceContainerHigh,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (state.isLiveVoiceActive) trust.approvedCloudBorder else trust.outlineSubtle,
+                                ),
+                                modifier = Modifier
+                                    .widthIn(max = 760.dp)
+                                    .fillMaxWidth()
+                                    .semantics { liveRegion = LiveRegionMode.Polite }
+                                    .testTag("chat_live_voice_banner"),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = VaultIcons.Sparkle,
+                                            contentDescription = null,
+                                            tint = if (state.isLiveVoiceActive) trust.approvedCloudSky else trust.mutedMetadata,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = state.liveVoiceStatusLabel?.takeIf { it.isNotBlank() }
+                                                ?: "Gemini Live Voice Active",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (state.isLiveVoiceActive) trust.approvedCloudSky else trust.primaryInk,
+                                        )
+                                    }
+                                    if (state.isLiveVoiceActive) {
+                                        TextButton(
+                                            onClick = onToggleLiveVoiceSession,
+                                            modifier = Modifier
+                                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                .testTag("chat_live_voice_end_btn"),
+                                        ) {
+                                            Text("End Live")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Box(
                         modifier = Modifier.fillMaxWidth(),
                         contentAlignment = Alignment.Center,
@@ -1134,6 +1230,13 @@ fun HybridChatScreen(
                             selectedCloudModelId = state.selectedCloudModelId,
                             cloudModelChoices = state.cloudModelChoices,
                             onSelectCloudModel = onSelectCloudModel,
+                            nanoReady = state.nanoReady,
+                            scanBeforeCloudSend = state.scanBeforeCloudSend,
+                            onToggleAttachmentScanMode = onToggleAttachmentScanMode,
+                            onTakeCameraPhoto = onTakeCameraPhoto,
+                            isLiveVoiceEnabled = state.isLiveVoiceEnabled,
+                            isLiveVoiceActive = state.isLiveVoiceActive,
+                            onToggleLiveVoiceSession = onToggleLiveVoiceSession,
                             modifier = Modifier.widthIn(max = 760.dp),
                         )
                     }
@@ -1668,6 +1771,8 @@ private fun AssistantEditorialTurn(
     onOpenArtifactWorkspace: (ArtifactSelectionKey) -> Unit,
     onOpenNote: ((String) -> Unit)? = null,
     artifactFocusRequesters: MutableMap<String, FocusRequester>? = null,
+    isSpeakingThisTurn: Boolean = false,
+    onToggleSpeak: () -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val badgeStyle = resolveObservedSourceBadge(turn)
@@ -1827,6 +1932,14 @@ private fun AssistantEditorialTurn(
                     onClick = onSaveAsNote,
                     modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                 ) { Text("Save as Note") }
+                TextButton(
+                    onClick = onToggleSpeak,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("turn_tts_btn_${turn.turnId}"),
+                ) {
+                    Text(if (isSpeakingThisTurn) "Stop Audio" else "Read Aloud")
+                }
             }
         }
     }

@@ -24,23 +24,31 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+data class CloudModelCatalogEntry(
+    val modelId: String,
+    val label: String,
+    val subtitle: String,
+    val family: String,
+    val isPrimary: Boolean = false,
+)
+
 data class RemoteRoutingConfig(
     val emergencyLocalOnly: Boolean = false,
     val cloudEnabled: Boolean = true,
-    val searchGroundingEnabled: Boolean = false,
-    val urlContextEnabled: Boolean = false,
+    val searchGroundingEnabled: Boolean = true,
+    val urlContextEnabled: Boolean = true,
     val cloudModelId: String = DEFAULT_CLOUD_MODEL,
     val confidenceThreshold: Int = 70,
     val maxPromptChars: Int = ContractBudgets.CHAT_PROMPT_LIMIT,
     val cloudDefaultModelId: String = cloudModelId,
-    val cloudLightweightModelId: String = "gemini-4-hydrogen",
-    val cloudAdvancedModelId: String = "gemini-4-carbon",
+    val cloudLightweightModelId: String = DEFAULT_CLOUD_LIGHTWEIGHT_MODEL,
+    val cloudAdvancedModelId: String = DEFAULT_CLOUD_ADVANCED_MODEL,
 ) {
     companion object {
         const val DEFAULT_CLOUD_MODEL = "gemini-3-flash-preview"
-        const val DEFAULT_CLOUD_DEFAULT_MODEL = "gemini-4-neon"
-        const val DEFAULT_CLOUD_LIGHTWEIGHT_MODEL = "gemini-4-hydrogen"
-        const val DEFAULT_CLOUD_ADVANCED_MODEL = "gemini-4-carbon"
+        const val DEFAULT_CLOUD_DEFAULT_MODEL = "gemini-3-flash-preview"
+        const val DEFAULT_CLOUD_LIGHTWEIGHT_MODEL = "gemini-3.1-flash-lite-preview"
+        const val DEFAULT_CLOUD_ADVANCED_MODEL = "gemini-3.1-pro-preview"
 
         const val KEY_EMERGENCY_LOCAL_ONLY = "emergency_local_only"
         const val KEY_CLOUD_ENABLED = "cloud_enabled"
@@ -54,17 +62,117 @@ data class RemoteRoutingConfig(
         const val KEY_CONFIDENCE_THRESHOLD = "confidence_threshold"
         const val KEY_MAX_PROMPT_CHARS = "max_prompt_chars"
 
-        val ALLOWED_CLOUD_MODELS: Set<String> = setOf(
-            "gemini-4-hydrogen",
-            "gemini-4-neon",
-            "gemini-4-carbon",
-            "gemini-4-argon",
-            "gemini-3.8-flash",
-            "gemini-3.5-flash-lite",
+        val ALL_CLOUD_MODEL_CATALOG: List<CloudModelCatalogEntry> = listOf(
+            CloudModelCatalogEntry(
+                modelId = "gemini-3-flash-preview",
+                label = "Gemini 3 Flash Preview",
+                subtitle = "Fast multimodal & everyday reasoning",
+                family = "Gemini 3 Series",
+                isPrimary = true,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-3.1-pro-preview",
+                label = "Gemini 3.1 Pro Preview",
+                subtitle = "Deepest reasoning, coding & synthesis",
+                family = "Gemini 3 Series",
+                isPrimary = true,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-3.1-flash-lite-preview",
+                label = "Gemini 3.1 Flash-Lite Preview",
+                subtitle = "Ultra-low latency & high throughput",
+                family = "Gemini 3 Series",
+                isPrimary = true,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-3.1-flash-tts-preview",
+                label = "Gemini 3.1 Flash TTS Preview",
+                subtitle = "Speech & audio-capable generation",
+                family = "Gemini 3 Series",
+                isPrimary = false,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-3.5-flash-lite",
+                label = "Gemini 3.5 Flash-Lite",
+                subtitle = "Balanced lightweight cloud model",
+                family = "Gemini 3 Series",
+                isPrimary = false,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-3.8-flash",
+                label = "Gemini 3.8 Flash",
+                subtitle = "High-speed multimodal synthesis",
+                family = "Gemini 3 Series",
+                isPrimary = false,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-4-hydrogen",
+                label = "Gemini 4 Hydrogen",
+                subtitle = "Fast everyday cloud reasoning",
+                family = "Gemini 4 Series",
+                isPrimary = false,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-4-neon",
+                label = "Gemini 4 Neon",
+                subtitle = "Balanced multimodal depth",
+                family = "Gemini 4 Series",
+                isPrimary = false,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-4-carbon",
+                label = "Gemini 4 Carbon",
+                subtitle = "Advanced analytical reasoning",
+                family = "Gemini 4 Series",
+                isPrimary = false,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-4-argon",
+                label = "Gemini 4 Argon",
+                subtitle = "Frontier complex problem solving",
+                family = "Gemini 4 Series",
+                isPrimary = false,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-2.0-flash-live-preview-04-09",
+                label = "Gemini Live Audio Preview",
+                subtitle = "Real-time bidirectional voice",
+                family = "Gemini Live Audio",
+                isPrimary = false,
+            ),
+            CloudModelCatalogEntry(
+                modelId = "gemini-live-2.5-flash-preview",
+                label = "Gemini Live 2.5 Flash",
+                subtitle = "Low-latency streaming voice session",
+                family = "Gemini Live Audio",
+                isPrimary = false,
+            ),
+        )
+
+        val ALLOWED_CLOUD_MODELS: Set<String> =
+            ALL_CLOUD_MODEL_CATALOG.mapTo(LinkedHashSet()) { it.modelId }
+
+        private val REAL_SDK_GEMINI_MODELS: Set<String> = setOf(
             "gemini-3-flash-preview",
             "gemini-3.1-pro-preview",
             "gemini-3.1-flash-lite-preview",
+            "gemini-3.1-flash-tts-preview",
+            "gemini-2.0-flash-live-preview-04-09",
+            "gemini-live-2.5-flash-preview",
         )
+
+        fun resolveSdkExecutableModelId(modelId: String): String {
+            val normalized = modelId.trim()
+            if (normalized in REAL_SDK_GEMINI_MODELS) {
+                return normalized
+            }
+            val lower = normalized.lowercase()
+            return if (lower.contains("carbon") || lower.contains("argon") || lower.contains("pro")) {
+                DEFAULT_CLOUD_ADVANCED_MODEL
+            } else {
+                DEFAULT_CLOUD_MODEL
+            }
+        }
 
         fun resolveAllowedModel(rawModelId: String?, fallback: String = DEFAULT_CLOUD_MODEL): String {
             val normalized = rawModelId?.trim()
@@ -78,9 +186,9 @@ data class RemoteRoutingConfig(
         fun defaultParameterMap(): Map<String, Any> = mapOf(
             KEY_EMERGENCY_LOCAL_ONLY to false,
             KEY_CLOUD_ENABLED to true,
-            KEY_SEARCH_GROUNDING_ENABLED to false,
-            KEY_GOOGLE_SEARCH_ENABLED to false,
-            KEY_URL_CONTEXT_ENABLED to false,
+            KEY_SEARCH_GROUNDING_ENABLED to true,
+            KEY_GOOGLE_SEARCH_ENABLED to true,
+            KEY_URL_CONTEXT_ENABLED to true,
             KEY_CLOUD_MODEL to DEFAULT_CLOUD_MODEL,
             KEY_CLOUD_DEFAULT_MODEL to DEFAULT_CLOUD_DEFAULT_MODEL,
             KEY_CLOUD_LIGHTWEIGHT_MODEL to DEFAULT_CLOUD_LIGHTWEIGHT_MODEL,
@@ -92,8 +200,8 @@ data class RemoteRoutingConfig(
         fun fromRawSnapshot(
             emergencyLocalOnly: Boolean = false,
             cloudEnabled: Boolean = true,
-            searchGroundingEnabled: Boolean = false,
-            urlContextEnabled: Boolean = false,
+            searchGroundingEnabled: Boolean = true,
+            urlContextEnabled: Boolean = true,
             rawModelId: String? = null,
             rawConfidenceThreshold: Int? = null,
             rawMaxPromptChars: Int? = null,
@@ -200,13 +308,15 @@ class FirebaseRemoteConfigPort(
             ?: RemoteRoutingConfig.DEFAULT_CLOUD_LIGHTWEIGHT_MODEL
         val rawAdvancedModel = readStringOrNull(rc, RemoteRoutingConfig.KEY_CLOUD_ADVANCED_MODEL)
             ?: RemoteRoutingConfig.DEFAULT_CLOUD_ADVANCED_MODEL
-        val searchGroundingEnabled = readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_SEARCH_GROUNDING_ENABLED, false) ||
-            readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_GOOGLE_SEARCH_ENABLED, false)
+        val searchGroundingEnabled = readRemoteBooleanOrNull(rc, RemoteRoutingConfig.KEY_GOOGLE_SEARCH_ENABLED)
+            ?: readRemoteBooleanOrNull(rc, RemoteRoutingConfig.KEY_SEARCH_GROUNDING_ENABLED)
+            ?: (readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_GOOGLE_SEARCH_ENABLED, true) &&
+                readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_SEARCH_GROUNDING_ENABLED, true))
         return RemoteRoutingConfig.fromRawSnapshot(
             emergencyLocalOnly = readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_EMERGENCY_LOCAL_ONLY, false),
             cloudEnabled = readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_CLOUD_ENABLED, true),
             searchGroundingEnabled = searchGroundingEnabled,
-            urlContextEnabled = readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_URL_CONTEXT_ENABLED, false),
+            urlContextEnabled = readBooleanOrDefault(rc, RemoteRoutingConfig.KEY_URL_CONTEXT_ENABLED, true),
             rawModelId = rawModelId,
             rawConfidenceThreshold = readIntOrNull(rc, RemoteRoutingConfig.KEY_CONFIDENCE_THRESHOLD),
             rawMaxPromptChars = readIntOrNull(rc, RemoteRoutingConfig.KEY_MAX_PROMPT_CHARS),
@@ -279,6 +389,14 @@ class FirebaseRemoteConfigPort(
             return null
         }
         return value.asString().trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun readRemoteBooleanOrNull(rc: FirebaseRemoteConfig, key: String): Boolean? {
+        val value = rc.getValue(key)
+        if (value.source != FirebaseRemoteConfig.VALUE_SOURCE_REMOTE) {
+            return null
+        }
+        return runCatching { value.asBoolean() }.getOrNull()
     }
 
     private fun readRemoteStringOrNull(rc: FirebaseRemoteConfig, key: String): String? {

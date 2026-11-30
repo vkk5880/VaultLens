@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -44,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
@@ -115,6 +117,13 @@ fun ChatComposerCard(
     selectedCloudModelId: String? = null,
     cloudModelChoices: List<CloudModelChoiceUi> = emptyList(),
     onSelectCloudModel: (String?) -> Unit = {},
+    nanoReady: Boolean = true,
+    scanBeforeCloudSend: Boolean = false,
+    onToggleAttachmentScanMode: (Boolean) -> Unit = {},
+    onTakeCameraPhoto: (() -> Unit)? = null,
+    isLiveVoiceEnabled: Boolean = false,
+    isLiveVoiceActive: Boolean = false,
+    onToggleLiveVoiceSession: () -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val motion = LocalVaultMotion.current
@@ -137,11 +146,12 @@ fun ChatComposerCard(
         label = "composerBorder",
     )
 
+    val isDirectCloudAuto = selectedMode.id == "AUTO" && !nanoReady && !isDeviceOnly && !isVaultUnlocked
     val ctaContainer by animateColorAsState(
         targetValue = when {
             isGenerating -> trust.blockedCrimson
             !effectiveCanSend -> trust.surfaceContainerHighest
-            selectedMode.isCloudCapable && !isDeviceOnly && !isVaultUnlocked -> trust.approvedCloudSky
+            (selectedMode.isCloudCapable || isDirectCloudAuto) && !isDeviceOnly && !isVaultUnlocked -> trust.approvedCloudSky
             else -> trust.onDeviceTeal
         },
         animationSpec = motion.statusSpec(),
@@ -155,13 +165,19 @@ fun ChatComposerCard(
             isDeviceOnly = isDeviceOnly,
             isVaultUnlocked = isVaultUnlocked,
             onSelectMode = { modeId ->
+                if (modeId in setOf("ONLY_DEVICE", "ON_DEVICE", "PREFER_DEVICE") && !nanoReady) {
+                    return@RouteModeBottomSheet
+                }
                 val option = composerModes.firstOrNull { it.id == modeId }
                 val lockedByState = (isDeviceOnly || isVaultUnlocked) &&
                     (option?.isCloudCapable == true || modeId in setOf("PREFER_CLOUD", "CLOUD_ONLY", "SANITIZE_CLOUD"))
                 val isLocked = option?.isLocked == true || lockedByState
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onSelectMode(modeId)
-                val expandsCloudModels = modeId in setOf("PREFER_CLOUD", "CLOUD_ONLY") &&
+                val expandsCloudModels = (
+                    modeId in setOf("PREFER_CLOUD", "CLOUD_ONLY") ||
+                        (modeId == "AUTO" && !nanoReady)
+                    ) &&
                     !isDeviceOnly &&
                     !isVaultUnlocked
                 if (!isLocked && !expandsCloudModels) {
@@ -175,6 +191,7 @@ fun ChatComposerCard(
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onSelectCloudModel(modelId)
             },
+            nanoReady = nanoReady,
         )
     }
 
@@ -271,6 +288,42 @@ fun ChatComposerCard(
                             },
                             modifier = Modifier.sizeIn(minHeight = 48.dp),
                         )
+                    }
+
+                    if (!isDeviceOnly && !isVaultUnlocked) {
+                        Surface(
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onToggleAttachmentScanMode(!scanBeforeCloudSend)
+                            },
+                            shape = CircleShape,
+                            color = if (scanBeforeCloudSend) trust.onDeviceContainer else trust.approvedCloudContainer,
+                            border = BorderStroke(
+                                1.dp,
+                                if (scanBeforeCloudSend) trust.onDeviceBorder else trust.approvedCloudBorder,
+                            ),
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("composer_doc_scan_mode_chip"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (scanBeforeCloudSend) VaultIcons.Shield else VaultIcons.Cloud,
+                                    contentDescription = null,
+                                    tint = if (scanBeforeCloudSend) trust.onDeviceTeal else trust.approvedCloudSky,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = if (scanBeforeCloudSend) "Scan & Redact PII" else "Direct Send (No Scan)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (scanBeforeCloudSend) trust.onDeviceTeal else trust.approvedCloudSky,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -375,19 +428,21 @@ fun ChatComposerCard(
             }
 
             // Row 2: Route Mode Pill + Tool Icons + Morphing Send/Stop CTA (FlowRow prevents 2.0x fontScale clipping)
-            val isGreenPrivacyPill = isDeviceOnly || !selectedMode.isCloudCapable || selectedMode.id == "SANITIZE_CLOUD"
+            val isGreenPrivacyPill = !isDirectCloudAuto &&
+                (isDeviceOnly || !selectedMode.isCloudCapable || selectedMode.id == "SANITIZE_CLOUD")
             val modePillIcon = when {
+                isDirectCloudAuto -> VaultIcons.Cloud
                 isDeviceOnly || !selectedMode.isCloudCapable -> VaultIcons.Shield
                 selectedMode.id == "SANITIZE_CLOUD" -> VaultIcons.Sparkle
                 else -> VaultIcons.Cloud
             }
             val modePillIconTint = if (isGreenPrivacyPill) trust.onDeviceTeal else trust.approvedCloudSky
+            val showLiveVoiceButton = isLiveVoiceEnabled && !isDeviceOnly && !isVaultUnlocked
 
             val fontScale = LocalDensity.current.fontScale
-            val useSingleRow = fontScale <= 1.35f
 
             @Composable
-            fun ModePillButton(pillModifier: Modifier = Modifier) {
+            fun ModePillButton(useSingleLine: Boolean, pillModifier: Modifier = Modifier) {
                 Surface(
                     onClick = { showModeSheet = true },
                     shape = CircleShape,
@@ -412,7 +467,7 @@ fun ChatComposerCard(
                             text = selectedMode.label,
                             style = MaterialTheme.typography.labelLarge,
                             color = trust.primaryInk,
-                            maxLines = if (useSingleRow) 1 else 2,
+                            maxLines = if (useSingleLine) 1 else 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -421,6 +476,21 @@ fun ChatComposerCard(
 
             @Composable
             fun ToolAndSendButtons() {
+                if (onTakeCameraPhoto != null) {
+                    IconButton(
+                        onClick = onTakeCameraPhoto,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("composer_camera_btn"),
+                    ) {
+                        Icon(
+                            imageVector = ComposerIcons.Camera,
+                            contentDescription = "Take photo",
+                            tint = trust.primaryInk,
+                        )
+                    }
+                }
+
                 IconButton(
                     onClick = onPickPhoto,
                     modifier = Modifier
@@ -498,6 +568,31 @@ fun ChatComposerCard(
                         )
                     }
                 }
+
+                if (showLiveVoiceButton) {
+                    IconButton(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleLiveVoiceSession()
+                        },
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .then(
+                                if (isLiveVoiceActive) {
+                                    Modifier.background(trust.approvedCloudContainer, CircleShape)
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .testTag("composer_live_voice_btn"),
+                    ) {
+                        Icon(
+                            imageVector = ComposerIcons.LiveWaveform,
+                            contentDescription = if (isLiveVoiceActive) "Stop Live Voice" else "Start Live Voice",
+                            tint = if (isLiveVoiceActive) trust.approvedCloudSky else trust.primaryInk,
+                        )
+                    }
+                }
             }
 
             @Composable
@@ -529,31 +624,35 @@ fun ChatComposerCard(
                 }
             }
 
-            if (useSingleRow) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    ModePillButton(pillModifier = Modifier.weight(1f, fill = false))
-                    Spacer(modifier = Modifier.weight(0.01f))
-                    ToolAndSendButtons()
-                    SendOrStopButton()
-                }
-            } else {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val hasExtraTools = onTakeCameraPhoto != null || showLiveVoiceButton
+                val useSingleRow = fontScale <= 1.35f && (!hasExtraTools || maxWidth >= 352.dp)
+                if (useSingleRow) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (hasExtraTools) 0.dp else 2.dp),
                     ) {
-                        ModePillButton()
+                        ModePillButton(useSingleLine = true, pillModifier = Modifier.weight(1f, fill = false))
+                        Spacer(modifier = Modifier.weight(0.01f))
                         ToolAndSendButtons()
+                        SendOrStopButton()
                     }
-                    SendOrStopButton()
+                } else {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            ModePillButton(useSingleLine = false)
+                            ToolAndSendButtons()
+                        }
+                        SendOrStopButton()
+                    }
                 }
             }
 
@@ -581,6 +680,7 @@ internal fun RouteModeBottomSheet(
     selectedCloudModelId: String? = null,
     cloudModelChoices: List<CloudModelChoiceUi> = emptyList(),
     onSelectCloudModel: (String?) -> Unit = {},
+    nanoReady: Boolean = true,
 ) {
     val trust = LocalTrustColors.current
     val fallbackLockReason = when {
@@ -608,7 +708,10 @@ internal fun RouteModeBottomSheet(
     } else {
         baseModes
     }
-    val showCloudModelSelector = selectedModeId in setOf("PREFER_CLOUD", "CLOUD_ONLY") &&
+    val showCloudModelSelector = (
+        selectedModeId in setOf("PREFER_CLOUD", "CLOUD_ONLY") ||
+            (selectedModeId == "AUTO" && !nanoReady)
+        ) &&
         !isDeviceOnly &&
         !isVaultUnlocked
     val effectiveCloudChoices = remember(cloudModelChoices) {
@@ -616,30 +719,126 @@ internal fun RouteModeBottomSheet(
             listOf(
                 CloudModelChoiceUi(
                     modelId = null,
-                    label = "Default Cloud (Remote Config)",
+                    label = "Auto Default (Remote Config)",
                     subtitle = "Managed default via Firebase Remote Config",
+                    family = "Primary",
+                ),
+                CloudModelChoiceUi(
+                    modelId = "gemini-3-flash-preview",
+                    label = "Gemini 3 Flash",
+                    subtitle = "Fast multimodal cloud reasoning",
+                    family = "Primary",
+                ),
+                CloudModelChoiceUi(
+                    modelId = "gemini-3.1-pro-preview",
+                    label = "Gemini 3.1 Pro",
+                    subtitle = "Deepest analytical & coding reasoning",
+                    family = "Primary",
+                ),
+                CloudModelChoiceUi(
+                    modelId = "gemini-3.1-flash-lite-preview",
+                    label = "Gemini 3.1 Flash-Lite",
+                    subtitle = "Ultra-low-latency lightweight tasks",
+                    family = "Primary",
                 ),
                 CloudModelChoiceUi(
                     modelId = "gemini-4-hydrogen",
                     label = "Gemini 4 Hydrogen (Fast)",
-                    subtitle = "Low-latency everyday cloud reasoning",
+                    subtitle = "Next-gen low-latency cloud reasoning",
+                    family = "Gemini 4",
                 ),
                 CloudModelChoiceUi(
                     modelId = "gemini-4-neon",
                     label = "Gemini 4 Neon (Balanced)",
-                    subtitle = "Balanced speed and multimodal depth",
+                    subtitle = "Next-gen balanced speed and multimodal depth",
+                    family = "Gemini 4",
                 ),
                 CloudModelChoiceUi(
                     modelId = "gemini-4-carbon",
                     label = "Gemini 4 Carbon (Pro)",
-                    subtitle = "Deepest analytical and synthesis quality",
+                    subtitle = "Next-gen frontier analytical synthesis",
+                    family = "Gemini 4",
                 ),
             )
         }
     }
 
     @Composable
+    fun CloudModelChoiceRow(choice: CloudModelChoiceUi) {
+        val isModelSelected = choice.modelId == selectedCloudModelId
+        val optionTag = "cloud_model_option_${choice.modelId ?: "default"}"
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = if (isModelSelected) trust.approvedCloudContainer else trust.surfaceContainer,
+            border = BorderStroke(
+                1.dp,
+                if (isModelSelected) trust.approvedCloudBorder else trust.outlineSubtle,
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .sizeIn(minHeight = 48.dp)
+                .selectable(
+                    selected = isModelSelected,
+                    onClick = { onSelectCloudModel(choice.modelId) },
+                    role = Role.RadioButton,
+                )
+                .testTag(optionTag),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                RadioButton(
+                    selected = isModelSelected,
+                    onClick = null,
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    Text(
+                        text = choice.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = trust.primaryInk,
+                    )
+                    if (choice.subtitle.isNotBlank()) {
+                        Text(
+                            text = choice.subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = trust.mutedMetadata,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
     fun CloudModelsNestedSection() {
+        val (primaryChoices, remainingChoices) = remember(effectiveCloudChoices) {
+            val defaultChoice = effectiveCloudChoices.firstOrNull { it.modelId == null }
+            val explicitPrimary = effectiveCloudChoices
+                .filter { it.modelId != null && it.family.equals("Primary", ignoreCase = true) }
+                .take(3)
+            val topFour = buildList {
+                if (defaultChoice != null) add(defaultChoice)
+                addAll(explicitPrimary)
+                if (size < 4) {
+                    effectiveCloudChoices
+                        .filter { candidate -> none { it.modelId == candidate.modelId && it.label == candidate.label } }
+                        .take(4 - size)
+                        .forEach { add(it) }
+                }
+            }
+            val topKeys = topFour.map { it.modelId to it.label }.toSet()
+            val extras = effectiveCloudChoices.filterNot { (it.modelId to it.label) in topKeys }
+            topFour to extras
+        }
+        var showAllCloudModels by remember(remainingChoices) {
+            mutableStateOf(remainingChoices.any { it.modelId == selectedCloudModelId })
+        }
+
         Surface(
             shape = MaterialTheme.shapes.medium,
             color = trust.surfaceContainerHigh,
@@ -673,51 +872,36 @@ internal fun RouteModeBottomSheet(
                     )
                 }
 
-                effectiveCloudChoices.forEach { choice ->
-                    val isModelSelected = choice.modelId == selectedCloudModelId
-                    val optionTag = "cloud_model_option_${choice.modelId ?: "default"}"
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = if (isModelSelected) trust.approvedCloudContainer else trust.surfaceContainer,
-                        border = BorderStroke(
-                            1.dp,
-                            if (isModelSelected) trust.approvedCloudBorder else trust.outlineSubtle,
-                        ),
+                primaryChoices.forEach { choice ->
+                    CloudModelChoiceRow(choice)
+                }
+
+                if (remainingChoices.isNotEmpty()) {
+                    TextButton(
+                        onClick = { showAllCloudModels = !showAllCloudModels },
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .sizeIn(minHeight = 48.dp)
-                            .selectable(
-                                selected = isModelSelected,
-                                onClick = { onSelectCloudModel(choice.modelId) },
-                                role = Role.RadioButton,
-                            )
-                            .testTag(optionTag),
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("route_sheet_expand_all_models_btn"),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            RadioButton(
-                                selected = isModelSelected,
-                                onClick = null,
+                        Text(
+                            text = if (showAllCloudModels) "Show fewer cloud models" else "Show all cloud models",
+                            color = trust.approvedCloudSky,
+                        )
+                    }
+
+                    if (showAllCloudModels) {
+                        val groupedExtras = remember(remainingChoices) {
+                            remainingChoices.groupBy { it.family.ifBlank { "Additional Cloud Models" } }
+                        }
+                        groupedExtras.forEach { (family, choicesInFamily) ->
+                            Text(
+                                text = family,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = trust.mutedMetadata,
+                                modifier = Modifier.padding(top = 4.dp, start = 4.dp),
                             )
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(1.dp),
-                            ) {
-                                Text(
-                                    text = choice.label,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = trust.primaryInk,
-                                )
-                                if (choice.subtitle.isNotBlank()) {
-                                    Text(
-                                        text = choice.subtitle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = trust.mutedMetadata,
-                                    )
-                                }
+                            choicesInFamily.forEach { choice ->
+                                CloudModelChoiceRow(choice)
                             }
                         }
                     }
@@ -783,15 +967,20 @@ internal fun RouteModeBottomSheet(
 
             resolvedModes.forEach { mode ->
                 val isSelected = mode.id == selectedModeId
+                val isNanoDisabledDeviceOption = mode.id in setOf("ONLY_DEVICE", "ON_DEVICE", "PREFER_DEVICE") && !nanoReady
+                val isOptionDisabled = isNanoDisabledDeviceOption
+                val isDirectCloudAutoOption = mode.id == "AUTO" && !nanoReady && !isDeviceOnly
                 val optionIcon = when {
+                    isDirectCloudAutoOption -> VaultIcons.Cloud
                     !mode.isCloudCapable -> VaultIcons.Shield
                     mode.id == "SANITIZE_CLOUD" -> VaultIcons.Sparkle
                     else -> VaultIcons.Cloud
                 }
-                val optionIconTint = if (!mode.isCloudCapable || mode.id == "SANITIZE_CLOUD") {
-                    trust.onDeviceTeal
-                } else {
-                    trust.approvedCloudSky
+                val optionIconTint = when {
+                    isOptionDisabled -> trust.mutedMetadata
+                    isDirectCloudAutoOption -> trust.approvedCloudSky
+                    !mode.isCloudCapable || mode.id == "SANITIZE_CLOUD" -> trust.onDeviceTeal
+                    else -> trust.approvedCloudSky
                 }
                 Surface(
                     shape = MaterialTheme.shapes.small,
@@ -800,8 +989,10 @@ internal fun RouteModeBottomSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .sizeIn(minHeight = 56.dp)
+                        .alpha(if (isOptionDisabled) 0.48f else 1f)
                         .selectable(
                             selected = isSelected,
+                            enabled = !isOptionDisabled,
                             onClick = { onSelectMode(mode.id) },
                             role = Role.RadioButton,
                         )
@@ -815,6 +1006,7 @@ internal fun RouteModeBottomSheet(
                         RadioButton(
                             selected = isSelected,
                             onClick = null,
+                            enabled = !isOptionDisabled,
                         )
                         Column(
                             modifier = Modifier.weight(1f),
@@ -831,7 +1023,7 @@ internal fun RouteModeBottomSheet(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Text(mode.label, style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
-                                if (mode.isLocked) {
+                                if (mode.isLocked || isOptionDisabled) {
                                     Icon(
                                         imageVector = VaultIcons.VaultLocked,
                                         contentDescription = "Locked mode",
@@ -841,11 +1033,17 @@ internal fun RouteModeBottomSheet(
                                 }
                             }
                             Text(
-                                text = modePrivacyDescription(mode),
+                                text = modePrivacyDescription(mode, nanoReady = nanoReady),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = trust.mutedMetadata,
                             )
-                            mode.lockReason?.takeIf { mode.isLocked }?.let { reason ->
+                            val effectiveLockReason = when {
+                                isNanoDisabledDeviceOption ->
+                                    "Gemini Nano 4 not supported on this device — Auto sends directly to Cloud"
+                                mode.isLocked -> mode.lockReason
+                                else -> null
+                            }
+                            effectiveLockReason?.let { reason ->
                                 Text(
                                     text = reason,
                                     style = MaterialTheme.typography.labelMedium,
@@ -867,8 +1065,15 @@ internal fun RouteModeBottomSheet(
     }
 }
 
-private fun modePrivacyDescription(mode: ComposerModeOptionUi): String = when (mode.id) {
-    "AUTO" -> "Firebase AI Logic AUTO: prefers on-device Gemini Nano with cloud fallback; protected notes always ask before sanitized cloud sharing."
+private fun modePrivacyDescription(
+    mode: ComposerModeOptionUi,
+    nanoReady: Boolean = true,
+): String = when (mode.id) {
+    "AUTO" -> if (nanoReady) {
+        "Firebase AI Logic AUTO: prefers on-device Gemini Nano with cloud fallback; protected notes always ask before sanitized cloud sharing."
+    } else {
+        "Firebase AI Logic AUTO: Gemini Nano 4 unavailable on this device — routes directly to Gemini Cloud; protected notes always ask before sanitized cloud sharing."
+    }
     "ONLY_DEVICE", "ON_DEVICE" -> "Firebase AI Logic ONLY_DEVICE: runs 100% locally on Gemini Nano with zero cloud egress."
     "PREFER_DEVICE" -> "Firebase AI Logic local-first: prefers on-device Gemini Nano; protected notes always ask before sanitized cloud sharing."
     "SANITIZE_CLOUD" -> "Strips sensitive identifiers on-device; protected notes always ask before sanitized cloud sharing."
@@ -908,6 +1113,30 @@ private object ComposerIcons {
         )
     }.build()
 
+    val Camera: ImageVector by lazy {
+        vector("ComposerCamera") {
+            moveTo(3.5f, 8.5f)
+            curveTo(3.5f, 7.7f, 4.2f, 7f, 5f, 7f)
+            lineTo(8f, 7f)
+            lineTo(9.6f, 4.8f)
+            lineTo(14.4f, 4.8f)
+            lineTo(16f, 7f)
+            lineTo(19f, 7f)
+            curveTo(19.8f, 7f, 20.5f, 7.7f, 20.5f, 8.5f)
+            lineTo(20.5f, 18f)
+            curveTo(20.5f, 18.8f, 19.8f, 19.5f, 19f, 19.5f)
+            lineTo(5f, 19.5f)
+            curveTo(4.2f, 19.5f, 3.5f, 18.8f, 3.5f, 18f)
+            close()
+            moveTo(12f, 10f)
+            curveTo(13.8f, 10f, 15.2f, 11.4f, 15.2f, 13.2f)
+            curveTo(15.2f, 15f, 13.8f, 16.4f, 12f, 16.4f)
+            curveTo(10.2f, 16.4f, 8.8f, 15f, 8.8f, 13.2f)
+            curveTo(8.8f, 11.4f, 10.2f, 10f, 12f, 10f)
+            close()
+        }
+    }
+
     val Photo: ImageVector by lazy {
         vector("ComposerPhoto") {
             moveTo(4f, 5f)
@@ -940,6 +1169,21 @@ private object ComposerIcons {
             curveTo(15.3f, 17f, 18f, 14.3f, 18f, 11f)
             moveTo(12f, 17f)
             lineTo(12f, 20.5f)
+        }
+    }
+
+    val LiveWaveform: ImageVector by lazy {
+        vector("ComposerLiveWaveform") {
+            moveTo(4.5f, 9.5f)
+            lineTo(4.5f, 14.5f)
+            moveTo(8.2f, 6.8f)
+            lineTo(8.2f, 17.2f)
+            moveTo(12f, 4.2f)
+            lineTo(12f, 19.8f)
+            moveTo(15.8f, 6.8f)
+            lineTo(15.8f, 17.2f)
+            moveTo(19.5f, 9.5f)
+            lineTo(19.5f, 14.5f)
         }
     }
 

@@ -344,18 +344,44 @@ internal fun VaultLensWorkspaceViewModel.onToggleSyncHubOptInImpl(enabled: Boole
             val acct = container.accountScopeManager.setNormalSyncOptIn(enabled)
             val uid = acct.uid
             if (enabled && !uid.isNullOrBlank()) {
-                container.normalKeyStore.getOrCreateNormalKey(
+                val unlockedKey = container.normalKeyStore.getOrCreateNormalKey(
                     uid = uid,
                     profileId = container.profileId,
                     namespace = container.namespace,
                 )
+                val rowsToPromote = container.db.normalRecordDao()
+                    .listByProfile(container.profileId)
+                    .filter { row ->
+                        row.storageTier == "NORMAL" &&
+                            !row.kind.equals("secret", ignoreCase = true) &&
+                            isCloudAllowedNormalEgressPolicy(row.egressPolicy) &&
+                            row.syncPolicy != SyncPolicy.CIPHERTEXT_OPT_IN.name
+                    }
+                if (rowsToPromote.isNotEmpty()) {
+                    container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                        for (row in rowsToPromote) {
+                            container.db.normalRecordDao().upsert(
+                                row.copy(syncPolicy = SyncPolicy.CIPHERTEXT_OPT_IN.name)
+                            )
+                        }
+                    }
+                }
+                enqueueUnqueuedSyncableNotesLocked(uid, unlockedKey)
             }
         }
+        refreshKnowledgeAndVault()
         refreshSyncState()
         if (enabled) {
             _state.value = _state.value.copy(
                 syncHub = _state.value.syncHub.copy(
-                    lastStatusMessage = "Encrypted Cloud Sync enabled. Tap Sync Now to push & pull records."
+                    lastStatusMessage = "Encrypted Cloud Sync enabled — syncing records..."
+                )
+            )
+            onReconcileSyncPendingImpl()
+        } else {
+            _state.value = _state.value.copy(
+                syncHub = _state.value.syncHub.copy(
+                    lastStatusMessage = "Encrypted Cloud Sync paused."
                 )
             )
         }
@@ -549,6 +575,40 @@ internal fun VaultLensWorkspaceViewModel.onReconcileSyncPendingImpl() {
                     null
                 }
                 if (acct.normalSyncOptIn && unlockedKey.canEncrypt) {
+                    if (remoteGen != null) {
+                        val staleGenPending = container.syncOutbox.list(container.profileId)
+                            .filter { it.state == DurableSyncOutbox.STATE_PENDING }
+                            .mapNotNull { row ->
+                                val op = runCatching { SyncWireCodec.parseOperation(row.wireJson) }.getOrNull()
+                                if (op != null && op.uid == uid && op.generation != remoteGen) op else null
+                            }
+                            .distinctBy { it.recordId }
+                        for (staleOp in staleGenPending) {
+                            if (!staleOp.tombstone) {
+                                val localEntity = container.db.normalRecordDao().getById(container.profileId, staleOp.recordId)
+                                if (localEntity != null) {
+                                    enqueueSyncUpsertIfOptedInLocked(localEntity, generationOverride = remoteGen)
+                                }
+                            } else {
+                                val stubEntity = NormalRecordEntity(
+                                    profileId = container.profileId,
+                                    id = staleOp.recordId,
+                                    revision = (staleOp.localRevision - 1L).coerceAtLeast(0L),
+                                    kind = "note",
+                                    title = "",
+                                    storageTier = "NORMAL",
+                                    egressPolicy = EgressPolicy.APPROVED_CLOUD.name,
+                                    syncPolicy = SyncPolicy.CIPHERTEXT_OPT_IN.name,
+                                    policyVersion = 1L,
+                                    policyEpoch = epoch,
+                                    recordJson = "",
+                                    payloadBytes = 0L,
+                                    updatedAt = Instant.now().toString(),
+                                )
+                                enqueueSyncTombstoneIfOptedInLocked(stubEntity, generationOverride = remoteGen)
+                            }
+                        }
+                    }
                     enqueueUnqueuedSyncableNotesLocked(uid, unlockedKey, generationOverride = remoteGen)
                     if (remoteGen != null) {
                         container.syncOutbox.rebindPendingGeneration(
@@ -905,8 +965,15 @@ internal fun VaultLensWorkspaceViewModel.onResolveSyncConflictImpl(choice: Confl
                                             container.accountScopeManager.currentGeneration() == acctGen
                                     },
                                 )
+                                val wireEntity = if (bumpedEntity.kind.equals("note", ignoreCase = true) ||
+                                    bumpedEntity.kind.equals("chat", ignoreCase = true)
+                                ) {
+                                    bumpedEntity
+                                } else {
+                                    bumpedEntity.copy(kind = "note")
+                                }
                                 container.syncOutbox.enqueueEncryptedUpsert(
-                                    entity = bumpedEntity,
+                                    entity = wireEntity,
                                     uid = uid,
                                     deviceId = getOrCreateSyncDeviceIdLocked(),
                                     generation = acctGen,
@@ -1208,13 +1275,13 @@ internal suspend fun VaultLensWorkspaceViewModel.enqueueSyncUpsertIfOptedInLocke
     generationOverride: Long? = null,
 ) {
     if (!container.syncEngine.syncReleaseEnabled) return
-    if (entity.syncPolicy != SyncPolicy.CIPHERTEXT_OPT_IN.name ||
-        entity.egressPolicy == EgressPolicy.NEVER.name
+    if (entity.storageTier != "NORMAL" ||
+        entity.kind.equals("secret", ignoreCase = true)
     ) {
         return
     }
-    if (!entity.kind.equals("note", ignoreCase = true) &&
-        !entity.kind.equals("chat", ignoreCase = true)
+    if (entity.syncPolicy != SyncPolicy.CIPHERTEXT_OPT_IN.name ||
+        entity.egressPolicy == EgressPolicy.NEVER.name
     ) {
         return
     }
@@ -1245,9 +1312,16 @@ internal suspend fun VaultLensWorkspaceViewModel.enqueueSyncUpsertIfOptedInLocke
     container.syncOutbox.quarantinePendingForRecord(container.profileId, entity.id)
     val baseRev = container.syncOutbox.latestPendingOrUncertainTargetRevision(container.profileId, entity.id)
         ?: loadRemoteRevisionLocked(uid, entity.id)
+    val wireEntity = if (entity.kind.equals("note", ignoreCase = true) ||
+        entity.kind.equals("chat", ignoreCase = true)
+    ) {
+        entity
+    } else {
+        entity.copy(kind = "note")
+    }
     runCatching {
         container.syncOutbox.enqueueEncryptedUpsert(
-            entity = entity,
+            entity = wireEntity,
             uid = uid,
             deviceId = deviceId,
             generation = wireGen,
@@ -1316,12 +1390,16 @@ internal suspend fun VaultLensWorkspaceViewModel.enqueueUnqueuedSyncableNotesLoc
     val activeRecordIds = existingOutbox
         .filter {
             it.state == DurableSyncOutbox.STATE_PENDING ||
-                it.state == DurableSyncOutbox.STATE_UNCERTAIN
+                it.state == DurableSyncOutbox.STATE_UNCERTAIN ||
+                it.state == DurableSyncOutbox.STATE_CONFLICT
         }
         .mapTo(HashSet()) { it.recordId }
     val normalRows = container.db.normalRecordDao().listByProfile(container.profileId)
     for (row in normalRows) {
         if (row.id in activeRecordIds) continue
+        if (row.storageTier != "NORMAL" || row.kind.equals("secret", ignoreCase = true)) {
+            continue
+        }
         if (row.syncPolicy != SyncPolicy.CIPHERTEXT_OPT_IN.name ||
             row.egressPolicy == EgressPolicy.NEVER.name
         ) {

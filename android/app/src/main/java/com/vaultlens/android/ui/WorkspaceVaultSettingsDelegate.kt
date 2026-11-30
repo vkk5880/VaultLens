@@ -14,6 +14,7 @@ import com.vaultlens.core.ai.ChatTurnRequest
 import com.vaultlens.core.ai.ComposerMode
 import com.vaultlens.core.ai.ExecutionTrace
 import com.vaultlens.core.ai.HybridChatOrchestrator
+import com.vaultlens.core.ai.LiveSessionState
 import com.vaultlens.core.ai.LocalImageInput
 import com.vaultlens.core.ai.LocalRequestClassifier
 import com.vaultlens.core.ai.NanoReadinessState
@@ -1256,7 +1257,7 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshAllStates() {
 internal fun VaultLensWorkspaceViewModel.buildPrivacyAuditSummary(strict: Boolean, epoch: Long): String = if (strict) {
     "Device Only Shield (Policy v$epoch) — Zero cloud egress"
 } else {
-    "Hybrid Online (Policy v$epoch) — Approval gated"
+    "Hybrid Online (Policy v$epoch) — Auto Cloud ready"
 }
 
 internal fun VaultLensWorkspaceViewModel.refreshPrivacyHeaders(status: String? = null) {
@@ -1269,14 +1270,13 @@ internal fun VaultLensWorkspaceViewModel.refreshPrivacyHeaders(status: String? =
     val syncAvailable = container.syncEngine.syncReleaseEnabled
     val syncEnabled = acct.normalSyncOptIn && syncAvailable
     val cur = _state.value
-    val nextModes = buildComposerModes(strict, cur.vault.isUnlocked)
+    val nextModes = buildComposerModes(strict, cur.vault.isUnlocked, cur.chat.nanoReady)
     val nextSelectedModeId = when {
         nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false ->
             cur.chat.selectedModeId
         strict || cur.vault.isUnlocked ->
             nextModes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
                 ?: nextModes.first().id
-        !cur.chat.nanoReady -> "PREFER_CLOUD"
         else -> "AUTO"
     }
     val updated = cur.copy(
@@ -1288,6 +1288,7 @@ internal fun VaultLensWorkspaceViewModel.refreshPrivacyHeaders(status: String? =
                 composerModes = nextModes,
                 selectedModeId = nextSelectedModeId,
                 speechGateEnabled = speechReady,
+                isLiveVoiceEnabled = container.liveVoiceSessionController.liveGateEnabled,
                 signedInEmail = acct.accountLabel,
                 statusAnnouncement = status ?: cur.chat.statusAnnouncement,
             ),
@@ -1300,13 +1301,18 @@ internal fun VaultLensWorkspaceViewModel.refreshPrivacyHeaders(status: String? =
         ),
         settings = cur.settings.copy(
             isDeviceOnly = strict,
+            nanoReady = cur.chat.nanoReady,
             isStrictPending = isPending,
             speechGateEnabled = speechReady,
             speechGateReason = buildSpeechGateReason(speechReady),
             groundingGateEnabled = container.groundedCloudAdapter.groundingGateEnabled,
             groundingGateReason = buildGroundingGateReason(strict),
+            urlContextGateEnabled = container.groundedCloudAdapter.urlContextGateEnabled,
+            urlContextGateReason = buildUrlContextGateReason(strict),
             liveGateEnabled = container.liveVoiceSessionController.liveGateEnabled,
             liveGateReason = buildLiveGateReason(strict),
+            selectedCloudModelId = cur.chat.selectedCloudModelId,
+            cloudModelChoices = cur.chat.cloudModelChoices,
             isSyncAvailable = syncAvailable,
             isSyncEnabled = syncEnabled && !strict,
             isSyncReadyToToggle = acct.isSignedIn,
@@ -1524,9 +1530,15 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshSyncState() {
             remoteSnippet = "Remote cloud record updated concurrently",
         )
     }
+    val nextModes = buildComposerModes(cur.chat.isDeviceOnly, cur.vault.isUnlocked, cur.chat.nanoReady)
     val updated = cur.copy(
-        chat = cur.chat.copy(
-            signedInEmail = acct.accountLabel,
+        chat = syncChatDerivedFields(
+            cur.chat.copy(
+                composerModes = nextModes,
+                isLiveVoiceEnabled = container.liveVoiceSessionController.liveGateEnabled,
+                signedInEmail = acct.accountLabel,
+            ),
+            isVaultUnlocked = cur.vault.isUnlocked,
         ),
         syncHub = cur.syncHub.copy(
             signedInAccountEmail = acct.accountLabel,
@@ -1539,14 +1551,19 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshSyncState() {
             activeConflicts = conflicts,
         ),
         settings = cur.settings.copy(
+            nanoReady = cur.chat.nanoReady,
             isSyncAvailable = syncAvailable,
             isSyncEnabled = syncEnabled && !cur.settings.isDeviceOnly,
             isSyncReadyToToggle = acct.isSignedIn,
             syncGateReason = buildSyncGateReason(cur.settings.isDeviceOnly),
             groundingGateEnabled = container.groundedCloudAdapter.groundingGateEnabled,
             groundingGateReason = buildGroundingGateReason(cur.settings.isDeviceOnly),
+            urlContextGateEnabled = container.groundedCloudAdapter.urlContextGateEnabled,
+            urlContextGateReason = buildUrlContextGateReason(cur.settings.isDeviceOnly),
             liveGateEnabled = container.liveVoiceSessionController.liveGateEnabled,
             liveGateReason = buildLiveGateReason(cur.settings.isDeviceOnly),
+            selectedCloudModelId = cur.chat.selectedCloudModelId,
+            cloudModelChoices = cur.chat.cloudModelChoices,
         ),
     )
     _state.value = updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
@@ -1558,13 +1575,32 @@ internal fun VaultLensWorkspaceViewModel.applyNanoState(nano: NanoReadinessState
         NanoReadinessState.Ready -> Triple(NanoUiStatus.READY, "Ready Offline", "Gemini Nano AICore ready.")
         NanoReadinessState.Downloadable -> Triple(NanoUiStatus.DOWNLOADABLE, "Downloadable", "AICore model can be downloaded.")
         is NanoReadinessState.Downloading -> Triple(NanoUiStatus.DOWNLOADING, "Downloading...", "Downloading on-device model.")
-        is NanoReadinessState.Error -> Triple(NanoUiStatus.UNSUPPORTED, "Unavailable (${nano.code.name})", "Local FTS5 + approved Cloud Hybrid available.")
-        NanoReadinessState.Unsupported -> Triple(NanoUiStatus.UNSUPPORTED, "Unsupported on device", "Local FTS5 + approved Cloud Hybrid available.")
+        is NanoReadinessState.Error -> Triple(NanoUiStatus.UNSUPPORTED, "Unavailable (${nano.code.name})", "Auto Cloud + Local FTS5 search active.")
+        NanoReadinessState.Unsupported -> Triple(NanoUiStatus.UNSUPPORTED, "Unsupported on device", "Auto Cloud + Local FTS5 search active.")
     }
     val cur = _state.value
+    val nextModes = buildComposerModes(cur.chat.isDeviceOnly, cur.vault.isUnlocked, ready)
+    val nextSelectedMode = if (!ready &&
+        !cur.chat.isDeviceOnly &&
+        !cur.vault.isUnlocked &&
+        cur.chat.selectedModeId in setOf("ONLY_DEVICE", "ON_DEVICE", "PREFER_DEVICE")
+    ) {
+        "AUTO"
+    } else {
+        nextModes.firstOrNull { it.id == cur.chat.selectedModeId && !it.isLocked }?.id
+            ?: nextModes.firstOrNull { !it.isLocked }?.id
+            ?: nextModes.first().id
+    }
+    if (cur.chat.activeChatId.isNotBlank() && nextSelectedMode != cur.chat.selectedModeId) {
+        threadSelectedModeByChatId[cur.chat.activeChatId] = nextSelectedMode
+    }
     val updated = cur.copy(
         chat = syncChatDerivedFields(
-            cur.chat.copy(nanoReady = ready),
+            cur.chat.copy(
+                nanoReady = ready,
+                composerModes = nextModes,
+                selectedModeId = nextSelectedMode,
+            ),
             isVaultUnlocked = cur.vault.isUnlocked,
         ),
         nanoSetup = NanoSetupUiState(
@@ -1573,11 +1609,62 @@ internal fun VaultLensWorkspaceViewModel.applyNanoState(nano: NanoReadinessState
             totalBytes = (nano as? NanoReadinessState.Downloading)?.totalBytes ?: 0L,
             detailMessage = detail,
         ),
-        settings = cur.settings.copy(nanoStatusLabel = label),
+        settings = cur.settings.copy(
+            nanoStatusLabel = label,
+            nanoReady = ready,
+        ),
     )
     _state.value = updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
+    if (!ready && _state.value.chat.isDeviceOnly) {
+        onToggleDeviceOnlyImpl(false)
+    }
 }
 
+internal fun VaultLensWorkspaceViewModel.onToggleGroundingSettingImpl(enabled: Boolean) {
+    recordUserActivity()
+    container.groundedCloudAdapter.groundingGateEnabled = enabled
+    refreshPrivacyHeaders(
+        status = if (enabled) {
+            "Google Search grounding enabled."
+        } else {
+            "Google Search grounding disabled."
+        },
+    )
+}
+
+internal fun VaultLensWorkspaceViewModel.onToggleUrlContextSettingImpl(enabled: Boolean) {
+    recordUserActivity()
+    container.groundedCloudAdapter.urlContextGateEnabled = enabled
+    refreshPrivacyHeaders(
+        status = if (enabled) {
+            "URL Context grounding enabled."
+        } else {
+            "URL Context grounding disabled."
+        },
+    )
+}
+
+internal fun VaultLensWorkspaceViewModel.onToggleLiveVoiceSettingImpl(enabled: Boolean) {
+    recordUserActivity()
+    container.liveVoiceSessionController.liveGateEnabled = enabled
+    if (!enabled && container.liveVoiceSessionController.state.value in setOf(
+            LiveSessionState.CONSENT,
+            LiveSessionState.CONNECTING,
+            LiveSessionState.ACTIVE,
+        )
+    ) {
+        viewModelScope.launch {
+            runCatching { container.liveVoiceSessionController.stop() }
+        }
+    }
+    refreshPrivacyHeaders(
+        status = if (enabled) {
+            "Gemini Live Voice enabled."
+        } else {
+            "Gemini Live Voice disabled."
+        },
+    )
+}
 
 internal fun VaultLensWorkspaceViewModel.buildSpeechGateReason(speechReady: Boolean): String = if (speechReady) {
     "On-device voice dictation ready"
@@ -1587,20 +1674,29 @@ internal fun VaultLensWorkspaceViewModel.buildSpeechGateReason(speechReady: Bool
 
 internal fun VaultLensWorkspaceViewModel.buildGroundingGateReason(strictDeviceOnly: Boolean): String = when {
     !container.groundedCloudAdapter.groundingGateEnabled ->
-        "Grounded search unavailable (Firebase not configured)"
+        "Google Search grounding disabled"
     strictDeviceOnly ->
         "Paused while Device Only Shield is active"
     else ->
-        "Google Search Grounding ready (approval-gated)"
+        "Active — Google Search grounding ready in Hybrid Online"
+}
+
+internal fun VaultLensWorkspaceViewModel.buildUrlContextGateReason(strictDeviceOnly: Boolean): String = when {
+    !container.groundedCloudAdapter.urlContextGateEnabled ->
+        "URL Context grounding disabled"
+    strictDeviceOnly ->
+        "Paused while Device Only Shield is active"
+    else ->
+        "Active — URL Context grounding ready in Hybrid Online"
 }
 
 internal fun VaultLensWorkspaceViewModel.buildLiveGateReason(strictDeviceOnly: Boolean): String = when {
     !container.liveVoiceSessionController.liveGateEnabled ->
-        "Live voice session unavailable (Firebase not configured)"
+        "Gemini Live Voice disabled"
     strictDeviceOnly ->
         "Paused while Device Only Shield is active"
     else ->
-        "Live voice session ready (approval-gated)"
+        "Active — Gemini Live Voice ready in Hybrid Online"
 }
 
 internal fun VaultLensWorkspaceViewModel.buildSyncGateReason(strictDeviceOnly: Boolean): String {
@@ -1632,6 +1728,7 @@ internal fun VaultLensWorkspaceViewModel.syncFirstTimeSetupState(base: Workspace
     }
     return base.firstTimeSetup.copy(
         isDeviceOnly = strict,
+        nanoReady = base.chat.nanoReady,
         isVaultInitialized = base.vault.isVaultInitialized,
         isVaultUnlocked = base.vault.isUnlocked,
         nanoStatusLabel = base.settings.nanoStatusLabel,

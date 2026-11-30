@@ -89,13 +89,18 @@ object PublicQuestionGuard {
         if (
             URL_USERINFO_REGEX.containsMatchIn(value) ||
             URL_USERINFO_REGEX.containsMatchIn(normalized) ||
-            URL_QUERY_OR_FRAGMENT_REGEX.containsMatchIn(value) ||
-            URL_QUERY_OR_FRAGMENT_REGEX.containsMatchIn(normalized) ||
             PRIVATE_OR_CLEARTEXT_URL_REGEX.containsMatchIn(value) ||
             PRIVATE_OR_CLEARTEXT_URL_REGEX.containsMatchIn(normalized) ||
-            (!allowPublicHttpsUrls && (ANY_URL_REGEX.containsMatchIn(value) || ANY_URL_REGEX.containsMatchIn(normalized)))
+            (
+                !allowPublicHttpsUrls && (
+                    URL_QUERY_OR_FRAGMENT_REGEX.containsMatchIn(value) ||
+                        URL_QUERY_OR_FRAGMENT_REGEX.containsMatchIn(normalized) ||
+                        ANY_URL_REGEX.containsMatchIn(value) ||
+                        ANY_URL_REGEX.containsMatchIn(normalized)
+                )
+            )
         ) {
-            return "Remove private, unencrypted, or parameterized links before sending to the cloud."
+            return "Remove private, unencrypted, or credential-bearing links before sending to the cloud."
         }
 
         if (omissions.size > MAX_OMISSIONS || omissions.any { it.length > MAX_OMISSION_CHARS }) {

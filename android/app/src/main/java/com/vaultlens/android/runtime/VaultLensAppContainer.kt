@@ -14,7 +14,6 @@ import com.vaultlens.core.ai.HybridInferenceAdapter
 import com.vaultlens.core.ai.LiveVoiceSessionController
 import com.vaultlens.core.ai.NanoReadinessManager
 import com.vaultlens.core.ai.RemoteRoutingConfigManager
-import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.SyncPolicy
 import com.vaultlens.core.crypto.KeyUsageBudget
 import com.vaultlens.core.crypto.VaultCipher
@@ -41,6 +40,7 @@ import com.vaultlens.core.sync.SyncEngine
 import com.vaultlens.core.tools.BoundedToolRegistry
 import com.vaultlens.core.tools.DocumentIngestor
 import com.vaultlens.core.tools.speech.AndroidSpeechRecognizerPort
+import com.vaultlens.core.tools.speech.LocalTtsController
 import com.vaultlens.core.tools.speech.OfflineSpeechController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -147,6 +147,7 @@ class VaultLensAppContainer(
         broker = broker,
         port = FirebaseGroundedSearchPort,
         groundingGateEnabled = hasFirebaseConfig,
+        urlContextGateEnabled = hasFirebaseConfig,
     )
     val liveVoiceSessionController = LiveVoiceSessionController(
         broker = broker,
@@ -187,11 +188,15 @@ class VaultLensAppContainer(
                 val row = db.normalRecordDao().getById(targetProfileId, targetRecordId)
                 row != null &&
                     row.storageTier == "NORMAL" &&
-                    row.egressPolicy == EgressPolicy.APPROVED_CLOUD.name &&
+                    !row.kind.equals("secret", ignoreCase = true) &&
                     row.syncPolicy == SyncPolicy.CIPHERTEXT_OPT_IN.name
             }
         },
     )
+
+    val localTtsController: LocalTtsController by lazy {
+        LocalTtsController(appContext)
+    }
 
     val offlineSpeechController = OfflineSpeechController(
         port = AndroidSpeechRecognizerPort(

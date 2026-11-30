@@ -60,7 +60,7 @@ import com.vaultlens.core.ui.theme.LocalTrustColors
 data class FirstTimeSetupUiState(
     val isOpen: Boolean = false,
     val currentStep: Int = 0, // 0 = Privacy & AI Routing, 1 = Protected Vault, 2 = Gemini Nano 4 & Google Sync
-    val isDeviceOnly: Boolean = true,
+    val isDeviceOnly: Boolean = false,
     val isVaultInitialized: Boolean = false,
     val isVaultUnlocked: Boolean = false,
     val nanoStatusLabel: String = "Checking...",
@@ -69,6 +69,7 @@ data class FirstTimeSetupUiState(
     val isSyncEnabled: Boolean = false,
     val isSyncAvailable: Boolean = false,
     val vaultSetupMessage: String? = null,
+    val nanoReady: Boolean = false,
 )
 
 /**
@@ -210,6 +211,7 @@ fun FirstTimeSetupDialog(
                         when (activeStep) {
                             0 -> PrivacyRoutingStepContent(
                                 isDeviceOnly = state.isDeviceOnly,
+                                nanoReady = state.nanoReady,
                                 onToggleDeviceOnly = onToggleDeviceOnly,
                             )
                             1 -> ProtectedVaultStepContent(
@@ -290,9 +292,11 @@ fun FirstTimeSetupDialog(
 @Composable
 private fun PrivacyRoutingStepContent(
     isDeviceOnly: Boolean,
+    nanoReady: Boolean = false,
     onToggleDeviceOnly: (Boolean) -> Unit,
 ) {
     val trust = LocalTrustColors.current
+    val deviceOnlyEnabled = nanoReady || isDeviceOnly
 
     Text(
         text = "Privacy & Firebase AI Routing",
@@ -306,27 +310,37 @@ private fun PrivacyRoutingStepContent(
     )
 
     RoutingOptionCard(
-        title = "Device Only Shield",
-        subtitle = "Strict local RAG and on-device inference only. Zero cloud network calls.",
-        badgeLabel = "Strict Local · Zero Cloud",
-        selected = isDeviceOnly,
-        accentFg = trust.deviceOnlyAmber,
-        accentBg = trust.deviceOnlyContainer,
-        accentBorder = trust.deviceOnlyBorder,
-        testTag = "setup_wizard_mode_device_only",
-        onClick = { onToggleDeviceOnly(true) },
-    )
-
-    RoutingOptionCard(
-        title = "Hybrid Online (Firebase AI Logic)",
+        title = "Hybrid Online — Auto (Recommended)",
         subtitle = "Local RAG for protected notes + Gemini Cloud via Firebase AI Logic for allowed notes.",
         badgeLabel = "Hybrid · Policy Brokered",
         selected = !isDeviceOnly,
+        enabled = true,
         accentFg = trust.approvedCloudSky,
         accentBg = trust.approvedCloudContainer,
         accentBorder = trust.approvedCloudBorder,
         testTag = "setup_wizard_mode_hybrid_online",
         onClick = { onToggleDeviceOnly(false) },
+    )
+
+    RoutingOptionCard(
+        title = "Device Only Shield",
+        subtitle = if (!nanoReady) {
+            "Unavailable — Gemini Nano 4 is not supported on this device (automatically routes to Cloud)"
+        } else {
+            "Strict local RAG and on-device inference only. Zero cloud network calls."
+        },
+        badgeLabel = if (nanoReady) "Strict Local · Zero Cloud" else "Nano 4 Unavailable",
+        selected = isDeviceOnly,
+        enabled = deviceOnlyEnabled,
+        accentFg = if (deviceOnlyEnabled) trust.deviceOnlyAmber else trust.mutedMetadata,
+        accentBg = if (deviceOnlyEnabled) trust.deviceOnlyContainer else trust.surfaceContainerLow,
+        accentBorder = if (deviceOnlyEnabled) trust.deviceOnlyBorder else trust.outlineSubtle,
+        testTag = "setup_wizard_mode_device_only",
+        onClick = {
+            if (deviceOnlyEnabled) {
+                onToggleDeviceOnly(true)
+            }
+        },
     )
 }
 
@@ -340,13 +354,18 @@ private fun RoutingOptionCard(
     accentBg: Color,
     accentBorder: Color,
     testTag: String,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val trust = LocalTrustColors.current
     Card(
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(
-            containerColor = if (selected) accentBg else trust.surfaceContainer,
+            containerColor = when {
+                selected -> accentBg
+                !enabled -> trust.surfaceContainerLow
+                else -> trust.surfaceContainer
+            },
         ),
         border = BorderStroke(
             width = if (selected) 2.dp else 1.dp,
@@ -356,6 +375,7 @@ private fun RoutingOptionCard(
             .fillMaxWidth()
             .selectable(
                 selected = selected,
+                enabled = enabled,
                 onClick = onClick,
                 role = Role.RadioButton,
             )
@@ -370,6 +390,7 @@ private fun RoutingOptionCard(
         ) {
             RadioButton(
                 selected = selected,
+                enabled = enabled,
                 onClick = null,
             )
             Column(
@@ -379,7 +400,7 @@ private fun RoutingOptionCard(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
-                    color = trust.primaryInk,
+                    color = if (enabled) trust.primaryInk else trust.mutedMetadata,
                 )
                 Surface(
                     shape = MaterialTheme.shapes.extraSmall,

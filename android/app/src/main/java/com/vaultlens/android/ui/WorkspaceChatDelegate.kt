@@ -14,6 +14,7 @@ import com.vaultlens.core.ai.ChatTurnRequest
 import com.vaultlens.core.ai.ComposerMode
 import com.vaultlens.core.ai.ExecutionTrace
 import com.vaultlens.core.ai.HybridChatOrchestrator
+import com.vaultlens.core.ai.LiveSessionState
 import com.vaultlens.core.ai.LocalImageInput
 import com.vaultlens.core.ai.LocalRequestClassifier
 import com.vaultlens.core.ai.NanoReadinessState
@@ -464,15 +465,14 @@ internal fun VaultLensWorkspaceViewModel.restoreModeForThread(
     val desired = threadSelectedModeByChatId[chatId]
     if (desired != null) {
         modes.firstOrNull { it.id == desired && !it.isLocked }?.id?.let { return it }
-        if (!isDeviceOnly && !isVaultUnlocked && desired == ComposerMode.AUTO.name) {
-            val mapped = if (nanoReady) "PREFER_DEVICE" else "CLOUD_FAST"
-            modes.firstOrNull { it.id == mapped && !it.isLocked }?.id?.let { return it }
+        if (!isDeviceOnly && !isVaultUnlocked && desired in setOf("ONLY_DEVICE", "PREFER_DEVICE") && !nanoReady) {
+            modes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id?.let { return it }
         }
     }
     return modes.firstOrNull { it.id == fallbackModeId && !it.isLocked }?.id
         ?: modes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
         ?: modes.firstOrNull { !it.isLocked }?.id
-        ?: "PREFER_DEVICE"
+        ?: "AUTO"
 }
 
 internal fun VaultLensWorkspaceViewModel.abortActiveGenerationForThreadSwitch(dropCancelledTurn: Boolean = false) {
@@ -676,6 +676,22 @@ internal fun VaultLensWorkspaceViewModel.rebindCachedThreadTurns(chatId: String,
 internal fun VaultLensWorkspaceViewModel.onSelectComposerModeImpl(modeId: String) {
     val cur = _state.value
     val chat = cur.chat
+    if (modeId in setOf("ONLY_DEVICE", "ON_DEVICE") && !chat.nanoReady && !cur.vault.isUnlocked) {
+        val autoMode = chat.composerModes.firstOrNull { it.id == "AUTO" && !it.isLocked }?.id ?: "AUTO"
+        if (chat.activeChatId.isNotBlank()) {
+            threadSelectedModeByChatId[chat.activeChatId] = autoMode
+        }
+        _state.value = cur.copy(
+            chat = syncChatDerivedFields(
+                chat.copy(
+                    selectedModeId = autoMode,
+                    lockedModeExplanation = "Gemini Nano 4 is not supported on this device — Auto mode routes directly to Cloud.",
+                ),
+                isVaultUnlocked = cur.vault.isUnlocked,
+            )
+        )
+        return
+    }
     val option = chat.composerModes.firstOrNull { it.id == modeId } ?: return
     if (option.isLocked) {
         _state.value = cur.copy(
@@ -704,12 +720,47 @@ internal fun VaultLensWorkspaceViewModel.onSelectCloudModelImpl(modelId: String?
     recordUserActivity()
     val cur = _state.value
     val normalizedModelId = modelId?.trim()?.takeIf { it.isNotEmpty() }
+    val currentMode = cur.chat.selectedModeId
+    val nextModeId = if (!cur.chat.isDeviceOnly &&
+        !cur.vault.isUnlocked &&
+        currentMode in setOf("ONLY_DEVICE", "ON_DEVICE")
+    ) {
+        if (normalizedModelId != null) "PREFER_CLOUD" else "AUTO"
+    } else {
+        currentMode
+    }
+    if (cur.chat.activeChatId.isNotBlank() && nextModeId != currentMode) {
+        threadSelectedModeByChatId[cur.chat.activeChatId] = nextModeId
+    }
     _state.value = cur.copy(
         chat = syncChatDerivedFields(
-            cur.chat.copy(selectedCloudModelId = normalizedModelId),
+            cur.chat.copy(
+                selectedModeId = nextModeId,
+                selectedCloudModelId = normalizedModelId,
+                lockedModeExplanation = null,
+            ),
             isVaultUnlocked = cur.vault.isUnlocked,
-        )
+        ),
+        settings = cur.settings.copy(
+            selectedCloudModelId = normalizedModelId,
+        ),
     )
+}
+
+internal fun VaultLensWorkspaceViewModel.onToggleAttachmentScanModeImpl(scanBeforeSend: Boolean) {
+    recordUserActivity()
+    _state.update { cur ->
+        cur.copy(
+            chat = cur.chat.copy(
+                scanBeforeCloudSend = scanBeforeSend,
+                statusAnnouncement = if (scanBeforeSend) {
+                    "Attachments will be scanned & redacted before Cloud send."
+                } else {
+                    "Attachments will be sent directly without scan."
+                },
+            ),
+        )
+    }
 }
 
 internal fun mapSelectedModeToComposerMode(selectedModeId: String): ComposerMode = when (selectedModeId) {
@@ -741,11 +792,14 @@ internal fun resolveDisplayModelShortLabel(
     isVaultUnlocked: Boolean,
     selectedModeId: String,
     selectedCloudModelId: String?,
+    nanoReady: Boolean = false,
 ): String {
     val base = resolveActiveModelShortLabel(
         isDeviceOnly = isDeviceOnly,
         isVaultUnlocked = isVaultUnlocked,
         selectedModeId = selectedModeId,
+        selectedCloudModelId = selectedCloudModelId,
+        nanoReady = nanoReady,
     )
     val subModel = selectedCloudModelId?.trim()?.takeIf { it.isNotEmpty() } ?: return base
     val isCloudMode = !isDeviceOnly &&
@@ -753,7 +807,12 @@ internal fun resolveDisplayModelShortLabel(
         selectedModeId in setOf("PREFER_CLOUD", "CLOUD_ONLY", "CLOUD_FAST", "CLOUD_PRO", "SANITIZE_CLOUD", "AUTO")
     if (!isCloudMode) return base
     val cleanSubModel = subModel.removePrefix("models/")
-    return if (base.contains(cleanSubModel, ignoreCase = true)) base else "$base · $cleanSubModel"
+    val formattedSub = VaultLensWorkspaceViewModel.formatCloudModelShortName(cleanSubModel) ?: cleanSubModel
+    return if (base.contains(formattedSub, ignoreCase = true) || base.contains(cleanSubModel, ignoreCase = true)) {
+        base
+    } else {
+        "$base · $formattedSub"
+    }
 }
 
 internal fun VaultLensWorkspaceViewModel.dismissModeExplanationImpl() {
@@ -761,9 +820,29 @@ internal fun VaultLensWorkspaceViewModel.dismissModeExplanationImpl() {
 }
 
 internal fun VaultLensWorkspaceViewModel.onToggleDeviceOnlyImpl(enabled: Boolean) {
+    if (enabled && !_state.value.chat.nanoReady) {
+        val unavailableMsg = "On-Device Only is unavailable because Gemini Nano 4 is not supported on this device."
+        _state.update { cur ->
+            cur.copy(
+                chat = cur.chat.copy(statusAnnouncement = unavailableMsg),
+                settings = cur.settings.copy(recentActionStatus = unavailableMsg),
+            )
+        }
+        return
+    }
     viewModelScope.launch {
         deviceOnlyToggleMutex.withLock {
             if (enabled) {
+                if (!_state.value.chat.nanoReady) {
+                    val unavailableMsg = "On-Device Only is unavailable because Gemini Nano 4 is not supported on this device."
+                    _state.update { cur ->
+                        cur.copy(
+                            chat = cur.chat.copy(statusAnnouncement = unavailableMsg),
+                            settings = cur.settings.copy(recentActionStatus = unavailableMsg),
+                        )
+                    }
+                    return@withLock
+                }
                 withContext(Dispatchers.IO) {
                     val oldEpoch = container.epochStore.epoch.value
                     container.broker.enterStrict(container.profileId)
@@ -810,18 +889,14 @@ internal fun VaultLensWorkspaceViewModel.onToggleDeviceOnlyImpl(enabled: Boolean
                         }
                         val latestBeforeHeader = _state.value
                         if (!latestBeforeHeader.vault.isUnlocked &&
-                            !latestBeforeHeader.chat.nanoReady &&
-                            preSwitchModeId in setOf("AUTO", "PREFER_DEVICE")
+                            preSwitchModeId in setOf("ONLY_DEVICE", "PREFER_DEVICE", "ON_DEVICE")
                         ) {
-                            val fallbackCloudMode = latestBeforeHeader.chat.composerModes
-                                .firstOrNull { it.id in listOf("PREFER_CLOUD", "CLOUD_FAST", "CLOUD_ONLY") }
-                                ?.id ?: "PREFER_CLOUD"
                             val activeId = latestBeforeHeader.chat.activeChatId
                             if (activeId.isNotBlank()) {
-                                threadSelectedModeByChatId[activeId] = fallbackCloudMode
+                                threadSelectedModeByChatId[activeId] = "AUTO"
                             }
                             _state.value = latestBeforeHeader.copy(
-                                chat = latestBeforeHeader.chat.copy(selectedModeId = fallbackCloudMode)
+                                chat = latestBeforeHeader.chat.copy(selectedModeId = "AUTO")
                             )
                         }
                         refreshPrivacyHeaders(status = "Hybrid Online enabled.")
@@ -877,6 +952,16 @@ internal fun formatProtectedPreviewPrompt(
     return "$contextBlock\n\n$userPrompt"
 }
 
+internal fun formatScopedDocumentCloudExcerpt(
+    doc: LoadedCanonicalRecord?,
+    basePrompt: String,
+    maxExcerptChars: Int = 2800,
+): String {
+    if (doc == null || doc.rawText.isBlank()) return basePrompt
+    val bounded = doc.rawText.trim().take(maxExcerptChars)
+    return "[Selected Document: ${doc.title} (${doc.kind})]\n$bounded\n\n$basePrompt"
+}
+
 internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
     recordUserActivity()
     if (_state.value.chat.isDictating || dictationActive || dictationAwaitingFinal) {
@@ -901,8 +986,11 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
     val selectedModeId = currentChat.selectedModeId
     val selectedCloudModelId = currentChat.selectedCloudModelId
     val mode = mapSelectedModeToComposerMode(selectedModeId)
+    val vaultUnlockedAtSend = currentChat.isVaultUnlocked || _state.value.vault.isUnlocked
     val isLocalOnlyPath = currentChat.isDeviceOnly ||
-        selectedModeId in setOf("ONLY_DEVICE", "ON_DEVICE", "PREFER_DEVICE")
+        vaultUnlockedAtSend ||
+        (selectedModeId in setOf("ONLY_DEVICE", "ON_DEVICE") && currentChat.nanoReady) ||
+        (selectedModeId == "PREFER_DEVICE" && currentChat.nanoReady)
 
     val capturedPendingImageName = _state.value.pendingImageName
     val attachedImg = pendingImageInput
@@ -910,17 +998,16 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
         currentChat.pendingAttachments.any { it.tierLabel == "VAULT" }
     val capturedScopedSourceId = scopedContextSourceRecordId
     val capturedScopedIsVault = scopedContextIsVault
-    val capturedScopedForbidsPublic = scopedContextForbidsPublicEgress
 
     val chatId = currentChat.activeChatId.ifBlank { UUID.randomUUID().toString() }
     deletedChatIds.remove(chatId)
     threadSelectedModeByChatId[chatId] = selectedModeId
 
     val syncProtectedForCloud = !isLocalOnlyPath && (
-        capturedScopedIsVault ||
-            capturedScopedForbidsPublic ||
-            hasVaultAttachment ||
-            selectedModeId == "SANITIZE_CLOUD"
+        selectedModeId == "SANITIZE_CLOUD" ||
+            (currentChat.scanBeforeCloudSend && (hasAttachmentOrScope || capturedScopedSourceId != null)) ||
+            capturedScopedIsVault ||
+            hasVaultAttachment
         )
     if (syncProtectedForCloud) {
         pendingCloudImageInput = attachedImg?.takeIf { !it.isPrivateOrVault }
@@ -934,17 +1021,34 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
             requestedMode = mode,
             attachedImageNameOverride = capturedPendingImageName,
         )
-        if (rawPrompt.isNotEmpty()) {
+        if (capturedScopedSourceId != null || rawPrompt.isNotEmpty()) {
             activeSendJob = viewModelScope.launch {
-                val tiered = withContext(Dispatchers.IO) {
-                    retrieveTieredRagContext(rawPrompt)
+                val (scopedDoc, tiered) = withContext(Dispatchers.IO) {
+                    val epoch = container.epochStore.epoch.value
+                    val vAccess = container.vaultSession.currentAccess(epoch)
+                    val doc = capturedScopedSourceId?.let { id ->
+                        loadCanonicalRecordTextAndKind(id, epoch, vAccess)
+                    }
+                    val rag = if (rawPrompt.isNotEmpty()) {
+                        retrieveTieredRagContext(rawPrompt)
+                    } else {
+                        TieredRagRetrieval()
+                    }
+                    doc to rag
                 }
-                if (tiered.protectedEvidence.isNotEmpty() &&
+                val enrichedPreview = when {
+                    scopedDoc != null && scopedDoc.rawText.isNotBlank() ->
+                        formatScopedDocumentCloudExcerpt(scopedDoc, prompt)
+                    tiered.protectedEvidence.isNotEmpty() ->
+                        formatProtectedPreviewPrompt(prompt, tiered.protectedEvidence)
+                    else -> null
+                }
+                if (enrichedPreview != null &&
                     _state.value.pendingConsent.isOpen &&
                     !_state.value.pendingConsent.requiresFreshApprovalAfterEdit
                 ) {
                     openSanitizeConsentPreviewInternal(
-                        rawPromptOverride = formatProtectedPreviewPrompt(prompt, tiered.protectedEvidence),
+                        rawPromptOverride = enrichedPreview,
                         originalQuestionOverride = prompt,
                         requestedMode = mode,
                         attachedImageNameOverride = capturedPendingImageName,
@@ -965,7 +1069,7 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
         citations = emptyList(),
         attachedImageLabel = capturedPendingImageName,
     )
-    val vaultAccessFuture = _state.value.vault.isUnlocked
+    val vaultAccessFuture = vaultUnlockedAtSend
     val activeThread = currentChat.threads.firstOrNull { it.chatId == chatId }
     val isVaultThread = activeThread?.isVault == true ||
         (isLocalOnlyPath && vaultAccessFuture && _state.value.currentDestination == TopLevelDestination.VAULT) ||
@@ -1016,7 +1120,6 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
             hasVaultAttachment,
         publicEligible = !currentChat.isDeviceOnly &&
             !capturedScopedIsVault &&
-            !capturedScopedForbidsPublic &&
             !hasVaultAttachment,
         exactApproval = false,
         fallbackVerified = false,
@@ -1052,7 +1155,7 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
                 statusAnnouncement = if (isLocalOnlyPath) {
                     "Running local route & retrieval..."
                 } else {
-                    "Dispatching to ${resolveDisplayModelShortLabel(false, false, selectedModeId, selectedCloudModelId)}..."
+                    "Dispatching to ${resolveDisplayModelShortLabel(false, false, selectedModeId, selectedCloudModelId, currentChat.nanoReady)}..."
                 },
             ),
             isVaultUnlocked = vaultAccessFuture,
@@ -1066,33 +1169,45 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
         }
         val epochNow = container.epochStore.epoch.value
         val access = container.vaultSession.currentAccess(epochNow)
-        val (dbScopedVault, dbScopedForbidsPublic) = if (capturedScopedSourceId != null) {
+        val (dbScopedVault, scopedNormalDoc) = if (capturedScopedSourceId != null) {
             withContext(Dispatchers.IO) {
                 val normalRow = container.db.normalRecordDao().getById(container.profileId, capturedScopedSourceId)
                 val vaultEnv = container.db.vaultEnvelopeDao().getById(container.profileId, capturedScopedSourceId)
-                val isVaultRow = vaultEnv != null || normalRow?.storageTier == "VAULT"
-                val forbidsPublic = isVaultRow ||
-                    (normalRow != null && (
-                        normalRow.egressPolicy != EgressPolicy.APPROVED_CLOUD.name ||
-                            normalRow.kind.equals("secret", ignoreCase = true)
-                        ))
-                isVaultRow to forbidsPublic
+                val isVaultRow = vaultEnv != null ||
+                    normalRow?.storageTier == "VAULT" ||
+                    normalRow?.kind.equals("secret", ignoreCase = true)
+                val loadedNormal = if (!isVaultRow) {
+                    loadCanonicalRecordTextAndKind(capturedScopedSourceId, epochNow, null)
+                } else {
+                    null
+                }
+                isVaultRow to loadedNormal
             }
         } else {
-            false to false
+            false to null
         }
         val strictNow = container.deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED
         val vaultUnlockedNow = _state.value.vault.isUnlocked
+        if (!isLocalOnlyPath && !strictNow) {
+            withContext(Dispatchers.IO) {
+                runCatching { container.ensureOnlineFirebaseReady() }
+            }
+        }
         val routingConfig = container.remoteRoutingConfigManager.config.value
 
         var groundedRagSources: List<String> = emptyList()
+        var safeImageForCloud: LocalImageInput? = null
+        var safeScopedIdForCloud: String? = null
         val effectiveReq: ChatTurnRequest = if (!isLocalOnlyPath && !strictNow) {
             val tieredRag = withContext(Dispatchers.IO) {
                 retrieveTieredRagContext(rawPrompt.ifEmpty { prompt })
             }
-            val requiresSanitizeConsent = dbScopedVault ||
-                dbScopedForbidsPublic ||
-                (tieredRag.protectedEvidence.isNotEmpty() && tieredRag.cloudAllowedEvidence.isEmpty())
+            val requiresSanitizeConsent = selectedModeId == "SANITIZE_CLOUD" ||
+                (currentChat.scanBeforeCloudSend && (hasAttachmentOrScope || capturedScopedSourceId != null)) ||
+                capturedScopedIsVault ||
+                dbScopedVault ||
+                hasVaultAttachment ||
+                ((currentChat.isVaultUnlocked || vaultUnlockedNow) && tieredRag.protectedEvidence.isNotEmpty())
             if (requiresSanitizeConsent) {
                 turnsByChatId[chatId] = currentChat.turns
                 _state.update { latest ->
@@ -1109,8 +1224,15 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
                         ),
                     )
                 }
+                val previewOverride = when {
+                    scopedNormalDoc != null && scopedNormalDoc.rawText.isNotBlank() ->
+                        formatScopedDocumentCloudExcerpt(scopedNormalDoc, prompt)
+                    tieredRag.protectedEvidence.isNotEmpty() ->
+                        formatProtectedPreviewPrompt(prompt, tieredRag.protectedEvidence)
+                    else -> prompt
+                }
                 openSanitizeConsentPreviewInternal(
-                    rawPromptOverride = formatProtectedPreviewPrompt(prompt, tieredRag.protectedEvidence),
+                    rawPromptOverride = previewOverride,
                     originalQuestionOverride = prompt,
                     requestedMode = mode,
                     attachedImageNameOverride = capturedPendingImageName,
@@ -1119,23 +1241,38 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
             }
 
             val safeImage = attachedImg?.takeIf { !it.isPrivateOrVault }
-            val safeScopedId = capturedScopedSourceId?.takeIf { !dbScopedForbidsPublic }
-            val cloudPrompt = formatCloudAllowedRagPrompt(prompt, tieredRag.cloudAllowedEvidence)
-            groundedRagSources = tieredRag.cloudAllowedEvidence.map { it.title }
+            val safeScopedId = capturedScopedSourceId?.takeIf { !dbScopedVault }
+            safeImageForCloud = safeImage
+            safeScopedIdForCloud = safeScopedId
+            val ragPrompt = formatCloudAllowedRagPrompt(prompt, tieredRag.cloudAllowedEvidence)
+            val cloudPrompt = formatScopedDocumentCloudExcerpt(scopedNormalDoc, ragPrompt)
+            groundedRagSources = buildList {
+                if (scopedNormalDoc != null) add(scopedNormalDoc.title)
+                addAll(tieredRag.cloudAllowedEvidence.map { it.title })
+            }.distinct()
             val targetModel = resolveCloudTargetModelOverride(
                 selectedModeId = selectedModeId,
                 selectedCloudModelId = selectedCloudModelId,
                 routingConfig = routingConfig,
             )
+            val effectiveEpoch = container.epochStore.epoch.value
             val grant = EffectRequest.mint(
                 operationId = UUID.randomUUID().toString(),
                 profileId = container.profileId,
-                policyEpoch = epochNow,
+                policyEpoch = effectiveEpoch,
                 accountGeneration = container.accountScopeManager.currentGeneration(),
                 unlockGeneration = container.vaultSession.currentGeneration(),
                 effectKind = EffectKind.CLOUD_AI,
                 humanConfirmed = true,
             )
+            val effectiveRoutingConfig = if (routingConfig.cloudEnabled && !routingConfig.emergencyLocalOnly) {
+                routingConfig.copy(
+                    searchGroundingEnabled = true,
+                    urlContextEnabled = true,
+                )
+            } else {
+                routingConfig
+            }
             req.copy(
                 prompt = cloudPrompt,
                 mode = mode,
@@ -1147,7 +1284,7 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
                 exactApproval = true,
                 fallbackVerified = true,
                 cloudReady = true,
-                routingConfig = routingConfig,
+                routingConfig = effectiveRoutingConfig,
                 imageInput = safeImage,
                 scopedRecordId = safeScopedId,
                 cloudGrant = grant,
@@ -1217,22 +1354,143 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
             )
         }
 
-        val mayFallbackLocally = effectiveReq.strictDeviceOnly ||
-            effectiveReq.chatLocalOnly ||
-            effectiveReq.vaultActive ||
-            effectiveReq.mode in setOf(ComposerMode.ONLY_DEVICE, ComposerMode.AUTO, ComposerMode.PREFER_DEVICE)
+        var runReq = effectiveReq
+        val initialCloudGrant = runReq.cloudGrant
+        if (!runReq.chatLocalOnly &&
+            !runReq.strictDeviceOnly &&
+            safeImageForCloud == null &&
+            safeScopedIdForCloud == null &&
+            initialCloudGrant != null
+        ) {
+            val classification = LocalRequestClassifier.classify(prompt)
+            val useSearchGrounding = classification.intent == RequestKind.CURRENT_INFO &&
+                container.groundedCloudAdapter.groundingGateEnabled &&
+                routingConfig.searchGroundingEnabled
+            val useUrlContext = classification.intent == RequestKind.URL_INSPECTION &&
+                container.groundedCloudAdapter.urlContextGateEnabled &&
+                routingConfig.urlContextEnabled
+            if (useSearchGrounding || useUrlContext) {
+                val groundedModelId = runReq.targetModelOverride ?: routingConfig.cloudDefaultModelId
+                val startMs = System.nanoTime() / 1_000_000L
+                val groundedOutcome = withContext(Dispatchers.IO) {
+                    runCatching {
+                        container.groundedCloudAdapter.query(
+                            modelId = groundedModelId,
+                            publicPrompt = prompt,
+                            policy = RecordPolicy(
+                                StorageTier.NORMAL,
+                                EgressPolicy.APPROVED_CLOUD,
+                                SyncPolicy.NEVER,
+                                1L,
+                            ),
+                            grant = initialCloudGrant,
+                            includeUrlContext = useUrlContext,
+                        )
+                    }
+                }
+                groundedOutcome.exceptionOrNull()?.let { err ->
+                    if (err is CancellationException) throw err
+                }
+                val grounded = groundedOutcome.getOrNull()
+                if (grounded != null && grounded.answerText.isNotBlank()) {
+                    val elapsed = maxOf(1L, (System.nanoTime() / 1_000_000L) - startMs)
+                    val sourceHeading = if (useUrlContext) {
+                        "**Web Sources (URL Context & Google Search):**"
+                    } else {
+                        "**Web Sources (Google Search Grounding):**"
+                    }
+                    val groundedMarkdown = buildString {
+                        append(grounded.answerText.trim())
+                        if (grounded.suggestions.isNotEmpty()) {
+                            append("\n\n$sourceHeading\n")
+                            grounded.suggestions.take(5).forEach { s ->
+                                val label = s.title.ifBlank { s.domain.ifBlank { s.queryText } }
+                                append("- [$label](${s.attributionUrl})\n")
+                            }
+                        }
+                    }.trim()
+                    val activePolicyEpoch = container.epochStore.epoch.value
+                    val runKey = ChatRunKey(
+                        profileId = container.profileId,
+                        chatId = chatId,
+                        turnId = runReq.turnId,
+                        attemptId = runReq.attemptId,
+                        policyEpoch = activePolicyEpoch,
+                    )
+                    val trace = ExecutionTrace(
+                        traceId = UUID.randomUUID().toString(),
+                        attemptId = runReq.attemptId,
+                        policyEpoch = activePolicyEpoch,
+                        requestedComposerMode = runReq.mode,
+                        effectiveSdkMode = RequestedSdkMode.ONLY_IN_CLOUD,
+                        observedSource = ObservedInferenceSource.IN_CLOUD,
+                        routeReason = if (useUrlContext) "grounded-url-context" else "grounded-cloud-search",
+                        redactionApplied = false,
+                        toolCallCount = grounded.suggestions.size,
+                        firstTokenDurationMs = elapsed,
+                        totalDurationMs = elapsed,
+                        status = TraceStatus.COMPLETED,
+                    )
+                    upsertSentPayloadForChat(
+                        chatId = chatId,
+                        item = SentPayloadItemUi(
+                            turnId = runReq.turnId,
+                            timestampLabel = timestampLabel,
+                            userPrompt = prompt,
+                            sentToModelText = prompt,
+                            modelOrEngineLabel = groundedModelId,
+                            privacyPostureLabel = "Hybrid Online",
+                            isZeroCloudEgress = false,
+                            redactionCount = 0,
+                            groundedSources = grounded.suggestions.take(5).map {
+                                it.title.ifBlank { it.domain.ifBlank { it.queryText } }
+                            },
+                        ),
+                    )
+                    turnSinglePublicByTurnId[runReq.turnId] = true
+                    processChatEvent(
+                        ChatRunEvent.Completed(
+                            key = runKey,
+                            finalText = groundedMarkdown,
+                            citations = emptyList(),
+                            trace = trace,
+                            sentPromptText = prompt,
+                        )
+                    )
+                    return@launch
+                } else {
+                    val freshGrant = EffectRequest.mint(
+                        operationId = UUID.randomUUID().toString(),
+                        profileId = container.profileId,
+                        policyEpoch = container.epochStore.epoch.value,
+                        accountGeneration = container.accountScopeManager.currentGeneration(),
+                        unlockGeneration = container.vaultSession.currentGeneration(),
+                        effectKind = EffectKind.CLOUD_AI,
+                        humanConfirmed = true,
+                    )
+                    runReq = runReq.copy(cloudGrant = freshGrant)
+                    lastTurnRequest = runReq
+                    turnRequestsByTurnId[runReq.turnId] = runReq
+                }
+            }
+        }
+
+        val mayFallbackLocally = runReq.strictDeviceOnly ||
+            runReq.chatLocalOnly ||
+            runReq.vaultActive ||
+            runReq.mode in setOf(ComposerMode.ONLY_DEVICE, ComposerMode.AUTO, ComposerMode.PREFER_DEVICE)
         if (mayFallbackLocally) {
-            pendingLocalFallbackTurnIds.add(effectiveReq.turnId)
+            pendingLocalFallbackTurnIds.add(runReq.turnId)
         }
         try {
             val event = withContext(Dispatchers.IO) {
-                container.orchestrator.runTurn(effectiveReq)
+                container.orchestrator.runTurn(runReq)
             }
             if (event is ChatRunEvent.Blocked && event.reason == "local-unavailable") {
-                respondWithLocalFtsRetrieval(effectiveReq, capturedScopedSourceId, access)
+                respondWithLocalFtsRetrieval(runReq, capturedScopedSourceId, access)
             }
         } finally {
-            pendingLocalFallbackTurnIds.remove(effectiveReq.turnId)
+            pendingLocalFallbackTurnIds.remove(runReq.turnId)
         }
     }
 }
@@ -1569,9 +1827,15 @@ internal fun VaultLensWorkspaceViewModel.onRegenerateTurnImpl(turnId: String = "
             prev.publicEligible &&
             (
                 (prev.exactApproval && prev.cloudGrant != null) ||
-                    effectiveModeId in setOf("SANITIZE_CLOUD", "CLOUD_FAST", "CLOUD_ONLY", "CLOUD_PRO", "PREFER_CLOUD")
+                    effectiveModeId in setOf("SANITIZE_CLOUD", "CLOUD_FAST", "CLOUD_ONLY", "CLOUD_PRO", "PREFER_CLOUD") ||
+                    (effectiveModeId == "AUTO" && !curState.chat.nanoReady)
                 ) &&
             (prev.mode != ComposerMode.SANITIZE_CLOUD || PublicQuestionGuard.isPublicQuestionValid(promptForRegen))
+        if (wantsDirectCloud) {
+            withContext(Dispatchers.IO) {
+                runCatching { container.ensureOnlineFirebaseReady() }
+            }
+        }
         val refreshedGrant = if (wantsDirectCloud) {
             EffectRequest.mint(
                 operationId = UUID.randomUUID().toString(),
@@ -2072,6 +2336,9 @@ internal fun VaultLensWorkspaceViewModel.onApproveAndSendCloudImpl() {
                 )
             }
         }
+        withContext(Dispatchers.IO) {
+            runCatching { container.ensureOnlineFirebaseReady() }
+        }
         val epoch = container.epochStore.epoch.value
         val grant = EffectRequest.mint(
             operationId = UUID.randomUUID().toString(),
@@ -2084,8 +2351,14 @@ internal fun VaultLensWorkspaceViewModel.onApproveAndSendCloudImpl() {
         )
         val selectedCloudSubModel = curBeforeSend.chat.selectedCloudModelId?.trim()?.takeIf { it.isNotEmpty() }
         val targetCloudModel = selectedCloudSubModel ?: routingConfig.cloudDefaultModelId
-        val canUseGrounding = container.groundedCloudAdapter.groundingGateEnabled &&
-            routingConfig.searchGroundingEnabled &&
+        val approvedClassification = LocalRequestClassifier.classify(approvedPrompt)
+        val useUrlContext = approvedClassification.intent == RequestKind.URL_INSPECTION &&
+            container.groundedCloudAdapter.urlContextGateEnabled &&
+            routingConfig.urlContextEnabled
+        val useSearchGrounding = approvedClassification.intent == RequestKind.CURRENT_INFO &&
+            container.groundedCloudAdapter.groundingGateEnabled &&
+            routingConfig.searchGroundingEnabled
+        val canUseGrounding = (useSearchGrounding || useUrlContext) &&
             approvedImage == null &&
             lastTurnScopedRecordId == null &&
             PublicQuestionGuard.isPublicQuestionValid(approvedPrompt)
@@ -2102,6 +2375,7 @@ internal fun VaultLensWorkspaceViewModel.onApproveAndSendCloudImpl() {
                         publicPrompt = approvedPrompt,
                         policy = RecordPolicy(StorageTier.NORMAL, EgressPolicy.APPROVED_CLOUD, SyncPolicy.NEVER, 1L),
                         grant = grant,
+                        includeUrlContext = useUrlContext,
                     )
                 }
             }
@@ -2446,6 +2720,119 @@ internal fun VaultLensWorkspaceViewModel.onDictationPermissionDeniedImpl() {
     )
 }
 
+internal fun VaultLensWorkspaceViewModel.onToggleSpeakTurnImpl(turnId: String, markdownText: String) {
+    recordUserActivity()
+    if (turnId.isBlank() || markdownText.isBlank()) return
+    container.localTtsController.toggleSpeak(turnId, markdownText)
+}
+
+internal fun VaultLensWorkspaceViewModel.onToggleLiveVoiceSessionImpl() {
+    recordUserActivity()
+    val liveState = container.liveVoiceSessionController.state.value
+    if (liveState in setOf(LiveSessionState.CONNECTING, LiveSessionState.ACTIVE, LiveSessionState.CONSENT)) {
+        viewModelScope.launch {
+            runCatching { container.liveVoiceSessionController.stop() }
+            _state.update { cur ->
+                cur.copy(
+                    chat = cur.chat.copy(
+                        statusAnnouncement = "Live Voice session ended.",
+                    ),
+                )
+            }
+        }
+        return
+    }
+    val cur = _state.value
+    if (cur.chat.isDeviceOnly) {
+        _state.update { latest ->
+            latest.copy(
+                chat = latest.chat.copy(
+                    statusAnnouncement = "Live Voice is unavailable while Device Only Shield is active.",
+                ),
+            )
+        }
+        return
+    }
+    if (cur.vault.isUnlocked) {
+        _state.update { latest ->
+            latest.copy(
+                chat = latest.chat.copy(
+                    statusAnnouncement = "Lock your Vault first before starting a public Live Voice session.",
+                ),
+            )
+        }
+        return
+    }
+    if (!container.liveVoiceSessionController.liveGateEnabled) {
+        _state.update { latest ->
+            latest.copy(
+                chat = latest.chat.copy(
+                    statusAnnouncement = "Gemini Live Voice is disabled in Settings.",
+                ),
+            )
+        }
+        return
+    }
+    if (cur.chat.isDictating || dictationActive || dictationAwaitingFinal) {
+        cancelActiveDictation()
+    }
+    runCatching { container.localTtsController.stop() }
+    viewModelScope.launch {
+        val outcome = withContext(Dispatchers.IO) {
+            runCatching { container.ensureOnlineFirebaseReady() }.getOrElse {
+                BootstrapOutcome.Failed(it.message ?: "BOOTSTRAP_ERROR")
+            }
+        }
+        if (outcome != BootstrapOutcome.Ready) {
+            _state.update { latest ->
+                latest.copy(
+                    chat = latest.chat.copy(
+                        statusAnnouncement = "Unable to start Live Voice: Firebase connection unavailable.",
+                    ),
+                )
+            }
+            return@launch
+        }
+        try {
+            container.liveVoiceSessionController.requestConsent()
+            val grant = EffectRequest.mint(
+                operationId = UUID.randomUUID().toString(),
+                profileId = container.profileId,
+                policyEpoch = container.epochStore.epoch.value,
+                accountGeneration = container.accountScopeManager.currentGeneration(),
+                unlockGeneration = container.vaultSession.currentGeneration(),
+                effectKind = EffectKind.CLOUD_AI,
+                humanConfirmed = true,
+            )
+            withContext(Dispatchers.IO) {
+                container.liveVoiceSessionController.startSession(
+                    publicOnlyConsentConfirmed = true,
+                    vaultActive = false,
+                    grant = grant,
+                )
+            }
+            _state.update { latest ->
+                latest.copy(
+                    chat = latest.chat.copy(
+                        statusAnnouncement = "Gemini Live Voice active — speak freely.",
+                    ),
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            runCatching { container.liveVoiceSessionController.stop() }
+            _state.update { latest ->
+                latest.copy(
+                    chat = latest.chat.copy(
+                        statusAnnouncement = "Live Voice session could not connect (${t.message ?: "check microphone & network"}).",
+                    ),
+                )
+            }
+        }
+    }
+}
+
 internal fun VaultLensWorkspaceViewModel.combineDictationDraft(prefix: String, transcript: String): String {
     val cleanTranscript = transcript.trim()
     if (cleanTranscript.isEmpty()) return prefix
@@ -2568,6 +2955,7 @@ internal fun VaultLensWorkspaceViewModel.syncChatDerivedFields(
             isVaultUnlocked = isVaultUnlocked,
             selectedModeId = chat.selectedModeId,
             selectedCloudModelId = chat.selectedCloudModelId,
+            nanoReady = chat.nanoReady,
         ),
         sendDisabledReason = computeSendDisabledReason(
             isDeviceOnly = chat.isDeviceOnly,

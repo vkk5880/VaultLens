@@ -185,7 +185,7 @@ private fun resolveNoteTitleForSave(rawTitle: String, bodyMarkdown: String): Str
     }
 }
 
-private fun isCloudAllowedNormalEgressPolicy(egressPolicy: String): Boolean {
+internal fun isCloudAllowedNormalEgressPolicy(egressPolicy: String): Boolean {
     val normalized = egressPolicy.trim()
     return normalized.equals(EgressPolicy.APPROVED_CLOUD.name, ignoreCase = true) ||
         normalized.equals("REDACTED_OR_PUBLIC", ignoreCase = true)
@@ -288,14 +288,22 @@ internal fun VaultLensWorkspaceViewModel.onImportDocumentImpl(
                     }
                 }
             }
+            val isDeviceOnlyNow = _state.value.chat.isDeviceOnly
             saveNormalNote(
                 noteId = recordId,
                 title = ingested.sanitizedFilename,
                 body = contentText,
                 kind = kind,
+                egressPolicy = if (isDeviceOnlyNow) EgressPolicy.NEVER.name else EgressPolicy.APPROVED_CLOUD.name,
+                syncPolicy = if (isDeviceOnlyNow) SyncPolicy.NEVER.name else SyncPolicy.CIPHERTEXT_OPT_IN.name,
             )
             if (isCsv) {
-                buildChartForCsv(recordId, ingested.sanitizedFilename, bytes)?.let { chart ->
+                val csvBytes = if (ingested.normalizedText.isNotBlank()) {
+                    ingested.normalizedText.toByteArray(Charsets.UTF_8)
+                } else {
+                    bytes
+                }
+                buildChartForCsv(recordId, ingested.sanitizedFilename, csvBytes)?.let { chart ->
                     parsedChartsByRecordId[recordId] = chart
                     _state.value = _state.value.copy(activeChart = chart)
                 }
@@ -308,7 +316,7 @@ internal fun VaultLensWorkspaceViewModel.onImportDocumentImpl(
                     recordId = recordId,
                     title = ingested.sanitizedFilename,
                     isVault = false,
-                    forbidsPublicEgress = true,
+                    forbidsPublicEgress = false,
                 )
             } else {
                 _state.value = _state.value.copy(
@@ -422,7 +430,12 @@ internal fun VaultLensWorkspaceViewModel.onAskAboutKnowledgeSourceImpl(source: K
 internal fun VaultLensWorkspaceViewModel.onOpenNewNoteEditorImpl() {
     val cur = _state.value
     val newNoteId = UUID.randomUUID().toString()
-    explicitCloudAiOptInNoteIds.remove(newNoteId)
+    val allowOnlineDefaults = !cur.chat.isDeviceOnly
+    if (allowOnlineDefaults) {
+        explicitCloudAiOptInNoteIds.add(newNoteId)
+    } else {
+        explicitCloudAiOptInNoteIds.remove(newNoteId)
+    }
     _state.value = cur.copy(
         noteEditor = NoteEditorUiState(
             noteId = newNoteId,
@@ -432,8 +445,8 @@ internal fun VaultLensWorkspaceViewModel.onOpenNewNoteEditorImpl() {
             previewMode = false,
             dirty = false,
             wordCount = 0,
-            allowCloudAi = !cur.chat.isDeviceOnly,
-            allowEncryptedSync = false,
+            allowCloudAi = allowOnlineDefaults,
+            allowEncryptedSync = allowOnlineDefaults,
         )
     )
 }
@@ -845,8 +858,16 @@ internal suspend fun VaultLensWorkspaceViewModel.saveNormalNote(
     title: String,
     body: String,
     kind: String = "note",
-    egressPolicy: String = "NEVER",
-    syncPolicy: String = "NEVER",
+    egressPolicy: String = if (_state.value.chat.isDeviceOnly || _state.value.vault.isUnlocked) {
+        EgressPolicy.NEVER.name
+    } else {
+        EgressPolicy.APPROVED_CLOUD.name
+    },
+    syncPolicy: String = if (_state.value.chat.isDeviceOnly || _state.value.vault.isUnlocked) {
+        SyncPolicy.NEVER.name
+    } else {
+        SyncPolicy.CIPHERTEXT_OPT_IN.name
+    },
 ): Long {
     val now = Instant.now().toString()
     val epoch = container.epochStore.epoch.value

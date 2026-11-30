@@ -125,13 +125,51 @@ object FirebaseHybridTransportPort : HybridTransportPort {
         return decoded
     }
 
+    internal fun isModelUnavailableForFallback(throwable: Throwable): Boolean {
+        if (throwable is CancellationException) return false
+        val chain = generateSequence(throwable) { it.cause }.take(6)
+        for (cause in chain) {
+            val msg = cause.message?.lowercase().orEmpty()
+            if (
+                msg.contains("not_found") ||
+                msg.contains("model_not_found") ||
+                msg.contains("not found") ||
+                msg.contains("not supported") ||
+                msg.contains("unsupported model") ||
+                msg.contains("invalid model") ||
+                msg.contains("does not exist") ||
+                Regex("""\b404\b""").containsMatchIn(msg)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal fun fallbackModelFor(modelId: String): String {
+        val lower = modelId.lowercase()
+        val preferred = if (lower.contains("carbon") || lower.contains("argon") || lower.contains("pro")) {
+            RemoteRoutingConfig.DEFAULT_CLOUD_ADVANCED_MODEL
+        } else {
+            RemoteRoutingConfig.DEFAULT_CLOUD_MODEL
+        }
+        return if (preferred == modelId) RemoteRoutingConfig.DEFAULT_CLOUD_MODEL else preferred
+    }
+
     override suspend fun generate(
         mode: RequestedSdkMode,
         modelId: String,
         prompt: String,
     ): Pair<String, ObservedInferenceSource> {
-        val model = buildModel(mode, modelId)
-        val response = model.generateContent(prompt)
+        val response = try {
+            buildModel(mode, modelId).generateContent(prompt)
+        } catch (t: Throwable) {
+            if (modelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL && isModelUnavailableForFallback(t)) {
+                buildModel(mode, fallbackModelFor(modelId)).generateContent(prompt)
+            } else {
+                throw t
+            }
+        }
         return (response.text ?: "") to mapSource(response.inferenceSource)
     }
 
@@ -143,12 +181,19 @@ object FirebaseHybridTransportPort : HybridTransportPort {
     ): Pair<String, ObservedInferenceSource> {
         val bitmap = withContext(Dispatchers.Default) { decodeValidatedBitmap(imageInput) }
         try {
-            val model = buildModel(mode, modelId)
             val multimodalContent = content {
                 image(bitmap)
                 text(prompt)
             }
-            val response = model.generateContent(multimodalContent)
+            val response = try {
+                buildModel(mode, modelId).generateContent(multimodalContent)
+            } catch (t: Throwable) {
+                if (modelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL && isModelUnavailableForFallback(t)) {
+                    buildModel(mode, fallbackModelFor(modelId)).generateContent(multimodalContent)
+                } else {
+                    throw t
+                }
+            }
             return (response.text ?: "") to mapSource(response.inferenceSource)
         } finally {
             bitmap.recycle()
@@ -160,15 +205,41 @@ object FirebaseHybridTransportPort : HybridTransportPort {
         modelId: String,
         prompt: String,
     ): Flow<HybridStreamChunk> = flow {
-        val model = buildModel(mode, modelId)
-        model.generateContentStream(prompt).collect { chunk ->
-            emit(
-                HybridStreamChunk(
-                    textDelta = chunk.text ?: "",
-                    observedSource = mapSource(chunk.inferenceSource),
-                    isFinal = false,
+        var emittedAny = false
+        var retryFallbackModel: String? = null
+        try {
+            val model = buildModel(mode, modelId)
+            model.generateContentStream(prompt).collect { chunk ->
+                emittedAny = true
+                emit(
+                    HybridStreamChunk(
+                        textDelta = chunk.text ?: "",
+                        observedSource = mapSource(chunk.inferenceSource),
+                        isFinal = false,
+                    )
                 )
-            )
+            }
+        } catch (t: Throwable) {
+            if (!emittedAny &&
+                modelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
+                isModelUnavailableForFallback(t)
+            ) {
+                retryFallbackModel = fallbackModelFor(modelId)
+            } else {
+                throw t
+            }
+        }
+        val fallbackId = retryFallbackModel
+        if (fallbackId != null) {
+            buildModel(mode, fallbackId).generateContentStream(prompt).collect { chunk ->
+                emit(
+                    HybridStreamChunk(
+                        textDelta = chunk.text ?: "",
+                        observedSource = mapSource(chunk.inferenceSource),
+                        isFinal = false,
+                    )
+                )
+            }
         }
     }
 
@@ -180,19 +251,45 @@ object FirebaseHybridTransportPort : HybridTransportPort {
     ): Flow<HybridStreamChunk> = flow {
         val bitmap = withContext(Dispatchers.Default) { decodeValidatedBitmap(imageInput) }
         try {
-            val model = buildModel(mode, modelId)
             val multimodalContent = content {
                 image(bitmap)
                 text(prompt)
             }
-            model.generateContentStream(multimodalContent).collect { chunk ->
-                emit(
-                    HybridStreamChunk(
-                        textDelta = chunk.text ?: "",
-                        observedSource = mapSource(chunk.inferenceSource),
-                        isFinal = false,
+            var emittedAny = false
+            var retryFallbackModel: String? = null
+            try {
+                val model = buildModel(mode, modelId)
+                model.generateContentStream(multimodalContent).collect { chunk ->
+                    emittedAny = true
+                    emit(
+                        HybridStreamChunk(
+                            textDelta = chunk.text ?: "",
+                            observedSource = mapSource(chunk.inferenceSource),
+                            isFinal = false,
+                        )
                     )
-                )
+                }
+            } catch (t: Throwable) {
+                if (!emittedAny &&
+                    modelId != RemoteRoutingConfig.DEFAULT_CLOUD_MODEL &&
+                    isModelUnavailableForFallback(t)
+                ) {
+                    retryFallbackModel = fallbackModelFor(modelId)
+                } else {
+                    throw t
+                }
+            }
+            val fallbackId = retryFallbackModel
+            if (fallbackId != null) {
+                buildModel(mode, fallbackId).generateContentStream(multimodalContent).collect { chunk ->
+                    emit(
+                        HybridStreamChunk(
+                            textDelta = chunk.text ?: "",
+                            observedSource = mapSource(chunk.inferenceSource),
+                            isFinal = false,
+                        )
+                    )
+                }
             }
         } finally {
             bitmap.recycle()
@@ -351,7 +448,7 @@ class HybridInferenceAdapter(
         if (request.isSecret) {
             throw PolicyDeniedException("POLICY_DENIED")
         }
-        if (request.modelId !in ALLOWED_CLOUD_MODELS) {
+        if (!isValidCloudModelId(request.modelId)) {
             throw PolicyDeniedException("INVALID_INPUT")
         }
         request.imageInput?.let { img ->
@@ -392,16 +489,11 @@ class HybridInferenceAdapter(
     }
 
     companion object {
-        val ALLOWED_CLOUD_MODELS = setOf(
-            "gemini-4-hydrogen",
-            "gemini-4-neon",
-            "gemini-4-carbon",
-            "gemini-4-argon",
-            "gemini-3.8-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3-flash-preview",
-            "gemini-3.1-pro-preview",
-            "gemini-3.1-flash-lite-preview",
-        )
+        val ALLOWED_CLOUD_MODELS: Set<String> = RemoteRoutingConfig.ALLOWED_CLOUD_MODELS
+
+        fun isValidCloudModelId(modelId: String): Boolean {
+            val trimmed = modelId.trim()
+            return trimmed.isNotEmpty() && (trimmed in ALLOWED_CLOUD_MODELS || trimmed.startsWith("gemini-"))
+        }
     }
 }

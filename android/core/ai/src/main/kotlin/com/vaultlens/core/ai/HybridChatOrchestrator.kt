@@ -425,7 +425,10 @@ class HybridChatOrchestrator(
 
                     val effectiveModelId = request.targetModelOverride
                         ?.trim()
-                        ?.takeIf { it in HybridInferenceAdapter.ALLOWED_CLOUD_MODELS }
+                        ?.takeIf {
+                            it.isNotEmpty() &&
+                                (it in HybridInferenceAdapter.ALLOWED_CLOUD_MODELS || it.startsWith("gemini-"))
+                        }
                         ?: request.routingConfig.cloudModelId
 
                     val effectiveGrant = if (modeAllowsCloud && selectedSdkMode != RequestedSdkMode.ONLY_ON_DEVICE) {

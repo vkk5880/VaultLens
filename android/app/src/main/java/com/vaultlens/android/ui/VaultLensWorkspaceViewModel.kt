@@ -14,10 +14,12 @@ import com.vaultlens.core.ai.ChatTurnRequest
 import com.vaultlens.core.ai.ComposerMode
 import com.vaultlens.core.ai.ExecutionTrace
 import com.vaultlens.core.ai.HybridChatOrchestrator
+import com.vaultlens.core.ai.LiveSessionState
 import com.vaultlens.core.ai.LocalImageInput
 import com.vaultlens.core.ai.LocalRequestClassifier
 import com.vaultlens.core.ai.NanoReadinessState
 import com.vaultlens.core.ai.RedactionReviewSession
+import com.vaultlens.core.ai.RemoteRoutingConfig
 import com.vaultlens.core.ai.RequestKind
 import com.vaultlens.core.ai.TraceStatus
 import com.vaultlens.core.contracts.ChartGeometryKind
@@ -174,6 +176,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         WorkspaceUiState(richResponsesEnabled = initialRichResponsesEnabled).let { base ->
             val speechReady = container.offlineSpeechController.canActivate()
             val groundingEnabled = container.groundedCloudAdapter.groundingGateEnabled
+            val urlContextEnabled = container.groundedCloudAdapter.urlContextGateEnabled
             val liveEnabled = container.liveVoiceSessionController.liveGateEnabled
             val syncEnabledFlag = container.syncEngine.syncReleaseEnabled
             base.copy(
@@ -184,6 +187,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     } else {
                         "Offline speech pack unavailable on this device"
                     },
+                    isLiveVoiceEnabled = liveEnabled,
                 ),
                 syncHub = base.syncHub.copy(
                     syncGateReady = syncEnabledFlag,
@@ -197,19 +201,25 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     },
                     groundingGateEnabled = groundingEnabled,
                     groundingGateReason = if (groundingEnabled) {
-                        "Paused while Device Only Shield is active"
+                        "Active — Google Search grounding ready in Hybrid Online"
                     } else {
-                        "Grounded search unavailable (Firebase not configured)"
+                        "Google Search grounding disabled"
+                    },
+                    urlContextGateEnabled = urlContextEnabled,
+                    urlContextGateReason = if (urlContextEnabled) {
+                        "Active — URL Context grounding ready in Hybrid Online"
+                    } else {
+                        "URL Context grounding disabled"
                     },
                     liveGateEnabled = liveEnabled,
                     liveGateReason = if (liveEnabled) {
-                        "Paused while Device Only Shield is active"
+                        "Active — Gemini Live Voice ready in Hybrid Online"
                     } else {
-                        "Live voice session unavailable (Firebase not configured)"
+                        "Gemini Live Voice disabled"
                     },
                     isSyncAvailable = syncEnabledFlag,
                     syncGateReason = if (syncEnabledFlag) {
-                        "Paused while Device Only Shield is active"
+                        "Sign in with Google in Sync Hub to sync"
                     } else {
                         "Sync unavailable until Firebase is configured"
                     },
@@ -298,6 +308,15 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     container.epochStore.load()
                     container.ftsIndex.ensureTables()
                     container.nanoReadinessManager.refreshStatus()
+                    if (container.deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED &&
+                        container.nanoReadinessManager.state.value !is NanoReadinessState.Ready
+                    ) {
+                        container.deviceOnlyStore.setDeviceOnlyEnabled(
+                            false,
+                            container.epochStore,
+                            container.profileId,
+                        )
+                    }
                     container.googleAuthAdapter.restorePersistedSession()
 
                     val settingsDao = container.db.settingDao()
@@ -378,9 +397,50 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             } else {
                 cur.chat.turns
             }
-            val strictAtBoot = container.deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED
             val nanoReadyAtBoot = container.nanoReadinessManager.state.value is NanoReadinessState.Ready
-            val bootModes = buildComposerModes(strictAtBoot, cur.vault.isUnlocked)
+            var strictAtBoot = container.deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED
+            if (strictAtBoot && !nanoReadyAtBoot) {
+                withContext(Dispatchers.IO) {
+                    container.deviceOnlyStore.setDeviceOnlyEnabled(
+                        false,
+                        container.epochStore,
+                        container.profileId,
+                    )
+                }
+                strictAtBoot = container.deviceOnlyStore.state.value != StrictState.ONLINE_ALLOWED
+            }
+            if (!strictAtBoot) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        if (container.ensureOnlineFirebaseReady() == BootstrapOutcome.Ready) {
+                            val epoch = container.epochStore.epoch.value
+                            val acctGen = container.accountScopeManager.currentGeneration()
+                            val unlockGen = container.vaultSession.currentGeneration()
+                            val fetchGrant = EffectRequest.mint(
+                                operationId = UUID.randomUUID().toString(),
+                                profileId = container.profileId,
+                                policyEpoch = epoch,
+                                accountGeneration = acctGen,
+                                unlockGeneration = unlockGen,
+                                effectKind = EffectKind.CLOUD_AI,
+                                humanConfirmed = true,
+                            )
+                            runCatching { container.remoteRoutingConfigManager.refresh(fetchGrant) }
+                            val rtGrant = EffectRequest.mint(
+                                operationId = UUID.randomUUID().toString(),
+                                profileId = container.profileId,
+                                policyEpoch = epoch,
+                                accountGeneration = acctGen,
+                                unlockGeneration = unlockGen,
+                                effectKind = EffectKind.CLOUD_AI,
+                                humanConfirmed = true,
+                            )
+                            runCatching { container.remoteRoutingConfigManager.startRealtimeUpdates(rtGrant) }
+                        }
+                    }
+                }
+            }
+            val bootModes = buildComposerModes(strictAtBoot, cur.vault.isUnlocked, nanoReadyAtBoot)
             loadedInit.persistedThreads.forEach { entity ->
                 threadSelectedModeByChatId[entity.chatId] = entity.selectedModeId
             }
@@ -393,16 +453,13 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     isDeviceOnly = strictAtBoot,
                     isVaultUnlocked = cur.vault.isUnlocked,
                 )
-            } else if (!strictAtBoot && !cur.vault.isUnlocked && !nanoReadyAtBoot &&
-                cur.chat.selectedModeId in setOf("AUTO", "PREFER_DEVICE", "ONLY_DEVICE")
-            ) {
-                "PREFER_CLOUD"
-            } else if (!strictAtBoot && !cur.vault.isUnlocked && nanoReadyAtBoot &&
+            } else if (!strictAtBoot && !cur.vault.isUnlocked &&
                 cur.chat.selectedModeId in setOf("PREFER_DEVICE", "ONLY_DEVICE")
             ) {
                 "AUTO"
             } else {
                 bootModes.firstOrNull { it.id == cur.chat.selectedModeId && !it.isLocked }?.id
+                    ?: bootModes.firstOrNull { !it.isLocked }?.id
                     ?: bootModes.first().id
             }
             _state.value = cur.copy(
@@ -421,6 +478,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         } else {
                             "Offline speech pack unavailable on this device"
                         },
+                        isLiveVoiceEnabled = container.liveVoiceSessionController.liveGateEnabled,
                     ),
                     isVaultUnlocked = cur.vault.isUnlocked,
                 ),
@@ -432,6 +490,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 ),
                 settings = cur.settings.copy(
                     isDeviceOnly = strictAtBoot,
+                    nanoReady = nanoReadyAtBoot,
                     appearanceMode = loadedInit.appearance,
                     reducedMotion = loadedInit.reducedMotion,
                     vaultTimeoutMinutes = loadedInit.timeoutMinutes,
@@ -440,8 +499,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     speechGateReason = buildSpeechGateReason(speechReady),
                     groundingGateEnabled = container.groundedCloudAdapter.groundingGateEnabled,
                     groundingGateReason = buildGroundingGateReason(strictAtBoot),
+                    urlContextGateEnabled = container.groundedCloudAdapter.urlContextGateEnabled,
+                    urlContextGateReason = buildUrlContextGateReason(strictAtBoot),
                     liveGateEnabled = container.liveVoiceSessionController.liveGateEnabled,
                     liveGateReason = buildLiveGateReason(strictAtBoot),
+                    selectedCloudModelId = cur.chat.selectedCloudModelId,
+                    cloudModelChoices = cur.chat.cloudModelChoices,
                     isSyncAvailable = container.syncEngine.syncReleaseEnabled,
                     syncGateReason = buildSyncGateReason(strictAtBoot),
                 ),
@@ -555,18 +618,15 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 val isPending = strictState == StrictState.STRICT_PENDING
                 val enteredStrict = strict && !cur.chat.isDeviceOnly
                 val leftStrict = !strict && cur.chat.isDeviceOnly
-                val nextModes = buildComposerModes(strict, cur.vault.isUnlocked)
+                val nextModes = buildComposerModes(strict, cur.vault.isUnlocked, cur.chat.nanoReady)
                 val nextSelectedModeId = when {
-                    leftStrict && !cur.vault.isUnlocked && !cur.chat.nanoReady &&
-                        cur.chat.selectedModeId in setOf("AUTO", "PREFER_DEVICE", "ONLY_DEVICE") -> "PREFER_CLOUD"
-                    leftStrict && !cur.vault.isUnlocked && cur.chat.nanoReady &&
+                    leftStrict && !cur.vault.isUnlocked &&
                         cur.chat.selectedModeId in setOf("PREFER_DEVICE", "ONLY_DEVICE") -> "AUTO"
                     nextModes.firstOrNull { it.id == cur.chat.selectedModeId }?.isLocked == false ->
                         cur.chat.selectedModeId
                     strict || cur.vault.isUnlocked ->
                         nextModes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
                             ?: nextModes.first().id
-                    !cur.chat.nanoReady -> "PREFER_CLOUD"
                     else -> "AUTO"
                 }
                 if (leftStrict && cur.chat.activeChatId.isNotBlank()) {
@@ -621,6 +681,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         isSyncEnabled = syncEnabled,
                         isSyncReadyToToggle = acct.isSignedIn,
                         groundingGateReason = buildGroundingGateReason(strict),
+                        urlContextGateReason = buildUrlContextGateReason(strict),
                         liveGateReason = buildLiveGateReason(strict),
                         syncGateReason = buildSyncGateReason(strict),
                         privacyAuditSummary = buildPrivacyAuditSummary(strict, epochNow),
@@ -855,15 +916,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 }
                 val secureNow = container.vaultLockCoordinator.requireSecureWindow.value ||
                     hasVaultRichArtifacts(prunedBlocks, nextWorkspace)
-                val nextModes = buildComposerModes(cur.chat.isDeviceOnly, unlocked)
+                if (unlocked && container.liveVoiceSessionController.state.value in setOf(
+                        LiveSessionState.CONSENT,
+                        LiveSessionState.CONNECTING,
+                        LiveSessionState.ACTIVE,
+                    )
+                ) {
+                    runCatching { container.liveVoiceSessionController.stop() }
+                }
+                val nextModes = buildComposerModes(cur.chat.isDeviceOnly, unlocked, cur.chat.nanoReady)
                 val nextSelectedMode = nextModes
                     .firstOrNull { it.id == cur.chat.selectedModeId && !it.isLocked }?.id
-                    ?: if (!cur.chat.isDeviceOnly && !unlocked && !cur.chat.nanoReady) {
-                        "PREFER_CLOUD"
-                    } else {
-                        nextModes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
-                            ?: nextModes.first().id
-                    }
+                    ?: nextModes.firstOrNull { it.id == ComposerMode.AUTO.name && !it.isLocked }?.id
+                    ?: nextModes.firstOrNull { !it.isLocked }?.id
+                    ?: nextModes.first().id
                 val updated = cur.copy(
                     chat = syncChatDerivedFields(
                         cur.chat.copy(
@@ -939,6 +1005,31 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             container.nanoReadinessManager.state.collect { nano ->
                 applyNanoState(nano)
+            }
+        }
+
+        viewModelScope.launch {
+            container.localTtsController.state.collect { tts ->
+                _state.update { it.copy(chat = it.chat.copy(speakingTurnId = tts.speakingId)) }
+            }
+        }
+
+        viewModelScope.launch {
+            container.liveVoiceSessionController.state.collect { liveState ->
+                val active = liveState in setOf(LiveSessionState.CONNECTING, LiveSessionState.ACTIVE)
+                val statusLabel = when (liveState) {
+                    LiveSessionState.CONNECTING -> "Connecting to Gemini Live Voice..."
+                    LiveSessionState.ACTIVE -> "Gemini Live Voice active — speak freely"
+                    else -> null
+                }
+                _state.update { cur ->
+                    cur.copy(
+                        chat = cur.chat.copy(
+                            isLiveVoiceActive = active,
+                            liveVoiceStatusLabel = statusLabel,
+                        ),
+                    )
+                }
             }
         }
 
@@ -1092,6 +1183,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onStartDictation() = onStartDictationImpl()
     fun onStopDictation() = onStopDictationImpl()
     fun onDictationPermissionDenied() = onDictationPermissionDeniedImpl()
+    fun onToggleAttachmentScanMode(scanBeforeSend: Boolean) = onToggleAttachmentScanModeImpl(scanBeforeSend)
+    fun onToggleSpeakTurn(turnId: String, markdownText: String) = onToggleSpeakTurnImpl(turnId, markdownText)
+    fun onToggleLiveVoiceSession() = onToggleLiveVoiceSessionImpl()
+    fun onToggleGroundingSetting(enabled: Boolean) = onToggleGroundingSettingImpl(enabled)
+    fun onToggleUrlContextSetting(enabled: Boolean) = onToggleUrlContextSettingImpl(enabled)
+    fun onToggleLiveVoiceSetting(enabled: Boolean) = onToggleLiveVoiceSettingImpl(enabled)
     fun onOpenFirstTimeSetup() = onOpenFirstTimeSetupImpl()
     fun onFirstTimeSetupStep(step: Int) = onFirstTimeSetupStepImpl(step)
     fun onSkipFirstTimeSetup() = onSkipFirstTimeSetupImpl()
@@ -1119,28 +1216,93 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         vaultTimeoutJob?.cancel()
         secretRevealJob?.cancel()
         decryptedVaultSecretsById.clear()
+        runCatching { container.localTtsController.release() }
+        if (container.liveVoiceSessionController.state.value in setOf(
+                LiveSessionState.CONSENT,
+                LiveSessionState.CONNECTING,
+                LiveSessionState.ACTIVE,
+            )
+        ) {
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                runCatching { container.liveVoiceSessionController.stop() }
+            }
+        }
         container.offlineSpeechController.release()
         super.onCleared()
     }
 
     companion object {
-        fun buildComposerModes(isDeviceOnly: Boolean, isVaultUnlocked: Boolean): List<ComposerModeOptionUi> {
+        @JvmOverloads
+        fun buildComposerModes(
+            isDeviceOnly: Boolean,
+            isVaultUnlocked: Boolean,
+            nanoReady: Boolean = true,
+        ): List<ComposerModeOptionUi> {
             if (isDeviceOnly || isVaultUnlocked) {
                 return listOf(
                     ComposerModeOptionUi(
                         id = "ONLY_DEVICE",
                         label = "On-Device Only (Nano 4)",
                         isCloudCapable = false,
-                        isLocked = false,
+                        isLocked = !nanoReady && !isVaultUnlocked,
+                        lockReason = if (!nanoReady) "Gemini Nano 4 unavailable — Local Search only" else null,
                     ),
                 )
             }
             return listOf(
-                ComposerModeOptionUi("AUTO", "Auto (Prefer On-Device)", isCloudCapable = true, isLocked = false),
-                ComposerModeOptionUi("ONLY_DEVICE", "On-Device Only (Nano 4)", isCloudCapable = false, isLocked = false),
-                ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud (Hybrid)", isCloudCapable = true, isLocked = false),
-                ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only (Gemini)", isCloudCapable = true, isLocked = false),
+                ComposerModeOptionUi(
+                    id = "AUTO",
+                    label = if (nanoReady) "Auto (Prefer On-Device)" else "Auto (Direct Cloud)",
+                    isCloudCapable = true,
+                    isLocked = false,
+                ),
+                ComposerModeOptionUi(
+                    id = "ONLY_DEVICE",
+                    label = "On-Device Only (Nano 4)",
+                    isCloudCapable = false,
+                    isLocked = !nanoReady,
+                    lockReason = if (!nanoReady) "Gemini Nano 4 is not supported on this device" else null,
+                ),
+                ComposerModeOptionUi(
+                    id = "PREFER_CLOUD",
+                    label = "Prefer Cloud (Hybrid)",
+                    isCloudCapable = true,
+                    isLocked = false,
+                ),
+                ComposerModeOptionUi(
+                    id = "CLOUD_ONLY",
+                    label = "Cloud Only (Gemini)",
+                    isCloudCapable = true,
+                    isLocked = false,
+                ),
             )
+        }
+
+        internal fun formatCloudModelShortName(rawModelId: String?): String? {
+            val clean = rawModelId?.trim()?.removePrefix("models/")?.takeIf { it.isNotEmpty() } ?: return null
+            return when (clean) {
+                "gemini-3-flash-preview" -> "Gemini 3 Flash"
+                "gemini-3.1-pro-preview" -> "Gemini 3.1 Pro"
+                "gemini-3.1-flash-lite-preview" -> "Gemini 3.1 Flash-Lite"
+                "gemini-3.8-flash" -> "Gemini 3.8 Flash"
+                "gemini-3.5-flash-lite" -> "Gemini 3.5 Flash-Lite"
+                "gemini-4-hydrogen" -> "Gemini 4 Hydrogen"
+                "gemini-4-neon" -> "Gemini 4 Neon"
+                "gemini-4-carbon" -> "Gemini 4 Carbon"
+                "gemini-4-argon" -> "Gemini 4 Argon"
+                else -> if (clean.startsWith("gemini-4-")) {
+                    val suffix = clean.removePrefix("gemini-4-")
+                        .split("-")
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ") { part -> part.replaceFirstChar { c -> c.uppercase() } }
+                    "Gemini 4 $suffix".trim()
+                } else {
+                    RemoteRoutingConfig.ALL_CLOUD_MODEL_CATALOG
+                        .firstOrNull { it.modelId == clean }
+                        ?.label
+                        ?: clean
+                }
+            }
         }
 
         @JvmOverloads
@@ -1149,27 +1311,28 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             isVaultUnlocked: Boolean,
             selectedModeId: String,
             selectedCloudModelId: String? = null,
+            nanoReady: Boolean = false,
         ): String {
             if (isDeviceOnly) return "Device Only Shield"
             if (isVaultUnlocked) return "Gemini Nano 4"
             if (selectedModeId in setOf("ONLY_DEVICE", "PREFER_DEVICE", "ON_DEVICE")) {
                 return "Gemini Nano 4"
             }
-            val explicitCloudLabel = when (selectedCloudModelId) {
-                "gemini-4-hydrogen" -> "Gemini 4 Hydrogen"
-                "gemini-4-neon" -> "Gemini 4 Neon"
-                "gemini-4-carbon" -> "Gemini 4 Carbon"
-                null, "" -> null
-                else -> selectedCloudModelId
+            val explicitCloudLabel = formatCloudModelShortName(selectedCloudModelId)
+            if (explicitCloudLabel != null) {
+                return if (selectedModeId == "AUTO" && !nanoReady) {
+                    "Auto · $explicitCloudLabel"
+                } else {
+                    explicitCloudLabel
+                }
             }
-            if (explicitCloudLabel != null) return explicitCloudLabel
             return when (selectedModeId) {
                 "SANITIZE_CLOUD" -> "Sanitize & Gemini"
-                "CLOUD_FAST" -> "Gemini 4 Hydrogen"
-                "CLOUD_ONLY", "PREFER_CLOUD" -> "Gemini 4 Neon"
-                "CLOUD_PRO" -> "Gemini 4 Carbon"
-                "AUTO" -> "Gemini Nano 4"
-                else -> "Gemini 4 Neon"
+                "CLOUD_FAST" -> "Gemini 3.1 Flash-Lite"
+                "CLOUD_ONLY", "PREFER_CLOUD" -> "Gemini 3 Flash"
+                "CLOUD_PRO" -> "Gemini 3.1 Pro"
+                "AUTO" -> if (nanoReady) "Gemini Nano 4" else "Auto · Gemini 3 Flash"
+                else -> "Gemini 3 Flash"
             }
         }
 
@@ -1181,12 +1344,11 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
             scopedContext: ScopedContextChipUi?,
             pendingAttachments: List<PendingAttachmentChipUi>,
         ): String? {
-            val isOnDeviceSelected = isDeviceOnly ||
-                isVaultUnlocked ||
-                selectedModeId in setOf("ONLY_DEVICE", "PREFER_DEVICE", "ON_DEVICE")
             val hasLocalDatasetOrScopedContext = scopedContext != null ||
                 pendingAttachments.any { !it.isImage }
-            return if (isOnDeviceSelected && !nanoReady && !hasLocalDatasetOrScopedContext) {
+            val requiresOnDeviceNano = (isDeviceOnly || selectedModeId in setOf("ONLY_DEVICE", "ON_DEVICE")) &&
+                !isVaultUnlocked
+            return if (requiresOnDeviceNano && !nanoReady && !hasLocalDatasetOrScopedContext) {
                 NANO_UNAVAILABLE_SEND_DISABLED_REASON
             } else {
                 null
