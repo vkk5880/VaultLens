@@ -89,7 +89,9 @@ public struct ResponseDataTable: View {
     }
 
     private var filteredIndexedRows: [(originalIndex: Int, cells: [String])] {
-        let indexed = dataset.rows.enumerated().map { ($0.offset, $0.element) }
+        let indexed: [(originalIndex: Int, cells: [String])] = dataset.rows.enumerated().map {
+            (originalIndex: $0.offset, cells: $0.element)
+        }
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return indexed }
         return indexed.filter { entry in
