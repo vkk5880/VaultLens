@@ -16,6 +16,7 @@ import {
   FirstTimeSetupModal,
   readSetupPreferences,
   useSetupPreferences,
+  writeSetupPreferences,
 } from './OnboardingWizard';
 import {
   KnowledgeBrowser,
@@ -2081,7 +2082,10 @@ export function LocalKnowledge({
               workspace={workspace}
               theme={theme}
               onThemeChange={setTheme}
-              onOpenVault={() => switchSection('vault')}
+              onOpenVault={() => {
+                writeSetupPreferences({ dismissed: true });
+                switchSection('vault');
+              }}
               onPrepareModel={
                 typeof workspace.prepareAI === 'function'
                   ? () => {
