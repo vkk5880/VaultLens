@@ -334,13 +334,19 @@ describe('rw-05 real-world chat composer & consent UX', () => {
         await Promise.resolve();
       });
 
-      const select = Array.from(host.querySelectorAll('select')).find(s =>
-        Array.from(s.options).some(o => o.value === 'prefer-cloud'),
-      ) as HTMLSelectElement;
-      expect(select).toBeDefined();
+      const modePill = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Model and routing mode"]',
+      )!;
+      expect(modePill).not.toBeNull();
       await act(async () => {
-        select.value = 'prefer-cloud';
-        select.dispatchEvent(new Event('change', { bubbles: true }));
+        modePill.click();
+      });
+      const preferCloudOption = Array.from(
+        host.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+      ).find(btn => btn.textContent?.includes('Prefer Cloud (Firebase AI)'))!;
+      expect(preferCloudOption).toBeDefined();
+      await act(async () => {
+        preferCloudOption.click();
       });
 
       // Stage cloud regeneration fork with private token -> triggers sanitize-cloud handoff
@@ -360,7 +366,7 @@ describe('rw-05 real-world chat composer & consent UX', () => {
         sanitizeBtn.click();
         await Promise.resolve();
       });
-      expect(select.value).toBe('sanitize-cloud');
+      expect(modePill.textContent).toContain('Sanitize · Cloud');
 
       const redactionSection = host.querySelector('[aria-label="Public question review"]');
       expect(redactionSection).not.toBeNull();

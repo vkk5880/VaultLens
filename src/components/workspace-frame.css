@@ -810,6 +810,13 @@
   scroll-padding-bottom: calc(var(--space-16) + env(safe-area-inset-bottom, 0px));
 }
 
+.vl-shell__scroll:has(> #workspace-main.vl-main--chat-full) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: 0;
+}
+
 .vl-shell__studio {
   display: flex;
   flex-direction: column;

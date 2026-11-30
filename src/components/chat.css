@@ -79,9 +79,10 @@
 .vl-chat {
   display: flex;
   flex-direction: column;
-  flex: 1 1 auto;
+  flex: 1 1 0%;
   height: 100%;
   min-height: 0;
+  overflow: hidden;
   gap: 0;
   min-width: 0;
   position: relative;
@@ -89,8 +90,6 @@
 
 .vl-chat-header {
   flex-shrink: 0;
-  position: sticky;
-  top: 0;
   z-index: 12;
   display: grid;
   gap: var(--space-2);
@@ -198,8 +197,10 @@
 }
 
 .vl-chat-transcript {
-  flex: 1 1 auto;
+  flex: 1 1 0%;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
   position: relative;
   padding: var(--space-4) var(--space-4) var(--space-2);
   scroll-padding-top: var(--space-4);
@@ -371,15 +372,11 @@
 
 .vl-composer-dock {
   flex-shrink: 0;
-  position: sticky;
-  bottom: 0;
   z-index: 12;
-  margin-top: auto;
   width: 100%;
   display: grid;
   gap: var(--space-2);
-  padding-top: var(--space-2);
-  padding-bottom: var(--space-2);
+  padding: var(--space-2) var(--space-4) calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
   background: linear-gradient(
     to bottom,
     transparent 0%,
@@ -1279,45 +1276,162 @@
   min-width: 0;
 }
 
-.vl-mode-select--compact .vl-mode-select__header {
-  display: flex;
-  flex-wrap: wrap;
+.vl-model-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.vl-model-pill {
+  display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  min-width: 0;
+  min-height: 32px;
+  max-width: 240px;
+  padding: 0 var(--space-3);
+  border-radius: 9999px;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-muted);
+  color: var(--color-text);
+  font-size: var(--font-size-meta);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
 }
 
-.vl-mode-select--compact .vl-field__label {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
+.vl-model-pill:hover:not(:disabled) {
+  border-color: var(--color-border-strong);
+  background-color: var(--color-surface-hover, var(--color-surface));
+}
+
+.vl-model-pill:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.vl-model-pill--local {
+  border-color: color-mix(in srgb, var(--color-privacy, #15803d) 35%, var(--color-border));
+  background-color: color-mix(in srgb, var(--color-privacy, #15803d) 10%, var(--color-surface));
+}
+
+.vl-model-pill--cloud {
+  border-color: color-mix(in srgb, var(--color-primary) 35%, var(--color-border));
+  background-color: color-mix(in srgb, var(--color-primary) 10%, var(--color-surface));
+}
+
+.vl-model-pill__label {
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.vl-model-popover {
+  position: absolute;
+  bottom: calc(100% + var(--space-2));
+  left: 0;
+  z-index: 40;
+  width: min(360px, calc(100vw - 2rem));
+  max-height: min(440px, 65vh);
+  overflow-y: auto;
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-card, 16px);
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface);
+  box-shadow: var(--shadow-elevated, 0 12px 32px rgba(0, 0, 0, 0.16));
+}
+
+.vl-model-popover__section {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.vl-model-popover__section--models {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+}
+
+.vl-model-popover__heading-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.vl-model-popover__heading {
+  font-size: var(--font-size-meta);
+  font-weight: 600;
+  color: var(--color-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.vl-model-popover__more-btn {
   border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: var(--font-size-meta);
+  color: var(--color-primary);
+  cursor: pointer;
 }
 
-.vl-mode-select--compact .vl-mode-select__field {
-  min-width: min(210px, 100%);
-  flex: 0 1 auto;
+.vl-model-popover__list,
+.vl-model-popover__models {
+  display: grid;
+  gap: var(--space-1);
 }
 
-.vl-mode-select--compact .vl-mode-select__control {
-  min-height: 36px;
+.vl-model-popover__option,
+.vl-model-popover__model {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  text-align: left;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control, 10px);
+  border: 1px solid transparent;
+  background-color: transparent;
+  color: var(--color-text);
+  cursor: pointer;
   font-size: var(--font-size-meta);
 }
 
-.vl-mode-select--compact .vl-mode-select__cloud-model {
-  padding: 0;
-  border: 0;
-  background-color: transparent;
+.vl-model-popover__option:hover:not(:disabled),
+.vl-model-popover__model:hover:not(:disabled) {
+  background-color: var(--color-surface-muted);
 }
 
-.vl-mode-select--compact .vl-mode-select__cloud-model-field {
-  min-width: min(200px, 100%);
-  flex: 0 1 auto;
+.vl-model-popover__option--active,
+.vl-model-popover__model--active {
+  background-color: color-mix(in srgb, var(--color-primary) 10%, var(--color-surface));
+  border-color: color-mix(in srgb, var(--color-primary) 35%, var(--color-border));
+}
+
+.vl-model-popover__option:disabled,
+.vl-model-popover__model:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.vl-model-popover__option-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vl-model-popover__option-title {
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.vl-model-popover__option-desc {
+  font-size: 0.75rem;
+  color: var(--color-text-muted);
+  line-height: 1.3;
 }
 
 .vl-composer__voice-inline {

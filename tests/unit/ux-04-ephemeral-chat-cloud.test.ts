@@ -305,12 +305,20 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
       expect(onMaterializeThread).not.toHaveBeenCalled();
       expect(workspace.newChat).not.toHaveBeenCalled();
 
-      // Switch to Prefer Cloud via Firebase AI mode selector
-      const routingSelect = host.querySelector<HTMLSelectElement>('select')!;
-      expect(routingSelect).not.toBeNull();
+      // Switch to Prefer Cloud via Gemini-style model/routing pill
+      const modePill = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Model and routing mode"]',
+      )!;
+      expect(modePill).not.toBeNull();
       await act(async () => {
-        routingSelect.value = 'prefer-cloud';
-        routingSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        modePill.click();
+      });
+      const preferCloudOption = Array.from(
+        host.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+      ).find(btn => btn.textContent?.includes('Prefer Cloud (Firebase AI)'))!;
+      expect(preferCloudOption).toBeDefined();
+      await act(async () => {
+        preferCloudOption.click();
       });
 
       const textarea = host.querySelector('textarea') as HTMLTextAreaElement;
@@ -417,14 +425,22 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
         await Promise.resolve();
       });
 
-      // Selecting prefer-cloud in Firebase AI mode selector activates CloudComposer review
-      const routingSelect = host.querySelector<HTMLSelectElement>('select')!;
-      expect(routingSelect).not.toBeNull();
+      // Selecting prefer-cloud in Gemini-style model/routing pill activates CloudComposer review
+      const modePill = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Model and routing mode"]',
+      )!;
+      expect(modePill).not.toBeNull();
       await act(async () => {
-        routingSelect.value = 'prefer-cloud';
-        routingSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        modePill.click();
       });
-      expect(routingSelect.value).toBe('prefer-cloud');
+      const preferCloudOption = Array.from(
+        host.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+      ).find(btn => btn.textContent?.includes('Prefer Cloud (Firebase AI)'))!;
+      expect(preferCloudOption).toBeDefined();
+      await act(async () => {
+        preferCloudOption.click();
+      });
+      expect(preferCloudOption.getAttribute('aria-checked')).toBe('true');
 
       // Entering a question with an email in prefer-cloud shows 1-click Sanitize & review for Cloud AI banner
       const textarea = host.querySelector('textarea') as HTMLTextAreaElement;
@@ -441,7 +457,7 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
         sanitizeBtn.click();
       });
 
-      expect(routingSelect.value).toBe('sanitize-cloud');
+      expect(modePill.textContent).toContain('Sanitize · Cloud');
       expect(prepareCloudAI).toHaveBeenCalledTimes(1);
       expect(prepareCloudAI).toHaveBeenCalledWith(
         record.metadata.id,
@@ -623,9 +639,11 @@ describe('UX-04 ephemeral chat composer, Live Cloud badge/CTA, inline Live chat,
         await Promise.resolve();
       });
 
-      const routingSelect = host.querySelector<HTMLSelectElement>('select')!;
-      expect(routingSelect).not.toBeNull();
-      expect(routingSelect.disabled).toBe(false);
+      const modePill = host.querySelector<HTMLButtonElement>(
+        'button[aria-label="Model and routing mode"]',
+      )!;
+      expect(modePill).not.toBeNull();
+      expect(modePill.disabled).toBe(false);
       expect(host.querySelector('[aria-label="Optional reviewed cloud inference"]')).toBeNull();
 
       const useCloudBtn = Array.from(host.querySelectorAll('button')).find(btn =>

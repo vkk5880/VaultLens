@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { publicQuestion } from '../core/ai/redaction';
 import type { ComposerMode } from '../core/ai/route-policy';
 import {
@@ -7,7 +7,7 @@ import {
   readServerCloudModels,
   subscribeServerCloudModels,
 } from '../core/policy/server-models-and-privacy';
-import { UiButton } from './UiButton';
+import { UiButton, UiIcon } from './UiButton';
 import { UiSelect } from './UiField';
 import { UiBanner } from './UiFeedback';
 import { UiStatusPill } from './UiStatus';
@@ -122,11 +122,34 @@ export function ChatControls({
   onCloudModelChange,
 }: ChatControlsProps) {
   const [verifying, setVerifying] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [showAllModels, setShowAllModels] = useState(false);
+  const pickerRef = useRef<HTMLDivElement>(null);
   const serverModels = useSyncExternalStore(
     subscribeServerCloudModels,
     readServerCloudModels,
     readServerCloudModels,
   );
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    function onPointerDown(event: MouseEvent) {
+      if (pickerRef.current && !pickerRef.current.contains(event.target as Node)) {
+        setPickerOpen(false);
+      }
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setPickerOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [pickerOpen]);
 
   const effectiveOnlyDevice = Boolean(onlyDeviceMode && deviceSupported);
   const effectiveDeviceReady = Boolean(deviceSupported && deviceReady);
@@ -176,17 +199,18 @@ export function ChatControls({
   const lockedReason =
     'Cloud and on-device AI are unavailable in this browser environment.';
 
-  const serverModelOptions = serverModels.models.slice(0, 4);
+  const serverModelOptions = showAllModels
+    ? serverModels.models
+    : serverModels.models.slice(0, 4);
   const resolvedSelectedModel =
-    selectedCloudModel && serverModelOptions.includes(selectedCloudModel)
+    selectedCloudModel && serverModels.models.includes(selectedCloudModel)
       ? selectedCloudModel
       : serverModels.defaultModel;
 
   const showCloudModelPicker =
-    compact ||
-    (!effectiveOnlyDevice &&
-      cloudAvailable &&
-      (isCloudComposerMode(selected) || (selected === 'auto' && !effectiveDeviceReady)));
+    !effectiveOnlyDevice &&
+    cloudAvailable &&
+    (isCloudComposerMode(selected) || (selected === 'auto' && !effectiveDeviceReady) || (compact && selected !== 'prefer-device'));
 
   const cloudModelSelectDisabled =
     disabled ||
@@ -194,6 +218,25 @@ export function ChatControls({
     !cloudAvailable ||
     effectiveOnlyDevice ||
     selected === 'prefer-device';
+
+  const isLocalActive =
+    effectiveOnlyDevice ||
+    selected === 'prefer-device' ||
+    (selected === 'auto' && effectiveDeviceReady);
+
+  const compactPillLabel = (() => {
+    if (effectiveOnlyDevice || selected === 'prefer-device') {
+      return deviceSupported ? 'Nano 4 · Local' : 'On-Device (Unavailable)';
+    }
+    if (selected === 'sanitize-cloud') {
+      return 'Sanitize · Cloud';
+    }
+    const modelName = formatServerModelName(resolvedSelectedModel);
+    if (selected === 'auto') {
+      return effectiveDeviceReady ? 'Auto · Nano 4' : `Auto · ${modelName}`;
+    }
+    return modelName;
+  })();
 
   async function handleVerifyDeviceOnly() {
     if (!onVerifyDeviceOnly || verifying) return;
@@ -203,6 +246,156 @@ export function ChatControls({
     } finally {
       setVerifying(false);
     }
+  }
+
+  if (compact) {
+    return (
+      <div className="vl-mode-select vl-mode-select--compact" ref={pickerRef}>
+        <div className="vl-model-picker">
+          <button
+            type="button"
+            className={
+              isLocalActive
+                ? 'vl-model-pill vl-model-pill--local'
+                : 'vl-model-pill vl-model-pill--cloud'
+            }
+            aria-haspopup="dialog"
+            aria-expanded={pickerOpen}
+            aria-label="Model and routing mode"
+            title={activeMode.description}
+            disabled={disabled || lockedByPrivacy}
+            onClick={() => setPickerOpen(prev => !prev)}
+          >
+            <UiIcon name={isLocalActive ? 'shield' : 'cloud'} size={14} />
+            <span className="vl-model-pill__label">{compactPillLabel}</span>
+            <UiIcon
+              name="chevron"
+              direction={pickerOpen ? 'up' : 'down'}
+              size={14}
+            />
+          </button>
+
+          {pickerOpen ? (
+            <div
+              className="vl-model-popover"
+              role="dialog"
+              aria-label="Choose AI model and routing mode"
+            >
+              <div className="vl-model-popover__section">
+                <div className="vl-model-popover__heading">Routing mode</div>
+                <div className="vl-model-popover__list" role="radiogroup" aria-label="Routing mode">
+                  {visibleModes.map(choice => {
+                    const isActive = choice.value === selected;
+                    const isDisabledChoice =
+                      Boolean(choice.disabled) ||
+                      (choice.value === 'prefer-device' && !deviceSupported) ||
+                      (choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice));
+                    return (
+                      <button
+                        key={choice.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={isActive}
+                        disabled={disabled || isDisabledChoice}
+                        className={
+                          isActive
+                            ? 'vl-model-popover__option vl-model-popover__option--active'
+                            : 'vl-model-popover__option'
+                        }
+                        onClick={() => {
+                          if (isDisabledChoice) return;
+                          onChange(choice.value);
+                          if (choice.value === 'prefer-device') {
+                            setPickerOpen(false);
+                          }
+                        }}
+                      >
+                        <div className="vl-model-popover__option-main">
+                          <span className="vl-model-popover__option-title">
+                            {choice.label}
+                          </span>
+                          <span className="vl-model-popover__option-desc">
+                            {choice.description}
+                          </span>
+                        </div>
+                        {isDisabledChoice ? (
+                          <UiIcon name="lock" size={14} />
+                        ) : isActive ? (
+                          <UiIcon name="check" size={14} />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {showCloudModelPicker && !cloudModelSelectDisabled ? (
+                <div className="vl-model-popover__section vl-model-popover__section--models">
+                  <div className="vl-model-popover__heading-row">
+                    <span className="vl-model-popover__heading">Cloud model</span>
+                    {serverModels.models.length > 4 ? (
+                      <button
+                        type="button"
+                        className="vl-model-popover__more-btn"
+                        onClick={() => setShowAllModels(prev => !prev)}
+                      >
+                        {showAllModels ? 'Show fewer' : 'Show all models'}
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="vl-model-popover__models" role="radiogroup" aria-label="Cloud model">
+                    {serverModelOptions.map(modelId => {
+                      const isModelActive = modelId === resolvedSelectedModel;
+                      return (
+                        <button
+                          key={modelId}
+                          type="button"
+                          role="radio"
+                          aria-checked={isModelActive}
+                          className={
+                            isModelActive
+                              ? 'vl-model-popover__model vl-model-popover__model--active'
+                              : 'vl-model-popover__model'
+                          }
+                          onClick={() => {
+                            onCloudModelChange?.(modelId);
+                            setPickerOpen(false);
+                          }}
+                        >
+                          <span>
+                            {formatCloudModelOptionLabel(modelId, serverModels.defaultModel)}
+                          </span>
+                          {isModelActive ? <UiIcon name="check" size={14} /> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        {lockedByPrivacy ? (
+          <UiBanner
+            tone="privacy"
+            icon="shield"
+            message={lockedReason}
+            className="vl-mode-select__lock"
+          />
+        ) : strictState === 'STRICT_PENDING' && onVerifyDeviceOnly && !effectiveOnlyDevice ? (
+          <UiButton
+            variant="outline"
+            icon="shield"
+            busy={verifying}
+            disabled={disabled || verifying}
+            onClick={() => void handleVerifyDeviceOnly()}
+          >
+            Verify Device Only
+          </UiButton>
+        ) : null}
+      </div>
+    );
   }
 
   return (
