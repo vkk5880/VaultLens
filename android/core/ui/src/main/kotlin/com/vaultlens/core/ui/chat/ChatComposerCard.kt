@@ -1,7 +1,9 @@
 package com.vaultlens.core.ui.chat
 
+import android.graphics.BitmapFactory
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -46,15 +49,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -75,7 +81,32 @@ data class PendingAttachmentChipUi(
     val sizeLabel: String,
     val tierLabel: String,
     val isImage: Boolean = false,
-)
+    val thumbnailBytes: ByteArray? = null,
+    val detailHint: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PendingAttachmentChipUi) return false
+        return attachmentId == other.attachmentId &&
+            displayName == other.displayName &&
+            sizeLabel == other.sizeLabel &&
+            tierLabel == other.tierLabel &&
+            isImage == other.isImage &&
+            (thumbnailBytes contentEquals other.thumbnailBytes) &&
+            detailHint == other.detailHint
+    }
+
+    override fun hashCode(): Int {
+        var result = attachmentId.hashCode()
+        result = 31 * result + displayName.hashCode()
+        result = 31 * result + sizeLabel.hashCode()
+        result = 31 * result + tierLabel.hashCode()
+        result = 31 * result + isImage.hashCode()
+        result = 31 * result + (thumbnailBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (detailHint?.hashCode() ?: 0)
+        return result
+    }
+}
 
 @Immutable
 data class ScopedContextChipUi(
@@ -124,6 +155,11 @@ fun ChatComposerCard(
     isLiveVoiceEnabled: Boolean = false,
     isLiveVoiceActive: Boolean = false,
     onToggleLiveVoiceSession: () -> Unit = {},
+    localAiProtectedAccessEnabled: Boolean = false,
+    localAiProtectedExpiresLabel: String? = null,
+    onToggleProtectedLocalAi: () -> Unit = {},
+    thinkingMode: String = "AUTO",
+    onSelectThinkingMode: (String) -> Unit = {},
 ) {
     val trust = LocalTrustColors.current
     val motion = LocalVaultMotion.current
@@ -216,21 +252,41 @@ fun ChatComposerCard(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     pendingAttachments.forEach { att ->
+                        val thumbBitmap = remember(att.thumbnailBytes) {
+                            att.thumbnailBytes?.takeIf { it.isNotEmpty() }?.let { bytes ->
+                                runCatching {
+                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                }.getOrNull()
+                            }
+                        }
+                        val detailSuffix = att.detailHint?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                         InputChip(
                             selected = false,
                             onClick = { onRemoveAttachment(att.attachmentId) },
                             label = {
                                 Text(
-                                    text = "${att.displayName} · ${att.sizeLabel} · ${att.tierLabel}",
+                                    text = "${att.displayName} · ${att.sizeLabel}$detailSuffix · ${att.tierLabel}",
                                     style = MaterialTheme.typography.labelMedium,
                                 )
                             },
                             leadingIcon = {
-                                Icon(
-                                    imageVector = if (att.isImage) ComposerIcons.Photo else VaultIcons.Document,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
+                                if (thumbBitmap != null) {
+                                    Image(
+                                        bitmap = thumbBitmap,
+                                        contentDescription = att.displayName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .testTag("attachment_thumb_${att.attachmentId}"),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (att.isImage) ComposerIcons.Photo else VaultIcons.Document,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
                             },
                             trailingIcon = {
                                 IconButton(
@@ -323,6 +379,104 @@ fun ChatComposerCard(
                                     color = if (scanBeforeCloudSend) trust.onDeviceTeal else trust.approvedCloudSky,
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            // Protected Docs (Local AI) toggle & Cloud Thinking Mode chip row
+            val isCloudModeActive = !isDeviceOnly && !isVaultUnlocked && (selectedMode.isCloudCapable || isDirectCloudAuto)
+            val normalizedThinking = thinkingMode.trim().uppercase()
+            val thinkingDisplayLabel = when (normalizedThinking) {
+                "FAST" -> "Fast"
+                "DEEP" -> "Deep"
+                else -> "Auto"
+            }
+            val nextThinkingMode = when (normalizedThinking) {
+                "AUTO" -> "FAST"
+                "FAST" -> "DEEP"
+                else -> "AUTO"
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val protectedLabel = if (localAiProtectedAccessEnabled) {
+                    val expiresSuffix = localAiProtectedExpiresLabel
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { " · $it" }
+                        .orEmpty()
+                    "Local AI: Full Protected Access$expiresSuffix"
+                } else {
+                    "Allow Protected Docs (Local AI)"
+                }
+                Surface(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleProtectedLocalAi()
+                    },
+                    shape = CircleShape,
+                    color = if (localAiProtectedAccessEnabled) trust.onDeviceContainer else trust.surfaceContainer,
+                    border = BorderStroke(
+                        1.dp,
+                        if (localAiProtectedAccessEnabled) trust.onDeviceBorder else trust.outlineSubtle,
+                    ),
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 36.dp)
+                        .testTag("toggle_protected_local_ai_chip"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (localAiProtectedAccessEnabled) VaultIcons.Shield else VaultIcons.VaultLocked,
+                            contentDescription = null,
+                            tint = if (localAiProtectedAccessEnabled) trust.onDeviceTeal else trust.mutedMetadata,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = protectedLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (localAiProtectedAccessEnabled) trust.onDeviceTeal else trust.primaryInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (isCloudModeActive) {
+                    Surface(
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelectThinkingMode(nextThinkingMode)
+                        },
+                        shape = CircleShape,
+                        color = trust.approvedCloudContainer,
+                        border = BorderStroke(1.dp, trust.approvedCloudBorder),
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 36.dp)
+                            .testTag("composer_thinking_mode_chip"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = VaultIcons.Sparkle,
+                                contentDescription = null,
+                                tint = trust.approvedCloudSky,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "Thinking: $thinkingDisplayLabel",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = trust.approvedCloudSky,
+                                maxLines = 1,
+                            )
                         }
                     }
                 }
