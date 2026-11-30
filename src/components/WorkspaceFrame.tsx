@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import { AccountTopbarControl } from './AccountTopbarControl';
 import { ExecutionInspector } from './ExecutionInspector';
 import { InferenceStatus, type VaultHudTarget } from './InferenceStatus';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
@@ -592,6 +593,14 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                   onOpenVault={
                     active.onSelectSection
                       ? () => active.onSelectSection?.('vault')
+                      : undefined
+                  }
+                />
+                <AccountTopbarControl
+                  workspace={active.workspace}
+                  onOpenAccountSettings={
+                    active.onSelectSection
+                      ? () => active.onSelectSection?.('settings')
                       : undefined
                   }
                 />

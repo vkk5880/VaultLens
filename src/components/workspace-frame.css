@@ -339,13 +339,14 @@
   top: 0;
   z-index: 20;
   flex-shrink: 0;
-  height: 64px;
+  height: auto;
   min-height: 64px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-3);
-  padding: 0 var(--space-4);
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-4);
   background-color: var(--color-canvas);
   border-bottom: 1px solid var(--color-border);
   min-width: 0;
@@ -383,7 +384,10 @@
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
   min-width: 0;
+  max-width: 100%;
   margin-left: auto;
 }
 
@@ -435,6 +439,235 @@
 .vl-privacy-hud__vault-trigger:focus-visible {
   outline: var(--focus-ring-width) solid var(--color-focus);
   outline-offset: var(--focus-ring-offset);
+}
+
+/* Topbar Google Sign-In & Account Profile Control (UX-01) */
+.vl-account-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.vl-account-control__signin.vl-btn {
+  min-height: 32px;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--font-size-meta);
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.vl-account-control__notice {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  right: 0;
+  width: max-content;
+  max-width: min(300px, calc(100vw - 24px));
+  z-index: 300;
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-elevated);
+  color: var(--color-text);
+  box-shadow: var(--shadow-button-hover);
+  font-size: var(--font-size-meta);
+  line-height: var(--line-height-body);
+}
+
+.vl-account-control__notice--warning {
+  border-color: var(--color-warning);
+}
+
+.vl-account-control__notice--danger {
+  border-color: var(--color-danger);
+}
+
+.vl-account-control__notice-text {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.vl-account-control__notice-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1);
+}
+
+.vl-account-control__notice-btn.vl-btn {
+  min-height: 30px;
+  padding: 2px var(--space-2);
+  font-size: var(--font-size-meta);
+}
+
+.vl-account-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 34px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 3px var(--space-2) 3px 4px;
+  border-radius: 9999px;
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.vl-account-pill:hover:not(:disabled) {
+  background-color: var(--color-button-bg-hover);
+  border-color: var(--color-button-border-hover);
+}
+
+.vl-account-pill:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.vl-account-pill__avatar,
+.vl-account-menu__avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  background-color: var(--color-cloud);
+  color: var(--color-on-cloud);
+  font-weight: var(--font-weight-card);
+  letter-spacing: 0.02em;
+}
+
+.vl-account-pill__avatar {
+  width: 26px;
+  height: 26px;
+  font-size: var(--font-size-meta);
+}
+
+.vl-account-menu__avatar {
+  width: 36px;
+  height: 36px;
+  font-size: var(--font-size-button);
+}
+
+.vl-account-pill__text {
+  display: grid;
+  text-align: left;
+  min-width: 0;
+  line-height: 1.2;
+}
+
+.vl-account-pill__name {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 140px;
+}
+
+.vl-account-pill__email {
+  font-size: 0.6875rem;
+  color: var(--color-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 160px;
+}
+
+.vl-account-pill__chevron {
+  flex-shrink: 0;
+  color: var(--color-muted);
+}
+
+.vl-account-menu {
+  min-width: 248px;
+  max-width: min(320px, calc(100vw - 24px));
+  padding: var(--space-2);
+  gap: var(--space-1);
+}
+
+.vl-account-menu__header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-2);
+  min-width: 0;
+}
+
+.vl-account-menu__identity {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.vl-account-menu__name {
+  font-size: var(--font-size-button);
+  font-weight: var(--font-weight-card);
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+
+.vl-account-menu__email,
+.vl-account-menu__uid {
+  font-size: var(--font-size-meta);
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+.vl-account-menu__uid {
+  font-family: var(--font-mono);
+}
+
+.vl-account-menu__tiers {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+  background-color: var(--color-surface-muted);
+  font-size: var(--font-size-meta);
+}
+
+.vl-account-menu__tiers-label {
+  font-weight: var(--font-weight-card);
+  color: var(--color-muted);
+}
+
+.vl-account-menu__tier-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--color-text);
+}
+
+.vl-account-menu__divider {
+  height: 1px;
+  background-color: var(--color-border);
+  margin: var(--space-1) 0;
+}
+
+.vl-account-menu__item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.vl-sync-account-identity__primary {
+  font-weight: var(--font-weight-nav);
+}
+
+.vl-sync-account-identity__email,
+.vl-sync-account-identity__meta {
+  font-size: var(--font-size-meta);
+  opacity: 0.9;
 }
 
 .vl-shell__mobile-toggle {
@@ -793,6 +1026,10 @@ section[aria-label="Local knowledge"] > p[role="status"] {
   .vl-chat-history__item,
   .vl-privacy-hud__action.vl-btn,
   .vl-privacy-hud__vault-trigger,
+  .vl-account-control__signin.vl-btn,
+  .vl-account-control__notice-btn.vl-btn,
+  .vl-account-control__notice-close.vl-btn,
+  .vl-account-pill,
   .vl-shell__inspector-toggle.vl-btn,
   .vl-inspector-inline__summary {
     min-height: var(--touch-target-min);
@@ -857,12 +1094,23 @@ section[aria-label="Local knowledge"] > p[role="status"] {
   }
 }
 
+@media (max-width: 479px) {
+  .vl-account-pill__email {
+    display: none;
+  }
+
+  .vl-account-pill__name {
+    max-width: 108px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .vl-shell,
   .vl-shell__sidebar,
   .vl-shell__studio,
   .vl-welcome__card,
-  .vl-privacy-hud__vault-trigger {
+  .vl-privacy-hud__vault-trigger,
+  .vl-account-pill {
     transition: none;
   }
 }
