@@ -12,11 +12,14 @@ import { LocalWorkspace } from '@web/core/knowledge/local-workspace';
 import { notifyPolicyEpoch } from '@web/core/storage/writer-lock';
 import type { GoogleIdentity } from '@web/core/sync/account-scope';
 import type { SelectionOutcome } from '@web/firebase/auth';
-import type { ThemeOption } from '@web/components/Settings';
 import { UiButton } from '@web/components/UiButton';
 import { UiStatusPill } from '@web/components/UiStatus';
 import type { WorkspaceSection } from '@web/components/WorkspaceFrame';
-import { parseExtensionMessage } from '../contracts/messages';
+import {
+  EXTENSION_BUS_CHANNEL_NAME,
+  parseExtensionBusEvent,
+  parseExtensionMessage,
+} from '../contracts/messages';
 import {
   consumeAllClips,
   consumeClip,
@@ -50,6 +53,7 @@ import {
   ExtensionSurfaceBar,
   type ExtensionStatusTone,
 } from '../ui/ExtensionSurfaceBar';
+import { useExtensionThemeSync } from '../ui/useExtensionThemeSync';
 import './workspace.css';
 
 export const STUDIO_SECTIONS = [
@@ -168,24 +172,6 @@ function ensureCsvFileArrayBuffer(file: File, rawCsvText: string): File {
       encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength),
   });
   return file;
-}
-
-function applyDocumentTheme(theme: ThemeOption): void {
-  if (typeof document === 'undefined') return;
-  const root = document.documentElement;
-  root.style.colorScheme = theme === 'system' ? 'light dark' : theme;
-  if (theme === 'system') {
-    delete root.dataset.theme;
-  } else {
-    root.dataset.theme = theme;
-  }
-}
-
-function readDocumentTheme(): ThemeOption {
-  if (typeof document === 'undefined') return 'system';
-  const raw = document.documentElement.dataset.theme;
-  if (raw === 'light' || raw === 'dark') return raw;
-  return 'system';
 }
 
 function findSectionNavButton(
@@ -368,6 +354,12 @@ export function WorkspaceTabApp({
   const [signedInIdentity, setSignedInIdentity] = useState<GoogleIdentity | null>(null);
   const [authStatusMessage, setAuthStatusMessage] = useState<string>('');
 
+  const { setThemePreference } = useExtensionThemeSync({
+    coordinator,
+    surface: 'workspace',
+    resyncKey: appMountKey,
+  });
+
   const appHostRef = useRef<HTMLDivElement | null>(null);
   const deviceOnlyRef = useRef<boolean>(deviceOnly);
   deviceOnlyRef.current = deviceOnly;
@@ -415,20 +407,22 @@ export function WorkspaceTabApp({
 
   // Subscribe to cross-surface BroadcastChannel + chrome.runtime state bus
   useEffect(() => {
-    applyDocumentTheme(coordinator.getSnapshot().themePreference);
-
-    return coordinator.subscribe(snapshot => {
-      applyDocumentTheme(snapshot.themePreference);
-
-      if (snapshot.deviceOnly !== deviceOnlyRef.current) {
-        deviceOnlyRef.current = snapshot.deviceOnly;
-        setDeviceOnly(snapshot.deviceOnly);
-        void firebaseHost.setDeviceOnly(snapshot.deviceOnly).catch(() => undefined);
-        if (snapshot.deviceOnly) {
+    const syncDeviceOnly = (nextDeviceOnly: boolean) => {
+      if (nextDeviceOnly !== deviceOnlyRef.current || firebaseHost.isDeviceOnly() !== nextDeviceOnly) {
+        deviceOnlyRef.current = nextDeviceOnly;
+        setDeviceOnly(nextDeviceOnly);
+        void firebaseHost.setDeviceOnly(nextDeviceOnly).catch(() => undefined);
+        if (nextDeviceOnly) {
           void disconnectExtensionAuth();
           setAuthStatusMessage('');
         }
       }
+    };
+
+    syncDeviceOnly(coordinator.getSnapshot().deviceOnly);
+
+    return coordinator.subscribe(snapshot => {
+      syncDeviceOnly(snapshot.deviceOnly);
 
       if (snapshot.vaultLocked) {
         const epochAdvanced = snapshot.lockEpoch > handledLockEpochRef.current;
@@ -493,12 +487,29 @@ export function WorkspaceTabApp({
       }
     };
 
+    const channel =
+      typeof BroadcastChannel === 'function'
+        ? new BroadcastChannel(EXTENSION_BUS_CHANNEL_NAME)
+        : null;
+    if (channel) {
+      channel.onmessage = (event: MessageEvent<unknown>) => {
+        const parsed = parseExtensionBusEvent(event.data);
+        if (parsed.ok && parsed.event.type === 'CLIP_STAGED') {
+          setClipDrainNonce(n => n + 1);
+        }
+      };
+    }
+
     window.addEventListener('popstate', handlePopState);
     runtime?.onMessage?.addListener(onRuntimeMessage);
 
     return () => {
       window.removeEventListener('popstate', handlePopState);
       runtime?.onMessage?.removeListener(onRuntimeMessage);
+      if (channel) {
+        channel.onmessage = null;
+        channel.close();
+      }
     };
   }, []);
 
@@ -584,20 +595,8 @@ export function WorkspaceTabApp({
       attributeFilter: ['aria-current', 'data-vault-unlocked'],
     });
 
-    const themeObserver = new MutationObserver(() => {
-      const domTheme = readDocumentTheme();
-      if (domTheme !== coordinator.getSnapshot().themePreference) {
-        coordinator.broadcastTheme(domTheme);
-      }
-    });
-    themeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    });
-
     return () => {
       appObserver.disconnect();
-      themeObserver.disconnect();
     };
   }, [appMountKey, coordinator, desiredSection]);
 
@@ -775,26 +774,6 @@ export function WorkspaceTabApp({
     setDesiredSection(activeSectionRef.current);
     setAppMountKey(prev => prev + 1);
     notifyPolicyEpoch();
-
-    const runtime = (
-      globalThis as {
-        readonly chrome?: { readonly runtime?: { sendMessage?: (msg: unknown) => unknown } };
-      }
-    ).chrome?.runtime;
-    if (typeof runtime?.sendMessage === 'function') {
-      try {
-        const pending = runtime.sendMessage({
-          schemaVersion: 1,
-          type: 'VAULT_LOCK_NOW',
-          surface: 'workspace',
-        });
-        if (pending && typeof (pending as PromiseLike<unknown>).then === 'function') {
-          void Promise.resolve(pending).catch(() => undefined);
-        }
-      } catch {
-        // Ignore missing background listener in isolated views.
-      }
-    }
 
     setStatusTone('privacy');
     setStatusMessage('Vault locked across all extension views.');
@@ -998,7 +977,22 @@ export function WorkspaceTabApp({
         </div>
       ) : null}
 
-      <div ref={appHostRef} className="vl-ext-workspace-app-host">
+      <div
+        ref={appHostRef}
+        className="vl-ext-workspace-app-host"
+        onChangeCapture={event => {
+          const target = event.target;
+          if (
+            target instanceof HTMLSelectElement &&
+            target.closest('section[aria-label="General settings"]') &&
+            (target.value === 'system' ||
+              target.value === 'light' ||
+              target.value === 'dark')
+          ) {
+            setThemePreference(target.value);
+          }
+        }}
+      >
         <App
           key={appMountKey}
           release={releaseBundle.release}

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EXTENSION_MESSAGE_SCHEMA_VERSION } from '../../src/contracts/messages';
+import { createCrossViewCoordinator } from '../../src/host/cross-view-sync';
 import {
   clearAllStagedClips,
   peekPendingClips,
@@ -404,6 +405,50 @@ describe('EXT03.04 MV3 background service worker', () => {
       ok: false,
       errorCode: 'INVALID_MESSAGE',
     });
+
+    // Rejects messages sent from web-page tab contexts (sender.tab defined)
+    const tabSenderRes = await new Promise<unknown>(resolve => {
+      const listener = vi.mocked(harness.chromeApi.runtime.onMessage.addListener).mock.calls.at(-1)?.[0];
+      listener?.(
+        { schemaVersion: 1, type: 'PING_BACKGROUND' },
+        { tab: { id: 99 } },
+        resolve,
+      );
+    });
+    expect(tabSenderRes).toEqual({
+      ok: false,
+      errorCode: 'UNAUTHORIZED_SENDER',
+    });
+
+    // Normalizes legacy 'workspace.html#analytics' route in OPEN_STUDIO_TAB
+    await harness.dispatchRuntimeMessage({
+      schemaVersion: 1,
+      type: 'OPEN_STUDIO_TAB',
+      route: 'workspace.html#analytics',
+      clipId: 'clip-norm-1',
+    });
+    expect(harness.chromeApi.tabs?.create).toHaveBeenCalledWith({
+      url: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/workspace.html?section=analytics&clipId=clip-norm-1',
+    });
+
+    // CrossViewCoordinator unlock/lock events schedule and clear auto-lock alarm via EC01
+    const peerCoordinator = createCrossViewCoordinator({
+      surface: 'sidepanel',
+      runtime: {
+        sendMessage: msg => harness.dispatchRuntimeMessage(msg),
+      },
+      webStorage: null,
+      createBroadcastChannel: () => null,
+    });
+    peerCoordinator.broadcastVaultUnlocked();
+    await vi.waitFor(() => {
+      expect(harness.chromeApi.alarms.create).toHaveBeenCalled();
+    });
+    peerCoordinator.broadcastVaultLock();
+    await vi.waitFor(() => {
+      expect(harness.chromeApi.alarms.clear).toHaveBeenCalled();
+    });
+    peerCoordinator.dispose();
 
     controller.dispose();
   });

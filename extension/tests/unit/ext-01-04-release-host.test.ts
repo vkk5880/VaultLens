@@ -204,4 +204,35 @@ describe('EXT01.04 — Local Worker URL Resolver & Offline WorkspaceRelease Adap
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(registerSwSpy).not.toHaveBeenCalled();
   });
+
+  it('supports chrome-extension:// runtime origins when Firebase and online flags are explicitly configured while keeping siteKey empty', () => {
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        id: TEST_EXT_ID,
+        getURL: (path: string) => `chrome-extension://${TEST_EXT_ID}/${path.replace(/^\/+/, '')}`,
+      },
+    };
+
+    const onlineRelease = createExtensionWorkspaceRelease({
+      VITE_FIREBASE_API_KEY: 'AIza' + 'C'.repeat(35),
+      VITE_FIREBASE_APP_ID: '1:123456789012:web:0000000000000000000000',
+      VITE_FIREBASE_PROJECT_ID: 'demo-vaultlens',
+      VITE_FIREBASE_AUTH_DOMAIN: 'demo-vaultlens.firebaseapp.com',
+      VITE_FIREBASE_ENV: 'prod',
+      VITE_FIREBASE_PROD_PROJECT: 'demo-vaultlens',
+      VITE_VAULTLENS_VERIFIED_MODELS: 'gemini-2.5-flash',
+      VITE_VAULTLENS_ONLINE_VERIFIED: 'true',
+      VITE_VAULTLENS_SYNC_VERIFIED: 'true',
+      VITE_FIREBASE_APP_CHECK_SITE_KEY: '6LeShouldStillBeCleared',
+    });
+
+    expect(onlineRelease.release.target.project.origin).toBe(`chrome-extension://${TEST_EXT_ID}`);
+    expect(onlineRelease.release.target.project.allowedOrigins).toEqual([
+      `chrome-extension://${TEST_EXT_ID}`,
+    ]);
+    expect(onlineRelease.release.target.project.siteKey).toBe('');
+    expect(onlineRelease.release.target.current()).toBe(true);
+    expect(onlineRelease.release.current()).toBe(true);
+    expect(onlineRelease.release.inference?.cloud?.current()).toBe(true);
+  });
 });

@@ -41,26 +41,38 @@ export function createExtensionFirebaseHost(
     options.policy ?? resolveExtensionHostPolicy(options.env ?? {}, options.runtimeOrigin);
 
   let deviceOnly = true;
+  let desiredDeviceOnly = true;
   let generation = 0;
   let activeApp: FirebaseApp | null = null;
   let pendingApp: Promise<FirebaseApp> | null = null;
   let teardownPromise: Promise<void> | null = null;
+  let claimedBootstrapApp = false;
+  const retiredApps = new WeakSet<FirebaseApp>();
 
   async function initializeDedicatedOnlineApp(opGeneration: number): Promise<FirebaseApp> {
     if (deviceOnly || opGeneration !== generation || policy.state !== 'ready') {
       throw new Error('POLICY_DENIED');
     }
 
-    const bootstrapResult = await bootstrapFirebase(
-      policy.configResult,
-      'explicit-capability-probe',
-    );
     const { getApps, initializeApp } = await import('firebase/app');
 
-    let candidateApp: FirebaseApp;
-    if (bootstrapResult.state === 'ready' && getApps().includes(bootstrapResult.app)) {
-      candidateApp = bootstrapResult.app;
-    } else {
+    let candidateApp: FirebaseApp | null = null;
+    if (!claimedBootstrapApp) {
+      claimedBootstrapApp = true;
+      const bootstrapResult = await bootstrapFirebase(
+        policy.configResult,
+        'explicit-capability-probe',
+      );
+      if (
+        bootstrapResult.state === 'ready' &&
+        getApps().includes(bootstrapResult.app) &&
+        !retiredApps.has(bootstrapResult.app)
+      ) {
+        candidateApp = bootstrapResult.app;
+      }
+    }
+
+    if (!candidateApp) {
       candidateApp = initializeApp(
         policy.config,
         `vaultlens-ext-${crypto.randomUUID()}`,
@@ -68,6 +80,7 @@ export function createExtensionFirebaseHost(
     }
 
     if (deviceOnly || opGeneration !== generation) {
+      retiredApps.add(candidateApp);
       await deleteFirebaseAppSafely(candidateApp).catch(() => undefined);
       throw new Error('POLICY_DENIED');
     }
@@ -86,6 +99,9 @@ export function createExtensionFirebaseHost(
     const appToDelete = activeApp;
     activeApp = null;
     pendingApp = null;
+    if (appToDelete) {
+      retiredApps.add(appToDelete);
+    }
 
     teardownPromise = (async () => {
       try {
@@ -103,6 +119,7 @@ export function createExtensionFirebaseHost(
 
   async function setDeviceOnly(next: boolean): Promise<void> {
     const normalized = Boolean(next);
+    desiredDeviceOnly = normalized;
     if (normalized) {
       // Flip gate synchronously before awaiting teardown so concurrent acquisitions fail closed immediately.
       deviceOnly = true;
@@ -112,7 +129,9 @@ export function createExtensionFirebaseHost(
     if (teardownPromise) {
       await teardownPromise;
     }
-    deviceOnly = false;
+    if (!desiredDeviceOnly) {
+      deviceOnly = false;
+    }
   }
 
   async function acquireOnlineApp(): Promise<FirebaseApp> {

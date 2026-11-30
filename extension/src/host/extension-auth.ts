@@ -152,10 +152,17 @@ function extractAccessToken(result: { token?: string } | string | undefined): st
 }
 
 function extractRedirectParams(redirectUrl: string, expectedRedirectPrefix: string): URLSearchParams {
-  if (!redirectUrl.startsWith(expectedRedirectPrefix)) {
+  let parsed: URL;
+  let expected: URL;
+  try {
+    parsed = new URL(redirectUrl);
+    expected = new URL(expectedRedirectPrefix);
+  } catch {
     throw new Error('AUTH_STATE_MISMATCH');
   }
-  const parsed = new URL(redirectUrl);
+  if (parsed.origin !== expected.origin || !parsed.pathname.startsWith(expected.pathname)) {
+    throw new Error('AUTH_STATE_MISMATCH');
+  }
   const rawFragment = parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash;
   if (rawFragment) {
     return new URLSearchParams(rawFragment);
@@ -212,7 +219,7 @@ async function acquireWebAuthFlowIdToken(
   if (typeof tokenNonce !== 'string' || !constantTimeEqual(tokenNonce, expectedNonce)) {
     throw new Error('AUTH_NONCE_MISMATCH');
   }
-  if (payload?.aud !== undefined && payload.aud !== webClientId) {
+  if (payload?.aud !== webClientId) {
     throw new Error('AUTH_NONCE_MISMATCH');
   }
 
@@ -233,11 +240,7 @@ export async function getExtensionAuth(app: FirebaseApp): Promise<Auth> {
     if (errorCode(error) === 'auth/already-initialized') {
       return sdk.getAuth(app);
     }
-    try {
-      return sdk.getAuth(app);
-    } catch {
-      throw error;
-    }
+    throw error;
   }
 }
 
@@ -312,9 +315,17 @@ export async function signInWithChromeIdentity(
     const userCredential = await sdk.signInWithCredential(auth, credential);
 
     if (options.isDeviceOnly()) {
+      if (acquiredAccessToken && identity.removeCachedAuthToken) {
+        await identity.removeCachedAuthToken({ token: acquiredAccessToken }).catch(() => undefined);
+      }
+      await sdk.signOut(auth).catch(() => undefined);
       throw new Error('POLICY_DENIED');
     }
     if (options.signal?.aborted) {
+      if (acquiredAccessToken && identity.removeCachedAuthToken) {
+        await identity.removeCachedAuthToken({ token: acquiredAccessToken }).catch(() => undefined);
+      }
+      await sdk.signOut(auth).catch(() => undefined);
       return { status: 'cancelled' };
     }
 

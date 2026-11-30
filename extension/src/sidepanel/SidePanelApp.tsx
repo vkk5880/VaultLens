@@ -563,22 +563,6 @@ export function SidePanelApp({
     const nextSnap = coordinator.broadcastVaultLock();
     lastHandledLockEpochRef.current = nextSnap.lockEpoch;
 
-    const { runtime } = readChromeApis();
-    if (typeof runtime?.sendMessage === 'function') {
-      try {
-        const maybePromise = runtime.sendMessage({
-          schemaVersion: EXTENSION_MESSAGE_SCHEMA_VERSION,
-          type: 'VAULT_LOCK_NOW',
-          reason: 'sidepanel-lock-button',
-        });
-        if (maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === 'function') {
-          void Promise.resolve(maybePromise).catch(() => {});
-        }
-      } catch {
-        // Absorb disconnected receiver errors.
-      }
-    }
-
     setLocalVaultUnlocked(false);
     setBusVaultLocked(true);
     setWorkspaceResetKey(prev => prev + 1);
@@ -671,7 +655,19 @@ export function SidePanelApp({
   const handleOpenStudio = useCallback(
     async (options?: { route?: string; clipId?: string }) => {
       const { runtime, tabs } = readChromeApis();
-      const targetPath = options?.route ?? 'workspace.html';
+      const normalizedSection = options?.route
+        ?.replace(/^workspace\.html#?/i, '')
+        .replace(/^#/, '')
+        .trim();
+      const params = new URLSearchParams();
+      if (normalizedSection && normalizedSection.length > 0) {
+        params.set('section', normalizedSection);
+      }
+      if (options?.clipId) {
+        params.set('clipId', options.clipId);
+      }
+      const queryString = params.toString();
+      const targetPath = queryString.length > 0 ? `workspace.html?${queryString}` : 'workspace.html';
       let handledByBackground = false;
 
       if (typeof runtime?.sendMessage === 'function') {
@@ -680,7 +676,7 @@ export function SidePanelApp({
             runtime.sendMessage({
               schemaVersion: EXTENSION_MESSAGE_SCHEMA_VERSION,
               type: 'OPEN_STUDIO_TAB',
-              ...(options?.route ? { route: options.route } : {}),
+              ...(normalizedSection ? { route: normalizedSection } : {}),
               ...(options?.clipId ? { clipId: options.clipId } : {}),
             }),
           );
@@ -871,7 +867,7 @@ export function SidePanelApp({
       const clipId = activeHandoff.handoff.clipId;
       setActiveHandoff(null);
       await handleOpenStudio({
-        route: 'workspace.html#analytics',
+        route: 'analytics',
         clipId,
       });
     } finally {

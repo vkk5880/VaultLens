@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseExtensionBusEvent } from '../../src/contracts/messages';
 import {
   CROSS_VIEW_STORAGE_KEY,
   EXTENSION_BUS_CHANNEL_NAME,
@@ -274,5 +275,92 @@ describe('EXT02.02 — Cross-Surface BroadcastChannel + chrome.runtime Vault Coo
     soloPopup.dispose();
     expect(removeListener).toHaveBeenCalledTimes(2);
     expect(listeners.size).toBe(0);
+  });
+
+  it('emits EC01-compatible bus events, accepts EC01 locked/theme fields, and escalates wake-up locks over hydrated epochs', async () => {
+    const emitted: unknown[] = [];
+    const runtime = {
+      sendMessage: vi.fn((msg: unknown) => {
+        emitted.push(msg);
+      }),
+    };
+
+    const persistedKey = {
+      [CROSS_VIEW_STORAGE_KEY]: {
+        lockEpoch: 5,
+        vaultLocked: false,
+        deviceOnly: true,
+        themePreference: 'light',
+      },
+    };
+    let resolveStorage!: (items: Record<string, unknown>) => void;
+    const delayedStorage = {
+      get: vi.fn(
+        () =>
+          new Promise<Record<string, unknown>>(resolve => {
+            resolveStorage = resolve;
+          }),
+      ),
+      set: vi.fn(async () => undefined),
+    };
+
+    const coordinator = createCrossViewCoordinator({
+      surface: 'background',
+      runtime,
+      storageArea: delayedStorage,
+      webStorage: null,
+      createBroadcastChannel: () => null,
+    });
+
+    // Trigger lock before delayed chrome.storage.local hydration resolves
+    coordinator.broadcastVaultLock();
+    expect(coordinator.getSnapshot().lockEpoch).toBe(1);
+
+    // Resolve delayed storage with higher epoch -> coordinator escalates lockEpoch to 6 and re-broadcasts
+    resolveStorage(persistedKey);
+    await vi.waitFor(() => {
+      expect(coordinator.getSnapshot().lockEpoch).toBe(6);
+      expect(coordinator.getSnapshot().vaultLocked).toBe(true);
+    });
+
+    coordinator.broadcastDeviceOnly(false);
+    coordinator.broadcastTheme('dark');
+
+    // Every emitted message passes canonical EC01 parseExtensionBusEvent
+    expect(emitted.length).toBeGreaterThanOrEqual(4);
+    for (const msg of emitted) {
+      expect(parseExtensionBusEvent(msg).ok).toBe(true);
+    }
+
+    // Accepts canonical EC01 VAULT_STATE_CHANGED & THEME_PREFERENCE_CHANGED on BroadcastChannel
+    const peer = createCrossViewCoordinator({
+      surface: 'sidepanel',
+      webStorage: null,
+    });
+    const rawChannel = new BroadcastChannel(EXTENSION_BUS_CHANNEL_NAME);
+    try {
+      rawChannel.postMessage({
+        schemaVersion: 1,
+        type: 'THEME_PREFERENCE_CHANGED',
+        theme: 'dark',
+        sourceSurface: 'popup',
+      });
+      rawChannel.postMessage({
+        schemaVersion: 1,
+        type: 'VAULT_STATE_CHANGED',
+        locked: true,
+        lockEpoch: 9,
+        sourceSurface: 'background',
+      });
+      await vi.waitFor(() => {
+        expect(peer.getSnapshot().themePreference).toBe('dark');
+        expect(peer.getSnapshot().lockEpoch).toBe(9);
+        expect(peer.getSnapshot().vaultLocked).toBe(true);
+      });
+    } finally {
+      rawChannel.close();
+      peer.dispose();
+      coordinator.dispose();
+    }
   });
 });

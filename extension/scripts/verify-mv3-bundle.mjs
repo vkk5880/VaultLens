@@ -14,6 +14,8 @@ const FORBIDDEN_PERMISSIONS = new Set([
   'https://*/*',
   'file://*/*',
   'ws://*/*',
+  'wss://*/*',
+  'ftp://*/*',
 ]);
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -25,8 +27,10 @@ const DEBUG_TOKEN_ASSIGN_PATTERN =
 const DEBUG_TOKEN_QUOTED_KEY_PATTERN = /['"`]FIREBASE_APPCHECK_DEBUG_TOKEN['"`]/;
 const VITE_DEBUG_TOKEN_PATTERN =
   /\bVITE_FIREBASE_APP_CHECK_DEBUG_TOKEN\s*[:=]\s*(?:['"`][^'"`]+['"`]|true\b|!0\b)/;
+const DEV_JSX_BUILD_PATTERN = /\bjsxDEV\s*\(|fileName\s*:\s*['"]\/(?:workspace|Users|home)\//;
 
 const REMOTE_CSS_IMPORT_PATTERN = /@import\s+(?:url\(\s*)?['"]?\s*(?:https?:)?\/\//i;
+const REMOTE_CSS_URL_PATTERN = /url\(\s*['"]?\s*(?:https?:\/\/|\/\/)/i;
 const REMOTE_URL_PREFIX_PATTERN = /^(?:https?:\/\/|\/\/|javascript:|data:)/i;
 
 function pushViolation(violations, code, file, message) {
@@ -88,13 +92,28 @@ function verifyReferencedFile(distDir, relPath, violations, options = {}) {
   }
   if (options.requirePng) {
     const bytes = readFileSync(targetPath);
-    if (bytes.length < PNG_SIGNATURE.length || !bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
+    if (
+      bytes.length < 24 ||
+      !bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE) ||
+      bytes.subarray(12, 16).toString('ascii') !== 'IHDR'
+    ) {
       pushViolation(
         violations,
         'INVALID_PNG_ICON',
         label,
-        `Icon file "${label}" does not have a valid PNG signature`,
+        `Icon file "${label}" does not have a valid PNG signature and IHDR header`,
       );
+    } else if (options.expectedSize !== undefined) {
+      const width = bytes.readUInt32BE(16);
+      const height = bytes.readUInt32BE(20);
+      if (width !== options.expectedSize || height !== options.expectedSize) {
+        pushViolation(
+          violations,
+          'INVALID_PNG_ICON',
+          label,
+          `Icon file "${label}" dimensions ${width}x${height} do not match ${options.expectedSize}x${options.expectedSize}`,
+        );
+      }
     }
   }
   return targetPath;
@@ -294,6 +313,17 @@ function scanHtmlFile(relPath, content, violations) {
   let match;
   while ((match = scriptTagPattern.exec(content)) !== null) {
     const attrs = match[1] ?? '';
+    const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+    const scriptType = (typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? '').trim().toLowerCase();
+    if (scriptType === 'importmap') {
+      pushViolation(
+        violations,
+        'INLINE_SCRIPT',
+        relPath,
+        `Inline <script type="importmap"> is forbidden in "${relPath}"`,
+      );
+      continue;
+    }
     const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
     if (!srcMatch) {
       pushViolation(
@@ -315,6 +345,15 @@ function scanHtmlFile(relPath, content, violations) {
     }
   }
 
+  if (/<[a-z][a-z0-9-]*\b[^>]*\son[a-z]+\s*=/i.test(content)) {
+    pushViolation(
+      violations,
+      'INLINE_EVENT_HANDLER',
+      relPath,
+      `Inline HTML event handler attribute is forbidden in "${relPath}"`,
+    );
+  }
+
   const linkTagPattern = /<link\b([^>]*)>/gi;
   while ((match = linkTagPattern.exec(content)) !== null) {
     const attrs = match[1] ?? '';
@@ -327,6 +366,22 @@ function scanHtmlFile(relPath, content, violations) {
         'REMOTE_STYLESHEET',
         relPath,
         `Remote or unsafe <link href="${hrefValue}"> is forbidden in "${relPath}"`,
+      );
+    }
+  }
+
+  const resourceTagPattern = /<(?:iframe|img)\b([^>]*)>/gi;
+  while ((match = resourceTagPattern.exec(content)) !== null) {
+    const attrs = match[1] ?? '';
+    const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+    if (!srcMatch) continue;
+    const srcValue = (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? '').trim();
+    if (REMOTE_URL_PREFIX_PATTERN.test(srcValue)) {
+      pushViolation(
+        violations,
+        'REMOTE_RESOURCE',
+        relPath,
+        `Remote or unsafe resource src="${srcValue}" is forbidden in "${relPath}"`,
       );
     }
   }
@@ -402,6 +457,24 @@ function auditManifest(absDistDir, violations) {
     );
   }
 
+  if (manifest.content_security_policy?.sandbox !== undefined) {
+    pushViolation(
+      violations,
+      'INVALID_CSP',
+      'manifest.json',
+      'Sandbox CSP pages are not permitted in extension manifest',
+    );
+  }
+
+  if (manifest.background?.type !== 'module') {
+    pushViolation(
+      violations,
+      'INVALID_BACKGROUND_TYPE',
+      'manifest.json',
+      'background.type must be "module" for ESM service worker bundles',
+    );
+  }
+
   const permissionLists = [
     manifest.permissions,
     manifest.host_permissions,
@@ -456,6 +529,7 @@ function auditManifest(absDistDir, violations) {
       fieldName: `icons.${size}`,
       fallbackName: `icons/icon-${size}.png`,
       requirePng: true,
+      expectedSize: Number(size),
     });
   }
 
@@ -467,12 +541,12 @@ function auditManifest(absDistDir, violations) {
   });
   if (clipperPath) {
     const clipperSource = readFileSync(clipperPath, 'utf8');
-    if (hasTopLevelEsModuleSyntax(clipperSource)) {
+    if (hasTopLevelEsModuleSyntax(clipperSource) || clipperSource.includes('./assets/')) {
       pushViolation(
         violations,
         'CONTENT_CLIPPER_NOT_SELF_CONTAINED',
         'content-clipper.js',
-        'content-clipper.js must be a self-contained classic script without top-level ES import/export syntax',
+        'content-clipper.js must be a self-contained classic script without top-level ES import/export syntax or chunk imports',
       );
     }
   }
@@ -505,6 +579,15 @@ export function auditMv3Bundle(distDir) {
   for (const fullPath of allFiles) {
     if (!isWithinDirectory(absDistDir, fullPath)) continue;
     const relPath = relative(absDistDir, fullPath).split(sep).join('/');
+    if (relPath.toLowerCase().endsWith('.map')) {
+      pushViolation(
+        violations,
+        'SOURCE_MAP_FILE',
+        relPath,
+        `Source map file "${relPath}" must not be shipped in extension bundle`,
+      );
+      continue;
+    }
     if (!/\.(html|js|css)$/i.test(relPath)) continue;
 
     checkedFiles += 1;
@@ -513,12 +596,21 @@ export function auditMv3Bundle(distDir) {
     if (relPath.toLowerCase().endsWith('.html')) {
       scanHtmlFile(relPath, content, violations);
     } else if (relPath.toLowerCase().endsWith('.css')) {
-      if (REMOTE_CSS_IMPORT_PATTERN.test(content)) {
+      if (REMOTE_CSS_IMPORT_PATTERN.test(content) || REMOTE_CSS_URL_PATTERN.test(content)) {
         pushViolation(
           violations,
           'REMOTE_CSS_IMPORT',
           relPath,
-          `Remote CSS @import rule is forbidden in "${relPath}"`,
+          `Remote CSS @import or url() is forbidden in "${relPath}"`,
+        );
+      }
+    } else if (relPath.toLowerCase().endsWith('.js')) {
+      if (DEV_JSX_BUILD_PATTERN.test(content)) {
+        pushViolation(
+          violations,
+          'DEV_BUILD_LEAK',
+          relPath,
+          `Development JSX transform or local developer path leaked into "${relPath}"`,
         );
       }
     }

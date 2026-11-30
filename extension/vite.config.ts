@@ -96,6 +96,7 @@ function extensionContentClipperIifePlugin(
         const targetOutDir = options.dir ?? resolvedOutDir;
         await viteBuild({
           configFile: false,
+          mode: 'production',
           root: sourceExtensionDir,
           base: './',
           publicDir: false,

@@ -539,4 +539,33 @@ describe('EXT04.03 — Full Workspace & Artifact Studio Tab (workspace.html + Wo
       popupCoordinator.dispose();
     }
   }, 15_000);
+
+  it('preserves dark/light theme preference across Vault lock App remount', async () => {
+    const coordinator = createCrossViewCoordinator({
+      surface: 'workspace',
+      webStorage: null,
+    });
+    coordinator.broadcastTheme('dark');
+
+    try {
+      await act(async () => {
+        root.render(<WorkspaceTabApp coordinator={coordinator} />);
+      });
+
+      await waitForCondition(() => container.querySelector('#workspace-main') !== null);
+      expect(document.documentElement.dataset.theme).toBe('dark');
+      expect(coordinator.getSnapshot().themePreference).toBe('dark');
+
+      // Simulate cross-view Vault lock remounting <App key={appMountKey}>
+      await act(async () => {
+        coordinator.broadcastVaultLock();
+      });
+
+      await waitForCondition(() => container.querySelector('#workspace-main') !== null);
+      expect(coordinator.getSnapshot().themePreference).toBe('dark');
+      expect(document.documentElement.dataset.theme).toBe('dark');
+    } finally {
+      coordinator.dispose();
+    }
+  });
 });

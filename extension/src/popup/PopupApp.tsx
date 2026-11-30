@@ -21,6 +21,7 @@ import {
   type CrossViewSnapshot,
 } from '../host/cross-view-sync';
 import { ExtensionSurfaceBar, type ExtensionStatusTone } from '../ui/ExtensionSurfaceBar';
+import { useExtensionThemeSync } from '../ui/useExtensionThemeSync';
 import './popup.css';
 
 const RESTRICTED_TAB_HINT = 'Open an http(s) webpage to clip content';
@@ -376,17 +377,10 @@ export function PopupApp({
     };
   }, [coordinator, ownedCoordinator]);
 
-  useEffect(() => {
-    if (typeof document === 'undefined') {
-      return;
-    }
-    const rootEl = document.documentElement;
-    if (snapshot.themePreference === 'light' || snapshot.themePreference === 'dark') {
-      rootEl.setAttribute('data-theme', snapshot.themePreference);
-    } else {
-      rootEl.removeAttribute('data-theme');
-    }
-  }, [snapshot.themePreference]);
+  useExtensionThemeSync({
+    coordinator,
+    surface: 'popup',
+  });
 
   useEffect(() => {
     let active = true;
@@ -541,18 +535,17 @@ export function PopupApp({
       storageTarget ? { storage: storageTarget } : undefined,
     );
 
-    const excerptPromise =
-      includePageExcerpt && canClipActiveTab
-        ? sendRuntimeMessage(resolvedChromeApi, {
+    void (async () => {
+      try {
+        const [staged, opened] = await Promise.all([stagePromise, sidePanelPromise]);
+        if (includePageExcerpt && canClipActiveTab) {
+          await sendRuntimeMessage(resolvedChromeApi, {
             schemaVersion: EXTENSION_MESSAGE_SCHEMA_VERSION,
             type: 'CLIP_ACTIVE_PAGE',
             intent: 'ask-chat',
             ...(activeTab.tabId !== undefined ? { tabId: activeTab.tabId } : {}),
-          })
-        : Promise.resolve({ ok: true } satisfies RuntimeActionResult);
-
-    void Promise.all([stagePromise, sidePanelPromise, excerptPromise])
-      .then(([staged, opened]) => {
+          });
+        }
         broadcastBusEvent(resolvedChromeApi, {
           schemaVersion: EXTENSION_MESSAGE_SCHEMA_VERSION,
           type: 'CLIP_STAGED',
@@ -569,17 +562,20 @@ export function PopupApp({
             : 'Question staged; press Alt+Shift+V for Side Panel',
           'privacy',
         );
-      })
-      .catch(() => {
+      } catch {
         setStatus('Unable to stage question for Side Panel chat', 'danger');
-      })
-      .finally(() => {
+      } finally {
         setBusy(false);
-      });
+      }
+    })();
   };
 
   return (
-    <div className="vl-ext-popup-shell" data-testid="popup-app-shell">
+    <div
+      className="vl-ext-popup-shell"
+      data-ext-surface="popup"
+      data-testid="popup-app-shell"
+    >
       <ExtensionSurfaceBar
         surface="popup"
         deviceOnly={snapshot.deviceOnly}

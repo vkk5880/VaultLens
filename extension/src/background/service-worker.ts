@@ -34,6 +34,7 @@ export const AUTO_LOCK_ALARM_NAME = 'vaultlens-auto-lock' as const;
 export const AUTO_LOCK_LEASE_MINUTES = 15 as const;
 export const IDLE_DETECTION_INTERVAL_SECONDS = 300 as const;
 export const CONTENT_CLIPPER_SCRIPT_FILE = 'content-clipper.js' as const;
+const SESSION_BOOTED_KEY = 'vaultlens:ext:session-booted' as const;
 
 export interface BackgroundTabInfo {
   readonly id?: number | undefined;
@@ -67,6 +68,7 @@ export interface BackgroundChromeApi {
   readonly runtime: ChromeRuntimeMessagingLike & {
     readonly getURL?: ((path: string) => string) | undefined;
     readonly onInstalled: BackgroundEventSource<[details: { reason: string }]>;
+    readonly onStartup?: BackgroundEventSource<[]> | undefined;
     readonly onMessage: BackgroundRuntimeMessageEventSource;
   };
   readonly contextMenus: ChromeContextMenusLike & {
@@ -337,7 +339,13 @@ export function initBackgroundServiceWorker(
     try {
       const params = new URLSearchParams();
       if (route) {
-        params.set('section', route);
+        const normalizedSection = route
+          .replace(/^workspace\.html#?/i, '')
+          .replace(/^#/, '')
+          .trim();
+        if (normalizedSection.length > 0) {
+          params.set('section', normalizedSection);
+        }
       }
       if (clipId) {
         params.set('clipId', clipId);
@@ -458,6 +466,45 @@ export function initBackgroundServiceWorker(
     return { ok: true, clip: staged };
   };
 
+  const enforceColdBootPosture = async (forceReset: boolean): Promise<void> => {
+    if (disposed) return;
+    const sessionStorage = chromeApi.storage?.session;
+    if (!sessionStorage) {
+      return;
+    }
+
+    try {
+      if (!forceReset) {
+        const existing = await sessionStorage.get(SESSION_BOOTED_KEY);
+        if (existing[SESSION_BOOTED_KEY] === true) {
+          return;
+        }
+      }
+      await sessionStorage.set({ [SESSION_BOOTED_KEY]: true });
+      if (disposed) return;
+
+      const storedLocal = await chromeApi.storage?.local?.get('vaultlens:ext:cross-view-state');
+      if (disposed) return;
+
+      const persistedRaw = storedLocal?.['vaultlens:ext:cross-view-state'] as
+        | { deviceOnly?: unknown; vaultLocked?: unknown }
+        | undefined;
+      const snap = coordinator.getSnapshot();
+      if (!snap.deviceOnly || persistedRaw?.deviceOnly === false) {
+        coordinator.broadcastDeviceOnly(true);
+      }
+      if (!snap.vaultLocked || persistedRaw?.vaultLocked === false) {
+        lockVaultNow();
+      }
+    } catch {
+      // Ignore session storage unavailability in restricted test harnesses.
+    }
+  };
+
+  const onStartupListener = (): void => {
+    void enforceColdBootPosture(true);
+  };
+
   const onInstalledListener = (): void => {
     void registerExtensionContextMenus(chromeApi.contextMenus);
     try {
@@ -526,9 +573,18 @@ export function initBackgroundServiceWorker(
 
   const onRuntimeMessageListener = (
     rawMessage: unknown,
-    _sender: unknown,
+    sender: unknown,
     sendResponse: (response: unknown) => void,
   ): boolean | void => {
+    const senderRecord =
+      typeof sender === 'object' && sender !== null
+        ? (sender as { tab?: unknown })
+        : undefined;
+    if (senderRecord?.tab !== undefined) {
+      sendResponse({ ok: false, errorCode: 'UNAUTHORIZED_SENDER' });
+      return false;
+    }
+
     if (isBusEventType(rawMessage)) {
       const parsedBus = parseExtensionMessage(rawMessage);
       if (parsedBus.ok && parsedBus.message.type === 'VAULT_STATE_CHANGED') {
@@ -657,11 +713,13 @@ export function initBackgroundServiceWorker(
 
   // Synchronously register all MV3 top-level listeners and behavior before returning.
   chromeApi.runtime.onInstalled.addListener(onInstalledListener);
+  chromeApi.runtime.onStartup?.addListener(onStartupListener);
   chromeApi.contextMenus.onClicked.addListener(onContextMenuClickedListener);
   chromeApi.commands.onCommand.addListener(onCommandListener);
   chromeApi.runtime.onMessage.addListener(onRuntimeMessageListener);
   chromeApi.idle.onStateChanged.addListener(onIdleStateChangedListener);
   chromeApi.alarms.onAlarm.addListener(onAlarmListener);
+  void enforceColdBootPosture(false);
 
   try {
     const maybePromise = chromeApi.sidePanel?.setPanelBehavior?.({
@@ -697,6 +755,7 @@ export function initBackgroundServiceWorker(
         busChannel = null;
       }
       chromeApi.runtime.onInstalled.removeListener?.(onInstalledListener);
+      chromeApi.runtime.onStartup?.removeListener?.(onStartupListener);
       chromeApi.contextMenus.onClicked.removeListener?.(onContextMenuClickedListener);
       chromeApi.commands.onCommand.removeListener?.(onCommandListener);
       chromeApi.runtime.onMessage.removeListener?.(onRuntimeMessageListener);

@@ -152,6 +152,8 @@
 .vl-ext-status--visible {
   padding: 2px 8px;
   border-radius: 999px;
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: var(--color-surface-muted, #f4f6fb);
   color: var(--color-text, #172033);
   border: 1px solid var(--color-border, #e2e6ef);

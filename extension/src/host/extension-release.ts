@@ -3,6 +3,10 @@ import {
   type WorkspaceRelease,
 } from '@web/core/knowledge/local-workspace';
 import {
+  isChromeExtensionOrigin,
+  resolveExtensionHostPolicy,
+} from './extension-policy';
+import {
   resolveExtensionSurfaceOrigin,
   type ExtensionRuntimeUrlHost,
 } from './worker-urls';
@@ -16,9 +20,16 @@ export interface ExtensionWorkspaceReleaseBundle {
 
 function resolveInstalledAssetEnv(
   env: Readonly<Record<string, unknown>>,
+  bridgeHttpsOrigin?: string,
 ): Readonly<Record<string, unknown>> {
   return Object.freeze({
     ...env,
+    ...(bridgeHttpsOrigin
+      ? {
+          VITE_FIREBASE_ORIGIN: bridgeHttpsOrigin,
+          VITE_FIREBASE_ALLOWED_ORIGINS: bridgeHttpsOrigin,
+        }
+      : {}),
     // MV3 extension pages enforce strict 'self' 'wasm-unsafe-eval' CSP and never load reCAPTCHA scripts.
     VITE_FIREBASE_APP_CHECK_SITE_KEY: '',
     // Packaged MV3 extension assets live on local disk without requiring web SW cache staging.
@@ -36,20 +47,36 @@ export function createExtensionWorkspaceRelease(
   runtime?: ExtensionRuntimeUrlHost,
 ): ExtensionWorkspaceReleaseBundle {
   const surfaceOrigin = resolveExtensionSurfaceOrigin(runtime);
-  const effectiveEnv = resolveInstalledAssetEnv(env);
+  const hostPolicy = resolveExtensionHostPolicy(env, surfaceOrigin);
+  const needsExtensionOriginBridge =
+    hostPolicy.state === 'ready' &&
+    isChromeExtensionOrigin(surfaceOrigin) &&
+    typeof env.VITE_FIREBASE_ORIGIN !== 'string';
+  const bridgeOrigin = needsExtensionOriginBridge
+    ? `https://${hostPolicy.projectId}.web.app`
+    : undefined;
+  const effectiveEnv = resolveInstalledAssetEnv(env, bridgeOrigin);
   const baseRelease = createWorkspaceRelease(effectiveEnv);
 
+  const patchedProject = Object.freeze({
+    ...baseRelease.target.project,
+    ...(needsExtensionOriginBridge && hostPolicy.state === 'ready'
+      ? {
+          origin: hostPolicy.origin,
+          allowedOrigins: hostPolicy.allowedOrigins,
+        }
+      : {}),
+    siteKey: '',
+  });
+
   const release: WorkspaceRelease =
-    baseRelease.target.project.siteKey === ''
+    baseRelease.target.project.siteKey === '' && !needsExtensionOriginBridge
       ? baseRelease
       : Object.freeze({
           ...baseRelease,
           target: Object.freeze({
             ...baseRelease.target,
-            project: Object.freeze({
-              ...baseRelease.target.project,
-              siteKey: '',
-            }),
+            project: patchedProject,
           }),
         });
 

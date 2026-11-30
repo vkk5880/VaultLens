@@ -78,8 +78,10 @@ const vaultStateChangedMessageSchema = z
     type: z.literal('VAULT_STATE_CHANGED'),
     senderId: z.string().min(1).max(128).optional(),
     surface: surfaceSchema.optional(),
+    sourceSurface: surfaceSchema.optional(),
     lockEpoch: lockEpochSchema,
-    vaultLocked: z.boolean(),
+    vaultLocked: z.boolean().optional(),
+    locked: z.boolean().optional(),
     deviceOnly: z.boolean().optional(),
     themePreference: themePreferenceSchema.optional(),
     emittedAtMs: z.number().nonnegative().optional(),
@@ -92,6 +94,7 @@ const deviceOnlyChangedMessageSchema = z
     type: z.literal('DEVICE_ONLY_CHANGED'),
     senderId: z.string().min(1).max(128).optional(),
     surface: surfaceSchema.optional(),
+    sourceSurface: surfaceSchema.optional(),
     lockEpoch: lockEpochSchema.optional(),
     deviceOnly: z.boolean(),
     emittedAtMs: z.number().nonnegative().optional(),
@@ -104,8 +107,10 @@ const themeChangedMessageSchema = z
     type: z.literal('THEME_PREFERENCE_CHANGED'),
     senderId: z.string().min(1).max(128).optional(),
     surface: surfaceSchema.optional(),
+    sourceSurface: surfaceSchema.optional(),
     lockEpoch: lockEpochSchema.optional(),
-    themePreference: themePreferenceSchema,
+    themePreference: themePreferenceSchema.optional(),
+    theme: themePreferenceSchema.optional(),
     emittedAtMs: z.number().nonnegative().optional(),
   })
   .strict();
@@ -244,6 +249,8 @@ export function createCrossViewCoordinator(
   const initialFromWeb = readHydratedWebStorage(webStorage, storageKey);
   let currentSnapshot: CrossViewSnapshot = initialFromWeb ?? COLD_BOOT_SNAPSHOT;
   let localMutated = false;
+  let hydrationComplete = !storageArea;
+  let localLockPendingHydration = false;
   let disposed = false;
 
   const listeners = new Set<CrossViewListener>();
@@ -309,19 +316,23 @@ export function createCrossViewCoordinator(
     if (msg.senderId === instanceId) return;
 
     if (msg.type === 'VAULT_STATE_CHANGED') {
+      if (
+        (msg.vaultLocked === undefined && msg.locked === undefined) ||
+        (msg.vaultLocked !== undefined && msg.locked !== undefined && msg.vaultLocked !== msg.locked)
+      ) {
+        return;
+      }
+      const incomingLocked = msg.vaultLocked ?? msg.locked ?? true;
       // Never allow stale epochs to overwrite or re-open a newer lock posture.
       if (msg.lockEpoch < currentSnapshot.lockEpoch) {
         return;
       }
 
-      const nextVaultLocked =
-        msg.lockEpoch > currentSnapshot.lockEpoch ? msg.vaultLocked : msg.vaultLocked;
-
       localMutated = true;
       commitSnapshot(
         {
           lockEpoch: msg.lockEpoch,
-          vaultLocked: nextVaultLocked,
+          vaultLocked: incomingLocked,
           deviceOnly: msg.deviceOnly ?? currentSnapshot.deviceOnly,
           themePreference: msg.themePreference ?? currentSnapshot.themePreference,
         },
@@ -346,6 +357,18 @@ export function createCrossViewCoordinator(
     }
 
     if (msg.type === 'THEME_PREFERENCE_CHANGED') {
+      if (
+        (msg.themePreference === undefined && msg.theme === undefined) ||
+        (msg.themePreference !== undefined &&
+          msg.theme !== undefined &&
+          msg.themePreference !== msg.theme)
+      ) {
+        return;
+      }
+      const incomingTheme = msg.themePreference ?? msg.theme;
+      if (!incomingTheme) {
+        return;
+      }
       if (msg.lockEpoch !== undefined && msg.lockEpoch < currentSnapshot.lockEpoch) {
         return;
       }
@@ -353,7 +376,7 @@ export function createCrossViewCoordinator(
       commitSnapshot(
         {
           ...currentSnapshot,
-          themePreference: msg.themePreference,
+          themePreference: incomingTheme,
         },
         false,
       );
@@ -383,7 +406,36 @@ export function createCrossViewCoordinator(
 
   if (storageArea) {
     void readChromeStorageSnapshot(storageArea, storageKey).then(stored => {
+      hydrationComplete = true;
+      const hadPendingLock = localLockPendingHydration;
+      localLockPendingHydration = false;
       if (disposed || !stored) return;
+
+      if (hadPendingLock && stored.lockEpoch >= currentSnapshot.lockEpoch) {
+        const next = commitSnapshot(
+          {
+            ...currentSnapshot,
+            lockEpoch: stored.lockEpoch + 1,
+            vaultLocked: true,
+          },
+          true,
+        );
+        sendOverTransports({
+          schemaVersion: 1,
+          type: 'VAULT_STATE_CHANGED',
+          senderId: instanceId,
+          surface,
+          sourceSurface: surface,
+          lockEpoch: next.lockEpoch,
+          vaultLocked: true,
+          locked: true,
+          deviceOnly: next.deviceOnly,
+          themePreference: next.themePreference,
+          emittedAtMs: Date.now(),
+        });
+        return;
+      }
+
       if (stored.lockEpoch < currentSnapshot.lockEpoch) return;
 
       const merged: CrossViewSnapshot = localMutated
@@ -430,6 +482,9 @@ export function createCrossViewCoordinator(
     broadcastVaultLock(): CrossViewSnapshot {
       if (disposed) return currentSnapshot;
       localMutated = true;
+      if (!hydrationComplete) {
+        localLockPendingHydration = true;
+      }
       const next = commitSnapshot(
         {
           ...currentSnapshot,
@@ -443,8 +498,10 @@ export function createCrossViewCoordinator(
         type: 'VAULT_STATE_CHANGED',
         senderId: instanceId,
         surface,
+        sourceSurface: surface,
         lockEpoch: next.lockEpoch,
         vaultLocked: true,
+        locked: true,
         deviceOnly: next.deviceOnly,
         themePreference: next.themePreference,
         emittedAtMs: Date.now(),
@@ -455,6 +512,7 @@ export function createCrossViewCoordinator(
     broadcastVaultUnlocked(): CrossViewSnapshot {
       if (disposed) return currentSnapshot;
       localMutated = true;
+      localLockPendingHydration = false;
       const next = commitSnapshot(
         {
           ...currentSnapshot,
@@ -467,8 +525,10 @@ export function createCrossViewCoordinator(
         type: 'VAULT_STATE_CHANGED',
         senderId: instanceId,
         surface,
+        sourceSurface: surface,
         lockEpoch: next.lockEpoch,
         vaultLocked: false,
+        locked: false,
         deviceOnly: next.deviceOnly,
         themePreference: next.themePreference,
         emittedAtMs: Date.now(),
@@ -492,6 +552,7 @@ export function createCrossViewCoordinator(
         type: 'DEVICE_ONLY_CHANGED',
         senderId: instanceId,
         surface,
+        sourceSurface: surface,
         lockEpoch: next.lockEpoch,
         deviceOnly: next.deviceOnly,
         emittedAtMs: Date.now(),
@@ -516,7 +577,9 @@ export function createCrossViewCoordinator(
         type: 'THEME_PREFERENCE_CHANGED',
         senderId: instanceId,
         surface,
+        sourceSurface: surface,
         lockEpoch: next.lockEpoch,
+        theme: next.themePreference,
         themePreference: next.themePreference,
         emittedAtMs: Date.now(),
       });

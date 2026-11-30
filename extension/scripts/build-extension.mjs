@@ -51,10 +51,13 @@ export async function buildExtensionBundle(options = {}) {
   rmSync(outDir, { recursive: true, force: true });
 
   const previousDebugToken = process.env.VITE_FIREBASE_APP_CHECK_DEBUG_TOKEN;
+  const previousNodeEnv = process.env.NODE_ENV;
   delete process.env.VITE_FIREBASE_APP_CHECK_DEBUG_TOKEN;
+  process.env.NODE_ENV = 'production';
   try {
     await viteBuild({
       configFile: viteConfigPath,
+      mode: 'production',
       logLevel: options.logLevel ?? 'info',
       define: {
         'import.meta.env.VITE_FIREBASE_APP_CHECK_DEBUG_TOKEN': JSON.stringify(''),
@@ -67,6 +70,11 @@ export async function buildExtensionBundle(options = {}) {
   } finally {
     if (previousDebugToken !== undefined) {
       process.env.VITE_FIREBASE_APP_CHECK_DEBUG_TOKEN = previousDebugToken;
+    }
+    if (previousNodeEnv !== undefined) {
+      process.env.NODE_ENV = previousNodeEnv;
+    } else {
+      delete process.env.NODE_ENV;
     }
   }
 

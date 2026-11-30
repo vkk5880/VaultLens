@@ -33,11 +33,21 @@ type AuditMv3BundleFn = (distDir: string) => BundleAuditResult;
 const currentDir = dirname(fileURLToPath(import.meta.url));
 const extensionDir = resolve(currentDir, '../..');
 const buildScriptPath = resolve(extensionDir, 'scripts/build-extension.mjs');
+const generateIconsScriptPath = resolve(extensionDir, 'scripts/generate-icons.mjs');
 const verifyScriptPath = resolve(extensionDir, 'scripts/verify-mv3-bundle.mjs');
 const distDir = resolve(extensionDir, 'dist');
 const zipPath = resolve(extensionDir, 'dist-zip/vaultlens-extension-mv3.zip');
 
 const PNG_HEADER = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+
+async function loadRenderVaultLensIconPng(): Promise<(size: number) => Uint8Array> {
+  const modPath = pathToFileURL(generateIconsScriptPath).href;
+  const mod = (await import(modPath)) as { renderVaultLensIconPng?: (size: number) => Uint8Array };
+  if (typeof mod.renderVaultLensIconPng !== 'function') {
+    throw new Error('generate-icons.mjs must export renderVaultLensIconPng(size)');
+  }
+  return mod.renderVaultLensIconPng;
+}
 
 async function loadAuditMv3Bundle(): Promise<AuditMv3BundleFn> {
   const modPath = pathToFileURL(verifyScriptPath).href;
@@ -48,9 +58,10 @@ async function loadAuditMv3Bundle(): Promise<AuditMv3BundleFn> {
   return mod.auditMv3Bundle;
 }
 
-function createValidSyntheticBundle(rootDir: string): void {
+async function createValidSyntheticBundle(rootDir: string): Promise<void> {
   mkdirSync(resolve(rootDir, 'icons'), { recursive: true });
   mkdirSync(resolve(rootDir, 'assets'), { recursive: true });
+  const renderIcon = await loadRenderVaultLensIconPng();
 
   const manifest = {
     manifest_version: 3,
@@ -109,17 +120,20 @@ function createValidSyntheticBundle(rootDir: string): void {
   writeFileSync(resolve(rootDir, 'assets/popup.css'), 'body{color:#111;}\n', 'utf8');
 
   for (const size of ['16', '32', '48', '128']) {
-    writeFileSync(resolve(rootDir, `icons/icon-${size}.png`), PNG_HEADER);
+    writeFileSync(
+      resolve(rootDir, `icons/icon-${size}.png`),
+      renderIcon(Number(size)),
+    );
   }
 }
 
 describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (ET01)', () => {
   const tempRoots: string[] = [];
 
-  function makeTempBundle(): string {
+  async function makeTempBundle(): Promise<string> {
     const dir = mkdtempSync(resolve(tmpdir(), 'vaultlens-ext0501-'));
     tempRoots.push(dir);
-    createValidSyntheticBundle(dir);
+    await createValidSyntheticBundle(dir);
     return dir;
   }
 
@@ -135,7 +149,7 @@ describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (E
 
   it('passes auditMv3Bundle on a compliant synthetic MV3 bundle', async () => {
     const auditMv3Bundle = await loadAuditMv3Bundle();
-    const bundleDir = makeTempBundle();
+    const bundleDir = await makeTempBundle();
 
     const result = auditMv3Bundle(bundleDir);
     expect(result.ok).toBe(true);
@@ -146,7 +160,7 @@ describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (E
   it('rejects remote CDN script tags, inline scripts, and remote CSS @import rules', async () => {
     const auditMv3Bundle = await loadAuditMv3Bundle();
 
-    const remoteScriptDir = makeTempBundle();
+    const remoteScriptDir = await makeTempBundle();
     writeFileSync(
       resolve(remoteScriptDir, 'popup.html'),
       '<!doctype html><html><head><script src="https://cdn.example.com/lib.js"></script></head><body></body></html>',
@@ -156,7 +170,7 @@ describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (E
     expect(remoteScriptResult.ok).toBe(false);
     expect(remoteScriptResult.violations.some((v) => v.code === 'REMOTE_SCRIPT')).toBe(true);
 
-    const inlineScriptDir = makeTempBundle();
+    const inlineScriptDir = await makeTempBundle();
     writeFileSync(
       resolve(inlineScriptDir, 'sidepanel.html'),
       '<!doctype html><html><head></head><body><script>window.x = 1;</script></body></html>',
@@ -166,7 +180,7 @@ describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (E
     expect(inlineScriptResult.ok).toBe(false);
     expect(inlineScriptResult.violations.some((v) => v.code === 'INLINE_SCRIPT')).toBe(true);
 
-    const remoteCssDir = makeTempBundle();
+    const remoteCssDir = await makeTempBundle();
     writeFileSync(
       resolve(remoteCssDir, 'assets/popup.css'),
       '@import url("https://fonts.googleapis.com/css2?family=Inter");\nbody{margin:0;}\n',
@@ -180,7 +194,7 @@ describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (E
   it('rejects <all_urls>, persistent content_scripts, invalid CSP, and missing icons or entrypoints', async () => {
     const auditMv3Bundle = await loadAuditMv3Bundle();
 
-    const allUrlsDir = makeTempBundle();
+    const allUrlsDir = await makeTempBundle();
     const manifestPath = resolve(allUrlsDir, 'manifest.json');
     const manifestWithAllUrls = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
     manifestWithAllUrls.host_permissions = ['<all_urls>'];
@@ -196,13 +210,13 @@ describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (E
     expect(manifestResult.violations.some((v) => v.code === 'PERSISTENT_CONTENT_SCRIPTS')).toBe(true);
     expect(manifestResult.violations.some((v) => v.code === 'INVALID_CSP')).toBe(true);
 
-    const missingIconDir = makeTempBundle();
+    const missingIconDir = await makeTempBundle();
     rmSync(resolve(missingIconDir, 'icons/icon-128.png'));
     const missingIconResult = auditMv3Bundle(missingIconDir);
     expect(missingIconResult.ok).toBe(false);
     expect(missingIconResult.violations.some((v) => v.file.includes('icon-128.png'))).toBe(true);
 
-    const missingClipperDir = makeTempBundle();
+    const missingClipperDir = await makeTempBundle();
     rmSync(resolve(missingClipperDir, 'content-clipper.js'));
     const missingClipperResult = auditMv3Bundle(missingClipperDir);
     expect(missingClipperResult.ok).toBe(false);
@@ -212,7 +226,7 @@ describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (E
   it('rejects leaked private keys, service-account JSON, debug token literals, and ES module imports in content-clipper.js', async () => {
     const auditMv3Bundle = await loadAuditMv3Bundle();
 
-    const secretDir = makeTempBundle();
+    const secretDir = await makeTempBundle();
     writeFileSync(
       resolve(secretDir, 'assets/popup.js'),
       'const k = "-----BEGIN PRIVATE KEY-----\\nABC"; const sa = {"type":"service_account"};\n',
@@ -223,7 +237,7 @@ describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (E
     expect(secretResult.violations.some((v) => v.code === 'LEAKED_PRIVATE_KEY')).toBe(true);
     expect(secretResult.violations.some((v) => v.code === 'LEAKED_SERVICE_ACCOUNT')).toBe(true);
 
-    const debugTokenDir = makeTempBundle();
+    const debugTokenDir = await makeTempBundle();
     writeFileSync(
       resolve(debugTokenDir, 'assets/workspace.js'),
       'globalThis.FIREBASE_APPCHECK_DEBUG_TOKEN = "11111111-2222-3333-4444-555555555555";\n',
@@ -233,7 +247,7 @@ describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (E
     expect(debugTokenResult.ok).toBe(false);
     expect(debugTokenResult.violations.some((v) => v.code === 'LEAKED_DEBUG_TOKEN')).toBe(true);
 
-    const esmClipperDir = makeTempBundle();
+    const esmClipperDir = await makeTempBundle();
     writeFileSync(
       resolve(esmClipperDir, 'content-clipper.js'),
       'import { foo } from "./assets/popup.js";\nconsole.log(foo);\n',
@@ -244,6 +258,23 @@ describe('EXT05.01 — Production MV3 Bundle Builder & Chrome Web Store Guard (E
     expect(
       esmClipperResult.violations.some((v) => v.code === 'CONTENT_CLIPPER_NOT_SELF_CONTAINED'),
     ).toBe(true);
+
+    const devLeakDir = await makeTempBundle();
+    writeFileSync(
+      resolve(devLeakDir, 'assets/popup.js'),
+      'export const x = jsxDEV("div", {}, void 0, false, { fileName: "/Users/dev/vaultlens/extension/src/popup/PopupApp.tsx" });\n',
+      'utf8',
+    );
+    writeFileSync(resolve(devLeakDir, 'assets/popup.js.map'), '{"version":3}', 'utf8');
+    writeFileSync(
+      resolve(devLeakDir, 'icons/icon-16.png'),
+      PNG_HEADER,
+    );
+    const devLeakResult = auditMv3Bundle(devLeakDir);
+    expect(devLeakResult.ok).toBe(false);
+    expect(devLeakResult.violations.some((v) => v.code === 'DEV_BUILD_LEAK')).toBe(true);
+    expect(devLeakResult.violations.some((v) => v.code === 'SOURCE_MAP_FILE')).toBe(true);
+    expect(devLeakResult.violations.some((v) => v.code === 'INVALID_PNG_ICON')).toBe(true);
   });
 
   it('builds production /extension/dist and /extension/dist-zip cleanly via build-extension.mjs and passes auditMv3Bundle', async () => {

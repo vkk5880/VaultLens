@@ -158,6 +158,8 @@ function resolveDefaultContextMenus(): ChromeContextMenusLike | undefined {
   return chromeGlobal?.contextMenus;
 }
 
+let menuRegistrationChain: Promise<void> = Promise.resolve();
+
 export async function registerExtensionContextMenus(
   contextMenusApi?: ChromeContextMenusLike,
 ): Promise<void> {
@@ -166,8 +168,17 @@ export async function registerExtensionContextMenus(
     return;
   }
 
-  await invokeRemoveAll(api);
-  for (const menuDef of EXTENSION_CONTEXT_MENUS) {
-    await invokeCreateMenu(api, menuDef);
-  }
+  const run = async () => {
+    await invokeRemoveAll(api);
+    for (const menuDef of EXTENSION_CONTEXT_MENUS) {
+      await invokeCreateMenu(api, menuDef);
+    }
+  };
+
+  const next = menuRegistrationChain.then(run, run);
+  menuRegistrationChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
 }
