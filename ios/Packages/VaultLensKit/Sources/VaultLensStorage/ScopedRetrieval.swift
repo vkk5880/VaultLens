@@ -19,10 +19,12 @@ public struct TieredRagResult: Sendable, Equatable {
 }
 
 /// Scope-isolated evidence retrieval enforcing pre-ranking privacy boundaries:
-/// - `.localRead`: searches active Normal records (non-secret), plus unlocked `VaultRamSearchIndex`
-///   matches ONLY when `vaultSession.isUnlocked && includeVault`.
-/// - `.cloudEligible`: strictly restricts to `storageTier == .normal && egressPolicy == .approvedCloud`
-///   via the isolated `normal_cloud_fts` index and NEVER reads `VaultRamSearchIndex`.
+/// - `.localRead`: searches active Normal records with zero-error SQLite FTS wrapping and automatic
+///   recent-record fallback when FTS returns empty or encounters punctuation-only / broad queries,
+///   plus unlocked `VaultRamSearchIndex` matches ONLY when `vaultSession.isUnlocked && (includeVault || includeProtectedSecrets)`
+///   (allowing `.secret` items ONLY when `includeProtectedSecrets == true`).
+/// - `.cloudEligible`: strictly restricts to `storageTier == .normal && egressPolicy == .approvedCloud && kind != .secret`
+///   via the isolated `normal_cloud_fts` index and NEVER reads `VaultRamSearchIndex` or returns `.secret`, `.vault`, or `.never` records.
 public final class ScopedRetrieval: Sendable {
     private static let broadWorkspaceOverviewTokens: Set<String> = [
         "note", "notes", "document", "documents", "file", "files",
@@ -76,6 +78,7 @@ public final class ScopedRetrieval: Sendable {
         query: String,
         profileId: String,
         includeVault: Bool = false,
+        includeProtectedSecrets: Bool = false,
         limit: Int = 8
     ) throws -> TieredRagResult {
         let allLocal = try search(
@@ -83,13 +86,15 @@ public final class ScopedRetrieval: Sendable {
             profileId: profileId,
             scope: .localRead,
             includeVault: includeVault,
+            includeProtectedSecrets: includeProtectedSecrets,
             limit: limit
         )
         let cloudEligible = allLocal.filter {
             $0.storageTier == .normal && $0.egressPolicy == .approvedCloud && $0.kind != .secret
         }
         let protectedOnly = allLocal.filter {
-            ($0.storageTier == .vault || $0.egressPolicy != .approvedCloud) && $0.kind != .secret
+            ($0.storageTier == .vault || $0.egressPolicy != .approvedCloud || $0.kind == .secret)
+                && (includeProtectedSecrets || $0.kind != .secret)
         }
         return TieredRagResult(
             allLocalSnippets: allLocal,
@@ -103,17 +108,29 @@ public final class ScopedRetrieval: Sendable {
         profileId: String,
         scope: RetrievalScope,
         includeVault: Bool = false,
+        includeProtectedSecrets: Bool = false,
         limit: Int = 12
     ) throws -> [RetrievedEvidenceSnippet] {
         let boundedLimit = max(1, min(limit, 100))
         let cloudEligibleOnly = (scope == .cloudEligible)
 
-        let normalHits = try ftsIndex.search(
-            query: query,
-            profileId: profileId,
-            cloudEligibleOnly: cloudEligibleOnly,
-            limit: boundedLimit
-        )
+        let normalHits: [(record: NormalRecordEntity, snippet: String, score: Double)]
+        if scope == .localRead {
+            // Zero-error Local AI guarantee: malformed/special-character queries never throw unhandled FTS errors.
+            normalHits = (try? ftsIndex.search(
+                query: query,
+                profileId: profileId,
+                cloudEligibleOnly: false,
+                limit: boundedLimit
+            )) ?? []
+        } else {
+            normalHits = try ftsIndex.search(
+                query: query,
+                profileId: profileId,
+                cloudEligibleOnly: true,
+                limit: boundedLimit
+            )
+        }
 
         var byRecordId: [String: RetrievedEvidenceSnippet] = [:]
         var orderedIds: [String] = []
@@ -155,18 +172,20 @@ public final class ScopedRetrieval: Sendable {
             }
         }
 
-        // Strict Vault boundary: NEVER touch VaultRamSearchIndex in .cloudEligible scope,
-        // and only read it in .localRead when VaultSession is unlocked AND includeVault is true.
-        if scope == .localRead && includeVault {
+        // Strict Vault & Secret boundary: NEVER touch VaultRamSearchIndex in .cloudEligible scope,
+        // and only read it in .localRead when VaultSession is unlocked AND (includeVault || includeProtectedSecrets).
+        if scope == .localRead && (includeVault || includeProtectedSecrets) {
             if vaultSession.isUnlocked {
                 let vaultHits = vaultRamIndex.searchScored(
                     query: query,
                     profileId: profileId,
+                    includeSecrets: includeProtectedSecrets,
                     limit: boundedLimit
                 )
                 for vHit in vaultHits {
                     let item = vHit.item
-                    guard item.profileId == profileId, item.kind != .secret else {
+                    guard item.profileId == profileId,
+                          includeProtectedSecrets || item.kind != .secret else {
                         continue
                     }
                     let vaultSnippet = RetrievedEvidenceSnippet(
@@ -183,10 +202,14 @@ public final class ScopedRetrieval: Sendable {
                         revision: item.revision,
                         policyVersion: 1
                     )
-                    if byRecordId[item.id] == nil {
+                    if let existing = byRecordId[item.id] {
+                        if vaultSnippet.score >= existing.score {
+                            byRecordId[item.id] = vaultSnippet
+                        }
+                    } else {
                         orderedIds.append(item.id)
+                        byRecordId[item.id] = vaultSnippet
                     }
-                    byRecordId[item.id] = vaultSnippet
                 }
             } else {
                 // Fail-closed: ensure stale RAM entries cannot linger if VaultSession is locked.
@@ -194,15 +217,20 @@ public final class ScopedRetrieval: Sendable {
             }
         }
 
-        // Broad corpus overview fallback ONLY when no lexical matches hit AND the query asks
-        // for a general workspace overview without unmatched entity names.
-        if byRecordId.isEmpty && Self.isBroadWorkspaceOverviewQuery(query) {
-            return try fallbackBroadOverview(
-                profileId: profileId,
-                scope: scope,
-                includeVault: includeVault,
-                boundedLimit: boundedLimit
-            )
+        // Fallback when no lexical matches hit:
+        // - In .localRead: always fall back gracefully to recent active records (plus unlocked Vault / authorized Secret items)
+        //   when FTS/RAM lexical lookup returns 0 matches, empty/punctuation-only input, or broad overview queries.
+        // - In .cloudEligible: strictly fall back only on broad workspace overview queries using cloud-approved Normal records.
+        if byRecordId.isEmpty {
+            if scope == .localRead || Self.isBroadWorkspaceOverviewQuery(query) {
+                return try fallbackBroadOverview(
+                    profileId: profileId,
+                    scope: scope,
+                    includeVault: includeVault,
+                    includeProtectedSecrets: includeProtectedSecrets,
+                    boundedLimit: boundedLimit
+                )
+            }
         }
 
         let merged = orderedIds.compactMap { byRecordId[$0] }
@@ -221,6 +249,7 @@ public final class ScopedRetrieval: Sendable {
         profileId: String,
         scope: RetrievalScope,
         includeVault: Bool = false,
+        includeProtectedSecrets: Bool = false,
         limit: Int = 12
     ) throws -> [RetrievedEvidenceSnippet] {
         try search(
@@ -228,6 +257,7 @@ public final class ScopedRetrieval: Sendable {
             profileId: profileId,
             scope: scope,
             includeVault: includeVault,
+            includeProtectedSecrets: includeProtectedSecrets,
             limit: limit
         )
     }
@@ -238,6 +268,7 @@ public final class ScopedRetrieval: Sendable {
         profileId: String,
         scope: RetrievalScope,
         includeVault: Bool,
+        includeProtectedSecrets: Bool,
         boundedLimit: Int
     ) throws -> [RetrievedEvidenceSnippet] {
         switch scope {
@@ -276,10 +307,11 @@ public final class ScopedRetrieval: Sendable {
             return snippets
 
         case .localRead:
-            var datedCandidates: [(updatedAt: String, snippet: RetrievedEvidenceSnippet)] = []
+            var normalCandidates: [(updatedAt: String, snippet: RetrievedEvidenceSnippet)] = []
+            var vaultCandidates: [(updatedAt: String, snippet: RetrievedEvidenceSnippet)] = []
             var seenIds = Set<String>()
 
-            let normalRecords = try database.listNormalRecords(profileId: profileId)
+            let normalRecords = (try? database.listNormalRecords(profileId: profileId)) ?? []
             for record in normalRecords {
                 guard record.profileId == profileId,
                       record.state == .active,
@@ -288,7 +320,7 @@ public final class ScopedRetrieval: Sendable {
                     continue
                 }
                 if seenIds.insert(record.id).inserted {
-                    datedCandidates.append((
+                    normalCandidates.append((
                         updatedAt: record.updatedAt,
                         snippet: RetrievedEvidenceSnippet(
                             recordId: record.id,
@@ -308,15 +340,20 @@ public final class ScopedRetrieval: Sendable {
                 }
             }
 
-            if includeVault {
+            if includeVault || includeProtectedSecrets {
                 if vaultSession.isUnlocked {
-                    let vaultItems = vaultRamIndex.allItems(profileId: profileId, limit: boundedLimit)
+                    let vaultItems = vaultRamIndex.allItems(
+                        profileId: profileId,
+                        includeSecrets: includeProtectedSecrets,
+                        limit: boundedLimit
+                    )
                     for item in vaultItems {
-                        guard item.profileId == profileId, item.kind != .secret else {
+                        guard item.profileId == profileId,
+                              includeProtectedSecrets || item.kind != .secret else {
                             continue
                         }
                         if seenIds.insert(item.id).inserted {
-                            datedCandidates.append((
+                            vaultCandidates.append((
                                 updatedAt: item.updatedAt,
                                 snippet: RetrievedEvidenceSnippet(
                                     recordId: item.id,
@@ -340,17 +377,43 @@ public final class ScopedRetrieval: Sendable {
                 }
             }
 
-            return Array(
-                datedCandidates
-                    .sorted { lhs, rhs in
-                        if lhs.updatedAt != rhs.updatedAt {
-                            return lhs.updatedAt > rhs.updatedAt
-                        }
-                        return lhs.snippet.recordId < rhs.snippet.recordId
+            let allCandidates = (normalCandidates + vaultCandidates).sorted { lhs, rhs in
+                if lhs.updatedAt != rhs.updatedAt {
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+                return lhs.snippet.recordId < rhs.snippet.recordId
+            }
+
+            if allCandidates.count <= boundedLimit || vaultCandidates.isEmpty {
+                return Array(allCandidates.prefix(boundedLimit).map(\.snippet))
+            }
+
+            // Ensure unlocked Vault / authorized Secret items remain visible in Local AI overview
+            // even when many newer Normal notes exist.
+            let reservedVaultCount = min(vaultCandidates.count, max(1, boundedLimit / 2))
+            let topVault = Array(
+                vaultCandidates.sorted { lhs, rhs in
+                    if lhs.updatedAt != rhs.updatedAt {
+                        return lhs.updatedAt > rhs.updatedAt
                     }
-                    .prefix(boundedLimit)
-                    .map(\.snippet)
+                    return lhs.snippet.recordId < rhs.snippet.recordId
+                }.prefix(reservedVaultCount)
             )
+            let reservedIds = Set(topVault.map { $0.snippet.recordId })
+            var selected = topVault
+            selected.reserveCapacity(boundedLimit)
+            for candidate in allCandidates where !reservedIds.contains(candidate.snippet.recordId) {
+                if selected.count >= boundedLimit {
+                    break
+                }
+                selected.append(candidate)
+            }
+            return selected.sorted { lhs, rhs in
+                if lhs.updatedAt != rhs.updatedAt {
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+                return lhs.snippet.recordId < rhs.snippet.recordId
+            }.map(\.snippet)
         }
     }
 
