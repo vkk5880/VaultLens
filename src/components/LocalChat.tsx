@@ -24,6 +24,8 @@ import { SaveNote } from './SaveNote';
 import { MutationReview } from './MutationReview';
 import type { MutationPreview } from '../core/tools/mutation-review';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import { deriveSmartTitleSync, isPlaceholderTitle } from '../core/ai/auto-title';
+import { readSetupPreferences } from './OnboardingWizard';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
 import { UiTextarea } from './UiField';
 import { UiBanner, UiMenu, UiToastStatus } from './UiFeedback';
@@ -160,7 +162,9 @@ interface WorkspaceExtendedChatApi {
       sync: 'NEVER' | 'CIPHERTEXT_OPT_IN';
     };
     firstPrompt: string;
+    promptForTitle?: string;
   }) => Promise<WorkspaceCreateChatResult>;
+  suggestTitle?: (sourceText: string, kind?: 'chat' | 'note' | string) => Promise<string>;
   autoNameRecord?: (id: string, firstPrompt?: string) => Promise<unknown>;
 }
 
@@ -635,9 +639,15 @@ export function LocalChat({
       ) {
         return;
       }
+      const desiredSync =
+        desiredPolicy === 'CIPHERTEXT_ONLY' ? 'CIPHERTEXT_OPT_IN' : 'NEVER';
       try {
         const latest = await workspace.read(targetId);
-        if (!latest || latest.metadata.policy.egress === desiredPolicy) {
+        if (
+          !latest ||
+          (latest.metadata.policy.egress === desiredPolicy &&
+            latest.metadata.policy.sync === desiredSync)
+        ) {
           return;
         }
         await workspace.changePolicy(
@@ -646,7 +656,7 @@ export function LocalChat({
           latest.metadata.policy.version,
           {
             egress: desiredPolicy,
-            sync: desiredPolicy === 'CIPHERTEXT_ONLY' ? 'CIPHERTEXT_OPT_IN' : 'NEVER',
+            sync: desiredSync,
           },
           {
             confirmed: true,
@@ -665,33 +675,52 @@ export function LocalChat({
     async (
       targetId: string,
       firstPrompt: string,
-      usedFallbackNewChat: boolean,
+      _usedFallbackNewChat: boolean,
       desiredPolicy: ChatEgressPolicyChoice,
     ) => {
-      if (usedFallbackNewChat && desiredPolicy !== 'NEVER') {
-        await applyPostCreatePolicy(targetId, desiredPolicy);
-      }
+      const { autoNameNotesAndChats } = readSetupPreferences();
       const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
       if (
-        typeof extWorkspace.autoNameRecord === 'function' &&
+        autoNameNotesAndChats &&
+        firstPrompt.trim() &&
         !autoNamedIdsRef.current.has(targetId)
       ) {
         autoNamedIdsRef.current.add(targetId);
         try {
-          await extWorkspace.autoNameRecord(targetId, firstPrompt);
-          if (typeof workspace.read === 'function' && propIsEphemeral) {
-            const refreshed = await workspace.read(targetId);
-            if (refreshed) {
-              setMaterializedRecord(refreshed);
+          if (
+            typeof extWorkspace.suggestTitle === 'function' &&
+            typeof workspace.read === 'function' &&
+            typeof workspace.renameChat === 'function'
+          ) {
+            const suggested = await extWorkspace.suggestTitle(firstPrompt, 'chat');
+            const latest = await workspace.read(targetId);
+            if (
+              latest &&
+              suggested &&
+              !isPlaceholderTitle(suggested, 'chat') &&
+              suggested.trim() !== latest.payload.title.trim()
+            ) {
+              await workspace.renameChat(
+                targetId,
+                latest.metadata.revision,
+                suggested.trim(),
+              );
             }
+          } else if (
+            typeof extWorkspace.autoNameRecord === 'function' &&
+            extWorkspace.autoNameRecord.length <= 2
+          ) {
+            await extWorkspace.autoNameRecord(targetId, firstPrompt);
           }
-          await onChanged();
         } catch {
           // Best-effort auto-naming
         }
       }
+      if (desiredPolicy !== 'NEVER') {
+        await applyPostCreatePolicy(targetId, desiredPolicy);
+      }
     },
-    [applyPostCreatePolicy, onChanged, propIsEphemeral, workspace],
+    [applyPostCreatePolicy, workspace],
   );
 
   const materializeThread = useCallback(
@@ -704,7 +733,10 @@ export function LocalChat({
       }
 
       const task = (async (): Promise<MaterializedThreadOutcome> => {
-        const smartTitle = deriveSmartChatTitle(firstPrompt);
+        const { autoNameNotesAndChats } = readSetupPreferences();
+        const smartTitle = autoNameNotesAndChats
+          ? deriveSmartChatTitle(firstPrompt)
+          : 'New chat';
         const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
         let created: NormalRecord;
         let usedFallbackNewChat = false;
@@ -714,12 +746,16 @@ export function LocalChat({
         } else if (typeof extWorkspace.createChatWithOptions === 'function') {
           const syncTarget =
             policyChoice === 'CIPHERTEXT_ONLY' ? 'CIPHERTEXT_OPT_IN' : 'NEVER';
+          const syncTitle = autoNameNotesAndChats
+            ? deriveSmartTitleSync(firstPrompt, 'chat')
+            : 'New chat';
           const raw = await extWorkspace.createChatWithOptions({
-            title: smartTitle,
+            title: syncTitle,
             egress: policyChoice,
             egressPolicy: policyChoice,
             policy: { egress: policyChoice, sync: syncTarget },
             firstPrompt,
+            promptForTitle: firstPrompt,
           });
           if (isNormalRecordLike(raw)) {
             created = raw;
@@ -860,13 +896,6 @@ export function LocalChat({
         setBranchTip(null);
         onClearFollowUpRef.current?.();
         setStatus('Local response saved.');
-        if (typeof workspace.read === 'function' && propIsEphemeral) {
-          const refreshed = await workspace.read(targetId);
-          if (refreshed) {
-            setMaterializedRecord(refreshed);
-          }
-        }
-        await onChanged();
         if (wasFirstTurn) {
           await runPostFirstTurnEffects(
             targetId,
@@ -875,6 +904,13 @@ export function LocalChat({
             desiredPolicy,
           );
         }
+        if (typeof workspace.read === 'function' && propIsEphemeral) {
+          const refreshed = await workspace.read(targetId);
+          if (refreshed) {
+            setMaterializedRecord(refreshed);
+          }
+        }
+        await onChanged();
       }
     } catch {
       if (current()) setStatus('Local inference unavailable or context changed. No cloud fallback.');
@@ -890,16 +926,27 @@ export function LocalChat({
   const handleSaveDraft = () => {
     void saveLocal(async () => {
       try {
+        const wasEphemeral = isEphemeral;
+        const desiredPolicy = policyChoice;
         let targetId = id;
         let targetRevision = revision;
-        if (isEphemeral) {
+        if (wasEphemeral) {
           const materialized = await materializeThread(draft || 'New chat');
           targetId = materialized.record.metadata.id;
           targetRevision = materialized.record.metadata.revision;
         }
         await workspace.draft(targetId, targetRevision, draft);
+        if (wasEphemeral && desiredPolicy !== 'NEVER') {
+          await applyPostCreatePolicy(targetId, desiredPolicy);
+        }
         setStatus('Draft saved.');
-        if (isEphemeral) {
+        if (wasEphemeral) {
+          if (typeof workspace.read === 'function' && propIsEphemeral) {
+            const refreshed = await workspace.read(targetId);
+            if (refreshed) {
+              setMaterializedRecord(refreshed);
+            }
+          }
           await onChanged();
         }
       } catch {
@@ -945,9 +992,11 @@ export function LocalChat({
         : crypto.randomUUID();
     void saveLocal(async () => {
       try {
+        const wasEphemeral = isEphemeral;
+        const desiredPolicy = policyChoice;
         let targetId = id;
         let targetRevision = revision;
-        if (isEphemeral) {
+        if (wasEphemeral) {
           const materialized = await materializeThread(draft);
           targetId = materialized.record.metadata.id;
           targetRevision = materialized.record.metadata.revision;
@@ -959,6 +1008,9 @@ export function LocalChat({
         setFork(null);
         setBranchTip(null);
         onClearFollowUpRef.current?.();
+        if (wasEphemeral && desiredPolicy !== 'NEVER') {
+          await applyPostCreatePolicy(targetId, desiredPolicy);
+        }
         if (typeof workspace.read === 'function' && propIsEphemeral) {
           const refreshed = await workspace.read(targetId);
           if (refreshed) {
@@ -2016,13 +2068,6 @@ export function LocalChat({
             setFork(null);
             setBranchTip(null);
             onClearFollowUpRef.current?.();
-            if (targetId && typeof workspace.read === 'function' && propIsEphemeral) {
-              const refreshed = await workspace.read(targetId);
-              if (refreshed) {
-                setMaterializedRecord(refreshed);
-              }
-            }
-            await onChanged();
             if (wasFirstTurn && targetId && sentPrompt.trim()) {
               await runPostFirstTurnEffects(
                 targetId,
@@ -2031,6 +2076,13 @@ export function LocalChat({
                 desiredPolicy,
               );
             }
+            if (targetId && typeof workspace.read === 'function' && propIsEphemeral) {
+              const refreshed = await workspace.read(targetId);
+              if (refreshed) {
+                setMaterializedRecord(refreshed);
+              }
+            }
+            await onChanged();
           }}
         />
 

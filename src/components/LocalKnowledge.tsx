@@ -10,7 +10,8 @@ import {
 } from './ArtifactWorkspace';
 import { RecordActions } from './RecordActions';
 import { VaultPanel } from './VaultPanel';
-import { Settings, type ThemeOption } from './Settings';
+import { Settings, type SettingsSectionId, type ThemeOption } from './Settings';
+import { readSetupPreferences, useSetupPreferences } from './OnboardingWizard';
 import {
   KnowledgeBrowser,
   browserQuery,
@@ -221,16 +222,11 @@ export function LocalKnowledge({
   const pendingFocusComposerRef = useRef(false);
   const [captureDefaultKind, setCaptureDefaultKind] = useState<ManualKnowledgeKind>('note');
   const [theme, setTheme] = useState<ThemeOption>('system');
+  const [settingsInitialSection, setSettingsInitialSection] =
+    useState<SettingsSectionId>('general');
+  const setupPrefs = useSetupPreferences();
   const artifactTriggerRef = useRef<HTMLElement | null>(null);
-  const materializedChatRef = useRef<{
-    ephemeralId: string;
-    id: string;
-    revision: number;
-  } | null>(null);
-  const materializingPromiseRef = useRef<{
-    ephemeralId: string;
-    promise: Promise<{ id: string; revision: number }>;
-  } | null>(null);
+  const pendingCreatedChatIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -324,6 +320,21 @@ export function LocalKnowledge({
     },
     [commitSectionSwitch, hasActiveOperation],
   );
+
+  const handleSelectSection = useCallback(
+    (nextSection: WorkspaceSection) => {
+      if (nextSection === 'settings') {
+        setSettingsInitialSection('general');
+      }
+      switchSection(nextSection);
+    },
+    [switchSection],
+  );
+
+  const openAccountSettings = useCallback(() => {
+    setSettingsInitialSection('account');
+    switchSection('settings');
+  }, [switchSection]);
 
   const refresh = useCallback(async () => {
     const w = current.current;
@@ -612,6 +623,7 @@ export function LocalKnowledge({
     closeAllSourceViewers();
     searchGeneration.current++;
     setSearchView(null);
+    pendingCreatedChatIdRef.current = null;
     applySelection(null);
     sectionRef.current = 'chats';
     setSection('chats');
@@ -644,8 +656,11 @@ export function LocalKnowledge({
       if (!w || creatingNote) return;
       setCreatingNote(true);
       try {
+        const { autoNameNotesAndChats } = readSetupPreferences();
         const resolvedTitle = isBlankOrDefaultNoteTitle(title)
-          ? await resolveAutoNoteTitle(w, text, 'note', 'Untitled note')
+          ? autoNameNotesAndChats
+            ? await resolveAutoNoteTitle(w, text, 'note', 'Untitled note')
+            : title.trim() || 'Untitled note'
           : title;
         const result = await w.capture({
           kind: 'note',
@@ -1154,35 +1169,9 @@ export function LocalKnowledge({
     setContextIds([]);
     setUnsavedDrafts({});
     setNewNoteDraftOpen(false);
+    pendingCreatedChatIdRef.current = null;
     artifactTriggerRef.current = null;
   }, [vaultLockEpoch]);
-
-  const ephemeralChatRecord = useMemo<NormalRecord>(() => {
-    const now = new Date().toISOString();
-    return {
-      metadata: {
-        schemaVersion: 1,
-        id: crypto.randomUUID(),
-        profileId: '00000000-0000-4000-8000-000000000000',
-        revision: 1,
-        kind: 'chat',
-        policy: { storage: 'NORMAL', egress: 'NEVER', sync: 'NEVER', version: 1 },
-        createdAt: now,
-        updatedAt: now,
-        state: 'active',
-        lineage: [],
-        origin: 'captured',
-      },
-      payload: {
-        title: 'New chat',
-        tags: [],
-        capturedAt: now,
-        mime: null,
-        hash: null,
-        fields: { text: '', turns: [] },
-      },
-    };
-  }, [ephemeralChatKey, vaultLockEpoch]);
 
   const ephemeralNoteRecord = useMemo<NormalRecord>(() => {
     const now = new Date().toISOString();
@@ -1211,248 +1200,23 @@ export function LocalKnowledge({
     };
   }, [newNoteDraftOpen, vaultLockEpoch]);
 
-  useEffect(() => {
-    materializedChatRef.current = null;
-    materializingPromiseRef.current = null;
-  }, [workspace, ephemeralChatRecord]);
-
-  const ephemeralWorkspace = useMemo<LocalWorkspace | null>(() => {
-    if (!workspace) return null;
-    const ephemeralId = ephemeralChatRecord.metadata.id;
-
-    const ensureMaterialized = async (
-      seedText: string,
-    ): Promise<{ id: string; revision: number }> => {
-      const existing = materializedChatRef.current;
-      if (existing && existing.ephemeralId === ephemeralId) {
-        return { id: existing.id, revision: existing.revision };
-      }
-      const inFlight = materializingPromiseRef.current;
-      if (inFlight && inFlight.ephemeralId === ephemeralId) {
-        return inFlight.promise;
-      }
-      const promise = (async () => {
-        const chatTitle = seedText.trim()
-          ? await resolveAutoNoteTitle(workspace, seedText, 'chat', 'New chat')
-          : 'New chat';
-        const receipt = await workspace.newChat(chatTitle);
-        materializedChatRef.current = {
-          ephemeralId,
-          id: receipt.id,
-          revision: receipt.revision,
-        };
-        return { id: receipt.id, revision: receipt.revision };
-      })().catch(error => {
-        if (materializingPromiseRef.current?.ephemeralId === ephemeralId) {
-          materializingPromiseRef.current = null;
-        }
-        throw error;
-      });
-      materializingPromiseRef.current = { ephemeralId, promise };
-      return promise;
-    };
-
-    return new Proxy<LocalWorkspace>(workspace, {
-      get(target, prop) {
-        if (prop === 'loadDraft') {
-          return async (threadId: string, revision: number) => {
-            if (threadId === ephemeralId) {
-              const mat = materializedChatRef.current;
-              if (mat && mat.ephemeralId === ephemeralId && typeof target.loadDraft === 'function') {
-                return target.loadDraft(mat.id, mat.revision);
-              }
-              return null;
-            }
-            return typeof target.loadDraft === 'function'
-              ? target.loadDraft(threadId, revision)
-              : null;
-          };
-        }
-        if (prop === 'loadCloudReview') {
-          return async (threadId: string, revision: number) => {
-            if (threadId === ephemeralId) {
-              const mat = materializedChatRef.current;
-              if (
-                mat &&
-                mat.ephemeralId === ephemeralId &&
-                typeof target.loadCloudReview === 'function'
-              ) {
-                return target.loadCloudReview(mat.id, mat.revision);
-              }
-              return null;
-            }
-            return typeof target.loadCloudReview === 'function'
-              ? target.loadCloudReview(threadId, revision)
-              : null;
-          };
-        }
-        if (prop === 'executionTrace') {
-          return async (threadId: string, revision: number) => {
-            if (threadId === ephemeralId) {
-              const mat = materializedChatRef.current;
-              if (
-                mat &&
-                mat.ephemeralId === ephemeralId &&
-                typeof target.executionTrace === 'function'
-              ) {
-                return target.executionTrace(mat.id, mat.revision);
-              }
-              return null;
-            }
-            return typeof target.executionTrace === 'function'
-              ? target.executionTrace(threadId, revision)
-              : null;
-          };
-        }
-        if (prop === 'answerChat') {
-          return async (
-            threadId: string,
-            expected: number,
-            text: string,
-            signal: AbortSignal,
-            tools: boolean,
-            onChunk?: (value: string) => void,
-            parentId?: string | null,
-            regenerateUserId?: string,
-          ) => {
-            if (threadId === ephemeralId) {
-              const real = await ensureMaterialized(text);
-              return target.answerChat(
-                real.id,
-                real.revision,
-                text,
-                signal,
-                tools,
-                onChunk,
-                parentId,
-                regenerateUserId,
-              );
-            }
-            return target.answerChat(
-              threadId,
-              expected,
-              text,
-              signal,
-              tools,
-              onChunk,
-              parentId,
-              regenerateUserId,
-            );
-          };
-        }
-        if (prop === 'prepareCloudAI') {
-          return async (
-            threadId: string,
-            expected: number,
-            text: string,
-            mode: Parameters<LocalWorkspace['prepareCloudAI']>[3],
-            signal: AbortSignal,
-            media?: Parameters<LocalWorkspace['prepareCloudAI']>[5],
-            aggregate?: Parameters<LocalWorkspace['prepareCloudAI']>[6],
-            parentId?: string | null,
-            regenerateUserId?: string,
-            grounding?: Parameters<LocalWorkspace['prepareCloudAI']>[9],
-          ) => {
-            if (threadId === ephemeralId) {
-              const real = await ensureMaterialized(text);
-              return target.prepareCloudAI(
-                real.id,
-                real.revision,
-                text,
-                mode,
-                signal,
-                media,
-                aggregate,
-                parentId,
-                regenerateUserId,
-                grounding,
-              );
-            }
-            return target.prepareCloudAI(
-              threadId,
-              expected,
-              text,
-              mode,
-              signal,
-              media,
-              aggregate,
-              parentId,
-              regenerateUserId,
-              grounding,
-            );
-          };
-        }
-        if (prop === 'addUserTurn') {
-          return async (
-            threadId: string,
-            revision: number,
-            text: string,
-            parentId: string | null,
-            branchId: string,
-          ) => {
-            if (threadId === ephemeralId) {
-              const real = await ensureMaterialized(text);
-              return target.addUserTurn(real.id, real.revision, text, parentId, branchId);
-            }
-            return target.addUserTurn(threadId, revision, text, parentId, branchId);
-          };
-        }
-        if (prop === 'draft') {
-          return async (threadId: string, revision: number, text: string) => {
-            if (threadId === ephemeralId) {
-              if (!text.trim()) return;
-              const real = await ensureMaterialized(text);
-              return target.draft(real.id, real.revision, text);
-            }
-            return target.draft(threadId, revision, text);
-          };
-        }
-        if (prop === 'deferCloudReview') {
-          return async (
-            threadId: string,
-            expected: number,
-            mode: Parameters<LocalWorkspace['deferCloudReview']>[2],
-            selectedTurns: readonly string[],
-          ) => {
-            if (threadId === ephemeralId) {
-              const real = await ensureMaterialized('');
-              return target.deferCloudReview(real.id, real.revision, mode, selectedTurns);
-            }
-            return target.deferCloudReview(threadId, expected, mode, selectedTurns);
-          };
-        }
-        if (prop === 'cancelAI') {
-          return typeof target.cancelAI === 'function' ? target.cancelAI.bind(target) : () => {};
-        }
-        if (prop === 'cancelCloudAI') {
-          return typeof target.cancelCloudAI === 'function'
-            ? target.cancelCloudAI.bind(target)
-            : async () => {};
-        }
-        const value: unknown = Reflect.get(target, prop, target);
-        return typeof value === 'function'
-          ? (value as (...args: unknown[]) => unknown).bind(target)
-          : value;
-      },
-    });
-  }, [workspace, ephemeralChatRecord]);
-
   const handleEphemeralChatChanged = useCallback(async () => {
     await refresh();
     const w = current.current;
-    const mat = materializedChatRef.current;
-    if (!w || !mat || mat.ephemeralId !== ephemeralChatRecord.metadata.id) return;
-    let saved = recordsRef.current.find(r => r.metadata.id === mat.id);
+    const createdId = pendingCreatedChatIdRef.current;
+    if (!w || !createdId) return;
+    pendingCreatedChatIdRef.current = null;
+    let saved = recordsRef.current.find(r => r.metadata.id === createdId);
     if (!saved && typeof w.read === 'function') {
-      saved = (await w.read(mat.id)) ?? undefined;
+      saved = (await w.read(createdId)) ?? undefined;
       if (saved && !recordsRef.current.some(r => r.metadata.id === saved!.metadata.id)) {
         const next = [...recordsRef.current, saved];
         recordsRef.current = next;
         setRecords(next);
       }
     }
-    applySelection(mat.id, saved);
-  }, [applySelection, ephemeralChatRecord.metadata.id, refresh]);
+    applySelection(createdId, saved);
+  }, [applySelection, refresh]);
 
   const handleKnowledgeCapture = useCallback(
     async (input: CaptureInput, sharing?: CaptureSharingSelection) => {
@@ -1462,13 +1226,13 @@ export function LocalKnowledge({
         typeof (input.fields as { text?: unknown } | null)?.text === 'string'
           ? (input.fields as { text: string }).text
           : suggestSmartTitle(input.title, `Untitled ${input.kind}`);
+      const defaultTitle =
+        input.kind === 'note' ? 'Untitled note' : `Untitled ${input.kind}`;
+      const { autoNameNotesAndChats } = readSetupPreferences();
       const resolvedTitle = isBlankOrDefaultNoteTitle(input.title)
-        ? await resolveAutoNoteTitle(
-            w,
-            fallbackText,
-            input.kind,
-            input.kind === 'note' ? 'Untitled note' : `Untitled ${input.kind}`,
-          )
+        ? autoNameNotesAndChats
+          ? await resolveAutoNoteTitle(w, fallbackText, input.kind, defaultTitle)
+          : input.title.trim() || defaultTitle
         : input.title;
       const result = await w.capture({ ...input, title: resolvedTitle });
       let policyWarning = false;
@@ -1623,7 +1387,8 @@ export function LocalKnowledge({
         workspace={workspace}
         vault={vault}
         activeSection={section}
-        onSelectSection={switchSection}
+        onSelectSection={handleSelectSection}
+        onOpenAccountSettings={openAccountSettings}
         onNewChat={workspace ? requestNewChat : undefined}
         newChatDisabled={!workspace || moving}
         onSearch={() => {
@@ -1724,6 +1489,9 @@ export function LocalKnowledge({
             <WorkspaceWelcome
               loading={!storageError}
               storageError={storageError}
+              theme={theme}
+              onThemeChange={setTheme}
+              onOpenVault={() => switchSection('vault')}
               onAskKnowledge={requestNewChat}
               onExploreDocument={() => {
                 setCaptureDefaultKind('document');
@@ -1744,20 +1512,26 @@ export function LocalKnowledge({
                     renderSelectedDetails(activeItem)
                   ) : (
                     <>
-                      {ephemeralWorkspace ? (
-                        <LocalChat
-                          key={`ephemeral-${ephemeralChatKey}-${vaultLockEpoch}`}
-                          workspace={ephemeralWorkspace}
-                          record={ephemeralChatRecord}
-                          onChanged={handleEphemeralChatChanged}
-                          lockEpoch={vaultLockEpoch}
-                          hideInspector
-                        />
-                      ) : null}
+                      <LocalChat
+                        key={`ephemeral-${ephemeralChatKey}-${vaultLockEpoch}`}
+                        ephemeral
+                        ephemeralKey={ephemeralChatKey}
+                        workspace={workspace}
+                        defaultEgressPolicy={setupPrefs.defaultEgress}
+                        onChanged={handleEphemeralChatChanged}
+                        onSelectCreatedThread={created => {
+                          pendingCreatedChatIdRef.current = created.metadata.id;
+                        }}
+                        lockEpoch={vaultLockEpoch}
+                        hideInspector
+                      />
                       <WorkspaceWelcome
                         workspace={workspace}
                         storageError={storageError}
                         busy={moving}
+                        theme={theme}
+                        onThemeChange={setTheme}
+                        onOpenVault={() => switchSection('vault')}
                         onPrepareModel={
                           typeof workspace.prepareAI === 'function'
                             ? () => {
@@ -2070,6 +1844,8 @@ export function LocalKnowledge({
                     onChanged={refresh}
                     theme={theme}
                     onThemeChange={setTheme}
+                    initialSection={settingsInitialSection}
+                    onOpenVault={() => switchSection('vault')}
                   />
                 </section>
               )}

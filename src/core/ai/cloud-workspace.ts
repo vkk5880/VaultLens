@@ -1,5 +1,4 @@
 import {z} from 'zod';
-import {getGenerativeModel,InferenceMode} from 'firebase/ai';
 import {CloudAggregateSession} from './cloud-aggregate-session';
 import type {AggregateRelease,AggregateSelection} from './cloud-aggregate-session';
 import {executionTrace} from './execution-trace';
@@ -9,13 +8,9 @@ import type {CloudMediaCapability,CloudMediaSelection,CloudMediaMime} from './me
 import type {KnowledgeDb} from '../storage/db';
 import type {PrivacyRuntime} from '../policy/host-runtime';
 import {dispatchControl} from '../../firebase/control-adapter';
-import type {PreparedCloudTransport,CloudAdapterOptions} from './adapters/cloud';
-import {createFirebaseAI,DEFAULT_CLOUD_MODEL,generate,checkSignal,mapAIError,streamFromModel} from './adapters/hybrid';
+import type {PreparedCloudTransport} from './adapters/cloud';
 import type {FirebaseOnlineController} from '../../firebase/online-controller';
-import type {ServiceRegistry} from '../../firebase/service-registry';
 import type {TransportAdapter} from '../policy/egress';
-import type {TransportEvent} from '../policy/stream';
-import {abortable} from '../policy/stream';
 import {obviousSensitiveText} from '../policy/payload';
 import type {Payload} from '../policy/payload';
 import {CHAT_PROMPT_LIMIT,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
@@ -109,93 +104,6 @@ function boundApprovedSnippet(text:string,maxChars=MAX_APPROVED_SNIPPET_CHARS):{
  }
  if(end<=0)return {snippet:''};
  return {snippet:text.slice(0,end),offsets:{start:0,end}};
-}
-
-function createApprovedRagCloudAdapter(controller:FirebaseOnlineController,options:CloudAdapterOptions):PreparedCloudTransport{
- const resolvedModel=options.model===undefined?DEFAULT_CLOUD_MODEL:options.model;
- const config=Object.freeze({...options,model:resolvedModel});
- const sessions=new WeakMap<ServiceRegistry,PreparedCloudTransport>();
- let preparedAdapter:PreparedCloudTransport|undefined;
- const buildSession=(app:Parameters<Parameters<FirebaseOnlineController['withApp']>[1]>[0],registry:ServiceRegistry):PreparedCloudTransport=>{
-  const ai=createFirebaseAI(app);
-  const model=getGenerativeModel(ai,{
-   mode:InferenceMode[config.mode],
-   inCloudParams:{
-    model:config.model,
-    generationConfig:{temperature:config.temperature,maxOutputTokens:config.maxOutputTokens},
-   },
-  });
-  let ready=config.mode==='ONLY_IN_CLOUD';
-  let preparing=false;
-  const stepTimeout=()=>{
-   const value=config.stepTimeoutMs?.()??45000;
-   if(!Number.isFinite(value)||value<1)throw new Error('TIMEOUT');
-   return Math.floor(Math.min(45000,value));
-  };
-  const failed=(error:unknown):never=>mapAIError(error,config.onFailure);
-  registry.add('group04-rag-'+config.mode+'-'+config.model,()=>{ready=false;});
-  const formatPrompt=(payload:Payload,signal:AbortSignal):string=>{
-   checkSignal(signal);
-   if(!ready||registry.signal.aborted||!config.verified()||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified())||
-    payload.purpose!=='inference'||payload.model!==config.model||payload.backend!==config.backend||
-    payload.project!==config.project||payload.destination!==config.destination||payload.config.mode!==config.mode||
-    payload.config.outputConstraint!==undefined||payload.config.grounding!=='none'||
-    payload.config.temperature!==config.temperature||payload.config.maxOutputTokens!==config.maxOutputTokens||
-    payload.history.length>0||payload.attachments.length>0||payload.tools.length>0||payload.toolResults.length>0||
-    payload.urls.length>0||payload.snippets.length===0||payload.snippets.length>MAX_APPROVED_RAG_SNIPPETS||!payload.query.trim()){
-    throw new Error('POLICY_DENIED');
-   }
-   return [
-    payload.system?`System instruction: ${payload.system}`:'',
-    ...payload.snippets.map((snippet,idx)=>`[Approved Workspace Snippet ${idx+1}]\n${snippet}`),
-    `User question: ${payload.query}`,
-   ].filter(Boolean).join('\n\n');
-  };
-  return Object.freeze({
-   destination:config.destination,backend:config.backend,project:config.project,model:config.model,
-   purposes:['inference'] as const,maxBytes:config.maxBytes,mode:config.mode,grounding:'none' as const,tools:[],media:false,
-   prepared:()=>ready&&!registry.signal.aborted,
-   async prepare(signal:AbortSignal){
-    if(ready)return;
-    if(preparing||signal.aborted||registry.signal.aborted||!config.verified()||!config.fallbackVerified()||!navigator.userActivation?.isActive)throw new Error('POLICY_DENIED');
-    preparing=true;
-    const combined=AbortSignal.any([signal,registry.signal]);
-    try{
-     await abortable(model.initializeDeviceModel(()=>{}),combined);checkSignal(combined);
-     if(!config.verified()||!config.fallbackVerified())throw new Error('POLICY_DENIED');ready=true;
-    }finally{preparing=false;}
-   },
-   begin(payload:Payload,signal:AbortSignal){
-    const text=formatPrompt(payload,signal);
-    return generate(model,config.mode,text,AbortSignal.any([signal,registry.signal]),stepTimeout()).catch(failed);
-   },
-   beginStream(payload:Payload,signal:AbortSignal):AsyncIterable<TransportEvent>{
-    const text=formatPrompt(payload,signal),timeout=stepTimeout();
-    return streamFromModel(model,config.mode,text,signal,registry.signal,timeout,config.onFailure);
-   },
-  });
- };
- const use=<T>(signal:AbortSignal,work:(adapter:PreparedCloudTransport)=>T):T=>{
-  if(!config.verified()||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified()))throw new Error('POLICY_DENIED');
-  return controller.withApp(signal,(app,registry)=>{
-   if(app.options.projectId!==config.project)throw new Error('POLICY_DENIED');
-   let adapter=sessions.get(registry);
-   if(!adapter){
-    adapter=buildSession(app,registry);
-    sessions.set(registry,adapter);
-   }
-   preparedAdapter=adapter;
-   return work(adapter);
-  });
- };
- return Object.freeze({
-  destination:config.destination,backend:config.backend,project:config.project,model:config.model,
-  purposes:['inference'] as const,maxBytes:config.maxBytes,mode:config.mode,grounding:'none' as const,tools:[],media:false,
-  prepared:()=>config.mode==='ONLY_IN_CLOUD'||preparedAdapter?.prepared()===true,
-  prepare:(signal:AbortSignal)=>use(signal,adapter=>adapter.prepare(signal)),
-  begin:(payload:Payload,signal:AbortSignal)=>use(signal,adapter=>adapter.begin(payload,signal)),
-  beginStream:(payload:Payload,signal:AbortSignal)=>use(signal,adapter=>adapter.beginStream!(payload,signal)),
- });
 }
 
 type Pending={context:OperationContext;binding:GrantBinding;budget:InferenceBudget;thread:string;revision:number;
@@ -451,25 +359,19 @@ export class CloudWorkspace{
   }
   const approved=await this.retrieveApprovedCloudContext(p,question,payload);
   if(!await this.current(p)||!unchanged()||this.#sending===p)throw new Error('STALE_OPERATION');
-  let adapterId='group04:'+mode+':'+payload.model;
-  let adapter:PreparedCloudTransport;
-  if(approved.sources.length>0){
-   p.binding=this.runtime.binding(p.context,approved.sources);
+  const {onlineCloudAdapter}=await import('./adapters/cloud');
+  if(!await this.current(p)||!unchanged()||this.#sending===p)throw new Error('STALE_OPERATION');
+  const useApprovedRag=approved.sources.length>0;
+  p.binding=this.runtime.binding(p.context,useApprovedRag?approved.sources:[]);
+  if(useApprovedRag){
    payload={...payload,system:approved.system,snippets:approved.snippets};
-   adapterId='group04:rag:'+mode+':'+payload.model;
-   adapter=createApprovedRagCloudAdapter(this.controller,{destination:payload.destination,backend:payload.backend,
-    project:payload.project,model:payload.model,mode,maxBytes:16384,temperature:payload.config.temperature,
-    maxOutputTokens:payload.config.maxOutputTokens,stepTimeoutMs:()=>p.budget.stepTimeout(true),verified:()=>this.release.current()&&this.release.providerTerms(),
-    fallbackVerified:()=>this.release.fallbackVerified(mode),onFailure:status=>this.circuit.trip(payload.project,payload.backend,payload.model,status)});
-  }else{
-   p.binding=this.runtime.binding(p.context,[]);
-   const {onlineCloudAdapter}=await import('./adapters/cloud');
-   if(!await this.current(p)||!unchanged()||this.#sending===p)throw new Error('STALE_OPERATION');
-   adapter=onlineCloudAdapter(this.controller,{destination:payload.destination,backend:payload.backend,
-    project:payload.project,model:payload.model,mode,maxBytes:16384,temperature:payload.config.temperature,
-    maxOutputTokens:payload.config.maxOutputTokens,stepTimeoutMs:()=>p.budget.stepTimeout(true),verified:()=>this.release.current()&&this.release.providerTerms(),
-    fallbackVerified:()=>this.release.fallbackVerified(mode),onFailure:status=>this.circuit.trip(payload.project,payload.backend,payload.model,status)});
   }
+  const adapterId=(useApprovedRag?'group04:rag:':'group04:')+mode+':'+payload.model;
+  const adapter=onlineCloudAdapter(this.controller,{destination:payload.destination,backend:payload.backend,
+   project:payload.project,model:payload.model,mode,maxBytes:16384,temperature:payload.config.temperature,
+   maxOutputTokens:payload.config.maxOutputTokens,stepTimeoutMs:()=>p.budget.stepTimeout(true),verified:()=>this.release.current()&&this.release.providerTerms(),
+   fallbackVerified:()=>this.release.fallbackVerified(mode),onFailure:status=>this.circuit.trip(payload.project,payload.backend,payload.model,status),
+   ...(useApprovedRag?{maxApprovedSnippets:MAX_APPROVED_RAG_SNIPPETS}:{})});
   this.adapters.set(adapterId,adapter);p.adapter=adapter;
   p.payload=payload;p.adapterId=adapterId;
   const review=this.runtime.review.prepare(p.context,p.binding,payload,16384);

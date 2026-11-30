@@ -54,6 +54,7 @@ export interface WorkspaceFrameConfig {
   title?: string | undefined;
   activeSection?: WorkspaceSection | undefined;
   onSelectSection?: ((section: WorkspaceSection) => void) | undefined;
+  onOpenAccountSettings?: (() => void) | undefined;
   onNewChat?: (() => void) | undefined;
   newChatDisabled?: boolean | undefined;
   onSearch?: (() => void) | undefined;
@@ -150,6 +151,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     title,
     activeSection,
     onSelectSection,
+    onOpenAccountSettings,
     onNewChat,
     newChatDisabled,
     onSearch,
@@ -180,6 +182,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
       title,
       activeSection,
       onSelectSection,
+      onOpenAccountSettings,
       onNewChat,
       newChatDisabled,
       onSearch,
@@ -207,6 +210,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
     title,
     activeSection,
     onSelectSection,
+    onOpenAccountSettings,
     onNewChat,
     newChatDisabled,
     onSearch,
@@ -599,9 +603,10 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 <AccountTopbarControl
                   workspace={active.workspace}
                   onOpenAccountSettings={
-                    active.onSelectSection
+                    active.onOpenAccountSettings ??
+                    (active.onSelectSection
                       ? () => active.onSelectSection?.('settings')
-                      : undefined
+                      : undefined)
                   }
                 />
               </div>

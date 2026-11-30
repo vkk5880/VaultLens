@@ -21,12 +21,17 @@ export interface CloudAdapterOptions{
  /** Evaluated at actual admission; reserves time for the remaining operation. */
  stepTimeoutMs?:()=>number;
  outputConstraint?:keyof typeof deviceConstraints;
+ /** Optional bounded count of approved public workspace snippets for direct cloud RAG. */
+ maxApprovedSnippets?:number;
 }
-/** Ordinary reviewed text only. Grounding, media and tool follow-up have separate gates. */
+/** Ordinary reviewed text only (or bounded approved-public RAG when `maxApprovedSnippets > 0`). */
 export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAdapterOptions):PreparedCloudTransport{
  const resolvedModel=options.model===undefined?DEFAULT_CLOUD_MODEL:options.model;
- const config=Object.freeze({...options,model:resolvedModel});
- if(!config.verified()||registry.signal.aborted||!config.model||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified()))
+ const maxSnippets=options.maxApprovedSnippets??0;
+ if(!Number.isInteger(maxSnippets)||maxSnippets<0)throw new Error('POLICY_DENIED');
+ const config=Object.freeze({...options,model:resolvedModel,maxApprovedSnippets:maxSnippets});
+ if(!config.verified()||registry.signal.aborted||!config.model||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified())||
+  (config.maxApprovedSnippets>0&&config.outputConstraint!==undefined))
   throw new Error('POLICY_DENIED');
  const model=getGenerativeModel(ai,{mode:InferenceMode[config.mode],inCloudParams:{model:config.model,
   generationConfig:{temperature:config.temperature,maxOutputTokens:config.maxOutputTokens,
@@ -40,15 +45,25 @@ export function cloudTextAdapter(ai:AI,registry:ServiceRegistry,options:CloudAda
   return Math.floor(Math.min(45000,value));
  };
  const failed=(error:unknown):never=>mapAIError(error,config.onFailure);
- registry.add('group04-ai-'+config.mode+'-'+config.model,()=>{ready=false;});
+ registry.add((config.maxApprovedSnippets>0?'group04-rag-':'group04-ai-')+config.mode+'-'+config.model,()=>{ready=false;});
  function prompt(payload:Payload,signal:AbortSignal){
   checkSignal(signal);
+  const snippetsValid=config.maxApprovedSnippets>0
+   ?payload.snippets.length>=1&&payload.snippets.length<=config.maxApprovedSnippets
+   :!payload.system&&payload.snippets.length===0;
   if(!ready||registry.signal.aborted||!config.verified()||(config.mode!=='ONLY_IN_CLOUD'&&!config.fallbackVerified())||payload.purpose!=='inference'||
    payload.model!==config.model||payload.backend!==config.backend||payload.project!==config.project||payload.destination!==config.destination||
    payload.config.mode!==config.mode||payload.config.outputConstraint!==config.outputConstraint||payload.config.grounding!=='none'||payload.config.temperature!==config.temperature||
-   payload.config.maxOutputTokens!==config.maxOutputTokens||payload.system||payload.history.length||payload.snippets.length||
+   payload.config.maxOutputTokens!==config.maxOutputTokens||!snippetsValid||payload.history.length||
    payload.attachments.length||payload.tools.length||payload.toolResults.length||payload.urls.length||!payload.query.trim())
    throw new Error('POLICY_DENIED');
+  if(config.maxApprovedSnippets>0){
+   return [
+    payload.system?`System instruction: ${payload.system}`:'',
+    ...payload.snippets.map((snippet,idx)=>`[Approved Workspace Snippet ${idx+1}]\n${snippet}`),
+    `User question: ${payload.query}`,
+   ].filter(Boolean).join('\n\n');
+  }
   return payload.query;
  }
  return Object.freeze({

@@ -803,16 +803,17 @@ export class LocalWorkspace {
   const receipt=await this.run('capture',ctx=>createThread(this.repo,ctx,title));
   this.changed();return receipt;
  }
- async createChatWithOptions(options?:{title?:string;promptForTitle?:string;egress?:'NEVER'|'CIPHERTEXT_ONLY'|'APPROVED_CLOUD';sync?:'NEVER'|'CIPHERTEXT_OPT_IN'}){
-  const egress=options?.egress??'NEVER';
-  const sync=options?.sync??'NEVER';
+ async createChatWithOptions(options?:{title?:string;promptForTitle?:string;firstPrompt?:string;egress?:'NEVER'|'CIPHERTEXT_ONLY'|'APPROVED_CLOUD';egressPolicy?:'NEVER'|'CIPHERTEXT_ONLY'|'APPROVED_CLOUD';policy?:{egress?:'NEVER'|'CIPHERTEXT_ONLY'|'APPROVED_CLOUD';sync?:'NEVER'|'CIPHERTEXT_OPT_IN'};sync?:'NEVER'|'CIPHERTEXT_OPT_IN'}){
+  const egress=options?.egress??options?.egressPolicy??options?.policy?.egress??'NEVER';
+  const sync=options?.sync??options?.policy?.sync??(egress==='CIPHERTEXT_ONLY'?'CIPHERTEXT_OPT_IN':'NEVER');
   if(!policy.safeParse({storage:'NORMAL',egress,sync,version:1}).success){
    throw new Error('POLICY_DENIED');
   }
+  const seedPrompt=options?.promptForTitle?.trim()||options?.firstPrompt?.trim()||'';
   const resolvedTitle=options?.title?.trim()
    ?options.title.trim().slice(0,256)
-   :options?.promptForTitle?.trim()
-    ?deriveSmartTitleSync(options.promptForTitle,'chat')
+   :seedPrompt
+    ?deriveSmartTitleSync(seedPrompt,'chat')
     :'New chat';
   const receipt=await this.newChat(resolvedTitle||'New chat');
   if(egress!=='NEVER'||sync!=='NEVER'){
@@ -827,6 +828,35 @@ export class LocalWorkspace {
   }
   return receipt;
  }
+ async suggestTitle(sourceText:string,kind:'chat'|'note'|string='note',signal?:AbortSignal):Promise<string>{
+  const normalizedKind:('chat'|'note')=kind==='chat'?'chat':'note';
+  const fallback=normalizedKind==='chat'?'New chat':'Quick note';
+  if(this.lifetime.signal.aborted||signal?.aborted||!sourceText.trim())return fallback;
+  let nextTitle=deriveSmartTitleSync(sourceText,normalizedKind);
+  const inference=this.inference;
+  if(inference&&this.aiState==='ready'&&!this.onlineAllowed&&this.chatAIIdle){
+   try{
+    const opSignal=signal??new AbortController().signal;
+    const refined=await this.withLocalAILease(opSignal,async combined=>{
+     const runtime=this.online.inferenceRuntime();
+     const inferCtx=await runtime.operation('infer',15000,combined);
+     try{
+      return await refineTitleWithModel(sourceText,normalizedKind,async(prompt,modelSignal)=>{
+       const res=await inference.device.run(inferCtx,prompt,modelSignal,8000);
+       if(res.observed!=='ON_DEVICE'||res.blocked||res.finish!=='STOP')throw new Error('MODEL_UNAVAILABLE');
+       return res.text;
+      },combined);
+     }finally{
+      runtime.finish(inferCtx);
+     }
+    });
+    if(refined&&!isPlaceholderTitle(refined,normalizedKind))nextTitle=refined;
+   }catch{
+    // Retain deterministic title when on-device refinement is unavailable or interrupted.
+   }
+  }
+  return nextTitle.trim().slice(0,256)||fallback;
+ }
  async autoNameRecord(id:string,expectedRevision:number,sourceText:string,signal?:AbortSignal):Promise<{title:string;revision:number}|null>{
   if(this.lifetime.signal.aborted||signal?.aborted||!sourceText.trim())return null;
   let current:NormalRecord|null=null;
@@ -838,30 +868,7 @@ export class LocalWorkspace {
   if(!current||current.metadata.revision!==expectedRevision||!['chat','note'].includes(current.metadata.kind))return null;
   const kind=current.metadata.kind as 'chat'|'note';
   if(!isPlaceholderTitle(current.payload.title,kind))return null;
-  let nextTitle=deriveSmartTitleSync(sourceText,kind);
-  const inference=this.inference;
-  if(inference&&this.aiState==='ready'&&!this.onlineAllowed&&this.chatAIIdle){
-   try{
-    const opSignal=signal??new AbortController().signal;
-    const refined=await this.withLocalAILease(opSignal,async combined=>{
-     const runtime=this.online.inferenceRuntime();
-     const inferCtx=await runtime.operation('infer',15000,combined);
-     try{
-      return await refineTitleWithModel(sourceText,kind,async(prompt,modelSignal)=>{
-       const res=await inference.device.run(inferCtx,prompt,modelSignal,8000);
-       if(res.observed!=='ON_DEVICE'||res.blocked||res.finish!=='STOP')throw new Error('MODEL_UNAVAILABLE');
-       return res.text;
-      },combined);
-     }finally{
-      runtime.finish(inferCtx);
-     }
-    });
-    if(refined&&!isPlaceholderTitle(refined,kind))nextTitle=refined;
-   }catch{
-    // Retain deterministic title when on-device refinement is unavailable or interrupted.
-   }
-  }
-  const boundedTitle=nextTitle.trim().slice(0,256);
+  const boundedTitle=(await this.suggestTitle(sourceText,kind,signal)).trim().slice(0,256);
   if(!boundedTitle||boundedTitle===current.payload.title.trim())return null;
   if(this.lifetime.signal.aborted||signal?.aborted)return null;
   try{

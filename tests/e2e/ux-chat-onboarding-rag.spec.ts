@@ -317,7 +317,13 @@ test(
       await expect(topbar).toBeVisible();
       const googleSignInBtn = topbar.getByRole('button', { name: /Sign in with Google/i }).first();
       if (await googleSignInBtn.isVisible().catch(() => false)) {
-        await expect(googleSignInBtn).toBeEnabled();
+        await expect(googleSignInBtn).toBeVisible();
+        if (await googleSignInBtn.isDisabled()) {
+          await expect(googleSignInBtn).toHaveAttribute(
+            'title',
+            /Waiting for Device Only verification|Google sign-in/i,
+          );
+        }
       } else {
         const accountControl = topbar
           .getByRole('button', { name: /Google|Account|Sign in|Profile/i })

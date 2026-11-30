@@ -8,6 +8,7 @@ import {
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { NormalRecord } from '../core/storage/schema';
 import { MarkdownEditor } from './MarkdownEditor';
+import { readSetupPreferences } from './OnboardingWizard';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiTextarea, UiTextInput } from './UiField';
@@ -22,6 +23,10 @@ export interface RecordEditorDraft {
 }
 
 export interface AutoNameWorkspaceLike {
+  suggestTitle?: (
+    text: string,
+    kind?: string,
+  ) => Promise<string | null | undefined>;
   autoNameRecord?: (
     text: string,
     kind?: string,
@@ -74,8 +79,21 @@ export async function resolveAutoNoteTitle(
 ): Promise<string> {
   const trimmed = text.trim();
   if (!trimmed) return fallback;
-  const candidateFn = (workspace as AutoNameWorkspaceLike | null | undefined)?.autoNameRecord;
-  if (typeof candidateFn === 'function') {
+  const ext = workspace as AutoNameWorkspaceLike | null | undefined;
+  if (typeof ext?.suggestTitle === 'function') {
+    try {
+      const suggested = await ext.suggestTitle(trimmed, kind);
+      const cleaned =
+        typeof suggested === 'string'
+          ? suggested.replace(/\s+/g, ' ').trim().slice(0, 256)
+          : '';
+      if (cleaned) return cleaned;
+    } catch {
+      // Fall back to legacy/local title generation when model suggestion is unavailable.
+    }
+  }
+  const candidateFn = ext?.autoNameRecord;
+  if (typeof candidateFn === 'function' && candidateFn.length <= 2) {
     try {
       const result = await candidateFn.call(workspace, trimmed, kind);
       const raw =
@@ -299,13 +317,13 @@ export function LocalRecordEditor({
     setError('');
     setStatus('');
     try {
+      const defaultTitle =
+        record.metadata.kind === 'note' ? 'Untitled note' : `Untitled ${record.metadata.kind}`;
+      const { autoNameNotesAndChats } = readSetupPreferences();
       const resolvedTitle = isBlankOrDefaultNoteTitle(title)
-        ? await resolveAutoNoteTitle(
-            workspace,
-            text,
-            record.metadata.kind,
-            record.metadata.kind === 'note' ? 'Untitled note' : `Untitled ${record.metadata.kind}`,
-          )
+        ? autoNameNotesAndChats
+          ? await resolveAutoNoteTitle(workspace, text, record.metadata.kind, defaultTitle)
+          : title.trim() || defaultTitle
         : title;
       setTitle(resolvedTitle);
 

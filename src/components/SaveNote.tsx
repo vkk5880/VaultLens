@@ -3,6 +3,7 @@ import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import type { Turn } from '../core/storage/schema';
 import { LocalDraftActions } from './LocalDraftActions';
 import { isBlankOrDefaultNoteTitle, resolveAutoNoteTitle } from './LocalRecordEditor';
+import { readSetupPreferences } from './OnboardingWizard';
 import { MarkdownEditor } from './MarkdownEditor';
 import { SourceNavigationContext } from './SourceViewer';
 import { UiButton } from './UiButton';
@@ -152,8 +153,11 @@ export function SaveNote({
     setError('');
     setStatus('');
     try {
+      const { autoNameNotesAndChats } = readSetupPreferences();
       const resolvedTitle = isBlankOrDefaultNoteTitle(title, true)
-        ? await resolveAutoNoteTitle(workspace, text, 'note', 'Note from chat')
+        ? autoNameNotesAndChats
+          ? await resolveAutoNoteTitle(workspace, text, 'note', 'Note from chat')
+          : title.trim() || 'Note from chat'
         : title.trim();
       if (lease.signal.aborted) return;
       const saved = await workspace.saveCompletedNote(

@@ -185,7 +185,7 @@ describe('UI-04.01 welcome and new chat entry', () => {
       expect(prepareCloudAI).not.toHaveBeenCalled();
       expect(answerChat).not.toHaveBeenCalled();
 
-      // Clicking "Ask your knowledge" calls workspace.newChat once
+      // Clicking "Ask your knowledge" focuses the ephemeral composer without persisting an empty chat
       const askBtn = Array.from(view.host.querySelectorAll('button')).find(b =>
         b.textContent?.includes('Ask your knowledge'),
       ) as HTMLButtonElement;
@@ -193,8 +193,10 @@ describe('UI-04.01 welcome and new chat entry', () => {
         askBtn.click();
         await Promise.resolve();
       });
-      expect(newChat).toHaveBeenCalledTimes(1);
-      expect(newChat).toHaveBeenCalledWith('New chat');
+      expect(newChat).not.toHaveBeenCalled();
+      expect(prepareCloudAI).not.toHaveBeenCalled();
+      expect(answerChat).not.toHaveBeenCalled();
+      expect(view.host.querySelector('#workspace-chats textarea')).not.toBeNull();
 
       // Clicking "Analyze a spreadsheet" switches to Analytics
       const chatsNav = Array.from(

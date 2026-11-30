@@ -3,6 +3,7 @@ import type { Policy } from '../core/contracts/domain';
 import type { CaptureInput } from '../core/knowledge/capture';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { isBlankOrDefaultNoteTitle, resolveAutoNoteTitle } from './LocalRecordEditor';
+import { readSetupPreferences } from './OnboardingWizard';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiSelect, UiTextarea, UiTextInput } from './UiField';
@@ -387,13 +388,12 @@ export function KnowledgeCapture({
     setBusy(true);
     try {
       const sourceText = deriveCaptureSourceText();
+      const defaultTitle = kind === 'note' ? 'Untitled note' : `Untitled ${kind}`;
+      const { autoNameNotesAndChats } = readSetupPreferences();
       const resolvedTitle = isBlankOrDefaultNoteTitle(title)
-        ? await resolveAutoNoteTitle(
-            workspace,
-            sourceText,
-            kind,
-            kind === 'note' ? 'Untitled note' : `Untitled ${kind}`,
-          )
+        ? autoNameNotesAndChats
+          ? await resolveAutoNoteTitle(workspace, sourceText, kind, defaultTitle)
+          : title.trim() || defaultTitle
         : title;
       const captureInput: CaptureInput = {
         kind,

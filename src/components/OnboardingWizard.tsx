@@ -145,14 +145,23 @@ function parseSetupPreferencesJson(raw: string | null): WorkspaceSetupPreference
   if (!raw) {
     return { ...DEFAULT_SETUP_PREFERENCES };
   }
+  const directMode = raw.trim();
+  if (isDefaultDataSharingMode(directMode)) {
+    return {
+      ...DEFAULT_SETUP_PREFERENCES,
+      defaultEgress: directMode,
+      defaultSync: resolveDefaultSyncForEgress(directMode),
+    };
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { ...DEFAULT_SETUP_PREFERENCES };
     }
     const record = parsed as Record<string, unknown>;
-    const defaultEgress = isDefaultDataSharingMode(record.defaultEgress)
-      ? record.defaultEgress
+    const rawEgress = record.defaultEgress ?? record.defaultSharingMode ?? record.sharingMode;
+    const defaultEgress = isDefaultDataSharingMode(rawEgress)
+      ? rawEgress
       : DEFAULT_SETUP_PREFERENCES.defaultEgress;
     const rawSync = isValidDefaultSync(record.defaultSync) ? record.defaultSync : undefined;
     const defaultSync = resolveDefaultSyncForEgress(defaultEgress, rawSync);
