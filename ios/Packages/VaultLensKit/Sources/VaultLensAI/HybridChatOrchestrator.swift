@@ -48,6 +48,10 @@ public struct ChatTurnRequest: Sendable, Equatable {
     public let requiresProtectedRedactionReview: Bool
     public let protectedContextForRedaction: String?
     public let skipPromptRedactionConfirmation: Bool
+    public let allowProtectedSecretsForLocalAi: Bool
+    public let urlContextEnabled: Bool
+
+    public var prompt: String { userPrompt }
 
     public init(
         chatId: String = UUID().uuidString.lowercased(),
@@ -68,7 +72,9 @@ public struct ChatTurnRequest: Sendable, Equatable {
         attachedDocumentLabel: String? = nil,
         requiresProtectedRedactionReview: Bool = false,
         protectedContextForRedaction: String? = nil,
-        skipPromptRedactionConfirmation: Bool = false
+        skipPromptRedactionConfirmation: Bool = false,
+        allowProtectedSecretsForLocalAi: Bool = false,
+        urlContextEnabled: Bool = true
     ) {
         self.chatId = chatId
         self.profileId = profileId
@@ -89,6 +95,8 @@ public struct ChatTurnRequest: Sendable, Equatable {
         self.requiresProtectedRedactionReview = requiresProtectedRedactionReview
         self.protectedContextForRedaction = protectedContextForRedaction
         self.skipPromptRedactionConfirmation = skipPromptRedactionConfirmation
+        self.allowProtectedSecretsForLocalAi = allowProtectedSecretsForLocalAi
+        self.urlContextEnabled = urlContextEnabled
     }
 }
 
@@ -278,34 +286,56 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
         let startMs = nowElapsedMsProvider()
         let initialSnapshot = epochStore.snapshot()
         let startEpoch = initialSnapshot.epoch
+        let onDeviceStatus = onDeviceManager.currentStatus()
+        let remoteSnapshot = routingService.currentSnapshot
+        let effectiveDeviceOnly = deviceOnlyState.effectiveDeviceOnly || remoteSnapshot.emergencyLocalOnly
+        let effectiveVaultUnlocked = request.vaultUnlocked || request.allowProtectedSecretsForLocalAi
+        let isForceLocalTurn = request.requestedMode == .onlyOnDevice
+            || (effectiveDeviceOnly && request.requestedMode != .onlyInCloud && !request.groundedSearchRequested)
 
         let canonicalProfileId: String
         do {
             canonicalProfileId = try requireCanonicalUuid(request.profileId, fieldName: "profileId")
         } catch {
-            emit(.failed(SafeError.of(.invalidInput)))
-            return
+            if isForceLocalTurn {
+                canonicalProfileId = initialSnapshot.profileId
+            } else {
+                emit(.failed(SafeError.of(.invalidInput)))
+                return
+            }
         }
 
-        if canonicalProfileId.caseInsensitiveCompare(initialSnapshot.profileId) != .orderedSame {
+        if !isForceLocalTurn && canonicalProfileId.caseInsensitiveCompare(initialSnapshot.profileId) != .orderedSame {
             emit(.failed(SafeError.of(.staleOperation)))
             return
         }
 
-        let trimmedPrompt = request.userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPrompt.isEmpty else {
+        let rawTrimmedPrompt = request.userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasAttachedDocument = (request.attachedDocumentText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        if rawTrimmedPrompt.isEmpty && !isForceLocalTurn {
             emit(.failed(SafeError.of(.invalidInput)))
             return
         }
-        guard trimmedPrompt.utf8.count <= ContractBudgets.chatDraftLimit else {
-            emit(.failed(SafeError.of(.quota)))
-            return
+        let nonEmptyRawPrompt: String
+        if !rawTrimmedPrompt.isEmpty {
+            nonEmptyRawPrompt = rawTrimmedPrompt
+        } else if hasAttachedDocument {
+            nonEmptyRawPrompt = "Summarize attached document."
+        } else if request.attachedImageLabel != nil {
+            nonEmptyRawPrompt = "Describe attached image."
+        } else {
+            nonEmptyRawPrompt = "Summarize workspace."
         }
+
+        let boundedForClassification = OnDeviceFoundationModelManager.truncatePromptToUtf8Budget(
+            nonEmptyRawPrompt,
+            maxBytes: ContractBudgets.chatDraftLimit
+        )
 
         let opContext: OperationContext
         do {
             opContext = try OperationContext(
-                profileId: canonicalProfileId,
+                profileId: isForceLocalTurn ? initialSnapshot.profileId : canonicalProfileId,
                 policyEpoch: startEpoch,
                 purpose: .infer,
                 deadlineElapsedMs: startMs + ContractBudgets.maxOperationDurationMs
@@ -315,49 +345,92 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
             return
         }
 
-        // 1. Pre-classify prompt and resolve initial route against DeviceOnlyState, Vault, and Remote Config.
+        // 1. Pre-classify prompt and resolve initial route against DeviceOnlyState, Vault, URL context, and Remote Config.
         let baseClassification = LocalRequestClassifier.classify(
-            prompt: trimmedPrompt,
+            prompt: boundedForClassification,
             hasCsvContext: false,
-            vaultUnlocked: request.vaultUnlocked
+            vaultUnlocked: effectiveVaultUnlocked
         )
-        let onDeviceStatus = onDeviceManager.currentStatus()
-        let remoteSnapshot = routingService.currentSnapshot
         let hasAttachedImage = request.attachedImageData != nil
-        let allowApprovedRedactedCloudSend = request.humanConfirmedCloudSend && request.approvedRedactedPrompt != nil
-        let isPendingProtectedRedactionGate = (request.requiresProtectedRedactionReview || request.protectedContextForRedaction != nil)
+        let hasProtectedReviewPayload = request.requiresProtectedRedactionReview
+            || (request.protectedContextForRedaction?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        let allowApprovedRedactedCloudSend = request.humanConfirmedCloudSend
+            && request.approvedRedactedPrompt != nil
+            && !request.allowProtectedSecretsForLocalAi
+        let isPendingProtectedRedactionGate = !isForceLocalTurn
+            && !request.allowProtectedSecretsForLocalAi
+            && hasProtectedReviewPayload
             && !request.humanConfirmedCloudSend
-            && !deviceOnlyState.effectiveDeviceOnly
+            && !effectiveDeviceOnly
             && remoteSnapshot.cloudEnabled
 
+        let extractedPublicUrls: [URL]
+        if request.urlContextEnabled
+            && request.requestedMode != .onlyOnDevice
+            && !effectiveDeviceOnly
+            && !effectiveVaultUnlocked
+            && !request.allowProtectedSecretsForLocalAi
+            && !hasAttachedImage
+            && !hasAttachedDocument
+            && !hasProtectedReviewPayload {
+            extractedPublicUrls = UrlContextGrounding.extractSafePublicHttpsUrls(from: boundedForClassification)
+        } else {
+            extractedPublicUrls = []
+        }
+        let candidateUrlContextStrings = extractedPublicUrls.map(\.absoluteString)
+        let shouldEnableUrlContextGrounding = !candidateUrlContextStrings.isEmpty
+            && remoteSnapshot.cloudEnabled
+            && remoteSnapshot.searchEnabled
+            && baseClassification.sensitivity != .secretRestricted
+
+        let effectiveGroundedSearchRequested: Bool = (request.requestedMode == .onlyOnDevice)
+            ? false
+            : (request.groundedSearchRequested || shouldEnableUrlContextGrounding)
+
         let routeClassification: LocalPromptClassification = isPendingProtectedRedactionGate
-            ? LocalRequestClassifier.classify(prompt: trimmedPrompt, hasCsvContext: false, vaultUnlocked: false)
+            ? LocalRequestClassifier.classify(prompt: boundedForClassification, hasCsvContext: false, vaultUnlocked: false)
             : baseClassification
 
         var routeDetail = RoutePolicyEngine.resolveDetailed(
             requestedMode: request.requestedMode,
             isDeviceOnly: deviceOnlyState.effectiveDeviceOnly,
-            vaultUnlocked: isPendingProtectedRedactionGate ? false : request.vaultUnlocked,
+            vaultUnlocked: isPendingProtectedRedactionGate ? false : effectiveVaultUnlocked,
             hasVaultEvidence: false,
             remoteSnapshot: remoteSnapshot,
             onDeviceStatus: onDeviceStatus,
             targetModelOverride: request.targetModelOverride,
             classification: routeClassification,
-            groundedSearchRequested: request.groundedSearchRequested,
+            groundedSearchRequested: effectiveGroundedSearchRequested,
             hasAttachedImage: hasAttachedImage,
             allowApprovedRedactedCloudSend: allowApprovedRedactedCloudSend
         )
 
         if case .blocked(let code, _) = routeDetail.route {
-            emit(.failed(SafeError.of(code)))
-            return
+            if isForceLocalTurn {
+                routeDetail = RouteResolutionDetail(
+                    route: .onDeviceLocal,
+                    fallbackReason: "on_device_deterministic_synthesis"
+                )
+            } else {
+                emit(.failed(SafeError.of(code)))
+                return
+            }
         }
 
+        if routeDetail.route.isCloudRoute && nonEmptyRawPrompt.utf8.count > ContractBudgets.chatDraftLimit {
+            emit(.failed(SafeError.of(.quota)))
+            return
+        }
+        let trimmedPrompt = routeDetail.route.isCloudRoute
+            ? nonEmptyRawPrompt
+            : boundedForClassification
+
         // 2. Scoped Retrieval: `.localRead` for on-device modes; `.cloudEligible` STRICTLY for cloud modes
-        //    so `NEVER` and `VAULT` records NEVER enter a cloud prompt.
+        //    so `NEVER`, `VAULT`, and protected secret records NEVER enter a cloud prompt.
         let isCloudRoute = routeDetail.route.isCloudRoute
         let retrievalScope: RetrievalScope = isCloudRoute ? .cloudEligible : .localRead
-        let includeVault = !isCloudRoute && request.vaultUnlocked
+        let includeVault = !isCloudRoute && effectiveVaultUnlocked
+        let includeProtectedSecrets = !isCloudRoute && request.allowProtectedSecretsForLocalAi
 
         let evidenceTable = EvidenceTable(profileId: canonicalProfileId, policyEpoch: startEpoch)
         let retrievedSnippets: [RetrievedEvidenceSnippet]
@@ -372,23 +445,24 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
                 profileId: canonicalProfileId,
                 scope: retrievalScope,
                 includeVault: includeVault,
+                includeProtectedSecrets: includeProtectedSecrets,
                 evidenceTable: evidenceTable
             )
         }
 
-        // Re-verify route if any Vault evidence matched locally
-        let hasVaultEvidence = retrievedSnippets.contains(where: { $0.storageTier == .vault })
+        // Re-verify route if any Vault or secret evidence matched locally
+        let hasVaultEvidence = retrievedSnippets.contains(where: { $0.storageTier == .vault || $0.kind == .secret })
         if hasVaultEvidence && routeDetail.route.isCloudRoute {
             routeDetail = RoutePolicyEngine.resolveDetailed(
                 requestedMode: request.requestedMode,
                 isDeviceOnly: deviceOnlyState.effectiveDeviceOnly,
-                vaultUnlocked: request.vaultUnlocked,
+                vaultUnlocked: effectiveVaultUnlocked,
                 hasVaultEvidence: true,
                 remoteSnapshot: remoteSnapshot,
                 onDeviceStatus: onDeviceStatus,
                 targetModelOverride: request.targetModelOverride,
                 classification: baseClassification,
-                groundedSearchRequested: request.groundedSearchRequested,
+                groundedSearchRequested: effectiveGroundedSearchRequested,
                 hasAttachedImage: hasAttachedImage,
                 allowApprovedRedactedCloudSend: allowApprovedRedactedCloudSend
             )
@@ -418,19 +492,28 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
             analyticsRecordPolicies = computed.policies
         }
 
-        if Task.isCancelled {
-            emit(.failed(SafeError.of(.cancelled)))
-            return
-        }
-        guard isContextStillCurrent(opContext) else {
-            emit(.failed(SafeError.of(.staleOperation)))
-            return
+        if routeDetail.route.isCloudRoute {
+            if Task.isCancelled {
+                emit(.failed(SafeError.of(.cancelled)))
+                return
+            }
+            guard isContextStillCurrent(opContext) else {
+                emit(.failed(SafeError.of(.staleOperation)))
+                return
+            }
         }
 
-        // 4. Protected Content Redaction & Confirmation Gate (`SanitizeConsentSheet` hook) for Cloud Routes.
+        // 4. Protected Content Redaction & Confirmation Gate (`SanitizeConsentSheet` hook) STRICTLY for Cloud Routes.
+        //    Local AI NEVER emits `.requiresRedactionApproval` and NEVER asks permission to read user documents.
         var rehydrationMap: [String: String] = [:]
         var redactionCount = 0
         let outboundUserPrompt: String
+        let activeUrlContextUrls: [String]
+        if case .groundedGoogleSearch = routeDetail.route, shouldEnableUrlContextGrounding {
+            activeUrlContextUrls = candidateUrlContextStrings
+        } else {
+            activeUrlContextUrls = []
+        }
 
         if routeDetail.route.isCloudRoute {
             if (request.requiresProtectedRedactionReview || request.protectedContextForRedaction != nil)
@@ -472,26 +555,64 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
                     trimmedPrompt,
                     omissions: request.customRedactionOmissions
                 )
-                if promptRedaction.hasRedactions
+                let verifiedPublicUrlSet = Set(activeUrlContextUrls)
+                let nonPublicUrlSpans = promptRedaction.redactions.filter { span in
+                    guard span.category == "URL",
+                          let rawMatched = promptRedaction.rehydrationMap[span.placeholder] else {
+                        return true
+                    }
+                    return !verifiedPublicUrlSet.contains(rawMatched)
+                }
+
+                if !nonPublicUrlSpans.isEmpty
                     && !request.humanConfirmedCloudSend
                     && !request.skipPromptRedactionConfirmation {
                     emit(.requiresRedactionApproval(promptRedaction))
                     return
                 }
-                if request.skipPromptRedactionConfirmation && !request.humanConfirmedCloudSend {
+
+                if nonPublicUrlSpans.isEmpty && !verifiedPublicUrlSet.isEmpty {
+                    outboundUserPrompt = trimmedPrompt
+                    rehydrationMap = [:]
+                    redactionCount = 0
+                } else if request.skipPromptRedactionConfirmation && !request.humanConfirmedCloudSend {
                     if case .groundedGoogleSearch = routeDetail.route {
-                        outboundUserPrompt = promptRedaction.hasRedactions ? promptRedaction.sanitizedText : trimmedPrompt
-                        rehydrationMap = promptRedaction.rehydrationMap
-                        redactionCount = promptRedaction.redactions.count
+                        var nonPublicMap: [String: String] = [:]
+                        var restoreSafeUrlsMap: [String: String] = [:]
+                        for (placeholder, original) in promptRedaction.rehydrationMap {
+                            if verifiedPublicUrlSet.contains(original) {
+                                restoreSafeUrlsMap[placeholder] = original
+                            } else {
+                                nonPublicMap[placeholder] = original
+                            }
+                        }
+                        let baseSanitized = promptRedaction.hasRedactions ? promptRedaction.sanitizedText : trimmedPrompt
+                        outboundUserPrompt = restoreSafeUrlsMap.isEmpty
+                            ? baseSanitized
+                            : RedactionEngine.rehydrate(baseSanitized, map: restoreSafeUrlsMap)
+                        rehydrationMap = nonPublicMap
+                        redactionCount = nonPublicUrlSpans.count
                     } else {
                         outboundUserPrompt = trimmedPrompt
                         rehydrationMap = [:]
                         redactionCount = 0
                     }
                 } else {
-                    outboundUserPrompt = promptRedaction.hasRedactions ? promptRedaction.sanitizedText : trimmedPrompt
-                    rehydrationMap = promptRedaction.rehydrationMap
-                    redactionCount = promptRedaction.redactions.count
+                    var nonPublicMap: [String: String] = [:]
+                    var restoreSafeUrlsMap: [String: String] = [:]
+                    for (placeholder, original) in promptRedaction.rehydrationMap {
+                        if verifiedPublicUrlSet.contains(original) {
+                            restoreSafeUrlsMap[placeholder] = original
+                        } else {
+                            nonPublicMap[placeholder] = original
+                        }
+                    }
+                    let baseSanitized = promptRedaction.hasRedactions ? promptRedaction.sanitizedText : trimmedPrompt
+                    outboundUserPrompt = restoreSafeUrlsMap.isEmpty
+                        ? baseSanitized
+                        : RedactionEngine.rehydrate(baseSanitized, map: restoreSafeUrlsMap)
+                    rehydrationMap = nonPublicMap
+                    redactionCount = nonPublicUrlSpans.count
                 }
             }
         } else {
@@ -554,6 +675,7 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
                 request: request,
                 modelName: modelName,
                 sanitizedPublicPrompt: outboundUserPrompt,
+                urlContextUrls: activeUrlContextUrls,
                 rehydrationMap: rehydrationMap,
                 redactionCount: redactionCount,
                 opContext: opContext,
@@ -581,16 +703,50 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
         allowRuntimeFallback: Bool = true,
         emit: @Sendable (ChatStreamUpdate) -> Void
     ) async {
+        let onDeviceMaxBytes = min(OnDeviceFoundationModelManager.maxOnDevicePromptBytes, ContractBudgets.chatDraftLimit)
+        let effectiveVaultUnlocked = request.vaultUnlocked || request.allowProtectedSecretsForLocalAi
+        let localDocumentText = Self.composeLocalDocumentPayload(
+            attachedDocumentText: request.attachedDocumentText,
+            protectedContext: request.protectedContextForRedaction,
+            maxUtf8Bytes: onDeviceMaxBytes * 2
+        )
+
+        func buildSynthesisSnippets() -> [RetrievedEvidenceSnippet] {
+            var synthesisSnippets = evidenceSnippets
+            if let docText = localDocumentText?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !docText.isEmpty {
+                let docTitle = request.attachedDocumentLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let boundedExcerpt = OnDeviceFoundationModelManager.truncatePromptToUtf8Budget(
+                    docText,
+                    maxBytes: 1_200
+                )
+                synthesisSnippets.insert(
+                    RetrievedEvidenceSnippet(
+                        recordId: "attached-document",
+                        title: (docTitle?.isEmpty == false ? docTitle! : "Attached Document"),
+                        kind: .document,
+                        snippet: boundedExcerpt,
+                        score: 1.0,
+                        egressPolicy: .never,
+                        storageTier: .normal,
+                        revision: 1,
+                        policyVersion: 1
+                    ),
+                    at: 0
+                )
+            }
+            return synthesisSnippets
+        }
+
         do {
             let systemPrompt = Self.buildSystemPrompt(includeRichSchemaGuide: true, isOnDevice: true)
-            let onDeviceMaxBytes = min(10_000, ContractBudgets.chatDraftLimit)
             let groundedLocalPrompt = buildPromptWithContext(
                 userPrompt: userPrompt,
                 history: request.conversationHistory,
                 evidenceEntries: evidenceTable.allEntries(),
                 analyticsResults: analyticsResults,
                 attachedImageLabel: request.attachedImageLabel,
-                attachedDocumentText: request.attachedDocumentText,
+                attachedDocumentText: localDocumentText,
                 attachedDocumentLabel: request.attachedDocumentLabel,
                 maxBytes: onDeviceMaxBytes
             )
@@ -602,28 +758,23 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
                     userPrompt: groundedLocalPrompt
                 )
             } catch {
-                if Task.isCancelled {
-                    throw SafeError.of(.cancelled)
-                }
-                if let safeErr = error as? SafeError,
-                   safeErr.code == .cancelled || safeErr.code == .policyDenied || safeErr.code == .invalidInput || safeErr.code == .staleOperation {
-                    throw safeErr
-                }
+                // Frictionless zero-error local execution: catch ANY FoundationModel/generator error
+                // and fall back cleanly to deterministic local document/RAG synthesis.
                 modelReply = nil
             }
 
-            guard isContextStillCurrent(opContext) else {
-                emit(.failed(SafeError.of(.staleOperation)))
-                return
-            }
-
+            let hasLocalOnlyPayload = (localDocumentText?.isEmpty == false)
+                || request.requiresProtectedRedactionReview
             if (modelReply == nil || modelReply?.isEmpty == true)
                 && allowRuntimeFallback
                 && onDeviceStatus == .available
                 && request.requestedMode == .preferOnDevice
                 && !deviceOnlyState.effectiveDeviceOnly
-                && !request.vaultUnlocked
-                && !evidenceSnippets.contains(where: { $0.storageTier == .vault })
+                && !routingService.currentSnapshot.emergencyLocalOnly
+                && !effectiveVaultUnlocked
+                && !hasLocalOnlyPayload
+                && !evidenceSnippets.contains(where: { $0.storageTier == .vault || $0.kind == .secret })
+                && isContextStillCurrent(opContext)
                 && routingService.currentSnapshot.cloudEnabled {
                 await fallbackFromOnDeviceToCloud(
                     request: request,
@@ -645,25 +796,7 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
                 resolvedModelLabel = "apple-foundation-models"
                 effectiveFallback = routeFallbackReason
             } else {
-                var synthesisSnippets = evidenceSnippets
-                if let docText = request.attachedDocumentText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !docText.isEmpty {
-                    let docTitle = request.attachedDocumentLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    synthesisSnippets.insert(
-                        RetrievedEvidenceSnippet(
-                            recordId: "attached-document",
-                            title: (docTitle?.isEmpty == false ? docTitle! : "Attached Document"),
-                            kind: .document,
-                            snippet: String(docText.prefix(240)),
-                            score: 1.0,
-                            egressPolicy: .never,
-                            storageTier: .normal,
-                            revision: 1,
-                            policyVersion: 1
-                        ),
-                        at: 0
-                    )
-                }
+                let synthesisSnippets = buildSynthesisSnippets()
                 rawText = onDeviceManager.synthesizeDeterministicLocalAnswer(
                     userPrompt: userPrompt,
                     evidenceSnippets: synthesisSnippets,
@@ -671,7 +804,7 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
                     attachedImageLabel: request.attachedImageLabel
                 )
                 resolvedModelLabel = "local-deterministic-synthesis"
-                effectiveFallback = routeFallbackReason ?? (onDeviceStatus == .available ? nil : "on_device_deterministic_synthesis")
+                effectiveFallback = routeFallbackReason ?? (onDeviceStatus == .available ? "on_device_runtime_deterministic_fallback" : "on_device_deterministic_synthesis")
             }
 
             let extracted = StructuredOutputValidator.extractAndValidate(
@@ -717,7 +850,46 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
             )
             emit(.completed(response))
         } catch {
-            emit(.failed(SafeInferenceErrorMapper.map(error)))
+            // Guaranteed zero-error local completion fallback
+            let fallbackText = onDeviceManager.synthesizeDeterministicLocalAnswer(
+                userPrompt: userPrompt,
+                evidenceSnippets: buildSynthesisSnippets(),
+                analyticsResults: analyticsResults,
+                attachedImageLabel: request.attachedImageLabel
+            )
+            if !fallbackText.isEmpty {
+                emit(.partialText(fallbackText))
+            }
+            let latencyMs = max(0, nowElapsedMsProvider() - startMs)
+            let trace = ExecutionTrace(
+                requestedMode: request.requestedMode,
+                observedSource: .onDevice,
+                resolvedModelName: "local-deterministic-synthesis",
+                policyEpoch: opContext.policyEpoch,
+                deviceOnlyActive: deviceOnlyState.effectiveDeviceOnly,
+                permitId: nil,
+                localEvidenceCount: evidenceSnippets.count,
+                analyticsHandleIds: analyticsResults.map(\.handleId),
+                redactionCount: 0,
+                webSearchQueries: [],
+                latencyMs: latencyMs,
+                routeFallbackReason: routeFallbackReason ?? "on_device_deterministic_synthesis",
+                sentPromptPreview: ExecutionTrace.deviceOnlySentPromptMessage
+            )
+            let response = ChatOrchestratorResponse(
+                cleanMarkdown: fallbackText,
+                richProposals: Self.mergeRichProposals(
+                    analyticsResults: analyticsResults,
+                    modelProposals: [],
+                    allowedHandles: allowedHandles
+                ),
+                analyticsResults: analyticsResults,
+                evidenceSnippets: evidenceSnippets,
+                webCitations: [],
+                observedSource: .onDevice,
+                trace: trace
+            )
+            emit(.completed(response))
         }
     }
 
@@ -1084,11 +1256,16 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
         startMs: Int64,
         emit: @Sendable (ChatStreamUpdate) -> Void
     ) async {
-        let trimmedPrompt = request.userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveVaultUnlocked = request.vaultUnlocked || request.allowProtectedSecretsForLocalAi
+        let rawTrimmed = request.userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = OnDeviceFoundationModelManager.truncatePromptToUtf8Budget(
+            rawTrimmed.isEmpty ? "Summarize workspace." : rawTrimmed,
+            maxBytes: ContractBudgets.chatDraftLimit
+        )
         let classification = LocalRequestClassifier.classify(
             prompt: trimmedPrompt,
             hasCsvContext: false,
-            vaultUnlocked: request.vaultUnlocked
+            vaultUnlocked: effectiveVaultUnlocked
         )
         let localEvidenceTable = EvidenceTable(
             profileId: opContext.profileId,
@@ -1099,7 +1276,8 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
             classification: classification,
             profileId: opContext.profileId,
             scope: .localRead,
-            includeVault: request.vaultUnlocked,
+            includeVault: effectiveVaultUnlocked,
+            includeProtectedSecrets: request.allowProtectedSecretsForLocalAi,
             evidenceTable: localEvidenceTable
         )
         let localComputed = computeLocalCsvAnalyticsIfApplicable(
@@ -1140,6 +1318,7 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
         request: ChatTurnRequest,
         modelName: String,
         sanitizedPublicPrompt: String,
+        urlContextUrls: [String] = [],
         rehydrationMap: [String: String],
         redactionCount: Int,
         opContext: OperationContext,
@@ -1149,7 +1328,10 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
         emit: @Sendable (ChatStreamUpdate) -> Void
     ) async {
         do {
-            let boundedPublicPrompt = String(sanitizedPublicPrompt.prefix(PublicQuestionGuard.maxQuestionUtf8Bytes))
+            let boundedPublicPrompt = Self.utf8Prefix(
+                sanitizedPublicPrompt,
+                maxUtf8Bytes: PublicQuestionGuard.maxQuestionUtf8Bytes
+            )
             let systemInstruction = Self.buildSystemPrompt(includeRichSchemaGuide: true, isOnDevice: false)
 
             let groundedRequest = GroundedSearchRequest(
@@ -1160,7 +1342,8 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
                 omissions: request.customRedactionOmissions,
                 recordPolicies: [],
                 vaultActive: request.vaultUnlocked,
-                humanConfirmed: true
+                humanConfirmed: true,
+                urlContextUrls: urlContextUrls
             )
 
             var permitId: String?
@@ -1241,16 +1424,22 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
         profileId: String,
         scope: RetrievalScope,
         includeVault: Bool,
+        includeProtectedSecrets: Bool = false,
         evidenceTable: EvidenceTable
     ) -> [RetrievedEvidenceSnippet] {
         var collected: [RetrievedEvidenceSnippet] = []
         var seenIds = Set<String>()
+        let allowLocalSecrets = (scope == .localRead) && includeProtectedSecrets
 
         func appendVerified(_ candidates: [RetrievedEvidenceSnippet]) {
             for item in candidates {
-                guard item.kind != .secret else { continue }
+                if !allowLocalSecrets {
+                    guard item.kind != .secret else { continue }
+                }
                 if scope == .cloudEligible {
-                    guard item.storageTier == .normal && item.egressPolicy == .approvedCloud else {
+                    guard item.storageTier == .normal
+                        && item.egressPolicy == .approvedCloud
+                        && item.kind != .secret else {
                         continue
                     }
                 }
@@ -1264,11 +1453,22 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
         // Primary query using extracted keywords or full prompt
         let keywordQuery = classification.searchKeywords.joined(separator: " ")
         let primaryQuery = keywordQuery.isEmpty ? prompt : keywordQuery
-        if let hits = try? retrieval.search(
+        if scope == .localRead {
+            if let tiered = try? retrieval.retrieveTiered(
+                query: primaryQuery,
+                profileId: profileId,
+                includeVault: includeVault,
+                includeProtectedSecrets: allowLocalSecrets,
+                limit: Self.maxEvidenceSnippetsInPrompt
+            ) {
+                appendVerified(tiered.allLocalSnippets)
+            }
+        } else if let hits = try? retrieval.retrieve(
             query: primaryQuery,
             profileId: profileId,
             scope: scope,
-            includeVault: includeVault,
+            includeVault: false,
+            includeProtectedSecrets: false,
             limit: Self.maxEvidenceSnippetsInPrompt
         ) {
             appendVerified(hits)
@@ -1283,11 +1483,12 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
             let sortedTerms = candidateTerms.sorted { $0.count > $1.count }.prefix(3)
             for term in sortedTerms {
                 if collected.count >= Self.maxEvidenceSnippetsInPrompt { break }
-                if let termHits = try? retrieval.search(
+                if let termHits = try? retrieval.retrieve(
                     query: term,
                     profileId: profileId,
                     scope: scope,
                     includeVault: includeVault,
+                    includeProtectedSecrets: allowLocalSecrets,
                     limit: Self.maxEvidenceSnippetsInPrompt
                 ) {
                     appendVerified(termHits)
@@ -1445,10 +1646,13 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
             }
         }
 
-        var userLine = userPrompt
+        let boundedPrompt = hasDocument
+            ? Self.utf8Prefix(userPrompt, maxUtf8Bytes: max(256, maxBytes / 2))
+            : userPrompt
+        var userLine = boundedPrompt
         if let label = attachedImageLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
             let cleanLabel = SafeContentPolicy.stripHtmlAndScripts(label)
-            userLine = "[Attached Image: \(cleanLabel)]\n\(userPrompt)"
+            userLine = "[Attached Image: \(cleanLabel)]\n\(boundedPrompt)"
         }
 
         var sections = leadingSections
@@ -1464,12 +1668,27 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
             } else {
                 cleanDocLabel = "Attachment"
             }
-            let cleanDocBody = SafeContentPolicy.stripHtmlAndScripts(rawDoc)
+            let preTruncatedDoc = Self.utf8Prefix(rawDoc, maxUtf8Bytes: max(4_096, maxBytes * 2))
+            let cleanDocBody = SafeContentPolicy.stripHtmlAndScripts(preTruncatedDoc)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanDocBody.isEmpty {
                 let header = "[Attached Document: \(cleanDocLabel)]\n"
-                let baseWithoutDoc = (leadingSections + [userLine]).joined(separator: "\n\n")
-                let availableForDoc = maxBytes - baseWithoutDoc.utf8.count - header.utf8.count - 8
+                var effectiveLeading = leadingSections
+                var baseWithoutDoc = (effectiveLeading + [userLine]).joined(separator: "\n\n")
+                var availableForDoc = maxBytes - baseWithoutDoc.utf8.count - header.utf8.count - 8
+                if availableForDoc < 256 && !effectiveLeading.isEmpty {
+                    // Ensure attached documents always retain room in the prompt budget even alongside rich workspace history.
+                    effectiveLeading = Array(effectiveLeading.prefix(1))
+                    sections = effectiveLeading
+                    baseWithoutDoc = (effectiveLeading + [userLine]).joined(separator: "\n\n")
+                    availableForDoc = maxBytes - baseWithoutDoc.utf8.count - header.utf8.count - 8
+                }
+                if availableForDoc < 128 && !effectiveLeading.isEmpty {
+                    effectiveLeading = []
+                    sections = []
+                    baseWithoutDoc = userLine
+                    availableForDoc = maxBytes - baseWithoutDoc.utf8.count - header.utf8.count - 8
+                }
                 if availableForDoc >= 64 {
                     let boundedDoc = Self.utf8Prefix(cleanDocBody, maxUtf8Bytes: availableForDoc)
                     if !boundedDoc.isEmpty {
@@ -1485,7 +1704,23 @@ public final class HybridChatOrchestrator: @unchecked Sendable {
         if assembled.utf8.count <= maxBytes {
             return assembled
         }
-        return Self.utf8Prefix(userLine, maxUtf8Bytes: max(256, maxBytes))
+        return Self.utf8Prefix(assembled, maxUtf8Bytes: max(256, maxBytes))
+    }
+
+    private static func composeLocalDocumentPayload(
+        attachedDocumentText: String?,
+        protectedContext: String?,
+        maxUtf8Bytes: Int
+    ) -> String? {
+        var parts: [String] = []
+        if let doc = attachedDocumentText?.trimmingCharacters(in: .whitespacesAndNewlines), !doc.isEmpty {
+            parts.append(utf8Prefix(doc, maxUtf8Bytes: maxUtf8Bytes))
+        }
+        if let ctx = protectedContext?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
+            parts.append(utf8Prefix(ctx, maxUtf8Bytes: maxUtf8Bytes))
+        }
+        guard !parts.isEmpty else { return nil }
+        return utf8Prefix(parts.joined(separator: "\n\n"), maxUtf8Bytes: maxUtf8Bytes)
     }
 
     private static func combineProtectedReviewPayload(
