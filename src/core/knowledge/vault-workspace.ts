@@ -23,8 +23,9 @@ import {prepareVaultSync,openSyncOperation} from '../sync/sync-crypto';
 import type {SyncHeader} from '../sync/sync-envelope';
 import {parseOperation,syncHeader} from '../sync/sync-envelope';
 import type {VaultQueueProof} from '../sync/authority';
-import type {VaultRecord} from '../crypto/vault-repository';
+import type {UnlockedVaultRagItem,VaultRecord} from '../crypto/vault-repository';
 
+export type {UnlockedVaultRagItem};
 export type VaultView=Readonly<{configured:boolean;unlocked:boolean;pending:boolean;generation:number}>;
 /** Local-only UI facade. The key and raw storage are never exposed to React. */
 export class VaultWorkspace{
@@ -209,6 +210,13 @@ export class VaultWorkspace{
   return {remaining};
  }
  list(backupOnly=false){return this.run('retrieve',ctx=>this.#repo.list(ctx,backupOnly));}
+ /** Returns decrypted Vault items in memory for Local AI RAG only while unlocked; never writes plaintext to disk. */
+ async readUnlockedForLocalAI(signal?:AbortSignal):Promise<readonly UnlockedVaultRagItem[]>{
+  if(!this.#view.unlocked||this.#view.pending||this.#closed||signal?.aborted)return [];
+  const items=await this.run('retrieve',ctx=>this.#repo.listUnlockedForLocalAI(ctx));
+  if(signal?.aborted||!this.#view.unlocked||this.#view.pending||this.#closed)return [];
+  return items;
+ }
  reveal(id:string,confirmed:boolean){return this.run('retrieve',ctx=>this.#repo.read(ctx,id,'manual',confirmed));}
  capture(kind:'note'|'chat'|'secret',title:string,text:string){
   return this.run('capture',ctx=>{
