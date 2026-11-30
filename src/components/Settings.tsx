@@ -1,20 +1,26 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import {
+  formatCloudModelOptionLabel,
+  formatServerModelName,
+  policyFromTwoAxis,
+  readServerCloudModels,
+  subscribeServerCloudModels,
+  twoAxisFromPolicy,
+  type AiAccessMode,
+  type CloudSyncMode,
+} from '../core/policy/server-models-and-privacy';
 import { ConfigStatus } from './ConfigStatus';
 import { DeviceStatus, type DeviceReadiness } from './DeviceStatus';
 import { LiveConsent } from './LiveConsent';
 import { LivePanel } from './LivePanel';
 import { OfflineSetup } from './OfflineSetup';
 import {
-  DEFAULT_DATA_SHARING_OPTIONS,
   FIREBASE_ALL_CLOUD_MODEL_GROUPS,
   OnboardingWizard,
   SETUP_COMPOSER_MODE_OPTIONS,
-  buildPrimaryCloudModelSelectOptions,
   isCloudComposerMode,
-  isDefaultDataSharingMode,
-  resolveDefaultSyncForEgress,
   useSetupPreferences,
   writeSetupPreferences,
   type FirebaseCloudModelGroup,
@@ -27,6 +33,28 @@ import { UiStatusPill, UiSwitch, UiTabs, type UiTabItem } from './UiStatus';
 import { WorkspaceStorage } from './WorkspaceStorage';
 import { WorkspaceSync } from './WorkspaceSync';
 import './settings.css';
+
+const DEFAULT_CLOUD_SYNC_OPTIONS: ReadonlyArray<{ value: CloudSyncMode; label: string }> = [
+  {
+    value: 'LOCAL_ONLY',
+    label: 'Local only — stay on this device',
+  },
+  {
+    value: 'ENCRYPTED_CLOUD',
+    label: 'Sync on Cloud — encrypted by default (per-note opt-out available)',
+  },
+];
+
+const DEFAULT_AI_ACCESS_OPTIONS: ReadonlyArray<{ value: AiAccessMode; label: string }> = [
+  {
+    value: 'NANO_ONLY',
+    label: 'Only Nano 4 / Device AI — never send to Cloud models',
+  },
+  {
+    value: 'ANY_MODEL',
+    label: 'Allow Any Model — Nano 4 always sees + Cloud AI allowed',
+  },
+];
 
 export type SettingsSectionId =
   | 'general'
@@ -107,6 +135,11 @@ export function Settings({
   );
   const [guidedSetupOpen, setGuidedSetupOpen] = useState(false);
   const setupPrefs = useSetupPreferences();
+  const serverModels = useSyncExternalStore(
+    subscribeServerCloudModels,
+    readServerCloudModels,
+    readServerCloudModels,
+  );
   const [state, setState] = useState(workspace.strictState);
   const [busy, setBusy] = useState(false);
   const [config, setConfig] = useState<
@@ -259,19 +292,62 @@ export function Settings({
   const showSettingsCloudModel =
     !effectiveOnlyDevice &&
     (isCloudComposerMode(effectivePreferredMode) || effectivePreferredMode === 'auto');
-  const primaryCloudModelOptions = buildPrimaryCloudModelSelectOptions(
-    setupPrefs.preferredCloudModel,
-  );
-  const catalogModelSet = new Set<string>(
+  const primaryServerModels = serverModels.models.slice(0, 4);
+  const selectedCloudModel =
+    setupPrefs.preferredCloudModel.trim() || serverModels.defaultModel;
+  const primaryCloudModelOptions = [
+    ...primaryServerModels.map(modelId => ({
+      value: modelId,
+      label: formatCloudModelOptionLabel(modelId, serverModels.defaultModel),
+    })),
+    ...(primaryServerModels.includes(selectedCloudModel)
+      ? []
+      : [
+          {
+            value: selectedCloudModel,
+            label: `${formatServerModelName(selectedCloudModel)} (${selectedCloudModel})`,
+          },
+        ]),
+  ];
+  const baseCatalogModelSet = new Set<string>(
     FIREBASE_ALL_CLOUD_MODEL_GROUPS.flatMap(grp => grp.models.map(item => item.value)),
   );
+  const serverCatalogModels = serverModels.models.filter(
+    modelId => !baseCatalogModelSet.has(modelId),
+  );
+  const serverModelGroup: readonly FirebaseCloudModelGroup[] =
+    serverCatalogModels.length > 0
+      ? [
+          {
+            id: 'server-configured-cloud',
+            group: 'Server-Configured Cloud Models',
+            label: 'Server-Configured Cloud Models',
+            description:
+              'Dynamic Gemini 4 & Firebase AI Logic models configured by Remote Config for this workspace.',
+            models: serverCatalogModels.map(modelId => ({
+              value: modelId,
+              label: formatServerModelName(modelId),
+              badge: modelId === serverModels.defaultModel ? 'Default' : 'Server',
+              description:
+                modelId === serverModels.defaultModel
+                  ? 'Default Firebase AI Logic Cloud model configured for Auto fallback and Cloud routing.'
+                  : 'Server-configured Firebase AI Logic Cloud model.',
+            })),
+          },
+        ]
+      : [];
+  const combinedCatalogModelSet = new Set<string>([
+    ...baseCatalogModelSet,
+    ...serverModels.models,
+  ]);
   const extraVerifiedCloudModels = (workspace.verifiedCloudModels ?? [])
     .map(modelId => modelId.trim())
-    .filter(modelId => Boolean(modelId) && !catalogModelSet.has(modelId));
-  const allDeepCloudModelGroups: readonly FirebaseCloudModelGroup[] =
-    extraVerifiedCloudModels.length > 0
+    .filter(modelId => Boolean(modelId) && !combinedCatalogModelSet.has(modelId));
+  const allDeepCloudModelGroups: readonly FirebaseCloudModelGroup[] = [
+    ...serverModelGroup,
+    ...FIREBASE_ALL_CLOUD_MODEL_GROUPS,
+    ...(extraVerifiedCloudModels.length > 0
       ? [
-          ...FIREBASE_ALL_CLOUD_MODEL_GROUPS,
           {
             id: 'workspace-verified-extra',
             group: 'Additional Verified Workspace Models',
@@ -279,13 +355,14 @@ export function Settings({
             description: 'Additional Firebase AI Logic models enabled in this workspace release.',
             models: extraVerifiedCloudModels.map(modelId => ({
               value: modelId,
-              label: modelId,
+              label: formatServerModelName(modelId),
               badge: 'Verified',
               description: 'Configured Firebase AI Logic model in current workspace release.',
             })),
           },
         ]
-      : FIREBASE_ALL_CLOUD_MODEL_GROUPS;
+      : []),
+  ];
 
   const handleApplyCustomCloudModel = () => {
     const trimmed = customCloudModelInput.trim();
@@ -297,27 +374,38 @@ export function Settings({
       setCustomCloudModelError(
         'Model ID may only contain letters, numbers, hyphens, underscores, dots, or colons.',
       );
-      return;
+    } else {
+      setCustomCloudModelError('');
+      writeSetupPreferences({ preferredCloudModel: trimmed });
     }
-    setCustomCloudModelError('');
-    writeSetupPreferences({ preferredCloudModel: trimmed });
   };
   const browserLocale =
     typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US';
-  const activeSharingMeta =
-    DEFAULT_DATA_SHARING_OPTIONS.find(opt => opt.value === setupPrefs.defaultEgress) ??
-    DEFAULT_DATA_SHARING_OPTIONS[0]!;
-  const sharingSelectOptions = DEFAULT_DATA_SHARING_OPTIONS.map(opt => ({
-    value: opt.value,
-    label: opt.label,
-  }));
+  const defaultTwoAxis = twoAxisFromPolicy({
+    egress: setupPrefs.defaultEgress,
+    sync: setupPrefs.defaultSync,
+  });
+  const syncHelperText =
+    defaultTwoAxis.syncMode === 'ENCRYPTED_CLOUD'
+      ? 'New notes and chats sync end-to-end encrypted to Cloud by default; individual notes and chats can still opt out.'
+      : 'New notes and chats remain strictly on this device unless explicitly enabled for Cloud Sync.';
+  const aiAccessHelperText =
+    defaultTwoAxis.aiAccess === 'ANY_MODEL'
+      ? 'Gemini Nano 4 on-device AI always sees your notes and chats, and Cloud AI models are allowed when Cloud routing is active.'
+      : 'Only Gemini Nano 4 / on-device AI can access new notes and chats; plaintext is never sent to Cloud models.';
 
-  const handleDefaultSharingChange = (rawValue: string) => {
-    if (!isDefaultDataSharingMode(rawValue)) return;
-    writeSetupPreferences({
-      defaultEgress: rawValue,
-      defaultSync: resolveDefaultSyncForEgress(rawValue),
-    });
+  const handleDefaultCloudSyncChange = (rawValue: string) => {
+    if (rawValue !== 'LOCAL_ONLY' && rawValue !== 'ENCRYPTED_CLOUD') return;
+    const nextSyncMode: CloudSyncMode = rawValue;
+    const { egress, sync } = policyFromTwoAxis(defaultTwoAxis.aiAccess, nextSyncMode);
+    writeSetupPreferences({ defaultEgress: egress, defaultSync: sync });
+  };
+
+  const handleDefaultAiAccessChange = (rawValue: string) => {
+    if (rawValue !== 'NANO_ONLY' && rawValue !== 'ANY_MODEL') return;
+    const nextAiAccess: AiAccessMode = rawValue;
+    const { egress, sync } = policyFromTwoAxis(nextAiAccess, defaultTwoAxis.syncMode);
+    writeSetupPreferences({ defaultEgress: egress, defaultSync: sync });
   };
 
   const handlePrepareDeviceModel =
@@ -446,13 +534,22 @@ export function Settings({
                     writeSetupPreferences({ autoNameNotesAndChats: checked });
                   }}
                 />
-                <UiSelect
-                  label="Default data sharing for new notes & chats"
-                  value={setupPrefs.defaultEgress}
-                  helperText={activeSharingMeta.description}
-                  onChange={event => handleDefaultSharingChange(event.target.value)}
-                  options={sharingSelectOptions}
-                />
+                <div className="vl-settings__two-axis">
+                  <UiSelect
+                    label="Default Cloud Sync"
+                    value={defaultTwoAxis.syncMode}
+                    helperText={syncHelperText}
+                    onChange={event => handleDefaultCloudSyncChange(event.target.value)}
+                    options={[...DEFAULT_CLOUD_SYNC_OPTIONS]}
+                  />
+                  <UiSelect
+                    label="Default Note/Data AI Access"
+                    value={defaultTwoAxis.aiAccess}
+                    helperText={aiAccessHelperText}
+                    onChange={event => handleDefaultAiAccessChange(event.target.value)}
+                    options={[...DEFAULT_AI_ACCESS_OPTIONS]}
+                  />
+                </div>
               </div>
               <dl className="vl-settings__facts">
                 <div className="vl-settings__fact-row">
@@ -558,13 +655,22 @@ export function Settings({
               </p>
 
               <div className="vl-settings__defaults">
-                <UiSelect
-                  label="Default data sharing for new notes & chats"
-                  value={setupPrefs.defaultEgress}
-                  helperText={activeSharingMeta.description}
-                  onChange={event => handleDefaultSharingChange(event.target.value)}
-                  options={sharingSelectOptions}
-                />
+                <div className="vl-settings__two-axis">
+                  <UiSelect
+                    label="Default Cloud Sync"
+                    value={defaultTwoAxis.syncMode}
+                    helperText={syncHelperText}
+                    onChange={event => handleDefaultCloudSyncChange(event.target.value)}
+                    options={[...DEFAULT_CLOUD_SYNC_OPTIONS]}
+                  />
+                  <UiSelect
+                    label="Default Note/Data AI Access"
+                    value={defaultTwoAxis.aiAccess}
+                    helperText={aiAccessHelperText}
+                    onChange={event => handleDefaultAiAccessChange(event.target.value)}
+                    options={[...DEFAULT_AI_ACCESS_OPTIONS]}
+                  />
+                </div>
                 <UiSwitch
                   label="Auto-name notes & chats with AI"
                   description="Automatically generate concise titles for newly captured notes and chat threads."
@@ -723,8 +829,8 @@ export function Settings({
                       <div className="vl-onboarding__nested-field">
                         <UiSelect
                           label="Firebase AI Logic Cloud model"
-                          value={setupPrefs.preferredCloudModel}
-                          helperText="Select which Gemini model Firebase AI Logic uses for Cloud responses and Auto fallback."
+                          value={selectedCloudModel}
+                          helperText={`Select which Gemini model Firebase AI Logic uses for Cloud responses and Auto fallback (default: ${formatServerModelName(serverModels.defaultModel)}).`}
                           onChange={event => {
                             setCustomCloudModelError('');
                             writeSetupPreferences({
@@ -777,8 +883,7 @@ export function Settings({
                                   aria-label={group.label}
                                 >
                                   {group.models.map(model => {
-                                    const isSelected =
-                                      setupPrefs.preferredCloudModel === model.value;
+                                    const isSelected = selectedCloudModel === model.value;
                                     return (
                                       <button
                                         key={model.value}
@@ -832,7 +937,7 @@ export function Settings({
                               <div style={{ flex: '1 1 16rem', minWidth: 0 }}>
                                 <UiTextInput
                                   label="Custom Firebase AI Logic model ID"
-                                  placeholder="e.g. gemini-3-pro-preview or gemini-2.5-pro"
+                                  placeholder={`e.g. ${serverModels.defaultModel}`}
                                   maxLength={128}
                                   value={customCloudModelInput}
                                   error={customCloudModelError || undefined}
