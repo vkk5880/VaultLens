@@ -8,7 +8,7 @@ import type {EffectAdapter,EffectRequest,ScopedEffect,EffectApproval} from '../p
 import type {GrantBinding} from '../policy/consent';
 import type {FirebaseOnlineController} from '../../firebase/online-controller';
 import {prepareSessionServices} from '../../firebase/session-services';
-import {prepareAccountSelectionAdapter,selectedGoogleIdentity} from '../../firebase/auth';
+import {prepareAccountSelectionAdapter,readGoogleProfileMetadata,selectedGoogleIdentity} from '../../firebase/auth';
 import type {SelectionOutcome} from '../../firebase/auth';
 import {AccountScope} from './account-scope';
 import type {AccountSelection,Tier} from './account-scope';
@@ -65,6 +65,7 @@ export interface ConnectedSyncAccount {
  readonly uid:string;
  readonly email:string|null;
  readonly displayName:string|null;
+ readonly photoURL?:string|null|undefined;
 }
 /** Trusted host composition. UI sees only outcomes, not Firebase handles, grants or keys.
  * All actual SDK initialization and network methods run inside an admitted effect.
@@ -261,7 +262,13 @@ export class SyncSessionHost{
     if(!user||user.uid!==result.identity.uid||await readEpoch(this.db)!==ctx.policyEpoch||!check())throw new Error('STALE_OPERATION');
     this.#selection=this.accounts.select(this.profileId,user,ctx.policyEpoch,true);
     if(this.#selection.generation!==binding.fence.accountGeneration)throw new Error('STALE_OPERATION');
-    this.#account=Object.freeze({uid:user.uid,email:currentUser?.email??null,displayName:currentUser?.displayName??null});
+    const profile=readGoogleProfileMetadata(currentUser);
+    this.#account=Object.freeze({
+     uid:user.uid,
+     email:profile?.email??currentUser?.email??null,
+     displayName:profile?.displayName??currentUser?.displayName??null,
+     photoURL:profile?.photoURL??currentUser?.photoURL??null,
+    });
     this.changed();return 'selected';
    }finally{this.adapters.delete('sync:account');this.runtime.finish(ctx);}
   }catch(error){

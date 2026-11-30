@@ -9,6 +9,29 @@ export function selectedGoogleIdentity(user:User|null):GoogleIdentity|null{
   const result=googleIdentity.safeParse({uid:user.uid,provider:'google.com',anonymous:false});
   return result.success?result.data:null;
 }
+export interface GoogleProfileMetadata{
+  readonly uid:string;
+  readonly email:string|null;
+  readonly displayName:string|null;
+  readonly photoURL:string|null;
+}
+function nonEmptyProfileField(value:string|null|undefined):string|null{
+  if(typeof value!=='string')return null;
+  const trimmed=value.trim();
+  return trimmed.length>0?trimmed:null;
+}
+/** Extracts display metadata for a validated Google user without altering strict AccountScope identity checks. */
+export function readGoogleProfileMetadata(user:User|null):GoogleProfileMetadata|null{
+  const identity=selectedGoogleIdentity(user);
+  if(!identity||!user)return null;
+  const googleProvider=user.providerData.find(p=>p.providerId==='google.com');
+  return Object.freeze({
+    uid:identity.uid,
+    email:nonEmptyProfileField(user.email)??nonEmptyProfileField(googleProvider?.email),
+    displayName:nonEmptyProfileField(user.displayName)??nonEmptyProfileField(googleProvider?.displayName),
+    photoURL:nonEmptyProfileField(user.photoURL)??nonEmptyProfileField(googleProvider?.photoURL),
+  });
+}
 export type SelectionOutcome={status:'selected';identity:GoogleIdentity}|{status:'cancelled'|'collision'|'unavailable'};
 
 function errorCode(error:unknown):string|null{

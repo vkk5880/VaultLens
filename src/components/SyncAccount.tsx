@@ -9,8 +9,17 @@ export interface SyncAccountProps {
   pending: boolean;
   outcome: 'selected' | 'cancelled' | 'collision' | 'unavailable' | null;
   accountLabel?: string | null | undefined;
+  displayName?: string | null | undefined;
+  email?: string | null | undefined;
+  uid?: string | null | undefined;
   onSelect(): Promise<void>;
   onDisconnect(): Promise<void>;
+}
+
+function cleanOptionalText(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export function SyncAccount({
@@ -19,6 +28,9 @@ export function SyncAccount({
   pending,
   outcome,
   accountLabel,
+  displayName,
+  email,
+  uid,
   onSelect,
   onDisconnect,
 }: SyncAccountProps) {
@@ -27,6 +39,14 @@ export function SyncAccount({
     : !enabled
       ? { tone: 'neutral' as const, icon: 'lock' as const, label: 'Release gate closed' }
       : { tone: 'neutral' as const, icon: 'shield' as const, label: 'Local only' };
+
+  const resolvedName = cleanOptionalText(displayName);
+  const resolvedLabel = cleanOptionalText(accountLabel);
+  const resolvedEmail =
+    cleanOptionalText(email) ??
+    (resolvedLabel && resolvedLabel.includes('@') ? resolvedLabel : null);
+  const resolvedUid = cleanOptionalText(uid);
+  const primaryIdentity = resolvedName ?? resolvedEmail ?? resolvedLabel;
 
   return (
     <section aria-label="Optional sync account" className="vl-card vl-sync-card">
@@ -41,11 +61,32 @@ export function SyncAccount({
       </p>
 
       {selected ? (
-        <p className="vl-sync-account-identity">
-          {accountLabel
-            ? `Signed in as ${accountLabel}. Select sync tiers below to stage or sync ciphertext.`
-            : 'Google account session active. Enable Normal or Vault sync below when ready.'}
-        </p>
+        <div className="vl-sync-account-identity">
+          {primaryIdentity ? (
+            <>
+              <div className="vl-sync-account-identity__primary">
+                {resolvedName && resolvedEmail ? (
+                  <>
+                    <strong>{resolvedName}</strong>{' '}
+                    <span className="vl-sync-account-identity__email">
+                      ({resolvedEmail})
+                    </span>
+                  </>
+                ) : (
+                  <>Signed in as {primaryIdentity}.</>
+                )}
+              </div>
+              {resolvedUid ? (
+                <div className="vl-sync-account-identity__meta">
+                  Account ID: {resolvedUid}
+                </div>
+              ) : null}
+              <div>Select sync tiers below to stage or sync ciphertext.</div>
+            </>
+          ) : (
+            'Google account session active. Enable Normal or Vault sync below when ready.'
+          )}
+        </div>
       ) : null}
 
       <div className="vl-sync-card__actions">
