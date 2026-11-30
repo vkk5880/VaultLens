@@ -13,20 +13,22 @@ import type { LanguageAction } from '../tools/local-language';
 import type { AttachmentFeature } from './attachment-workspace';
 
 export const MAIN_FIREBASE_CLOUD_MODELS = [
-  'gemini-3-flash-preview',
-  'gemini-3.1-flash-lite-preview',
-  'gemini-3.1-pro-preview',
+  'gemini-4-hydrogen',
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-3.8-flash',
 ] as const;
 
 export const ALL_AVAILABLE_FIREBASE_CLOUD_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-3.8-flash',
+  'gemini-4-argon',
+  'gemini-3.5-flash-lite',
   'gemini-3-flash-preview',
   'gemini-3.1-flash-lite-preview',
   'gemini-3.1-pro-preview',
-  'gemini-3-pro-preview',
-  'gemini-3-pro-image-preview',
-  'gemini-2.5-pro',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
 ] as const;
 
 const MODEL_SLUG_PATTERN = /^[a-z0-9._-]{3,64}$/;

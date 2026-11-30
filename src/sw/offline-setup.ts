@@ -32,6 +32,7 @@ import type {LiveAdapter,LiveApproval,LiveSpec} from '../core/policy/live-consen
 import type {GrantBinding} from '../core/policy/consent';
 import type {LiveState} from '../core/ai/live-session';
 import {LiveSessionController} from '../core/ai/live-session';
+import type {OfflineDownloadProgress} from '../core/policy/server-models-and-privacy';
 
 /** Verified evidence is supplied by the release host, never inferred from configuration. */
 export interface WorkspaceRelease extends SyncRelease {
@@ -86,13 +87,17 @@ export class WorkspaceOnlineRuntime{
    configVersion:1,capabilityVersion:1,chatId:null,chatLocalOnly:true},{
    lifecycle,adapters:this.#adapters,transportVerified:verified,
    verifyPublic:async(payload,binding)=>this.#cloud?.verify(payload,binding)??null,
-   onInvalidate:()=>{this.#cloud?.close();this.#adapters.clear();this.#liveApproved=false;this.#liveSession?.stop();this.#liveAdapters.clear();this.sync.invalidate();},
+   onInvalidate:()=>{this.#cloud?.close();this.#adapters.clear();this.#liveApproved=false;this.#liveSession?.stop();this.#liveAdapters.clear();const syncHost=this.sync as unknown as {invalidateTransient?:()=>void;invalidate:()=>void};if(typeof syncHost.invalidateTransient==='function')syncHost.invalidateTransient();},
    effects:{adapters:this.sync.adapters,authority:this.sync.authority,verify:(effect,binding)=>this.sync.verify(effect,binding)},
    live:{adapters:this.#liveAdapters,verify:(input,binding)=>this.verifyLive(input,binding)},
   });
   this.sync.attach(this.#runtime);
+  if(release?.inference?.cloud?.current()===true){
+   void import('../firebase/remote-config').then(m=>m.fetchPublicServerModels(release.target.config)).catch(()=>{});
+   void (this.sync as unknown as {rehydrateFromFirebase?:()=>Promise<unknown>}).rehydrateFromFirebase?.().catch(()=>{});
+  }
  }
- get busy(){return this.#running||this.#connecting||!!this.#inferenceLease||!!this.#inferenceClosing||!!this.#backupSession||!!this.#backupClosing||!!this.sync.selection||!!this.#liveLease||!!this.#liveTask||this.#liveState==='CONSENT';}
+ get busy(){return this.#running||this.#connecting||!!this.#inferenceLease||!!this.#inferenceClosing||!!this.#backupSession||!!this.#backupClosing||!!this.#liveLease||!!this.#liveTask||this.#liveState==='CONSENT';}
  get modelSetupAvailable(){return this.release?.inference?.device.onlinePreparation?.current()===true;}
  async openModelSetup(signal:AbortSignal){
   if(!this.modelSetupAvailable||!this.release||this.#closed||this.busy||this.onlineAllowed||signal.aborted)throw new Error('POLICY_DENIED');
@@ -444,7 +449,7 @@ export class WorkspaceOnlineRuntime{
   this.#backupClosing=closing;return closing;
  }
  async endOnline(signal:AbortSignal){if(this.#liveLease||this.#liveTask||this.#liveState==='CONSENT')return this.stopLiveSession();if(this.#inferenceLease||this.#inferenceClosing)return this.endInference();if(this.#backupSession||this.#backupClosing)return this.endBackupSession();await this.sync.disconnect(signal);}
- async prepare(explicit:boolean,signal:AbortSignal):Promise<void>{
+ async prepare(explicit:boolean,signal:AbortSignal,onProgress?:(progress:OfflineDownloadProgress)=>void):Promise<void>{
   if(!explicit||this.#closed||this.#running||this.#connecting||this.#backupSession||this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.#liveLease||this.#liveTask||this.#liveState==='CONSENT'||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
   this.#running=true;
   const timeout=AbortSignal.timeout(120000),combined=AbortSignal.any([signal,timeout]);
@@ -485,7 +490,7 @@ export class WorkspaceOnlineRuntime{
    try{
     const manifest=await run<OfflineManifest>('/offline-manifest.json',ticket=>controlled?workerManifest(grant,ticket):fetchManifest(ticket));
     if(!schemaCompatible(KNOWLEDGE_SCHEMA_VERSION,manifest.schema))throw new Error('INCOMPATIBLE_SCHEMA');
-    await prepareOfflineShell(manifest,ctx.signal,current,(asset)=>run(asset.path,ticket=>controlled?workerAsset(asset,grant,ticket):fetchAsset(asset,ticket)));
+    await prepareOfflineShell(manifest,ctx.signal,current,(asset)=>run(asset.path,ticket=>controlled?workerAsset(asset,grant,ticket):fetchAsset(asset,ticket)),onProgress);
     if(!await cacheReady(manifest,location.origin)||!current())throw new Error('CACHE_INCOMPLETE');
     const registration=await navigator.serviceWorker.getRegistration();
     const expectedScript=new URL('/service-worker.js',location.origin).href;
