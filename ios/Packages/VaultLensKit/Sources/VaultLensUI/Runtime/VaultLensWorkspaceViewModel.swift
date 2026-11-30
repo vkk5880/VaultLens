@@ -9,22 +9,70 @@ import VaultLensStorage
 import VaultLensSync
 import VaultLensTools
 
+public extension AccountScopeState {
+    var displayName: String? {
+        account?.displayName
+    }
+
+    var email: String? {
+        account?.email
+    }
+}
+
+private final class BackgroundTaskBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [String: Task<Void, Never>] = [:]
+
+    func store(_ task: Task<Void, Never>, for key: String) {
+        let previous: Task<Void, Never>? = lock.withLock {
+            let old = tasks[key]
+            tasks[key] = task
+            return old
+        }
+        previous?.cancel()
+    }
+
+    func cancel(for key: String) {
+        let existing: Task<Void, Never>? = lock.withLock {
+            tasks.removeValue(forKey: key)
+        }
+        existing?.cancel()
+    }
+
+    func cancelAll() {
+        let all: [Task<Void, Never>] = lock.withLock {
+            let values = Array(tasks.values)
+            tasks.removeAll()
+            return values
+        }
+        for task in all {
+            task.cancel()
+        }
+    }
+}
+
 /// `@MainActor` `@Observable` workspace view-model coordinating all 5 VaultLens tabs (`Chat`, `Knowledge`,
-/// `Vault`, `Sync`, `Settings`), multi-chat thread lifecycle, streaming hybrid AI + PII redaction consent,
+/// `Vault`, `Sync`, `Settings`), multi-chat thread lifecycle with deferred saving & AI auto-naming,
+/// streaming hybrid AI + protected content redaction consent, document/image chat attachments,
 /// FTS5 knowledge CRUD + file ingestion + exact `Decimal` CSV analytics, Sealed Vault lifecycle + biometrics +
-/// `.vaultlens.json` backup archives, E2EE Cloud Sync + QR recovery + conflict resolution, and `ArtifactWorkspace`.
+/// `.vaultlens.json` backup archives, E2EE Cloud Sync + top-bar Google Sign-In, First-Time Setup Wizard,
+/// and `ArtifactWorkspace`.
 @MainActor
 @Observable
 public final class VaultLensWorkspaceViewModel {
     public static let themeSettingKey = "ui:theme_preference"
+    public static let selectedCloudModelSettingKey = "ui:selected_cloud_model_id"
+    public static let groundedSearchSettingKey = "ui:grounded_search_enabled"
+    public static let setupCompletedSettingKey = "onboarding:setup_completed_v1"
     public static let vaultEnvelopeSettingPrefix = "vault:key_envelope:"
 
     public let container: VaultLensAppContainer
     public let speechController: OfflineSpeechController
 
-    // MARK: - Navigation, Theme & Privacy Posture
+    // MARK: - Navigation, Onboarding, Theme & Privacy Posture
 
     public var selectedTab: VaultLensTab = .chat
+    public var isSetupWizardPresented: Bool = false
 
     public var themePreference: AppThemePreference {
         didSet {
@@ -51,14 +99,58 @@ public final class VaultLensWorkspaceViewModel {
     public private(set) var isRefreshingRouting: Bool = false
     public private(set) var composerModes: [ComposerModeOption] = []
 
-    // MARK: - Chat Threads & Streaming State
+    // MARK: - Chat Threads, Model Selection, Attachments & Streaming State
 
     public private(set) var threads: [ChatThreadEntity] = []
     public private(set) var activeChatId: String = ""
     public private(set) var messages: [ChatMessageUiModel] = []
     public var draftText: String = ""
-    public var selectedModeId: String = ComposerModeOption.preferOnDeviceId
+
+    public var selectedModeId: String = ComposerModeOption.preferOnDeviceId {
+        didSet {
+            guard !suppressModeObserver else { return }
+            if selectedModeId == ComposerModeOption.onlyOnDeviceId &&
+                !onDeviceAiStatus.isFoundationModelAvailable &&
+                !isDeviceOnly {
+                suppressModeObserver = true
+                selectedModeId = ComposerModeOption.preferOnDeviceId
+                suppressModeObserver = false
+            }
+        }
+    }
+
+    public var selectedCloudModelId: String? = nil {
+        didSet {
+            guard !suppressCloudModelObserver else { return }
+            let normalized = Self.normalizeCloudModelId(selectedCloudModelId)
+            if normalized != selectedCloudModelId {
+                suppressCloudModelObserver = true
+                selectedCloudModelId = normalized
+                suppressCloudModelObserver = false
+            }
+            if let normalized {
+                try? container.database.setSetting(
+                    key: Self.selectedCloudModelSettingKey,
+                    value: normalized
+                )
+            } else {
+                try? container.database.deleteSetting(key: Self.selectedCloudModelSettingKey)
+            }
+        }
+    }
+
+    public var groundedSearchEnabled: Bool = false {
+        didSet {
+            guard !suppressGroundedSearchObserver, oldValue != groundedSearchEnabled else { return }
+            try? container.database.setSetting(
+                key: Self.groundedSearchSettingKey,
+                value: groundedSearchEnabled ? "true" : "false"
+            )
+        }
+    }
+
     public var attachedImage: ComposerImageAttachment?
+    public var attachedDocument: ComposerDocumentAttachment?
     public private(set) var isGenerating: Bool = false
     public var pendingRedactionApproval: PendingSanitizePromptState?
     public var chatStatusBanner: String?
@@ -120,10 +212,27 @@ public final class VaultLensWorkspaceViewModel {
         let targetModelOverride: String?
         let groundedSearchRequested: Bool
         let attachedImage: ComposerImageAttachment?
+        let attachedDocument: ComposerDocumentAttachment?
+        let requiresProtectedRedactionReview: Bool
+        let protectedContextForRedaction: String?
+        let protectedSourceLabel: String?
+        let skipPromptRedactionConfirmation: Bool
+        let shouldRefineTitleWithAi: Bool
+        let initialFastTitle: String
         let history: [String]
     }
 
+    private struct ResolvedModeSelection {
+        let requestedMode: RequestedSdkMode
+        let targetModelOverride: String?
+        let groundedSearchRequested: Bool
+    }
+
+    private let backgroundTasks = BackgroundTaskBag()
     private var suppressDeviceOnlyObserver: Bool = false
+    private var suppressModeObserver: Bool = false
+    private var suppressCloudModelObserver: Bool = false
+    private var suppressGroundedSearchObserver: Bool = false
     private var streamingTask: Task<Void, Never>?
     private var pendingResumeContext: PendingTurnResumeContext?
     private var inMemoryMessagesByChatId: [String: [ChatMessageUiModel]] = [:]
@@ -138,6 +247,13 @@ public final class VaultLensWorkspaceViewModel {
 
         let storedThemeRaw = try? container.database.getSetting(key: Self.themeSettingKey)
         self.themePreference = storedThemeRaw.flatMap(AppThemePreference.init(rawValue:)) ?? .system
+
+        let storedCloudModelRaw = try? container.database.getSetting(key: Self.selectedCloudModelSettingKey)
+        self.selectedCloudModelId = Self.normalizeCloudModelId(storedCloudModelRaw)
+
+        let effectiveOffline = container.deviceOnlyState.effectiveDeviceOnly
+        let storedGroundedRaw = try? container.database.getSetting(key: Self.groundedSearchSettingKey)
+        self.groundedSearchEnabled = effectiveOffline ? false : (storedGroundedRaw == "true")
 
         let epochSnap = container.epochStore.snapshot()
         self.policyEpoch = epochSnap.epoch
@@ -164,6 +280,17 @@ public final class VaultLensWorkspaceViewModel {
         }
 
         reloadAllProfileState()
+
+        if !container.isInMemoryTesting {
+            let setupCompleted = (try? container.database.getSetting(key: Self.setupCompletedSettingKey)) == "true"
+            self.isSetupWizardPresented = !setupCompleted
+        } else {
+            self.isSetupWizardPresented = false
+        }
+    }
+
+    deinit {
+        backgroundTasks.cancelAll()
     }
 
     // MARK: - Derived Computed Properties
@@ -171,6 +298,11 @@ public final class VaultLensWorkspaceViewModel {
     /// Returns `true` whenever `PrivacyScreenShield` should obscure screenshots and app-switcher snapshots.
     public var requiresPrivacyScreenShield: Bool {
         isVaultUnlocked || !revealedSecretIds.isEmpty
+    }
+
+    /// Selectable cloud model catalog items bound to the current `CloudRoutingSnapshot`.
+    public var cloudModelChoices: [CloudModelChoiceItem] {
+        CloudModelChoiceItem.allModelsCatalog(routingSnapshot: routingSnapshot)
     }
 
     /// Execution traces ordered newest-first across the current session.
@@ -252,7 +384,23 @@ public final class VaultLensWorkspaceViewModel {
         return combined
     }
 
-    // MARK: - Posture, Theme & URL Handling
+    // MARK: - First-Time Setup Wizard, Posture, Theme & URL Handling
+
+    public func openSetupWizard() {
+        isSetupWizardPresented = true
+    }
+
+    public func completeOrSkipSetupWizard() {
+        try? container.database.setSetting(
+            key: Self.setupCompletedSettingKey,
+            value: "true"
+        )
+        isSetupWizardPresented = false
+    }
+
+    public func setSelectedCloudModelId(_ modelId: String?) {
+        selectedCloudModelId = modelId
+    }
 
     public func setThemePreference(_ preference: AppThemePreference) {
         themePreference = preference
@@ -279,8 +427,12 @@ public final class VaultLensWorkspaceViewModel {
         if resolved {
             pendingRedactionApproval = nil
             pendingResumeContext = nil
-            let currentMode = composerModes.first(where: { $0.id == selectedModeId })
-            if isGenerating && (currentMode?.requiresCloud == true) {
+            groundedSearchEnabled = false
+            let currentResolution = resolveEffectiveModeSelection()
+            let usesCloud = currentResolution.requestedMode == .onlyInCloud ||
+                currentResolution.requestedMode == .preferInCloud ||
+                currentResolution.groundedSearchRequested
+            if isGenerating && usesCloud {
                 cancelStreamingTurn()
                 chatStatusBanner = "Switched to Device Only Shield — active cloud request revoked."
             }
@@ -308,10 +460,30 @@ public final class VaultLensWorkspaceViewModel {
         )
         composerModes = nextModes
 
-        if !nextModes.contains(where: { $0.id == selectedModeId && $0.isAvailable }) {
-            selectedModeId = isVaultUnlocked
+        let mainFourModes = ComposerModeOption.mainFourSelectionOptions(
+            isDeviceOnly: isDeviceOnly,
+            isVaultUnlocked: isVaultUnlocked,
+            onDeviceStatus: onDeviceAiStatus,
+            routingSnapshot: routingSnapshot
+        )
+
+        if selectedModeId == ComposerModeOption.onlyOnDeviceId &&
+            !onDeviceAiStatus.isFoundationModelAvailable &&
+            !isDeviceOnly {
+            suppressModeObserver = true
+            selectedModeId = ComposerModeOption.preferOnDeviceId
+            suppressModeObserver = false
+            return
+        }
+
+        let validInFiltered = nextModes.contains(where: { $0.id == selectedModeId && $0.isAvailable })
+        let validInMainFour = mainFourModes.contains(where: { $0.id == selectedModeId && $0.isAvailable })
+        if !validInFiltered && !validInMainFour {
+            suppressModeObserver = true
+            selectedModeId = (isVaultUnlocked && (isDeviceOnly || onDeviceAiStatus.isFoundationModelAvailable))
                 ? ComposerModeOption.onlyOnDeviceId
                 : ComposerModeOption.preferOnDeviceId
+            suppressModeObserver = false
         }
     }
 
@@ -319,7 +491,52 @@ public final class VaultLensWorkspaceViewModel {
         container.handleOpenUrl(url)
     }
 
-    // MARK: - Multi-Chat Thread Lifecycle & Streaming Chat
+    // MARK: - Chat Document Attachment
+
+    public func attachDocumentForChat(
+        data: Data,
+        fileName: String,
+        mimeTypeHint: String? = nil
+    ) {
+        onDeviceAiStatus = container.onDeviceModelManager.currentStatus()
+        do {
+            let ingested = try container.documentIngestor.ingest(
+                data: data,
+                fileName: fileName,
+                mimeTypeHint: mimeTypeHint
+            )
+
+            // Index into normal_records for future RAG queries (.approvedCloud when online & Vault locked; .never when Device-Only)
+            if !isVaultUnlocked {
+                let ragEgress: EgressPolicy = isDeviceOnly ? .never : .approvedCloud
+                let previousKnowledgeMessage = knowledgeStatusMessage
+                _ = try? ingestDocumentData(
+                    data,
+                    fileName: fileName,
+                    mimeTypeHint: mimeTypeHint,
+                    egressPolicy: ragEgress,
+                    syncPolicy: .never
+                )
+                knowledgeStatusMessage = previousKnowledgeMessage
+            }
+
+            let safeFileName = (fileName as NSString).lastPathComponent
+            let autoDirectToCloud = !onDeviceAiStatus.isFoundationModelAvailable && !isDeviceOnly
+            attachedDocument = ComposerDocumentAttachment(
+                fileName: safeFileName.isEmpty ? ingested.title : safeFileName,
+                mimeType: ingested.mimeType,
+                data: data,
+                extractedText: ingested.extractedText,
+                scanMode: .sendWithoutScan,
+                autoDirectToCloudNoLocalAi: autoDirectToCloud
+            )
+            chatStatusBanner = nil
+        } catch {
+            chatStatusBanner = (error as? LocalizedError)?.errorDescription ?? "Unable to attach document."
+        }
+    }
+
+    // MARK: - Multi-Chat Thread Lifecycle (Deferred Saving & AI Auto-Naming) & Streaming Chat
 
     @discardableResult
     public func createNewChat() -> String {
@@ -329,20 +546,6 @@ public final class VaultLensWorkspaceViewModel {
         chatStatusBanner = nil
 
         let newChatId = UUID().uuidString.lowercased()
-        let nowIso = formatUtcInstant()
-        let thread = ChatThreadEntity(
-            profileId: activeProfileId,
-            chatId: newChatId,
-            title: "New Chat",
-            selectedModeId: selectedModeId,
-            createdAt: nowIso,
-            updatedAt: nowIso
-        )
-
-        if !isVaultUnlocked {
-            try? container.database.upsertThread(thread)
-        }
-        threads.insert(thread, at: 0)
         activeChatId = newChatId
         messages = []
         inMemoryMessagesByChatId[newChatId] = []
@@ -351,20 +554,27 @@ public final class VaultLensWorkspaceViewModel {
 
     public func selectChat(_ chatId: String) {
         guard chatId != activeChatId else { return }
+        let previousChatId = activeChatId
         cancelStreamingTurn()
         pendingRedactionApproval = nil
         pendingResumeContext = nil
         chatStatusBanner = nil
 
+        if !previousChatId.isEmpty,
+           !threads.contains(where: { $0.chatId == previousChatId }),
+           inMemoryMessagesByChatId[previousChatId]?.isEmpty == true {
+            inMemoryMessagesByChatId.removeValue(forKey: previousChatId)
+        }
+
         activeChatId = chatId
-        if let thread = threads.first(where: { $0.chatId == chatId }),
-           composerModes.contains(where: { $0.id == thread.selectedModeId && $0.isAvailable }) {
-            selectedModeId = thread.selectedModeId
+        if let thread = threads.first(where: { $0.chatId == chatId }) {
+            applyRestoredThreadModeIfValid(thread.selectedModeId)
         }
         loadMessages(for: chatId)
     }
 
     public func deleteChat(_ chatId: String) {
+        backgroundTasks.cancel(for: "chat-title:\(chatId)")
         if chatId == activeChatId {
             cancelStreamingTurn()
             pendingRedactionApproval = nil
@@ -387,50 +597,136 @@ public final class VaultLensWorkspaceViewModel {
 
     public func sendMessage() {
         let prompt = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty || attachedImage != nil else { return }
+        guard !prompt.isEmpty || attachedImage != nil || attachedDocument != nil else { return }
 
-        let resolvedPrompt = prompt.isEmpty ? "Describe and analyze the attached image." : prompt
         let imageSnapshot = attachedImage
+        let documentSnapshot = attachedDocument
+        let resolvedPrompt: String = {
+            if !prompt.isEmpty {
+                return prompt
+            }
+            if let doc = documentSnapshot {
+                return "Summarize and analyze the attached document (\(doc.fileName))."
+            }
+            return "Describe and analyze the attached image."
+        }()
+
         draftText = ""
         attachedImage = nil
+        attachedDocument = nil
         chatStatusBanner = nil
 
-        let targetChatId = activeChatId.isEmpty ? createNewChat() : activeChatId
-        let activeOption = composerModes.first(where: { $0.id == selectedModeId }) ?? ComposerModeOption(
-            id: ComposerModeOption.preferOnDeviceId,
-            mode: .preferOnDevice,
-            title: "Prefer On-Device",
-            subtitle: "",
-            badgeLabel: "On-Device",
-            requiresCloud: false
-        )
+        onDeviceAiStatus = container.onDeviceModelManager.currentStatus()
+        routingSnapshot = container.routingService.currentSnapshot
+        emergencyLocalOnly = container.deviceOnlyState.emergencyLocalOnly
 
-        let historyTurns = messages.suffix(6).map { turn in
+        if selectedModeId == ComposerModeOption.onlyOnDeviceId &&
+            !onDeviceAiStatus.isFoundationModelAvailable &&
+            !isDeviceOnly {
+            suppressModeObserver = true
+            selectedModeId = ComposerModeOption.preferOnDeviceId
+            suppressModeObserver = false
+        }
+
+        let targetChatId = activeChatId.isEmpty ? createNewChat() : activeChatId
+        let resolvedSelection = resolveEffectiveModeSelection()
+
+        let priorMessages = messages
+        let historyTurns = priorMessages.suffix(6).map { turn in
             "\(turn.isUser ? "User" : "Assistant"): \(turn.markdownBody)"
         }
 
+        let nowIso = formatUtcInstant()
+        let initialFastTitle = SmartTitleGenerator.deriveFastTitle(
+            from: resolvedPrompt,
+            fallback: SmartTitleGenerator.defaultFallbackTitle
+        )
+        let shouldRefineTitle = registerOrUpdateThreadForPrompt(
+            chatId: targetChatId,
+            fastTitle: initialFastTitle,
+            priorMessageCount: priorMessages.count,
+            nowIso: nowIso
+        )
+
         let userTurnId = UUID().uuidString.lowercased()
+        let userAttachmentLabel = imageSnapshot?.label ?? documentSnapshot?.fileName
         let userMessage = ChatMessageUiModel(
             id: userTurnId,
             chatId: targetChatId,
             isUser: true,
             markdownBody: resolvedPrompt,
             observedSource: .unknown,
-            attachedImageLabel: imageSnapshot?.label,
-            createdAt: formatUtcInstant()
+            attachedImageLabel: userAttachmentLabel,
+            createdAt: nowIso
         )
         messages.append(userMessage)
         inMemoryMessagesByChatId[targetChatId] = messages
-        updateThreadTitleIfNeeded(chatId: targetChatId, firstPrompt: resolvedPrompt)
+
+        // Protected Content Check & Document Scan Resolution
+        var requiresProtectedReview = false
+        var protectedExcerpt: String? = nil
+        var protectedSourceLabel: String? = nil
+
+        let willRouteToCloud = willUseCloudRoute(
+            selection: resolvedSelection,
+            prompt: resolvedPrompt,
+            hasAttachedImage: imageSnapshot != nil
+        )
+
+        if !isDeviceOnly && willRouteToCloud && !resolvedSelection.groundedSearchRequested {
+            if let tiered = try? container.scopedRetrieval.retrieveTiered(
+                query: resolvedPrompt,
+                profileId: activeProfileId,
+                includeVault: isVaultUnlocked,
+                limit: 6
+            ),
+               !tiered.protectedOnlySnippets.isEmpty && tiered.cloudEligibleSnippets.isEmpty {
+                let topSnippets = Array(tiered.protectedOnlySnippets.prefix(3))
+                protectedExcerpt = topSnippets
+                    .map { "\($0.title): \($0.snippet)" }
+                    .joined(separator: "\n")
+                protectedSourceLabel = topSnippets
+                    .map(\.title)
+                    .joined(separator: ", ")
+                requiresProtectedReview = true
+            }
+        }
+
+        let skipPromptConfirmation: Bool
+        if let doc = documentSnapshot {
+            let wantsLocalDocumentScan = doc.scanMode == .scanLocallyFirst &&
+                onDeviceAiStatus.isFoundationModelAvailable &&
+                !doc.autoDirectToCloudNoLocalAi
+            if wantsLocalDocumentScan {
+                requiresProtectedReview = true
+                if protectedSourceLabel == nil {
+                    protectedSourceLabel = doc.fileName
+                }
+                skipPromptConfirmation = false
+            } else {
+                skipPromptConfirmation = (doc.scanMode == .sendWithoutScan) && !requiresProtectedReview
+            }
+        } else if requiresProtectedReview {
+            skipPromptConfirmation = false
+        } else {
+            skipPromptConfirmation = !Self.promptContainsSensitivePiiOrSecrets(resolvedPrompt)
+        }
 
         let resumeCtx = PendingTurnResumeContext(
             chatId: targetChatId,
             userTurnId: userTurnId,
             userPrompt: resolvedPrompt,
-            requestedMode: activeOption.mode,
-            targetModelOverride: activeOption.targetModelOverride,
-            groundedSearchRequested: activeOption.usesGroundedSearch,
+            requestedMode: resolvedSelection.requestedMode,
+            targetModelOverride: resolvedSelection.targetModelOverride,
+            groundedSearchRequested: resolvedSelection.groundedSearchRequested,
             attachedImage: imageSnapshot,
+            attachedDocument: documentSnapshot,
+            requiresProtectedRedactionReview: requiresProtectedReview,
+            protectedContextForRedaction: protectedExcerpt,
+            protectedSourceLabel: protectedSourceLabel,
+            skipPromptRedactionConfirmation: skipPromptConfirmation,
+            shouldRefineTitleWithAi: shouldRefineTitle,
+            initialFastTitle: initialFastTitle,
             history: historyTurns
         )
 
@@ -521,7 +817,12 @@ public final class VaultLensWorkspaceViewModel {
             approvedRedactedPrompt: approvedRedactedPrompt,
             humanConfirmedCloudSend: humanConfirmedCloudSend,
             groundedSearchRequested: effectiveGrounded,
-            conversationHistory: context.history
+            conversationHistory: context.history,
+            attachedDocumentText: context.attachedDocument?.extractedText,
+            attachedDocumentLabel: context.attachedDocument?.fileName,
+            requiresProtectedRedactionReview: forceLocalOnly ? false : context.requiresProtectedRedactionReview,
+            protectedContextForRedaction: forceLocalOnly ? nil : context.protectedContextForRedaction,
+            skipPromptRedactionConfirmation: forceLocalOnly ? true : context.skipPromptRedactionConfirmation
         )
 
         let assistantTurnId = UUID().uuidString.lowercased()
@@ -567,10 +868,13 @@ public final class VaultLensWorkspaceViewModel {
                     self.isGenerating = false
                     self.pendingResumeContext = context
                     let modelLabel = effectiveOverride ?? self.routingSnapshot.defaultCloudModel
+                    let isProtected = context.requiresProtectedRedactionReview || context.protectedContextForRedaction != nil
                     self.pendingRedactionApproval = PendingSanitizePromptState(
                         originalPrompt: context.userPrompt,
                         redactionResult: redactionResult,
-                        targetModelName: modelLabel
+                        targetModelName: modelLabel,
+                        isProtectedSourceRedaction: isProtected,
+                        protectedSourceLabel: context.protectedSourceLabel
                     )
                     return
 
@@ -666,13 +970,23 @@ public final class VaultLensWorkspaceViewModel {
         // Persist chat turns ONLY when neither Vault session nor Vault evidence was involved.
         let touchedVault = isVaultUnlocked || response.evidenceSnippets.contains(where: { $0.storageTier == .vault })
         if !touchedVault {
+            let persistedAttachmentLabel = context.attachedImage?.label ?? context.attachedDocument?.fileName
             persistChatExchange(
                 chatId: context.chatId,
                 userTurnId: context.userTurnId,
                 userPrompt: context.userPrompt,
-                attachedImageLabel: context.attachedImage?.label,
+                attachedImageLabel: persistedAttachmentLabel,
                 assistantMessage: completedAssistant
             )
+
+            if context.shouldRefineTitleWithAi {
+                scheduleChatTitleRefinement(
+                    chatId: context.chatId,
+                    userPrompt: context.userPrompt,
+                    fallbackTitle: context.initialFastTitle,
+                    isProtected: context.requiresProtectedRedactionReview || context.protectedContextForRedaction != nil
+                )
+            }
         }
     }
 
@@ -731,30 +1045,126 @@ public final class VaultLensWorkspaceViewModel {
             try? container.database.upsertThread(updatedThread)
             threads.remove(at: threadIdx)
             threads.insert(updatedThread, at: 0)
+        } else {
+            let fallbackTitle = SmartTitleGenerator.deriveFastTitle(
+                from: userPrompt,
+                fallback: SmartTitleGenerator.defaultFallbackTitle
+            )
+            let createdThread = ChatThreadEntity(
+                profileId: activeProfileId,
+                chatId: chatId,
+                title: fallbackTitle,
+                selectedModeId: selectedModeId,
+                createdAt: assistantMessage.createdAt,
+                updatedAt: assistantMessage.createdAt
+            )
+            try? container.database.upsertThread(createdThread)
+            threads.insert(createdThread, at: 0)
         }
     }
 
-    private func updateThreadTitleIfNeeded(chatId: String, firstPrompt: String) {
-        guard let idx = threads.firstIndex(where: { $0.chatId == chatId }) else { return }
-        let current = threads[idx]
-        guard current.title == "New Chat" else { return }
-        let cleaned = SafeContentPolicy.stripHtmlAndScripts(firstPrompt)
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return }
-        let title = cleaned.count > 44 ? String(cleaned.prefix(44)) + "…" : cleaned
-        let updated = ChatThreadEntity(
-            profileId: current.profileId,
-            chatId: current.chatId,
-            title: title,
-            selectedModeId: selectedModeId,
-            createdAt: current.createdAt,
-            updatedAt: formatUtcInstant()
-        )
-        threads[idx] = updated
-        if !isVaultUnlocked {
-            try? container.database.upsertThread(updated)
+    private func registerOrUpdateThreadForPrompt(
+        chatId: String,
+        fastTitle: String,
+        priorMessageCount: Int,
+        nowIso: String
+    ) -> Bool {
+        if let idx = threads.firstIndex(where: { $0.chatId == chatId }) {
+            let existing = threads[idx]
+            let needsInitialTitle = existing.title == SmartTitleGenerator.defaultFallbackTitle ||
+                existing.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let resolvedTitle = needsInitialTitle ? fastTitle : existing.title
+            let updated = ChatThreadEntity(
+                profileId: existing.profileId,
+                chatId: existing.chatId,
+                title: resolvedTitle,
+                selectedModeId: selectedModeId,
+                createdAt: existing.createdAt,
+                updatedAt: nowIso
+            )
+            threads.remove(at: idx)
+            threads.insert(updated, at: 0)
+            if !isVaultUnlocked {
+                try? container.database.upsertThread(updated)
+            }
+            return needsInitialTitle || priorMessageCount == 0
+        } else {
+            let created = ChatThreadEntity(
+                profileId: activeProfileId,
+                chatId: chatId,
+                title: fastTitle,
+                selectedModeId: selectedModeId,
+                createdAt: nowIso,
+                updatedAt: nowIso
+            )
+            threads.insert(created, at: 0)
+            if !isVaultUnlocked {
+                try? container.database.upsertThread(created)
+            }
+            return true
         }
+    }
+
+    private func scheduleChatTitleRefinement(
+        chatId: String,
+        userPrompt: String,
+        fallbackTitle: String,
+        isProtected: Bool
+    ) {
+        let profileSnapshot = activeProfileId
+        let taskKey = "chat-title:\(chatId)"
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let localAiAvailable = self.container.onDeviceModelManager.currentStatus().isFoundationModelAvailable
+            if !localAiAvailable {
+                try? await Task.sleep(for: .milliseconds(35))
+            }
+            guard !Task.isCancelled,
+                  self.activeProfileId == profileSnapshot,
+                  !self.isVaultUnlocked else {
+                return
+            }
+
+            let opContext = try? self.container.epochStore.makeOperationContext(purpose: .infer)
+            let refined = await SmartTitleGenerator.generateAiTitle(
+                for: userPrompt,
+                fallback: fallbackTitle,
+                isDeviceOnly: self.isDeviceOnly,
+                isProtected: isProtected || self.isVaultUnlocked,
+                modelName: self.routingSnapshot.lightweightCloudModel,
+                opContext: opContext,
+                onDeviceManager: self.container.onDeviceModelManager,
+                cloudAdapter: self.container.chatOrchestrator.cloudAdapter
+            )
+
+            guard !Task.isCancelled,
+                  self.activeProfileId == profileSnapshot,
+                  !self.isVaultUnlocked,
+                  !refined.isEmpty,
+                  let idx = self.threads.firstIndex(where: { $0.chatId == chatId }) else {
+                return
+            }
+
+            let current = self.threads[idx]
+            guard current.title == fallbackTitle || current.title == SmartTitleGenerator.defaultFallbackTitle else {
+                return
+            }
+            guard refined != current.title else { return }
+
+            let updated = ChatThreadEntity(
+                profileId: current.profileId,
+                chatId: current.chatId,
+                title: refined,
+                selectedModeId: current.selectedModeId,
+                createdAt: current.createdAt,
+                updatedAt: current.updatedAt
+            )
+            self.threads[idx] = updated
+            try? self.container.database.upsertThread(updated)
+        }
+
+        backgroundTasks.store(task, for: taskKey)
     }
 
     private func loadMessages(for chatId: String) {
@@ -797,7 +1207,7 @@ public final class VaultLensWorkspaceViewModel {
             markdownBody: "",
             tags: [],
             isVaultTier: inVault,
-            allowCloudAi: false,
+            allowCloudAi: (!inVault && !isDeviceOnly),
             allowCiphertextSync: false,
             baseRevision: nil,
             isNewNote: true
@@ -813,6 +1223,13 @@ public final class VaultLensWorkspaceViewModel {
     }
 
     public func saveNoteDraft(_ draft: NoteEditorDraft) {
+        let trimmedRawTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usedDefaultPlaceholder = trimmedRawTitle.isEmpty ||
+            trimmedRawTitle.caseInsensitiveCompare("Untitled Note") == .orderedSame
+        let resolvedTitle = usedDefaultPlaceholder
+            ? SmartTitleGenerator.deriveFastTitle(from: draft.markdownBody, fallback: "Workspace Note")
+            : trimmedRawTitle
+
         if draft.isVaultTier {
             guard isVaultUnlocked, !isVaultReadOnly else {
                 vaultErrorMessage = "Unlock your Sealed Vault in Writer mode to save Vault notes."
@@ -820,7 +1237,7 @@ public final class VaultLensWorkspaceViewModel {
             }
             let nextRev = (draft.baseRevision ?? 0) + 1
             let payload = VaultUnlockedPayload(
-                title: draft.title,
+                title: resolvedTitle,
                 secretOrBody: draft.markdownBody,
                 tags: draft.tags,
                 origin: .captured
@@ -836,7 +1253,7 @@ public final class VaultLensWorkspaceViewModel {
                     ramIndex: container.vaultRamIndex
                 )
                 reloadUnlockedVaultItems()
-                vaultStatusMessage = "Saved sealed note \"\(draft.title)\"."
+                vaultStatusMessage = "Saved sealed note \"\(resolvedTitle)\"."
             } catch {
                 vaultErrorMessage = (error as? LocalizedError)?.errorDescription ?? "Failed to save Vault note."
             }
@@ -857,7 +1274,7 @@ public final class VaultLensWorkspaceViewModel {
             profileId: activeProfileId,
             revision: max(1, nextRevision),
             kind: existing?.kind ?? .note,
-            title: draft.title,
+            title: resolvedTitle,
             markdownBody: draft.markdownBody,
             tags: draft.tags,
             storageTier: .normal,
@@ -886,13 +1303,101 @@ public final class VaultLensWorkspaceViewModel {
             refreshKnowledgeRecords()
             refreshSyncState()
             knowledgeStatusMessage = "Saved \"\(entity.title)\"."
+
+            if usedDefaultPlaceholder && !draft.markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                scheduleNoteTitleRefinement(
+                    recordId: entity.id,
+                    markdownBody: draft.markdownBody,
+                    initialFastTitle: resolvedTitle,
+                    isProtected: entity.egressPolicy != .approvedCloud
+                )
+            }
         } catch {
             knowledgeStatusMessage = (error as? LocalizedError)?.errorDescription ?? "Unable to save note."
         }
         activeNoteDraft = nil
     }
 
+    private func scheduleNoteTitleRefinement(
+        recordId: String,
+        markdownBody: String,
+        initialFastTitle: String,
+        isProtected: Bool
+    ) {
+        let profileSnapshot = activeProfileId
+        let taskKey = "note-title:\(recordId)"
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let localAiAvailable = self.container.onDeviceModelManager.currentStatus().isFoundationModelAvailable
+            if !localAiAvailable {
+                try? await Task.sleep(for: .milliseconds(35))
+            }
+            guard !Task.isCancelled,
+                  self.activeProfileId == profileSnapshot else {
+                return
+            }
+
+            let opContext = try? self.container.epochStore.makeOperationContext(purpose: .infer)
+            let refined = await SmartTitleGenerator.generateAiTitle(
+                for: markdownBody,
+                fallback: initialFastTitle,
+                isDeviceOnly: self.isDeviceOnly,
+                isProtected: isProtected || self.isVaultUnlocked,
+                modelName: self.routingSnapshot.lightweightCloudModel,
+                opContext: opContext,
+                onDeviceManager: self.container.onDeviceModelManager,
+                cloudAdapter: self.container.chatOrchestrator.cloudAdapter
+            )
+
+            guard !Task.isCancelled,
+                  self.activeProfileId == profileSnapshot,
+                  !refined.isEmpty,
+                  refined != initialFastTitle,
+                  let current = try? self.container.database.getNormalRecord(id: recordId, profileId: profileSnapshot),
+                  current.state == .active,
+                  current.title == initialFastTitle else {
+                return
+            }
+
+            let updated = NormalRecordEntity(
+                id: current.id,
+                profileId: current.profileId,
+                revision: current.revision + 1,
+                kind: current.kind,
+                title: refined,
+                markdownBody: current.markdownBody,
+                tags: current.tags,
+                storageTier: current.storageTier,
+                egressPolicy: current.egressPolicy,
+                syncPolicy: current.syncPolicy,
+                policyVersion: current.policyVersion,
+                state: current.state,
+                origin: current.origin,
+                contentHash: current.contentHash,
+                attachmentBlobHash: current.attachmentBlobHash,
+                attachmentMimeType: current.attachmentMimeType,
+                attachmentFileName: current.attachmentFileName,
+                datasetColumnsJson: current.datasetColumnsJson,
+                datasetRowCount: current.datasetRowCount,
+                createdAt: current.createdAt,
+                updatedAt: formatUtcInstant()
+            )
+
+            if (try? self.container.database.upsertNormalRecord(updated)) != nil {
+                if updated.syncPolicy == .ciphertextOptIn {
+                    _ = try? self.container.syncEngine.enqueueUpsert(updated)
+                }
+                self.refreshKnowledgeRecords()
+                self.refreshSyncState()
+            }
+        }
+
+        backgroundTasks.store(task, for: taskKey)
+    }
+
     public func deleteNormalRecord(_ recordId: String) {
+        backgroundTasks.cancel(for: "note-title:\(recordId)")
         let existing = try? container.database.getNormalRecord(id: recordId, profileId: activeProfileId)
         do {
             try container.database.deleteNormalRecord(id: recordId, profileId: activeProfileId)
@@ -923,7 +1428,7 @@ public final class VaultLensWorkspaceViewModel {
 
     public func ingestFile(
         url: URL,
-        egressPolicy: EgressPolicy = .never,
+        egressPolicy: EgressPolicy? = nil,
         syncPolicy: SyncPolicy = .never
     ) {
         let accessed = url.startAccessingSecurityScopedResource()
@@ -951,7 +1456,7 @@ public final class VaultLensWorkspaceViewModel {
         _ data: Data,
         fileName: String,
         mimeTypeHint: String? = nil,
-        egressPolicy: EgressPolicy = .never,
+        egressPolicy: EgressPolicy? = nil,
         syncPolicy: SyncPolicy = .never
     ) throws -> NormalRecordEntity {
         let ingested = try container.documentIngestor.ingest(
@@ -970,9 +1475,11 @@ public final class VaultLensWorkspaceViewModel {
             return str
         }()
 
-        let resolvedEgress: EgressPolicy = (syncPolicy == .ciphertextOptIn && egressPolicy == .never)
+        let effectiveBaseEgress: EgressPolicy = egressPolicy
+            ?? ((isDeviceOnly || isVaultUnlocked) ? .never : .approvedCloud)
+        let resolvedEgress: EgressPolicy = (syncPolicy == .ciphertextOptIn && effectiveBaseEgress == .never)
             ? .ciphertextOnly
-            : egressPolicy
+            : effectiveBaseEgress
 
         let nowIso = formatUtcInstant()
         let bodyForRecord: String = {
@@ -1049,6 +1556,7 @@ public final class VaultLensWorkspaceViewModel {
     }
 
     public func moveRecordToVault(_ recordId: String) {
+        backgroundTasks.cancel(for: "note-title:\(recordId)")
         guard isVaultUnlocked, !isVaultReadOnly else {
             selectedTab = .vault
             vaultStatusMessage = "Unlock your Sealed Vault first to move records into Vault storage."
@@ -1129,6 +1637,7 @@ public final class VaultLensWorkspaceViewModel {
             try? container.vaultSession.enrollBiometricQuickUnlock(using: container.biometrics)
         }
 
+        groundedSearchEnabled = false
         vaultErrorMessage = nil
         vaultStatusMessage = "Sealed Vault created and unlocked."
         refreshVaultCapabilitiesAndState()
@@ -1147,6 +1656,7 @@ public final class VaultLensWorkspaceViewModel {
             vaultSession: container.vaultSession,
             ramIndex: container.vaultRamIndex
         )
+        groundedSearchEnabled = false
         vaultErrorMessage = nil
         vaultStatusMessage = nil
         refreshVaultCapabilitiesAndState()
@@ -1170,6 +1680,7 @@ public final class VaultLensWorkspaceViewModel {
             vaultSession: container.vaultSession,
             ramIndex: container.vaultRamIndex
         )
+        groundedSearchEnabled = false
         vaultErrorMessage = nil
         vaultStatusMessage = nil
         refreshVaultCapabilitiesAndState()
@@ -1464,7 +1975,7 @@ public final class VaultLensWorkspaceViewModel {
         container.vaultRamIndex.replaceItems(opened)
     }
 
-    // MARK: - Sync Hub Lifecycle
+    // MARK: - Sync Hub & Top-Bar Google Sign-In Lifecycle
 
     public func refreshSyncState() {
         if let loaded = try? container.accountScope.currentState() {
@@ -1491,6 +2002,18 @@ public final class VaultLensWorkspaceViewModel {
         syncConflicts = container.syncEngine.activeConflicts(profileId: activeProfileId)
     }
 
+    /// 1-tap Top-Bar Google Sign-In: automatically switches out of `Device Only` (when not under remote
+    /// emergency kill-switch), safely locks any open Sealed Vault session, and authenticates via Google.
+    public func signInWithGoogleFromTopBar(presentingViewController: UIViewController? = nil) async {
+        if isDeviceOnly && !emergencyLocalOnly {
+            setDeviceOnly(false)
+        }
+        if isVaultUnlocked {
+            lockVault()
+        }
+        await signInToSyncWithGoogle(presentingViewController: presentingViewController)
+    }
+
     public func signInToSyncWithGoogle(presentingViewController: UIViewController? = nil) async {
         guard !isDeviceOnly else {
             syncStatusMessage = "Turn off Device Only Shield before signing in to Google Sync."
@@ -1500,7 +2023,9 @@ public final class VaultLensWorkspaceViewModel {
             syncStatusMessage = "Lock your Sealed Vault before signing in to Cloud Sync."
             return
         }
-        let presenter = presentingViewController ?? SyncHubScreen.activeRootViewController()
+        let presenter = presentingViewController
+            ?? SyncHubScreen.activeRootViewController()
+            ?? (container.authProvider is GoogleAuthAdapter ? nil : UIViewController())
         guard let presenter else {
             syncStatusMessage = "No active window presenter available for Google Sign-In."
             return
@@ -1710,6 +2235,7 @@ public final class VaultLensWorkspaceViewModel {
             self.suppressDeviceOnlyObserver = true
             self.isDeviceOnly = self.container.deviceOnlyState.effectiveDeviceOnly
             self.suppressDeviceOnlyObserver = false
+            self.groundedSearchEnabled = false
             self.policyEpoch = self.container.epochStore.currentEpoch
             self.refreshSyncState()
             self.refreshComposerModes()
@@ -1759,6 +2285,9 @@ public final class VaultLensWorkspaceViewModel {
             suppressDeviceOnlyObserver = true
             isDeviceOnly = container.deviceOnlyState.effectiveDeviceOnly
             suppressDeviceOnlyObserver = false
+            if isDeviceOnly {
+                groundedSearchEnabled = false
+            }
             policyEpoch = container.epochStore.currentEpoch
             refreshComposerModes()
             settingsStatusMessage = "Refreshed Remote Config (\(updated.defaultCloudModel))."
@@ -1770,6 +2299,7 @@ public final class VaultLensWorkspaceViewModel {
     }
 
     public func switchWorkspaceProfile(_ profileId: String) throws {
+        backgroundTasks.cancelAll()
         cancelStreamingTurn()
         lockVault()
         let newEpoch = try container.epochStore.switchProfile(profileId)
@@ -1779,6 +2309,7 @@ public final class VaultLensWorkspaceViewModel {
         inMemoryMessagesByChatId.removeAll()
         selectedSourceRecord = nil
         activeNoteDraft = nil
+        attachedDocument = nil
         closeArtifactWorkspace()
         reloadAllProfileState()
         settingsStatusMessage = "Switched to workspace profile \(activeProfileId.prefix(8)) (Epoch \(policyEpoch))."
@@ -1800,6 +2331,7 @@ public final class VaultLensWorkspaceViewModel {
     }
 
     public func wipeAllLocalWorkspaceData() {
+        backgroundTasks.cancelAll()
         cancelStreamingTurn()
         container.vaultSession.lock()
         container.vaultRamIndex.clear()
@@ -1819,6 +2351,12 @@ public final class VaultLensWorkspaceViewModel {
         suppressDeviceOnlyObserver = false
         emergencyLocalOnly = false
         themePreference = .system
+        suppressCloudModelObserver = true
+        selectedCloudModelId = nil
+        suppressCloudModelObserver = false
+        suppressGroundedSearchObserver = true
+        groundedSearchEnabled = false
+        suppressGroundedSearchObserver = false
         policyEpoch = container.epochStore.currentEpoch
         activeProfileId = container.epochStore.activeProfileId
 
@@ -1831,6 +2369,7 @@ public final class VaultLensWorkspaceViewModel {
         messages = []
         draftText = ""
         attachedImage = nil
+        attachedDocument = nil
         pendingRedactionApproval = nil
         pendingResumeContext = nil
         selectedSourceRecord = nil
@@ -1838,6 +2377,7 @@ public final class VaultLensWorkspaceViewModel {
         closeArtifactWorkspace()
 
         reloadAllProfileState()
+        isSetupWizardPresented = !container.isInMemoryTesting
         settingsStatusMessage = "Wiped all local workspace data and reset to Device Only."
     }
 
@@ -1861,7 +2401,7 @@ public final class VaultLensWorkspaceViewModel {
         selectedWorkspaceArtifactId = nil
     }
 
-    // MARK: - Internal Reload & Helpers
+    // MARK: - Internal Reload, Routing & Redaction Helpers
 
     private func reloadAllProfileState() {
         _ = try? container.tierTransitionEngine.recoverPendingTransitions(profileId: activeProfileId)
@@ -1873,18 +2413,171 @@ public final class VaultLensWorkspaceViewModel {
         refreshSyncState()
         refreshComposerModes()
 
-        let persistedThreads = (try? container.database.listThreads(profileId: activeProfileId)) ?? []
-        threads = persistedThreads
-        if let first = persistedThreads.first {
-            activeChatId = first.chatId
-            if composerModes.contains(where: { $0.id == first.selectedModeId && $0.isAvailable }) {
-                selectedModeId = first.selectedModeId
+        let rawPersistedThreads = (try? container.database.listThreads(profileId: activeProfileId)) ?? []
+        var nonEmptyThreads: [ChatThreadEntity] = []
+        nonEmptyThreads.reserveCapacity(rawPersistedThreads.count)
+
+        for thread in rawPersistedThreads {
+            let persistedTurns = (try? container.database.listTurns(
+                chatId: thread.chatId,
+                profileId: activeProfileId
+            )) ?? []
+            if persistedTurns.isEmpty {
+                try? container.database.deleteThread(chatId: thread.chatId, profileId: activeProfileId)
+            } else {
+                nonEmptyThreads.append(thread)
             }
+        }
+
+        threads = nonEmptyThreads
+        if let first = nonEmptyThreads.first {
+            activeChatId = first.chatId
+            applyRestoredThreadModeIfValid(first.selectedModeId)
             loadMessages(for: first.chatId)
         } else {
             activeChatId = ""
             messages = []
         }
+    }
+
+    private func applyRestoredThreadModeIfValid(_ modeId: String) {
+        if modeId == ComposerModeOption.onlyOnDeviceId &&
+            !onDeviceAiStatus.isFoundationModelAvailable &&
+            !isDeviceOnly {
+            suppressModeObserver = true
+            selectedModeId = ComposerModeOption.preferOnDeviceId
+            suppressModeObserver = false
+            return
+        }
+
+        let mainFourModes = ComposerModeOption.mainFourSelectionOptions(
+            isDeviceOnly: isDeviceOnly,
+            isVaultUnlocked: isVaultUnlocked,
+            onDeviceStatus: onDeviceAiStatus,
+            routingSnapshot: routingSnapshot
+        )
+        let validInFiltered = composerModes.contains(where: { $0.id == modeId && $0.isAvailable })
+        let validInMainFour = mainFourModes.contains(where: { $0.id == modeId && $0.isAvailable })
+        if validInFiltered || validInMainFour {
+            suppressModeObserver = true
+            selectedModeId = modeId
+            suppressModeObserver = false
+        }
+    }
+
+    private func resolveEffectiveModeSelection() -> ResolvedModeSelection {
+        let effectiveModeId: String
+        if selectedModeId == ComposerModeOption.onlyOnDeviceId &&
+            !onDeviceAiStatus.isFoundationModelAvailable &&
+            !isDeviceOnly {
+            effectiveModeId = ComposerModeOption.preferOnDeviceId
+        } else {
+            effectiveModeId = selectedModeId
+        }
+
+        switch effectiveModeId {
+        case ComposerModeOption.preferOnDeviceId:
+            return ResolvedModeSelection(
+                requestedMode: .preferOnDevice,
+                targetModelOverride: nil,
+                groundedSearchRequested: false
+            )
+
+        case ComposerModeOption.onlyOnDeviceId:
+            return ResolvedModeSelection(
+                requestedMode: .onlyOnDevice,
+                targetModelOverride: nil,
+                groundedSearchRequested: false
+            )
+
+        case ComposerModeOption.preferInCloudId, ComposerModeOption.cloudAutoId:
+            return ResolvedModeSelection(
+                requestedMode: .preferInCloud,
+                targetModelOverride: nil,
+                groundedSearchRequested: false
+            )
+
+        case ComposerModeOption.cloudProviderId:
+            return ResolvedModeSelection(
+                requestedMode: .onlyInCloud,
+                targetModelOverride: isDeviceOnly ? nil : selectedCloudModelId,
+                groundedSearchRequested: !isDeviceOnly && groundedSearchEnabled
+            )
+
+        default:
+            if let activeOption = composerModes.first(where: { $0.id == effectiveModeId }) {
+                let modelOverride: String?
+                let groundedRequested: Bool
+                if activeOption.mode == .onlyInCloud {
+                    modelOverride = isDeviceOnly ? nil : (activeOption.targetModelOverride ?? selectedCloudModelId)
+                    groundedRequested = !isDeviceOnly && (activeOption.usesGroundedSearch || groundedSearchEnabled)
+                } else {
+                    modelOverride = isDeviceOnly ? nil : activeOption.targetModelOverride
+                    groundedRequested = !isDeviceOnly && activeOption.usesGroundedSearch
+                }
+                return ResolvedModeSelection(
+                    requestedMode: activeOption.mode,
+                    targetModelOverride: modelOverride,
+                    groundedSearchRequested: groundedRequested
+                )
+            }
+
+            return ResolvedModeSelection(
+                requestedMode: .preferOnDevice,
+                targetModelOverride: nil,
+                groundedSearchRequested: false
+            )
+        }
+    }
+
+    private func willUseCloudRoute(
+        selection: ResolvedModeSelection,
+        prompt: String,
+        hasAttachedImage: Bool
+    ) -> Bool {
+        guard !isDeviceOnly && !emergencyLocalOnly && routingSnapshot.cloudEnabled else {
+            return false
+        }
+        switch selection.requestedMode {
+        case .onlyOnDevice:
+            return false
+        case .onlyInCloud, .preferInCloud:
+            return true
+        case .preferOnDevice:
+            if selection.groundedSearchRequested || hasAttachedImage {
+                return true
+            }
+            if !onDeviceAiStatus.isFoundationModelAvailable {
+                return true
+            }
+            let classification = LocalRequestClassifier.classify(
+                prompt: prompt,
+                hasCsvContext: false,
+                vaultUnlocked: false
+            )
+            return classification.needsGroundedWebSearch && routingSnapshot.searchEnabled
+        }
+    }
+
+    private static func promptContainsSensitivePiiOrSecrets(_ prompt: String) -> Bool {
+        let probe = RedactionEngine.redact(prompt)
+        return probe.redactions.contains { span in
+            span.category == "SECRET" ||
+                span.category == "EMAIL" ||
+                span.category == "PHONE" ||
+                span.category == "ID" ||
+                span.category == "REDACTED"
+        }
+    }
+
+    private static func normalizeCloudModelId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != CloudModelChoiceItem.defaultCloudId,
+              CloudModelAllowlist.isAllowed(trimmed) else {
+            return nil
+        }
+        return trimmed
     }
 
     public static func vaultEnvelopeSettingKey(for profileId: String) -> String {
