@@ -50,6 +50,8 @@
 	<string>VaultLens uses speech recognition to transcribe voice prompts locally.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>VaultLens lets you attach photos for multimodal analysis or local Vision OCR.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>VaultLens uses the camera when you choose Take Photo to capture documents or images for local OCR or multimodal analysis.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

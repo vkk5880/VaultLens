@@ -29,10 +29,6 @@ targets:
         buildPhase: resources
       - path: Config/RemoteConfigDefaults.plist
         buildPhase: resources
-    info:
-      path: App/Info.plist
-    entitlements:
-      path: Config/VaultLens.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vaultlens.ios
@@ -130,6 +126,3 @@ schemes:
           isEnabled: true
       targets:
         - VaultLensAppTests
-        - VaultLensKit/VaultLensCryptoTests
-        - VaultLensKit/VaultLensCoreTests
-        - VaultLensKit/VaultLensUITests

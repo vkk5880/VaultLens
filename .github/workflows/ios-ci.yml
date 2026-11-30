@@ -101,11 +101,24 @@ jobs:
             -resultBundlePath "$RUNNER_TEMP/VaultLensTestResults.xcresult" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO
+          (
+            cd Packages/VaultLensKit
+            xcodebuild test \
+              -scheme VaultLensKit-Package \
+              -destination "platform=iOS Simulator,$SIM_DEST" \
+              -clonedSourcePackagesDirPath "$HOME/Library/Developer/Xcode/DerivedData/SourcePackages" \
+              -derivedDataPath "$RUNNER_TEMP/DerivedDataKit" \
+              -resultBundlePath "$RUNNER_TEMP/VaultLensKitTestResults.xcresult" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO
+          )
 
       - name: Upload Test Result Bundle
         if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.mode == 'build_and_test' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ios-xcresult
-          path: ${{ runner.temp }}/VaultLensTestResults.xcresult
+          path: |
+            ${{ runner.temp }}/VaultLensTestResults.xcresult
+            ${{ runner.temp }}/VaultLensKitTestResults.xcresult
           if-no-files-found: ignore
