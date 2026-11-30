@@ -260,16 +260,22 @@ final class WorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(ingestedCsv.kind, .dataset)
         XCTAssertEqual(viewModel.normalRecords.count, 1)
 
-        // Create Thread 1 and send an analytical prompt offline
+        // Create Thread 1 (deferred lazy draft) and verify no empty thread is persisted before sendMessage()
         let firstChatId = viewModel.createNewChat()
         XCTAssertEqual(viewModel.activeChatId, firstChatId)
-        XCTAssertEqual(viewModel.threads.count, 1)
+        XCTAssertTrue(viewModel.messages.isEmpty)
+        XCTAssertTrue(viewModel.threads.isEmpty)
+        XCTAssertNil(
+            try container.database.getThread(chatId: firstChatId, profileId: viewModel.activeProfileId)
+        )
 
         viewModel.draftText = "Analyze total Spend and breakdown in q4_department_spend.csv"
         viewModel.sendMessage()
         try await waitForStreamingIdle(viewModel)
 
         XCTAssertEqual(cloudTransport.callCount, 0)
+        XCTAssertEqual(viewModel.threads.count, 1)
+        XCTAssertEqual(viewModel.threads.first?.chatId, firstChatId)
         XCTAssertEqual(viewModel.messages.count, 2)
         XCTAssertTrue(viewModel.messages[0].isUser)
         XCTAssertFalse(viewModel.messages[1].isUser)
@@ -288,19 +294,26 @@ final class WorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(persistedTurns[1].sequenceIndex, 1)
         XCTAssertTrue(persistedTurns[1].markdownBody.contains("200.00"))
 
-        // Create Thread 2, verify clean message state, then switch back to Thread 1
+        // Open an unused Thread 2 without sending a prompt: empty chat session MUST NOT be saved
         let secondChatId = viewModel.createNewChat()
+        XCTAssertNotEqual(secondChatId, firstChatId)
         XCTAssertEqual(viewModel.activeChatId, secondChatId)
         XCTAssertTrue(viewModel.messages.isEmpty)
-        XCTAssertEqual(viewModel.threads.count, 2)
+        XCTAssertEqual(viewModel.threads.count, 1)
+        XCTAssertFalse(viewModel.threads.contains(where: { $0.chatId == secondChatId }))
+        XCTAssertNil(
+            try container.database.getThread(chatId: secondChatId, profileId: viewModel.activeProfileId)
+        )
 
         viewModel.selectChat(firstChatId)
         XCTAssertEqual(viewModel.activeChatId, firstChatId)
         XCTAssertEqual(viewModel.messages.count, 2)
 
-        // Instantiate a fresh ViewModel over the same SQLite database to verify cold reload of persisted threads/turns
+        // Instantiate a fresh ViewModel over the same SQLite database to verify cold reload omits empty Thread 2
         let reloadedViewModel = VaultLensWorkspaceViewModel(container: container)
-        XCTAssertEqual(reloadedViewModel.threads.count, 2)
+        XCTAssertEqual(reloadedViewModel.threads.count, 1)
+        XCTAssertEqual(reloadedViewModel.threads.map(\.chatId), [firstChatId])
+        XCTAssertFalse(reloadedViewModel.threads.contains(where: { $0.chatId == secondChatId }))
         reloadedViewModel.selectChat(firstChatId)
         XCTAssertEqual(reloadedViewModel.messages.count, 2)
         XCTAssertTrue(reloadedViewModel.messages[1].markdownBody.contains("200.00"))
@@ -560,5 +573,123 @@ final class WorkspaceViewModelTests: XCTestCase {
         XCTAssertEqual(VaultLensAdaptiveShell.resolveLayoutMode(for: .compact), .compactTabBar)
         XCTAssertEqual(VaultLensAdaptiveShell.resolveLayoutMode(for: nil), .compactTabBar)
         XCTAssertEqual(VaultLensAdaptiveShell.resolveLayoutMode(for: .regular), .regularSplitView)
+    }
+
+    // MARK: - 5. Four-Provider Routing Options & Full Gemini 3/4 Cloud Model Catalog
+
+    func testMainFourProviderOptionsDisablesOnDeviceWhenBuiltInAiUnavailableAndExposesCloudCatalog() throws {
+        // 1. When Hybrid Online (isDeviceOnly == false) and built-in Apple Intelligence hardware is unavailable,
+        //    mainFourSelectionOptions disables Only On-Device while keeping Auto, Prefer Cloud, and Cloud enabled.
+        let mainFourUnavailable = ComposerModeOption.mainFourSelectionOptions(
+            isDeviceOnly: false,
+            isVaultUnlocked: false,
+            onDeviceStatus: .unavailableHardware,
+            routingSnapshot: .defaultSnapshot
+        )
+        XCTAssertEqual(
+            mainFourUnavailable.map(\.id),
+            [
+                ComposerModeOption.preferOnDeviceId,
+                ComposerModeOption.onlyOnDeviceId,
+                ComposerModeOption.preferInCloudId,
+                ComposerModeOption.cloudProviderId,
+            ]
+        )
+
+        let autoChoice = try XCTUnwrap(
+            mainFourUnavailable.first(where: { $0.id == ComposerModeOption.preferOnDeviceId })
+        )
+        XCTAssertEqual(autoChoice.title, "Auto")
+        XCTAssertEqual(autoChoice.mode, .preferOnDevice)
+        XCTAssertTrue(autoChoice.isAvailable)
+        XCTAssertNil(autoChoice.unavailableReason)
+
+        let onDeviceChoice = try XCTUnwrap(
+            mainFourUnavailable.first(where: { $0.id == ComposerModeOption.onlyOnDeviceId })
+        )
+        XCTAssertEqual(onDeviceChoice.title, "On-Device")
+        XCTAssertEqual(onDeviceChoice.mode, .onlyOnDevice)
+        XCTAssertFalse(onDeviceChoice.isAvailable)
+        XCTAssertNotNil(onDeviceChoice.unavailableReason)
+
+        let preferCloudChoice = try XCTUnwrap(
+            mainFourUnavailable.first(where: { $0.id == ComposerModeOption.preferInCloudId })
+        )
+        XCTAssertEqual(preferCloudChoice.title, "Prefer Cloud")
+        XCTAssertEqual(preferCloudChoice.mode, .preferInCloud)
+        XCTAssertTrue(preferCloudChoice.requiresCloud)
+        XCTAssertTrue(preferCloudChoice.isAvailable)
+
+        let cloudChoice = try XCTUnwrap(
+            mainFourUnavailable.first(where: { $0.id == ComposerModeOption.cloudProviderId })
+        )
+        XCTAssertEqual(cloudChoice.title, "Cloud")
+        XCTAssertEqual(cloudChoice.mode, .onlyInCloud)
+        XCTAssertTrue(cloudChoice.requiresCloud)
+        XCTAssertTrue(cloudChoice.isAvailable)
+
+        // When Apple Intelligence FoundationModels IS available, On-Device becomes selectable
+        let mainFourReady = ComposerModeOption.mainFourSelectionOptions(
+            isDeviceOnly: false,
+            isVaultUnlocked: false,
+            onDeviceStatus: .available,
+            routingSnapshot: .defaultSnapshot
+        )
+        let readyOnDevice = try XCTUnwrap(
+            mainFourReady.first(where: { $0.id == ComposerModeOption.onlyOnDeviceId })
+        )
+        XCTAssertTrue(readyOnDevice.isAvailable)
+        XCTAssertNil(readyOnDevice.unavailableReason)
+
+        // 2. Verify privacyFilteredOptions marks onlyOnDeviceId unavailable when onDeviceStatus != .available,
+        //    while keeping all 5 cloud mode IDs enabled.
+        let filteredOnline = ComposerModeOption.privacyFilteredOptions(
+            isDeviceOnly: false,
+            isVaultUnlocked: false,
+            onDeviceStatus: .localDeterministicFallback,
+            routingSnapshot: .defaultSnapshot
+        )
+        let filteredOnDevice = try XCTUnwrap(
+            filteredOnline.first(where: { $0.id == ComposerModeOption.onlyOnDeviceId })
+        )
+        XCTAssertFalse(filteredOnDevice.isAvailable)
+
+        let enabledCloudIds = Set(
+            filteredOnline.filter { $0.requiresCloud && $0.isAvailable }.map(\.id)
+        )
+        XCTAssertEqual(
+            enabledCloudIds,
+            [
+                ComposerModeOption.cloudAutoId,
+                ComposerModeOption.gemini4NeonId,
+                ComposerModeOption.gemini4CarbonId,
+                ComposerModeOption.gemini3FlashId,
+                ComposerModeOption.groundedGoogleSearchId,
+            ]
+        )
+
+        // 3. Verify CloudModelChoiceItem.allModelsCatalog() exposes Default + all 9 Gemini 3/4 models.
+        let catalog = CloudModelChoiceItem.allModelsCatalog()
+        XCTAssertEqual(catalog.count, 10)
+        XCTAssertEqual(catalog.first?.id, CloudModelChoiceItem.defaultCloudId)
+        XCTAssertNil(catalog.first?.modelId)
+
+        let explicitModels = catalog.dropFirst().compactMap(\.modelId)
+        XCTAssertEqual(explicitModels.count, 9)
+        XCTAssertEqual(explicitModels, CloudModelAllowlist.allowedModels)
+        XCTAssertEqual(
+            explicitModels,
+            [
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-4-argon",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3-flash-preview",
+                "gemini-3.1-pro-preview",
+                "gemini-3.1-flash-lite-preview",
+            ]
+        )
     }
 }

@@ -771,4 +771,299 @@ final class HybridAIOrchestratorTests: XCTestCase {
         XCTAssertFalse(cloudResponse.trace.deviceOnlyActive)
         XCTAssertGreaterThanOrEqual(cloudResponse.trace.redactionCount, 2)
     }
+
+    // MARK: - 5. SmartTitleGenerator Fast Title Sanitization
+
+    func testSmartTitleGeneratorDeriveFastTitleStripsConversationalFillerAndMarkdown() {
+        let markdownAndFiller = "### Can you please summarize **Q4 Cloud Spend** and `[Infra KPIs](https://example.com)`?"
+        XCTAssertEqual(
+            SmartTitleGenerator.deriveFastTitle(from: markdownAndFiller),
+            "Q4 Cloud Spend and Infra KPIs"
+        )
+
+        let codeAndCompoundFiller = "Could you please explain `vaultlens-rich-v1` ~~legacy~~ **Decimal** chart binding?"
+        XCTAssertEqual(
+            SmartTitleGenerator.deriveFastTitle(from: codeAndCompoundFiller),
+            "Vaultlens-rich-v1 legacy Decimal chart binding"
+        )
+
+        let questionFiller = "> What are the key takeaways from **Project Orion** launch notes?"
+        XCTAssertEqual(
+            SmartTitleGenerator.deriveFastTitle(from: questionFiller),
+            "The key takeaways from Project Orion"
+        )
+
+        // Blank, punctuation-only, or filler-only inputs safely return defaultFallbackTitle ("New Chat")
+        XCTAssertEqual(
+            SmartTitleGenerator.deriveFastTitle(from: "   ???   "),
+            SmartTitleGenerator.defaultFallbackTitle
+        )
+        XCTAssertEqual(
+            SmartTitleGenerator.deriveFastTitle(from: "Can you please summarize?"),
+            SmartTitleGenerator.defaultFallbackTitle
+        )
+    }
+
+    // MARK: - 6. Tiered ScopedRetrieval Isolation (Local All-Access vs Cloud-Eligible vs Protected-Only)
+
+    func testScopedRetrievalRetrieveTieredGrantsLocalAllAccessWhileIsolatingProtectedNotesFromCloud() throws {
+        let db = try VaultLensDatabase(path: ":memory:")
+        defer { db.close() }
+
+        let timestamp = "2026-11-30T08:00:00.000Z"
+        let approvedNoteId = "77777777-7777-4777-8777-777777777771"
+        let neverNoteId = "77777777-7777-4777-8777-777777777772"
+        let vaultNoteId = "77777777-7777-4777-8777-777777777773"
+        let vaultKeyId = "77777777-7777-4777-8777-777777777779"
+
+        // 1. Normal note with .approvedCloud egress
+        try db.upsertNormalRecord(
+            NormalRecordEntity(
+                id: approvedNoteId,
+                profileId: Self.profileId,
+                revision: 1,
+                kind: .note,
+                title: "Orion Public Architecture Overview",
+                markdownBody: "Orion service mesh public routing topology ORION_CLOUD_OK_101.",
+                tags: ["orion"],
+                storageTier: .normal,
+                egressPolicy: .approvedCloud,
+                syncPolicy: .ciphertextOptIn,
+                policyVersion: 1,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            )
+        )
+
+        // 2. Normal note with .never egress (Local-Only protected)
+        try db.upsertNormalRecord(
+            NormalRecordEntity(
+                id: neverNoteId,
+                profileId: Self.profileId,
+                revision: 1,
+                kind: .note,
+                title: "Orion Internal Incident Postmortem",
+                markdownBody: "Confidential root cause ORION_NEVER_PROTECTED_202 for Orion cluster.",
+                tags: ["orion"],
+                storageTier: .normal,
+                egressPolicy: .never,
+                syncPolicy: .never,
+                policyVersion: 1,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            )
+        )
+
+        // 3. Unlocked Sealed Vault note in VaultRamSearchIndex
+        let ramIndex = VaultRamSearchIndex()
+        ramIndex.upsert(
+            VaultUnlockedItem(
+                id: vaultNoteId,
+                profileId: Self.profileId,
+                revision: 1,
+                kind: .note,
+                title: "Orion Sealed Acquisition Term Sheet",
+                secretOrBody: "Sealed board ceiling ORION_VAULT_PROTECTED_303 for Orion deal.",
+                tags: ["orion"],
+                createdAt: timestamp,
+                updatedAt: timestamp
+            )
+        )
+
+        let retrieval = ScopedRetrieval(
+            database: db,
+            ftsIndex: NormalFtsIndex(database: db),
+            vaultRamIndex: ramIndex,
+            vaultSession: .init(initialLockEpoch: 0)
+        )
+        try retrieval.vaultSession.unlockWithRawDek(
+            dek: Data(repeating: 0x5A, count: 32),
+            keyId: vaultKeyId,
+            namespace: Self.profileId
+        )
+        XCTAssertTrue(retrieval.vaultSession.isUnlocked)
+
+        let tiered = try retrieval.retrieveTiered(
+            query: "Orion",
+            profileId: Self.profileId,
+            includeVault: true,
+            limit: 10
+        )
+
+        // Local AI receives full workspace context (.approvedCloud + .never + unlocked .vault)
+        XCTAssertEqual(
+            Set(tiered.allLocalSnippets.map(\.recordId)),
+            [approvedNoteId, neverNoteId, vaultNoteId]
+        )
+
+        // Cloud-eligible snippets strictly contain ONLY .approvedCloud Normal records
+        XCTAssertEqual(tiered.cloudEligibleSnippets.map(\.recordId), [approvedNoteId])
+
+        // Protected-only snippets strictly isolate .never and unlocked .vault records
+        XCTAssertEqual(
+            Set(tiered.protectedOnlySnippets.map(\.recordId)),
+            [neverNoteId, vaultNoteId]
+        )
+        XCTAssertFalse(tiered.protectedOnlySnippets.contains(where: { $0.recordId == approvedNoteId }))
+
+        // Once Vault locks, Vault RAM snippets are evicted immediately while .never remains protected-only
+        retrieval.vaultSession.lock()
+        let tieredAfterLock = try retrieval.retrieveTiered(
+            query: "Orion",
+            profileId: Self.profileId,
+            includeVault: true,
+            limit: 10
+        )
+        XCTAssertEqual(
+            Set(tieredAfterLock.allLocalSnippets.map(\.recordId)),
+            [approvedNoteId, neverNoteId]
+        )
+        XCTAssertEqual(tieredAfterLock.cloudEligibleSnippets.map(\.recordId), [approvedNoteId])
+        XCTAssertEqual(tieredAfterLock.protectedOnlySnippets.map(\.recordId), [neverNoteId])
+    }
+
+    // MARK: - 7. Auto Cloud Fallback When On-Device Unavailable & Protected-Only Redaction Gate
+
+    func testAutoRouteFallsBackToCloudWhenOnDeviceUnavailableAndOrchestratorGatesOnlyProtectedContent() async throws {
+        // 1. RoutePolicyEngine.resolveDetailed routes .preferOnDevice ("Auto") directly to .firebaseCloud
+        //    when onDeviceStatus != .available and !isDeviceOnly.
+        let autoWhenHardwareUnavailable = RoutePolicyEngine.resolveDetailed(
+            requestedMode: .preferOnDevice,
+            isDeviceOnly: false,
+            vaultUnlocked: false,
+            remoteSnapshot: .defaultSnapshot,
+            onDeviceStatus: .unavailableHardware
+        )
+        XCTAssertEqual(
+            autoWhenHardwareUnavailable.route,
+            .firebaseCloud(modelName: CloudModelAllowlist.defaultPrimaryModel)
+        )
+        XCTAssertEqual(
+            autoWhenHardwareUnavailable.fallbackReason,
+            "on_device_model_unavailable_cloud_fallback"
+        )
+
+        // Contrast: when Apple Intelligence IS available, Auto stays on-device first
+        let autoWhenAvailable = RoutePolicyEngine.resolveDetailed(
+            requestedMode: .preferOnDevice,
+            isDeviceOnly: false,
+            vaultUnlocked: false,
+            remoteSnapshot: .defaultSnapshot,
+            onDeviceStatus: .available
+        )
+        XCTAssertEqual(autoWhenAvailable.route, .onDeviceLocal)
+        XCTAssertNil(autoWhenAvailable.fallbackReason)
+
+        // 2. HybridChatOrchestrator emits .requiresRedactionApproval when requiresProtectedRedactionReview == true,
+        //    while streaming directly without confirmation when skipPromptRedactionConfirmation == true on normal cloud-allowed content.
+        let db = try VaultLensDatabase(path: ":memory:")
+        defer { db.close() }
+
+        let timestamp = "2026-11-30T08:15:00.000Z"
+        let approvedRecordId = "88888888-8888-4888-8888-888888888881"
+        try db.upsertNormalRecord(
+            NormalRecordEntity(
+                id: approvedRecordId,
+                profileId: Self.profileId,
+                revision: 1,
+                kind: .note,
+                title: "Zephyr Cloud Release Checklist",
+                markdownBody: "Zephyr public rollout readiness verified ZEPHYR_CLOUD_ALLOWED_601.",
+                tags: ["zephyr"],
+                storageTier: .normal,
+                egressPolicy: .approvedCloud,
+                syncPolicy: .ciphertextOptIn,
+                policyVersion: 1,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            )
+        )
+
+        let suiteName = "com.vaultlens.tests.orchestrator.autoroute.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let deviceOnlyState = DeviceOnlyState(isDeviceOnly: false, emergencyLocalOnly: false, userDefaults: defaults)
+        let epochStore = PolicyEpochStore(initialEpoch: 1, activeProfileId: Self.profileId, userDefaults: defaults)
+        let broker = NetworkAdmissionBroker(deviceOnlyState: deviceOnlyState, epochStore: epochStore)
+        let retrieval = ScopedRetrieval(
+            database: db,
+            ftsIndex: NormalFtsIndex(database: db),
+            vaultRamIndex: VaultRamSearchIndex(),
+            vaultSession: .init(initialLockEpoch: 0)
+        )
+
+        let mockTransport = MockCloudTransportClient(responseText: "Zephyr release summary ready.")
+        let orchestrator = HybridChatOrchestrator(
+            database: db,
+            retrieval: retrieval,
+            broker: broker,
+            deviceOnlyState: deviceOnlyState,
+            epochStore: epochStore,
+            onDeviceManager: OnDeviceFoundationModelManager(statusOverride: { .unavailableHardware }),
+            cloudTransport: mockTransport,
+            nowElapsedMsProvider: { 3_000 }
+        )
+
+        // Step A: Protected content review required -> MUST pause with .requiresRedactionApproval and 0 cloud calls
+        let protectedRequest = ChatTurnRequest(
+            profileId: Self.profileId,
+            userPrompt: "Summarize the Zephyr rollout plan.",
+            requestedMode: .preferOnDevice,
+            vaultUnlocked: true,
+            humanConfirmedCloudSend: false,
+            requiresProtectedRedactionReview: true,
+            protectedContextForRedaction: "Escalation owner lead@vaultlens.io with token api_key=sk-live-1234567890abcdef"
+        )
+
+        var protectedRedaction: RedactionResult?
+        for await update in orchestrator.streamTurn(protectedRequest) {
+            if case .requiresRedactionApproval(let result) = update {
+                protectedRedaction = result
+            } else if case .completed = update {
+                XCTFail("Protected redaction review turn must not complete before user confirmation")
+            }
+        }
+
+        let capturedProtectedRedaction = try XCTUnwrap(protectedRedaction)
+        XCTAssertTrue(capturedProtectedRedaction.sanitizedText.contains("[EMAIL_1]"))
+        XCTAssertTrue(capturedProtectedRedaction.sanitizedText.contains("[SECRET_1]"))
+        XCTAssertFalse(capturedProtectedRedaction.sanitizedText.contains("lead@vaultlens.io"))
+        XCTAssertEqual(mockTransport.callCount, 0)
+
+        // Step B: Normal cloud-allowed content with skipPromptRedactionConfirmation == true
+        //         streams directly via Auto -> Firebase Cloud without prompting for redaction confirmation!
+        let directCloudRequest = ChatTurnRequest(
+            profileId: Self.profileId,
+            userPrompt: "Summarize our Zephyr release checklist notes and mention ops@vaultlens.io.",
+            requestedMode: .preferOnDevice,
+            vaultUnlocked: false,
+            humanConfirmedCloudSend: false,
+            requiresProtectedRedactionReview: false,
+            skipPromptRedactionConfirmation: true
+        )
+
+        var sawRedactionPrompt = false
+        var completedDirectResponse: ChatOrchestratorResponse?
+        for await update in orchestrator.streamTurn(directCloudRequest) {
+            switch update {
+            case .requiresRedactionApproval:
+                sawRedactionPrompt = true
+            case .completed(let response):
+                completedDirectResponse = response
+            default:
+                break
+            }
+        }
+
+        XCTAssertFalse(sawRedactionPrompt)
+        let directResponse = try XCTUnwrap(completedDirectResponse)
+        XCTAssertEqual(mockTransport.callCount, 1)
+        XCTAssertEqual(directResponse.observedSource, .inCloud)
+        XCTAssertEqual(directResponse.evidenceSnippets.map(\.recordId), [approvedRecordId])
+        XCTAssertEqual(
+            directResponse.trace.routeFallbackReason,
+            "on_device_model_unavailable_cloud_fallback"
+        )
+    }
 }
