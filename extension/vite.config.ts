@@ -13,6 +13,7 @@ export function extensionMv3WebBridgePlugin(
 ): Plugin {
   const contextBarrierShim = resolve(sourceExtensionDir, 'src/host/extension-context-barrier.ts');
   const sessionAuthShim = resolve(sourceExtensionDir, 'src/host/extension-session-auth.ts');
+  const appCheckShim = resolve(sourceExtensionDir, 'src/host/extension-app-check.ts');
   const cloudHybridShim = resolve(sourceExtensionDir, 'src/host/firebase-ai-hybrid.ts');
   const extensionAuthHelper = resolve(sourceExtensionDir, 'src/host/extension-auth.ts');
 
@@ -21,6 +22,7 @@ export function extensionMv3WebBridgePlugin(
   const targetReadiness = stripExt(resolve(sourceWebDir, 'sw/readiness'));
   const targetSessionServices = stripExt(resolve(sourceWebDir, 'firebase/session-services'));
   const targetFirebaseAuth = stripExt(resolve(sourceWebDir, 'firebase/auth'));
+  const targetAppCheck = stripExt(resolve(sourceWebDir, 'firebase/app-check'));
   const targetCloudAdapter = stripExt(resolve(sourceWebDir, 'core/ai/adapters/cloud'));
 
   return {
@@ -55,6 +57,9 @@ export function extensionMv3WebBridgePlugin(
           return null;
         }
         return sessionAuthShim;
+      }
+      if (resolvedCandidate === targetAppCheck) {
+        return cleanImporter === stripExt(appCheckShim) ? null : appCheckShim;
       }
       if (resolvedCandidate === targetCloudAdapter) {
         return cleanImporter === stripExt(cloudHybridShim) ? null : cloudHybridShim;

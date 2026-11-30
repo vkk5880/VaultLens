@@ -1,5 +1,6 @@
 import type { FirebaseApp } from 'firebase/app';
 import { bootstrapFirebase } from '@web/firebase/bootstrap';
+import { clearExtensionAppCheckCacheForApp, ensureExtensionAppCheck } from './extension-app-check';
 import { resolveExtensionHostPolicy } from './extension-policy';
 import type { ExtensionHostPolicy } from './extension-policy';
 
@@ -85,6 +86,7 @@ export function createExtensionFirebaseHost(
       throw new Error('POLICY_DENIED');
     }
 
+    await ensureExtensionAppCheck(candidateApp).catch(() => null);
     activeApp = candidateApp;
     return candidateApp;
   }
@@ -101,6 +103,7 @@ export function createExtensionFirebaseHost(
     pendingApp = null;
     if (appToDelete) {
       retiredApps.add(appToDelete);
+      clearExtensionAppCheckCacheForApp(appToDelete);
     }
 
     teardownPromise = (async () => {

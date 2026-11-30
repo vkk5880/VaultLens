@@ -32,6 +32,7 @@ import { calculate } from '@web/core/tools/query-builder';
 import type { FirebaseOnlineController } from '@web/firebase/online-controller';
 import type { ServiceRegistry } from '@web/firebase/service-registry';
 import type { ExtensionFirebaseHost } from './firebase-host';
+import { ensureExtensionAppCheck } from './extension-app-check';
 
 export const DEFAULT_EXTENSION_HYBRID_MODEL = 'gemini-3.5-flash-lite';
 
@@ -460,6 +461,7 @@ export function createExtensionHybridAiEngine(
       return options.aiFactory(options.firebaseHost);
     }
     const app = await options.firebaseHost.acquireOnlineApp();
+    await ensureExtensionAppCheck(app).catch(() => null);
     return createFirebaseAI(app);
   }
 

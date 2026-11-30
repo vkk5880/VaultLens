@@ -10,6 +10,12 @@ import { openKnowledgeDb } from '@web/core/storage/db';
 import { readEpoch } from '@web/core/storage/transactions';
 import { ServiceRegistry } from '@web/firebase/service-registry';
 import {
+  clearExtensionAppCheckDebugToken,
+  ensureExtensionAppCheck,
+  getExtensionAppCheckDebugToken,
+  setExtensionAppCheckDebugToken,
+} from '../../src/host/extension-app-check';
+import {
   readShellStatus,
   strictShellBarrier,
 } from '../../src/host/extension-context-barrier';
@@ -563,6 +569,48 @@ describe('EXT06.01 — Unblocked MV3 Features & Complete Firebase AI Logic SDK H
         root.unmount();
       });
       container.remove();
+    }
+  });
+
+  it('exchanges a runtime session App Check debug token via MV3 CustomProvider without bundling secrets', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ token: 'appcheck.jwt.demo', ttl: '3600s' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const { deleteApp, initializeApp } = await import('firebase/app');
+    const mockApp = initializeApp(
+      {
+        projectId: 'demo-vaultlens',
+        appId: '1:123456789012:web:0000000000000000000000',
+        apiKey: 'AIzaTestKey',
+      },
+      'ext-app-check-test',
+    );
+
+    try {
+      await clearExtensionAppCheckDebugToken();
+      expect(await getExtensionAppCheckDebugToken()).toBe('');
+
+      expect(await ensureExtensionAppCheck(mockApp)).toBeNull();
+
+      await setExtensionAppCheckDebugToken('00000000-0000-4000-8000-000000000001');
+      expect(await getExtensionAppCheckDebugToken()).toBe('00000000-0000-4000-8000-000000000001');
+
+      const appCheck = await ensureExtensionAppCheck(mockApp);
+      expect(appCheck).not.toBeNull();
+
+      const { getToken } = await import('firebase/app-check');
+      const result = await getToken(appCheck!);
+      expect(result.token).toBe('appcheck.jwt.demo');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(String(fetchSpy.mock.calls[0]?.[0])).toContain(':exchangeDebugToken?key=AIzaTestKey');
+    } finally {
+      await clearExtensionAppCheckDebugToken();
+      await deleteApp(mockApp).catch(() => undefined);
+      fetchSpy.mockRestore();
     }
   });
 });

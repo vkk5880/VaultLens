@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { UiButton, UiIcon } from '@web/components/UiButton';
+import {
+  clearExtensionAppCheckDebugToken,
+  getExtensionAppCheckDebugToken,
+  setExtensionAppCheckDebugToken,
+} from '../host/extension-app-check';
 import type {
   ExtensionHybridAiEngine,
   ExtensionHybridMode,
@@ -61,10 +66,24 @@ export function ExtensionHybridAiPanel({
   const [structured, setStructured] = useState<StructuredTakeawaysResult | null>(null);
   const [tokenCount, setTokenCount] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string>('');
+  const [appCheckInput, setAppCheckInput] = useState<string>('');
+  const [appCheckReady, setAppCheckReady] = useState<boolean>(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const prevLockEpochRef = useRef<number>(lockEpoch);
+
+  useEffect(() => {
+    let active = true;
+    void getExtensionAppCheckDebugToken().then(token => {
+      if (active && token) {
+        setAppCheckReady(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof seedPrompt === 'string' && seedPrompt.trim().length > 0) {
@@ -85,6 +104,7 @@ export function ExtensionHybridAiPanel({
       setStructured(null);
       setTokenCount(null);
       setErrorMessage('');
+      setAppCheckInput('');
       setMediaFiles([]);
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
@@ -297,6 +317,59 @@ export function ExtensionHybridAiPanel({
                   </option>
                 ))}
               </select>
+            </label>
+          </div>
+
+          <div className="vl-ext-hybrid-controls">
+            <label className="vl-ext-hybrid-field" htmlFor="ext-appcheck-token-input">
+              <span>
+                App Check Debug Token (session-only ·{' '}
+                <strong data-testid="ext-appcheck-status">
+                  {appCheckReady ? 'Ready' : 'Not set'}
+                </strong>
+                )
+              </span>
+              <div className="vl-ext-hybrid-actions">
+                <input
+                  id="ext-appcheck-token-input"
+                  data-testid="ext-appcheck-token-input"
+                  type="password"
+                  autoComplete="off"
+                  className="vl-ext-hybrid-select"
+                  placeholder="Paste Firebase App Check debug UUID..."
+                  value={appCheckInput}
+                  disabled={busy}
+                  onChange={e => setAppCheckInput(e.target.value)}
+                />
+                <UiButton
+                  variant="outline"
+                  data-testid="ext-appcheck-save-btn"
+                  disabled={busy || !appCheckInput.trim()}
+                  onClick={() => {
+                    void setExtensionAppCheckDebugToken(appCheckInput).then(() => {
+                      setAppCheckReady(true);
+                      setAppCheckInput('');
+                    });
+                  }}
+                >
+                  Apply
+                </UiButton>
+                {appCheckReady ? (
+                  <UiButton
+                    variant="outline"
+                    data-testid="ext-appcheck-clear-btn"
+                    disabled={busy}
+                    onClick={() => {
+                      void clearExtensionAppCheckDebugToken().then(() => {
+                        setAppCheckReady(false);
+                        setAppCheckInput('');
+                      });
+                    }}
+                  >
+                    Clear
+                  </UiButton>
+                ) : null}
+              </div>
             </label>
           </div>
 
