@@ -22,6 +22,7 @@ import type {DeviceHost} from './device-host';
 import {loadConfigSnapshot} from '../policy/config-controller';
 import {DEFAULT_CONFIG,effectiveConfig} from '../policy/config-snapshot';
 import {configKilled} from '../policy/config-kill';
+import {isValidServerModelId,readServerCloudModels} from '../policy/server-models-and-privacy';
 import {readEpoch} from '../storage/transactions';
 import {publicQuestion,RedactionReviewSession} from './redaction';
 import {InferenceBudget} from './budget';
@@ -134,8 +135,8 @@ export class CloudWorkspace{
   return new KnowledgeRepository(this.db,{
    current:c=>c===p.context&&this.live(p),
    allows:(c,m,op,effective)=>c===p.context&&op==='read'&&m.kind!=='secret'&&m.state==='active'&&
-    m.policy.storage==='NORMAL'&&m.policy.egress!=='NEVER'&&
-    effective.storage==='NORMAL'&&effective.egress!=='NEVER'&&
+    m.policy.storage==='NORMAL'&&m.policy.egress==='APPROVED_CLOUD'&&
+    effective.storage==='NORMAL'&&effective.egress==='APPROVED_CLOUD'&&
     authorizeResolved(c,{fence:p.binding.fence,scope:{
      strict:'ONLINE_ALLOWED',vaultUnlocked:false,chatLocalOnly:false,humanConfirmed:false,
      publicReviewed:true,capabilityVerified:true,ciphertextVerified:false,ciphertextOptIn:false,
@@ -153,7 +154,7 @@ export class CloudWorkspace{
   for(const row of scanned.records){
    const meta=row.metadata;
    if(meta.id===p.thread||meta.kind==='secret'||meta.state!=='active'||
-    meta.policy.storage!=='NORMAL'||meta.policy.egress==='NEVER')continue;
+    meta.policy.storage!=='NORMAL'||meta.policy.egress!=='APPROVED_CLOUD')continue;
    const norm=normalizedSourceText(row,{});
    if(norm===null||!norm.trim())continue;
    const haystack=approvedRecordSearchHaystack(row,norm);
@@ -224,7 +225,7 @@ export class CloudWorkspace{
     const row=await repo.read(p.context,ref.id);
     if(!row||row.metadata.kind==='secret'||row.metadata.state!=='active'||
      row.metadata.revision!==ref.revision||row.metadata.policy.version!==ref.policyVersion||
-     row.metadata.policy.storage!=='NORMAL'||row.metadata.policy.egress==='NEVER'||
+     row.metadata.policy.storage!=='NORMAL'||row.metadata.policy.egress!=='APPROVED_CLOUD'||
      !validateSourceLocator(row,ref))return null;
     const text=normalizedSourceText(row,ref);
     if(text===null||(ref.offsets?text.slice(ref.offsets.start,ref.offsets.end):text)!==payload.snippets[i])return null;
@@ -278,12 +279,13 @@ export class CloudWorkspace{
  private async resolveCloudModel(configVersion?:number,preferredModel?:string):Promise<{model:string;snapshot:Awaited<ReturnType<typeof loadConfigSnapshot>>;killed:boolean}>{
   const killed=await configKilled(this.db);
   if(killed||!this.release.current()||!this.release.providerTerms()||this.release.models.length===0)throw new Error('MODEL_UNAVAILABLE');
-  const trimmedPreferred=typeof preferredModel==='string'?preferredModel.trim():'';
-  const validPreferredSlug=/^[a-z0-9._-]{3,64}$/.test(trimmedPreferred);
-  const canUsePreferred=trimmedPreferred.length>0&&
-   (this.release.models.includes(trimmedPreferred)||validPreferredSlug)&&
-   !this.circuit.blocked(this.release.project,this.release.backend,trimmedPreferred)&&
+  const canUseModel=(candidate:string)=>
+   candidate.length>0&&
+   (this.release.models.includes(candidate)||isValidServerModelId(candidate))&&
+   !this.circuit.blocked(this.release.project,this.release.backend,candidate)&&
    !killed&&this.release.current()&&this.release.providerTerms();
+  const trimmedPreferred=typeof preferredModel==='string'?preferredModel.trim():'';
+  const serverDefault=trimmedPreferred.length===0?readServerCloudModels().defaultModel.trim():'';
   const snapshot=await loadConfigSnapshot(this.db,this.release.project);
   if(snapshot){
    if(configVersion!==undefined&&snapshot.version!==configVersion)throw new Error('MODEL_UNAVAILABLE');
@@ -291,16 +293,22 @@ export class CloudWorkspace{
     models:this.release.models,cloud:true,search:false,urlContext:false,live:false,sync:false,
    },false,killed);
    if(config.config.emergency_local_only||!config.config.cloud_enabled)throw new Error('MODEL_UNAVAILABLE');
-   if(canUsePreferred){
+   if(canUseModel(trimmedPreferred)){
     return {model:trimmedPreferred,snapshot,killed};
+   }
+   if(canUseModel(serverDefault)){
+    return {model:serverDefault,snapshot,killed};
    }
    const model=this.release.models.includes(config.config.cloud_model)?config.config.cloud_model:this.release.models[0]!;
    if(!config.cloud&&!this.release.models.includes(model))throw new Error('MODEL_UNAVAILABLE');
    if(this.circuit.blocked(this.release.project,this.release.backend,model))throw new Error('MODEL_UNAVAILABLE');
    return {model,snapshot,killed};
   }
-  if(canUsePreferred){
+  if(canUseModel(trimmedPreferred)){
    return {model:trimmedPreferred,snapshot:null,killed};
+  }
+  if(canUseModel(serverDefault)){
+   return {model:serverDefault,snapshot:null,killed};
   }
   const model=this.release.models.includes(DEFAULT_CONFIG.cloud_model)?DEFAULT_CONFIG.cloud_model:this.release.models[0]!;
   if(this.circuit.blocked(this.release.project,this.release.backend,model))throw new Error('MODEL_UNAVAILABLE');
