@@ -921,3 +921,84 @@
   justify-content: flex-start;
   min-width: 0;
 }
+
+/* Conditional Cloud Model Selector & Main-Chat AI Visual Tools Bar */
+
+.vl-mode-select__cloud-model {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  background-color: var(--color-cloud-surface);
+  border: 1px solid var(--color-cloud);
+  min-width: 0;
+}
+
+.vl-mode-select__cloud-model-field {
+  min-width: min(260px, 100%);
+  flex: 1 1 220px;
+}
+
+.vl-mode-select__cloud-model-control {
+  min-height: 36px;
+  font-size: var(--font-size-meta);
+}
+
+.vl-composer__tools-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) 0;
+  min-width: 0;
+}
+
+.vl-composer__tools-label {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-nav);
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+
+.vl-composer__tools-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.vl-composer__tool-action {
+  min-height: 30px;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--font-size-meta);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.vl-composer__tool-action:hover:not(:disabled) {
+  background-color: var(--color-selected);
+  border-color: var(--color-primary);
+}
+
+.vl-composer__tool-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .vl-mode-select__cloud-model-control,
+  .vl-composer__tool-action {
+    min-height: var(--touch-target-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-composer__tool-action {
+    transition: none;
+  }
+}
