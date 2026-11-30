@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 import VaultLensAI
 import VaultLensContracts
+import VaultLensCrypto
 import VaultLensPolicy
 import VaultLensStorage
 import VaultLensTools
@@ -52,9 +53,14 @@ public struct HybridChatScreen: View {
     @Binding public var attachedDocument: ComposerDocumentAttachment?
     @Binding public var selectedCloudModelId: String?
     @Binding public var groundedSearchEnabled: Bool
+    @Binding public var showProtectedLocalAiSheet: Bool
+    @Binding public var showLiveVoiceSheet: Bool
 
     public let isDeviceOnly: Bool
     public let isVaultUnlocked: Bool
+    public let isVaultSetupComplete: Bool
+    public let isProtectedLocalAiEnabled: Bool
+    public let protectedLocalAiRemainingLabel: String?
     public let isGenerating: Bool
     public let threads: [ChatThreadEntity]
     public let activeChatId: String
@@ -62,6 +68,7 @@ public struct HybridChatScreen: View {
     public let modeOptions: [ComposerModeOption]
     public let starterCards: [ChatStarterCardItem]
     public let speechController: OfflineSpeechController?
+    public let localTtsController: LocalTtsController?
     public let pendingSanitizeConsent: PendingSanitizePromptState?
     public let statusBannerMessage: String?
     public let onDeviceAiStatus: OnDeviceAiStatus
@@ -69,6 +76,7 @@ public struct HybridChatScreen: View {
     public let isGoogleSignedIn: Bool
     public let googleUserDisplayName: String?
     public let googleUserEmail: String?
+    public let hostManagesAuxiliarySheets: Bool
 
     public let onToggleDeviceOnly: (Bool) -> Void
     public let onSelectThread: (String) -> Void
@@ -85,6 +93,9 @@ public struct HybridChatScreen: View {
     public let onGoogleSignOut: (() -> Void)?
     public let onOpenSyncHub: (() -> Void)?
     public let onAttachDocumentData: ((Data, String) -> Void)?
+    public let onEnableProtectedLocalAi: ((_ passphrase: String, _ duration: ProtectedLocalAiDuration, _ createVaultIfNeeded: Bool) throws -> Void)?
+    public let onDisableProtectedLocalAi: (() -> Void)?
+    public let onSendLiveVoiceTurn: ((_ transcript: String, _ forceLocalOnly: Bool) async -> String)?
 
     @State private var showThreadsSheet: Bool = false
     @State private var showProfileSheet: Bool = false
@@ -93,6 +104,10 @@ public struct HybridChatScreen: View {
     @State private var activeWorkspaceContext: WorkspaceSheetContext?
     @State private var showJumpToLatestPill: Bool = false
     @State private var pendingWebCitationURL: URL?
+    @State private var internalShowProtectedLocalAiSheet: Bool = false
+    @State private var internalShowLiveVoiceSheet: Bool = false
+    @State private var fallbackSpeechController: OfflineSpeechController?
+    @State private var fallbackTtsController: LocalTtsController?
 
     private static let bottomAnchorId = "vaultlens_transcript_bottom_anchor"
 
@@ -140,7 +155,17 @@ public struct HybridChatScreen: View {
         onGoogleSignIn: (() -> Void)? = nil,
         onGoogleSignOut: (() -> Void)? = nil,
         onOpenSyncHub: (() -> Void)? = nil,
-        onAttachDocumentData: ((Data, String) -> Void)? = nil
+        onAttachDocumentData: ((Data, String) -> Void)? = nil,
+        localTtsController: LocalTtsController? = nil,
+        isVaultSetupComplete: Bool = false,
+        isProtectedLocalAiEnabled: Bool = false,
+        protectedLocalAiRemainingLabel: String? = nil,
+        showProtectedLocalAiSheet: Binding<Bool> = .constant(false),
+        showLiveVoiceSheet: Binding<Bool> = .constant(false),
+        hostManagesAuxiliarySheets: Bool = false,
+        onEnableProtectedLocalAi: ((_ passphrase: String, _ duration: ProtectedLocalAiDuration, _ createVaultIfNeeded: Bool) throws -> Void)? = nil,
+        onDisableProtectedLocalAi: (() -> Void)? = nil,
+        onSendLiveVoiceTurn: ((_ transcript: String, _ forceLocalOnly: Bool) async -> String)? = nil
     ) {
         self._draftText = draftText
         self._selectedModeId = selectedModeId
@@ -148,8 +173,13 @@ public struct HybridChatScreen: View {
         self._attachedDocument = attachedDocument
         self._selectedCloudModelId = selectedCloudModelId
         self._groundedSearchEnabled = groundedSearchEnabled
+        self._showProtectedLocalAiSheet = showProtectedLocalAiSheet
+        self._showLiveVoiceSheet = showLiveVoiceSheet
         self.isDeviceOnly = isDeviceOnly
         self.isVaultUnlocked = isVaultUnlocked
+        self.isVaultSetupComplete = isVaultSetupComplete
+        self.isProtectedLocalAiEnabled = isProtectedLocalAiEnabled
+        self.protectedLocalAiRemainingLabel = protectedLocalAiRemainingLabel
         self.isGenerating = isGenerating
         self.threads = threads
         self.activeChatId = activeChatId
@@ -159,13 +189,16 @@ public struct HybridChatScreen: View {
         self.isGoogleSignedIn = isGoogleSignedIn
         self.googleUserDisplayName = googleUserDisplayName
         self.googleUserEmail = googleUserEmail
+        self.hostManagesAuxiliarySheets = hostManagesAuxiliarySheets
         self.modeOptions = modeOptions ?? ComposerModeOption.privacyFilteredOptions(
             isDeviceOnly: isDeviceOnly,
             isVaultUnlocked: isVaultUnlocked,
-            onDeviceStatus: onDeviceAiStatus
+            onDeviceStatus: onDeviceAiStatus,
+            isProtectedLocalAiEnabled: isProtectedLocalAiEnabled
         )
         self.starterCards = starterCards
         self.speechController = speechController
+        self.localTtsController = localTtsController
         self.pendingSanitizeConsent = pendingSanitizeConsent
         self.statusBannerMessage = statusBannerMessage
         self.onToggleDeviceOnly = onToggleDeviceOnly
@@ -183,6 +216,9 @@ public struct HybridChatScreen: View {
         self.onGoogleSignOut = onGoogleSignOut
         self.onOpenSyncHub = onOpenSyncHub
         self.onAttachDocumentData = onAttachDocumentData
+        self.onEnableProtectedLocalAi = onEnableProtectedLocalAi
+        self.onDisableProtectedLocalAi = onDisableProtectedLocalAi
+        self.onSendLiveVoiceTurn = onSendLiveVoiceTurn
     }
 
     private var collectedTraces: [ExecutionTrace] {
@@ -363,6 +399,70 @@ public struct HybridChatScreen: View {
                 }
             )
         }
+        .sheet(
+            isPresented: Binding(
+                get: { !hostManagesAuxiliarySheets && (showProtectedLocalAiSheet || internalShowProtectedLocalAiSheet) },
+                set: { newValue in
+                    showProtectedLocalAiSheet = newValue
+                    internalShowProtectedLocalAiSheet = newValue
+                }
+            )
+        ) {
+            ProtectedLocalAiAccessSheet(
+                isVaultSetupComplete: isVaultSetupComplete,
+                onUnlockAndEnable: { passphrase, duration, createVaultIfNeeded in
+                    if let onEnableProtectedLocalAi {
+                        try onEnableProtectedLocalAi(passphrase, duration, createVaultIfNeeded)
+                    }
+                    showProtectedLocalAiSheet = false
+                    internalShowProtectedLocalAiSheet = false
+                },
+                onCancel: {
+                    showProtectedLocalAiSheet = false
+                    internalShowProtectedLocalAiSheet = false
+                }
+            )
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { !hostManagesAuxiliarySheets && (showLiveVoiceSheet || internalShowLiveVoiceSheet) },
+                set: { newValue in
+                    showLiveVoiceSheet = newValue
+                    internalShowLiveVoiceSheet = newValue
+                }
+            )
+        ) {
+            let activeSpeech = speechController ?? resolveOrCreateFallbackSpeechController()
+            let activeTts = localTtsController ?? resolveOrCreateFallbackTtsController()
+            LiveVoiceSheet(
+                isDeviceOnly: isDeviceOnly,
+                isVaultUnlocked: isVaultUnlocked,
+                isProtectedLocalAiEnabled: isProtectedLocalAiEnabled,
+                isBuiltInAiAvailable: onDeviceAiStatus.isFoundationModelAvailable,
+                speechController: activeSpeech,
+                isTtsSpeaking: activeTts.isSpeaking,
+                onSendVoiceTurn: { transcript, forceLocalOnly in
+                    if let onSendLiveVoiceTurn {
+                        return await onSendLiveVoiceTurn(transcript, forceLocalOnly)
+                    }
+                    return ""
+                },
+                onSpeakReply: { replyMarkdown in
+                    activeTts.speak(
+                        turnId: "live-voice-\(UUID().uuidString.lowercased())",
+                        markdown: replyMarkdown
+                    )
+                },
+                onStopSpeaking: {
+                    activeTts.stop()
+                },
+                onClose: {
+                    activeTts.stop()
+                    showLiveVoiceSheet = false
+                    internalShowLiveVoiceSheet = false
+                }
+            )
+        }
         .alert(
             "Open External Citation?",
             isPresented: Binding(
@@ -424,6 +524,10 @@ public struct HybridChatScreen: View {
     }
 
     private func resolvedAttachedDocumentLabel(for message: ChatMessageUiModel) -> String? {
+        if let direct = message.attachedDocumentLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !direct.isEmpty {
+            return direct
+        }
         for child in Mirror(reflecting: message).children where child.label == "attachedDocumentLabel" {
             if let unwrapped = (child.value as? String?)?.flatMap({ $0 }) ?? (child.value as? String),
                !unwrapped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -435,8 +539,28 @@ public struct HybridChatScreen: View {
 
     private func isDocumentLikeLabel(_ label: String) -> Bool {
         let lower = label.lowercased()
-        let docExtensions = [".pdf", ".csv", ".tsv", ".md", ".markdown", ".txt", ".json"]
+        let docExtensions = [".pdf", ".docx", ".xlsx", ".csv", ".tsv", ".md", ".markdown", ".txt", ".json"]
         return docExtensions.contains { lower.contains($0) }
+    }
+
+    @MainActor
+    private func resolveOrCreateFallbackSpeechController() -> OfflineSpeechController {
+        if let existing = fallbackSpeechController {
+            return existing
+        }
+        let created = OfflineSpeechController()
+        fallbackSpeechController = created
+        return created
+    }
+
+    @MainActor
+    private func resolveOrCreateFallbackTtsController() -> LocalTtsController {
+        if let existing = fallbackTtsController {
+            return existing
+        }
+        let created = LocalTtsController()
+        fallbackTtsController = created
+        return created
     }
 
     // MARK: - Sticky Top Header
@@ -522,7 +646,22 @@ public struct HybridChatScreen: View {
                     : "Hybrid Cloud Active. Tap to enable Device Only Shield."
             )
 
-            if isVaultUnlocked {
+            ProtectedLocalAiPillButton(
+                isEnabled: isProtectedLocalAiEnabled,
+                remainingLabel: protectedLocalAiRemainingLabel,
+                onRequestEnable: {
+                    showProtectedLocalAiSheet = true
+                    if !hostManagesAuxiliarySheets {
+                        internalShowProtectedLocalAiSheet = true
+                    }
+                },
+                onDisable: {
+                    onDisableProtectedLocalAi?()
+                }
+            )
+            .fixedSize(horizontal: true, vertical: false)
+
+            if isVaultUnlocked && !isProtectedLocalAiEnabled {
                 TrustBadgePill(
                     label: "Vault",
                     systemImage: "lock.open.fill",
@@ -534,6 +673,35 @@ public struct HybridChatScreen: View {
             if includeFlexibleSpacer {
                 Spacer(minLength: 4)
             }
+
+            Button {
+                showLiveVoiceSheet = true
+                if !hostManagesAuxiliarySheets {
+                    internalShowLiveVoiceSheet = true
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform.circle")
+                    Text(compactLabels ? "Voice" : "Live Voice")
+                        .lineLimit(1)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isDeviceOnly || isVaultUnlocked || isProtectedLocalAiEnabled ? trust.safetyGreen : trust.cloudBlue)
+                .padding(.horizontal, compactLabels ? 8 : 9)
+                .padding(.vertical, 7)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isDeviceOnly || isVaultUnlocked || isProtectedLocalAiEnabled ? trust.safetyGreenContainer : trust.cloudBlueContainer)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(isDeviceOnly || isVaultUnlocked || isProtectedLocalAiEnabled ? trust.safetyGreenBorder : trust.cloudBlueBorder, lineWidth: 1)
+                )
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Live Voice")
+            .accessibilityIdentifier("hybridChatLiveVoiceButton")
 
             Button {
                 showAllTracesSheet = true
@@ -698,7 +866,8 @@ public struct HybridChatScreen: View {
             HStack {
                 Spacer(minLength: 42)
                 VStack(alignment: .trailing, spacing: 6) {
-                    if let docLabel = resolvedAttachedDocumentLabel(for: message) {
+                    let docLabel = resolvedAttachedDocumentLabel(for: message)
+                    if let docLabel {
                         HStack(spacing: 5) {
                             Image(systemName: "doc.text.fill")
                             Text(docLabel)
@@ -712,7 +881,7 @@ public struct HybridChatScreen: View {
                         .overlay(Capsule(style: .continuous).strokeBorder(trust.outlineSubtle, lineWidth: 1))
                     }
 
-                    if let attached = message.attachedImageLabel, !attached.isEmpty {
+                    if let attached = message.attachedImageLabel, !attached.isEmpty, attached != docLabel {
                         HStack(spacing: 5) {
                             Image(systemName: isDocumentLikeLabel(attached) ? "doc.text.fill" : "photo.fill")
                             Text(attached)
@@ -780,6 +949,46 @@ public struct HybridChatScreen: View {
                     }
 
                     Spacer()
+
+                    if !message.isStreaming && !message.markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let activeTts = localTtsController ?? fallbackTtsController
+                        let isSpeakingThisTurn = (activeTts?.isSpeaking == true && activeTts?.activeTurnId == message.id)
+
+                        Button {
+                            if localTtsController != nil {
+                                localTtsController?.toggleSpeak(
+                                    turnId: message.id,
+                                    markdown: message.markdownBody
+                                )
+                            } else {
+                                let fallback = resolveOrCreateFallbackTtsController()
+                                fallback.toggleSpeak(
+                                    turnId: message.id,
+                                    markdown: message.markdownBody
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: isSpeakingThisTurn ? "stop.circle.fill" : "speaker.wave.2.fill")
+                                Text(isSpeakingThisTurn ? "Stop" : "Read Aloud")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isSpeakingThisTurn ? trust.vaultAmber : trust.primaryInk)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isSpeakingThisTurn ? trust.vaultAmberContainer : trust.surfaceElevated)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(isSpeakingThisTurn ? trust.vaultAmberBorder : trust.outlineSubtle, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isSpeakingThisTurn ? "Stop reading aloud" : "Read response aloud")
+                        .accessibilityIdentifier("assistantReadAloudButton_\(message.id)")
+                    }
 
                     if let trace = message.trace {
                         Button {

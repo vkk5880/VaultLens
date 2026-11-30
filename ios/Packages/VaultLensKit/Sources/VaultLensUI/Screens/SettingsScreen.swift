@@ -248,11 +248,25 @@ public struct SettingsScreen: View {
     public let onGoogleSignOut: (() -> Void)?
     public let onOpenSetupWizard: (() -> Void)?
 
+    public let vaultIdleTimeout: VaultIdleTimeoutOption
+    public let onSelectVaultIdleTimeout: ((VaultIdleTimeoutOption) -> Void)?
+    public let urlContextEnabled: Bool
+    public let onToggleUrlContext: ((Bool) -> Void)?
+    public let isVaultSetupComplete: Bool
+    public let isProtectedLocalAiEnabled: Bool
+    public let protectedLocalAiRemainingLabel: String?
+    public let onRequestEnableProtectedLocalAi: (() -> Void)?
+    public let onEnableProtectedLocalAi: ((_ passphrase: String, _ duration: ProtectedLocalAiDuration, _ createVaultIfNeeded: Bool) throws -> Void)?
+    public let onDisableProtectedLocalAi: (() -> Void)?
+
     @State private var customProfileUuidInput: String = ""
     @State private var localProfileError: String?
     @State private var showWipeConfirmation: Bool = false
     @State private var showFallbackSetupWizard: Bool = false
+    @State private var showFallbackProtectedAiSheet: Bool = false
     @State private var localSelectedCloudModelId: String?
+    @State private var localVaultIdleTimeout: VaultIdleTimeoutOption
+    @State private var localUrlContextEnabled: Bool
 
     @State private var isCloudModelsExpanded: Bool = true
     @State private var isAllSeriesExpanded: Bool = false
@@ -286,7 +300,17 @@ public struct SettingsScreen: View {
         googleAccountLabel: String? = nil,
         onGoogleSignIn: (() -> Void)? = nil,
         onGoogleSignOut: (() -> Void)? = nil,
-        onOpenSetupWizard: (() -> Void)? = nil
+        onOpenSetupWizard: (() -> Void)? = nil,
+        vaultIdleTimeout: VaultIdleTimeoutOption = .fiveMinutes,
+        onSelectVaultIdleTimeout: ((VaultIdleTimeoutOption) -> Void)? = nil,
+        urlContextEnabled: Bool = true,
+        onToggleUrlContext: ((Bool) -> Void)? = nil,
+        isVaultSetupComplete: Bool = false,
+        isProtectedLocalAiEnabled: Bool = false,
+        protectedLocalAiRemainingLabel: String? = nil,
+        onRequestEnableProtectedLocalAi: (() -> Void)? = nil,
+        onEnableProtectedLocalAi: ((_ passphrase: String, _ duration: ProtectedLocalAiDuration, _ createVaultIfNeeded: Bool) throws -> Void)? = nil,
+        onDisableProtectedLocalAi: (() -> Void)? = nil
     ) {
         self.themePreference = themePreference
         self.isDeviceOnly = isDeviceOnly
@@ -314,7 +338,19 @@ public struct SettingsScreen: View {
         self.onGoogleSignIn = onGoogleSignIn
         self.onGoogleSignOut = onGoogleSignOut
         self.onOpenSetupWizard = onOpenSetupWizard
+        self.vaultIdleTimeout = vaultIdleTimeout
+        self.onSelectVaultIdleTimeout = onSelectVaultIdleTimeout
+        self.urlContextEnabled = urlContextEnabled
+        self.onToggleUrlContext = onToggleUrlContext
+        self.isVaultSetupComplete = isVaultSetupComplete
+        self.isProtectedLocalAiEnabled = isProtectedLocalAiEnabled
+        self.protectedLocalAiRemainingLabel = protectedLocalAiRemainingLabel
+        self.onRequestEnableProtectedLocalAi = onRequestEnableProtectedLocalAi
+        self.onEnableProtectedLocalAi = onEnableProtectedLocalAi
+        self.onDisableProtectedLocalAi = onDisableProtectedLocalAi
         self._localSelectedCloudModelId = State(initialValue: selectedCloudModelId)
+        self._localVaultIdleTimeout = State(initialValue: vaultIdleTimeout)
+        self._localUrlContextEnabled = State(initialValue: urlContextEnabled)
     }
 
     public var body: some View {
@@ -342,6 +378,8 @@ public struct SettingsScreen: View {
 
                 appearanceAndShieldSection(trust: trust)
 
+                vaultSecurityAndProtectedLocalAiCard(trust: trust)
+
                 onDeviceCapabilitiesCard(trust: trust)
 
                 deepNestedCloudModelsCard(trust: trust)
@@ -359,6 +397,26 @@ public struct SettingsScreen: View {
         .background(trust.canvasBackground.ignoresSafeArea())
         .onChange(of: selectedCloudModelId) { _, updated in
             localSelectedCloudModelId = updated
+        }
+        .onChange(of: vaultIdleTimeout) { _, updated in
+            localVaultIdleTimeout = updated
+        }
+        .onChange(of: urlContextEnabled) { _, updated in
+            localUrlContextEnabled = updated
+        }
+        .sheet(isPresented: $showFallbackProtectedAiSheet) {
+            ProtectedLocalAiAccessSheet(
+                isVaultSetupComplete: isVaultSetupComplete,
+                onUnlockAndEnable: { passphrase, duration, createVaultIfNeeded in
+                    if let onEnableProtectedLocalAi {
+                        try onEnableProtectedLocalAi(passphrase, duration, createVaultIfNeeded)
+                    }
+                    showFallbackProtectedAiSheet = false
+                },
+                onCancel: {
+                    showFallbackProtectedAiSheet = false
+                }
+            )
         }
         .sheet(isPresented: $showFallbackSetupWizard) {
             FirstTimeSetupWizardSheet(
@@ -548,6 +606,114 @@ public struct SettingsScreen: View {
             }
         }
         .vaultSurfaceCard(accentTone: isDeviceOnly ? .safetyGreen : .cloudBlue)
+    }
+
+    // MARK: - 1B. Vault Auto-Lock Timer & Password-Protected Local AI Access
+
+    @ViewBuilder
+    private func vaultSecurityAndProtectedLocalAiCard(trust: TrustColors) -> some View {
+        let activeWindowLabel = (protectedLocalAiRemainingLabel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? "Session"
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Vault Security & Protected Local AI", systemImage: "lock.shield.fill")
+                    .font(.headline)
+                    .foregroundStyle(trust.primaryInk)
+                Spacer()
+                TrustBadgePill(
+                    label: isProtectedLocalAiEnabled ? "Active · \(activeWindowLabel)" : "Locked",
+                    systemImage: isProtectedLocalAiEnabled ? "checkmark.shield.fill" : "lock.fill",
+                    tone: isProtectedLocalAiEnabled ? .safetyGreen : .vaultAmber
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("Vault Auto-Lock Timer", systemImage: "timer")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(trust.primaryInk)
+                    Spacer()
+                }
+
+                Picker(
+                    "Vault Auto-Lock Timer",
+                    selection: Binding(
+                        get: { localVaultIdleTimeout },
+                        set: { selected in
+                            localVaultIdleTimeout = selected
+                            onSelectVaultIdleTimeout?(selected)
+                        }
+                    )
+                ) {
+                    ForEach(VaultIdleTimeoutOption.allCases) { option in
+                        Text(option.displayLabel).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("settingsVaultIdleTimeoutPicker")
+
+                Text("Automatically locks your Sealed Vault and scrubs RAM search tokens after \(localVaultIdleTimeout.displayLabel) of inactivity (or immediately when backgrounded).")
+                    .font(.caption)
+                    .foregroundStyle(trust.secondaryInk)
+            }
+
+            Divider().overlay(trust.outlineSubtle)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: isProtectedLocalAiEnabled ? "lock.open.rotation" : "lock.shield")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isProtectedLocalAiEnabled ? trust.safetyGreen : trust.vaultAmber)
+                        .padding(.top, 2)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Password-Protected Local AI Access")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(trust.primaryInk)
+                        Text(
+                            isProtectedLocalAiEnabled
+                                ? "On-Device Local AI can read and search unlocked Vault notes, documents, and secrets in RAM (\(activeWindowLabel)) while Cloud AI stays 100% blocked."
+                                : "Allow On-Device Local AI to search and summarize password-protected Vault notes, documents, and secrets in milliseconds with zero cloud egress."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(trust.secondaryInk)
+                    }
+                }
+
+                if isProtectedLocalAiEnabled {
+                    Button(role: .destructive) {
+                        onDisableProtectedLocalAi?()
+                    } label: {
+                        Label("Disable Protected Local AI", systemImage: "lock.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(trust.vaultAmber)
+                    .accessibilityIdentifier("settingsDisableProtectedLocalAiButton")
+                } else {
+                    Button {
+                        if let onRequestEnableProtectedLocalAi {
+                            onRequestEnableProtectedLocalAi()
+                        } else {
+                            showFallbackProtectedAiSheet = true
+                        }
+                    } label: {
+                        Label("Enable Protected Local AI", systemImage: "checkmark.shield.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(trust.vaultAmber)
+                    .accessibilityIdentifier("settingsEnableProtectedLocalAiButton")
+                }
+            }
+        }
+        .vaultSurfaceCard(accentTone: isProtectedLocalAiEnabled ? .safetyGreen : .vaultAmber)
     }
 
     // MARK: - 2. On-Device Apple Intelligence & Speech Readiness
@@ -805,6 +971,36 @@ public struct SettingsScreen: View {
                     trust: trust
                 )
             }
+
+            Divider().overlay(trust.outlineSubtle)
+
+            Toggle(
+                isOn: Binding(
+                    get: { localUrlContextEnabled },
+                    set: { enabled in
+                        localUrlContextEnabled = enabled
+                        onToggleUrlContext?(enabled)
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "link.badge.plus")
+                            .foregroundStyle(trust.cloudBlue)
+                        Text("URL & Public Link Grounding")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(trust.primaryInk)
+                    }
+                    Text("Inspect verified public https:// links included in Hybrid Cloud prompts (rejects http://, private IPs, localhost, credentials, and Vault/Device-Only turns).")
+                        .font(.caption)
+                        .foregroundStyle(trust.secondaryInk)
+                }
+            }
+            .tint(trust.cloudBlue)
+            .disabled(isDeviceOnly || emergencyLocalOnly || !routingSnapshot.cloudEnabled)
+            .accessibilityIdentifier("settingsUrlContextToggle")
+
+            Divider().overlay(trust.outlineSubtle)
 
             HStack {
                 if isDeviceOnly {

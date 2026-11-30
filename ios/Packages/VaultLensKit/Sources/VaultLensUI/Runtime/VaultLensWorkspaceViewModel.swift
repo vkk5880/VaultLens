@@ -65,14 +65,46 @@ public final class VaultLensWorkspaceViewModel {
     public static let groundedSearchSettingKey = "ui:grounded_search_enabled"
     public static let setupCompletedSettingKey = "onboarding:setup_completed_v1"
     public static let vaultEnvelopeSettingPrefix = "vault:key_envelope:"
+    public static let vaultIdleTimeoutDefaultsKey = "vaultlens.vaultIdleTimeoutSec"
+    public static let urlContextDefaultsKey = "vaultlens.urlContextEnabled"
 
     public let container: VaultLensAppContainer
     public let speechController: OfflineSpeechController
+    public let localTtsController = LocalTtsController()
+    public let vaultAutoLockController: VaultAutoLockController
+    public let protectedLocalAiController: LocalAiProtectedAccessController
 
     // MARK: - Navigation, Onboarding, Theme & Privacy Posture
 
     public var selectedTab: VaultLensTab = .chat
     public var isSetupWizardPresented: Bool = false
+    public var isProtectedLocalAiEnabled: Bool = false
+    public var protectedLocalAiRemainingLabel: String? = nil
+    public var showProtectedLocalAiSheet: Bool = false
+    public var showLiveVoiceSheet: Bool = false
+
+    public var urlContextEnabled: Bool {
+        didSet {
+            guard !suppressUrlContextObserver, oldValue != urlContextEnabled else { return }
+            (preferencesDefaults ?? .standard).set(urlContextEnabled, forKey: Self.urlContextDefaultsKey)
+            try? container.database.setSetting(
+                key: Self.urlContextDefaultsKey,
+                value: urlContextEnabled ? "true" : "false"
+            )
+        }
+    }
+
+    public var vaultIdleTimeout: VaultIdleTimeoutOption {
+        didSet {
+            vaultAutoLockController.timeoutOption = vaultIdleTimeout
+            guard !suppressVaultTimeoutObserver, oldValue != vaultIdleTimeout else { return }
+            (preferencesDefaults ?? .standard).set(vaultIdleTimeout.rawValue, forKey: Self.vaultIdleTimeoutDefaultsKey)
+            try? container.database.setSetting(
+                key: Self.vaultIdleTimeoutDefaultsKey,
+                value: "\(vaultIdleTimeout.rawValue)"
+            )
+        }
+    }
 
     public var themePreference: AppThemePreference {
         didSet {
@@ -111,7 +143,8 @@ public final class VaultLensWorkspaceViewModel {
             guard !suppressModeObserver else { return }
             if selectedModeId == ComposerModeOption.onlyOnDeviceId &&
                 !onDeviceAiStatus.isFoundationModelAvailable &&
-                !isDeviceOnly {
+                !isDeviceOnly &&
+                !isProtectedLocalAiEnabled {
                 suppressModeObserver = true
                 selectedModeId = ComposerModeOption.preferOnDeviceId
                 suppressModeObserver = false
@@ -217,6 +250,8 @@ public final class VaultLensWorkspaceViewModel {
         let protectedContextForRedaction: String?
         let protectedSourceLabel: String?
         let skipPromptRedactionConfirmation: Bool
+        let allowProtectedSecretsForLocalAi: Bool
+        let urlContextEnabled: Bool
         let shouldRefineTitleWithAi: Bool
         let initialFastTitle: String
         let history: [String]
@@ -229,10 +264,13 @@ public final class VaultLensWorkspaceViewModel {
     }
 
     private let backgroundTasks = BackgroundTaskBag()
+    private let preferencesDefaults: UserDefaults?
     private var suppressDeviceOnlyObserver: Bool = false
     private var suppressModeObserver: Bool = false
     private var suppressCloudModelObserver: Bool = false
     private var suppressGroundedSearchObserver: Bool = false
+    private var suppressUrlContextObserver: Bool = false
+    private var suppressVaultTimeoutObserver: Bool = false
     private var streamingTask: Task<Void, Never>?
     private var pendingResumeContext: PendingTurnResumeContext?
     private var inMemoryMessagesByChatId: [String: [ChatMessageUiModel]] = [:]
@@ -240,10 +278,54 @@ public final class VaultLensWorkspaceViewModel {
     private var tracesByTurnId: [String: ExecutionTrace] = [:]
     private var allExecutionTraces: [ExecutionTrace] = []
     private var vaultLockListenerId: UUID?
+    private var protectedAccessObserverId: UUID?
 
-    public init(container: VaultLensAppContainer = .makeLive()) {
+    public init(
+        container: VaultLensAppContainer = .makeLive(),
+        userDefaults: UserDefaults? = nil
+    ) {
         self.container = container
         self.speechController = OfflineSpeechController(deviceOnlyState: container.deviceOnlyState)
+
+        let resolvedDefaults: UserDefaults? = userDefaults ?? (container.isInMemoryTesting ? nil : .standard)
+        self.preferencesDefaults = resolvedDefaults
+
+        let initialIdleTimeout: VaultIdleTimeoutOption = {
+            if let defaults = resolvedDefaults,
+               defaults.object(forKey: Self.vaultIdleTimeoutDefaultsKey) != nil {
+                let rawSec = defaults.integer(forKey: Self.vaultIdleTimeoutDefaultsKey)
+                if let option = VaultIdleTimeoutOption(rawValue: rawSec) {
+                    return option
+                }
+            }
+            if let dbRaw = try? container.database.getSetting(key: Self.vaultIdleTimeoutDefaultsKey),
+               let rawSec = Int(dbRaw),
+               let option = VaultIdleTimeoutOption(rawValue: rawSec) {
+                return option
+            }
+            return .fiveMinutes
+        }()
+
+        let initialUrlContextEnabled: Bool = {
+            if let defaults = resolvedDefaults,
+               defaults.object(forKey: Self.urlContextDefaultsKey) != nil {
+                return defaults.bool(forKey: Self.urlContextDefaultsKey)
+            }
+            if let dbRaw = try? container.database.getSetting(key: Self.urlContextDefaultsKey) {
+                return dbRaw != "false"
+            }
+            return true
+        }()
+
+        self.vaultAutoLockController = VaultAutoLockController(
+            vaultSession: container.vaultSession,
+            initialTimeout: initialIdleTimeout
+        )
+        self.protectedLocalAiController = LocalAiProtectedAccessController(
+            vaultSession: container.vaultSession
+        )
+        self.vaultIdleTimeout = initialIdleTimeout
+        self.urlContextEnabled = initialUrlContextEnabled
 
         let storedThemeRaw = try? container.database.getSetting(key: Self.themeSettingKey)
         self.themePreference = storedThemeRaw.flatMap(AppThemePreference.init(rawValue:)) ?? .system
@@ -279,6 +361,13 @@ public final class VaultLensWorkspaceViewModel {
             }
         }
 
+        self.protectedAccessObserverId = self.protectedLocalAiController.addObserver { [weak self] isNowEnabled in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncProtectedLocalAiObserverState(isNowEnabled: isNowEnabled)
+            }
+        }
+
         reloadAllProfileState()
 
         if !container.isInMemoryTesting {
@@ -297,7 +386,7 @@ public final class VaultLensWorkspaceViewModel {
 
     /// Returns `true` whenever `PrivacyScreenShield` should obscure screenshots and app-switcher snapshots.
     public var requiresPrivacyScreenShield: Bool {
-        isVaultUnlocked || !revealedSecretIds.isEmpty
+        isVaultUnlocked || isProtectedLocalAiEnabled || !revealedSecretIds.isEmpty
     }
 
     /// Selectable cloud model catalog items bound to the current `CloudRoutingSnapshot`.
@@ -366,6 +455,7 @@ public final class VaultLensWorkspaceViewModel {
         let ramMatches = container.vaultRamIndex.search(
             query: trimmed,
             profileId: activeProfileId,
+            includeSecrets: isProtectedLocalAiEnabled,
             limit: 50
         )
         let matchedIds = Set(ramMatches.map(\.id))
@@ -456,7 +546,8 @@ public final class VaultLensWorkspaceViewModel {
             isDeviceOnly: isDeviceOnly,
             isVaultUnlocked: isVaultUnlocked,
             onDeviceStatus: onDeviceAiStatus,
-            routingSnapshot: routingSnapshot
+            routingSnapshot: routingSnapshot,
+            isProtectedLocalAiEnabled: isProtectedLocalAiEnabled
         )
         composerModes = nextModes
 
@@ -464,12 +555,14 @@ public final class VaultLensWorkspaceViewModel {
             isDeviceOnly: isDeviceOnly,
             isVaultUnlocked: isVaultUnlocked,
             onDeviceStatus: onDeviceAiStatus,
-            routingSnapshot: routingSnapshot
+            routingSnapshot: routingSnapshot,
+            isProtectedLocalAiEnabled: isProtectedLocalAiEnabled
         )
 
         if selectedModeId == ComposerModeOption.onlyOnDeviceId &&
             !onDeviceAiStatus.isFoundationModelAvailable &&
-            !isDeviceOnly {
+            !isDeviceOnly &&
+            !isProtectedLocalAiEnabled {
             suppressModeObserver = true
             selectedModeId = ComposerModeOption.preferOnDeviceId
             suppressModeObserver = false
@@ -480,7 +573,7 @@ public final class VaultLensWorkspaceViewModel {
         let validInMainFour = mainFourModes.contains(where: { $0.id == selectedModeId && $0.isAvailable })
         if !validInFiltered && !validInMainFour {
             suppressModeObserver = true
-            selectedModeId = (isVaultUnlocked && (isDeviceOnly || onDeviceAiStatus.isFoundationModelAvailable))
+            selectedModeId = ((isVaultUnlocked || isProtectedLocalAiEnabled) && (isDeviceOnly || isProtectedLocalAiEnabled || onDeviceAiStatus.isFoundationModelAvailable))
                 ? ComposerModeOption.onlyOnDeviceId
                 : ComposerModeOption.preferOnDeviceId
             suppressModeObserver = false
@@ -498,42 +591,50 @@ public final class VaultLensWorkspaceViewModel {
         fileName: String,
         mimeTypeHint: String? = nil
     ) {
+        vaultAutoLockController.recordActivity()
+        isProtectedLocalAiEnabled = protectedLocalAiController.isEnabled
+        protectedLocalAiRemainingLabel = protectedLocalAiController.remainingLabel()
         onDeviceAiStatus = container.onDeviceModelManager.currentStatus()
-        do {
-            let ingested = try container.documentIngestor.ingest(
-                data: data,
+
+        let ingested = container.documentIngestor.ingestResilient(
+            data: data,
+            fileName: fileName,
+            mimeTypeHint: mimeTypeHint
+        )
+
+        // Index into normal_records & normal_fts for future RAG queries (.approvedCloud when online & Vault locked; .never when Device-Only)
+        if !isVaultUnlocked {
+            let ragEgress: EgressPolicy = isDeviceOnly ? .never : .approvedCloud
+            let previousKnowledgeMessage = knowledgeStatusMessage
+            _ = try? persistIngestedNormalRecord(
+                ingested: ingested,
+                rawData: data,
                 fileName: fileName,
-                mimeTypeHint: mimeTypeHint
+                egressPolicy: ragEgress,
+                syncPolicy: .never
             )
-
-            // Index into normal_records for future RAG queries (.approvedCloud when online & Vault locked; .never when Device-Only)
-            if !isVaultUnlocked {
-                let ragEgress: EgressPolicy = isDeviceOnly ? .never : .approvedCloud
-                let previousKnowledgeMessage = knowledgeStatusMessage
-                _ = try? ingestDocumentData(
-                    data,
-                    fileName: fileName,
-                    mimeTypeHint: mimeTypeHint,
-                    egressPolicy: ragEgress,
-                    syncPolicy: .never
-                )
-                knowledgeStatusMessage = previousKnowledgeMessage
-            }
-
-            let safeFileName = (fileName as NSString).lastPathComponent
-            let autoDirectToCloud = !onDeviceAiStatus.isFoundationModelAvailable && !isDeviceOnly
-            attachedDocument = ComposerDocumentAttachment(
-                fileName: safeFileName.isEmpty ? ingested.title : safeFileName,
-                mimeType: ingested.mimeType,
-                data: data,
-                extractedText: ingested.extractedText,
-                scanMode: .sendWithoutScan,
-                autoDirectToCloudNoLocalAi: autoDirectToCloud
+            knowledgeStatusMessage = previousKnowledgeMessage
+        } else {
+            container.vaultRamIndex.replaceItems(
+                unlockedVaultItems,
+                includeSecrets: protectedLocalAiController.isEnabled
             )
-            chatStatusBanner = nil
-        } catch {
-            chatStatusBanner = (error as? LocalizedError)?.errorDescription ?? "Unable to attach document."
         }
+
+        let safeFileName = (fileName as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let autoDirectToCloud = !onDeviceAiStatus.isFoundationModelAvailable
+            && !isDeviceOnly
+            && !isVaultUnlocked
+            && !isProtectedLocalAiEnabled
+        attachedDocument = ComposerDocumentAttachment(
+            fileName: safeFileName.isEmpty ? ingested.title : safeFileName,
+            mimeType: ingested.mimeType,
+            data: data,
+            extractedText: ingested.extractedText,
+            scanMode: .sendWithoutScan,
+            autoDirectToCloudNoLocalAi: autoDirectToCloud
+        )
+        chatStatusBanner = nil
     }
 
     // MARK: - Multi-Chat Thread Lifecycle (Deferred Saving & AI Auto-Naming) & Streaming Chat
@@ -596,6 +697,10 @@ public final class VaultLensWorkspaceViewModel {
     }
 
     public func sendMessage() {
+        vaultAutoLockController.recordActivity()
+        isProtectedLocalAiEnabled = protectedLocalAiController.isEnabled
+        protectedLocalAiRemainingLabel = isProtectedLocalAiEnabled ? protectedLocalAiController.remainingLabel() : nil
+
         let prompt = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty || attachedImage != nil || attachedDocument != nil else { return }
 
@@ -622,7 +727,8 @@ public final class VaultLensWorkspaceViewModel {
 
         if selectedModeId == ComposerModeOption.onlyOnDeviceId &&
             !onDeviceAiStatus.isFoundationModelAvailable &&
-            !isDeviceOnly {
+            !isDeviceOnly &&
+            !isProtectedLocalAiEnabled {
             suppressModeObserver = true
             selectedModeId = ComposerModeOption.preferOnDeviceId
             suppressModeObserver = false
@@ -630,6 +736,11 @@ public final class VaultLensWorkspaceViewModel {
 
         let targetChatId = activeChatId.isEmpty ? createNewChat() : activeChatId
         let resolvedSelection = resolveEffectiveModeSelection()
+        let isLocalAutoOrOnDevice = (selectedModeId == ComposerModeOption.preferOnDeviceId
+            || selectedModeId == ComposerModeOption.onlyOnDeviceId
+            || resolvedSelection.requestedMode == .preferOnDevice
+            || resolvedSelection.requestedMode == .onlyOnDevice)
+        let allowProtectedSecretsForLocalAi = isProtectedLocalAiEnabled && isLocalAutoOrOnDevice
 
         let priorMessages = messages
         let historyTurns = priorMessages.suffix(6).map { turn in
@@ -657,7 +768,8 @@ public final class VaultLensWorkspaceViewModel {
             markdownBody: resolvedPrompt,
             observedSource: .unknown,
             attachedImageLabel: userAttachmentLabel,
-            createdAt: nowIso
+            createdAt: nowIso,
+            attachedDocumentLabel: documentSnapshot?.fileName
         )
         messages.append(userMessage)
         inMemoryMessagesByChatId[targetChatId] = messages
@@ -667,13 +779,15 @@ public final class VaultLensWorkspaceViewModel {
         var protectedExcerpt: String? = nil
         var protectedSourceLabel: String? = nil
 
-        let willRouteToCloud = willUseCloudRoute(
-            selection: resolvedSelection,
-            prompt: resolvedPrompt,
-            hasAttachedImage: imageSnapshot != nil
-        )
+        let willRouteToCloud = allowProtectedSecretsForLocalAi
+            ? false
+            : willUseCloudRoute(
+                selection: resolvedSelection,
+                prompt: resolvedPrompt,
+                hasAttachedImage: imageSnapshot != nil
+            )
 
-        if !isDeviceOnly && willRouteToCloud && !resolvedSelection.groundedSearchRequested {
+        if !allowProtectedSecretsForLocalAi && !isDeviceOnly && willRouteToCloud && !resolvedSelection.groundedSearchRequested {
             if let tiered = try? container.scopedRetrieval.retrieveTiered(
                 query: resolvedPrompt,
                 profileId: activeProfileId,
@@ -693,7 +807,11 @@ public final class VaultLensWorkspaceViewModel {
         }
 
         let skipPromptConfirmation: Bool
-        if let doc = documentSnapshot {
+        if allowProtectedSecretsForLocalAi {
+            requiresProtectedReview = false
+            protectedExcerpt = nil
+            skipPromptConfirmation = true
+        } else if let doc = documentSnapshot {
             let wantsLocalDocumentScan = doc.scanMode == .scanLocallyFirst &&
                 onDeviceAiStatus.isFoundationModelAvailable &&
                 !doc.autoDirectToCloudNoLocalAi
@@ -717,14 +835,16 @@ public final class VaultLensWorkspaceViewModel {
             userTurnId: userTurnId,
             userPrompt: resolvedPrompt,
             requestedMode: resolvedSelection.requestedMode,
-            targetModelOverride: resolvedSelection.targetModelOverride,
-            groundedSearchRequested: resolvedSelection.groundedSearchRequested,
+            targetModelOverride: allowProtectedSecretsForLocalAi ? nil : resolvedSelection.targetModelOverride,
+            groundedSearchRequested: allowProtectedSecretsForLocalAi ? false : resolvedSelection.groundedSearchRequested,
             attachedImage: imageSnapshot,
             attachedDocument: documentSnapshot,
             requiresProtectedRedactionReview: requiresProtectedReview,
             protectedContextForRedaction: protectedExcerpt,
             protectedSourceLabel: protectedSourceLabel,
             skipPromptRedactionConfirmation: skipPromptConfirmation,
+            allowProtectedSecretsForLocalAi: allowProtectedSecretsForLocalAi,
+            urlContextEnabled: urlContextEnabled,
             shouldRefineTitleWithAi: shouldRefineTitle,
             initialFastTitle: initialFastTitle,
             history: historyTurns
@@ -736,6 +856,159 @@ public final class VaultLensWorkspaceViewModel {
             humanConfirmedCloudSend: false,
             forceLocalOnly: false
         )
+    }
+
+    /// Executes a hands-free **Live Voice** turn through `HybridChatOrchestrator.executeTurn(...)`,
+    /// strictly enforcing `.onlyOnDevice` (zero cloud egress) whenever `forceLocalOnly`, `isDeviceOnly`,
+    /// `isVaultUnlocked`, or `isProtectedLocalAiEnabled` is active, appending both user & assistant turns
+    /// to the active chat thread, and returning the assistant's reply text for spoken TTS playback.
+    public func sendLiveVoiceTurn(
+        transcript: String,
+        forceLocalOnly: Bool = false
+    ) async -> String {
+        let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTranscript.isEmpty else {
+            return ""
+        }
+
+        vaultAutoLockController.recordActivity()
+        isProtectedLocalAiEnabled = protectedLocalAiController.isEnabled
+        protectedLocalAiRemainingLabel = isProtectedLocalAiEnabled ? protectedLocalAiController.remainingLabel() : nil
+        onDeviceAiStatus = container.onDeviceModelManager.currentStatus()
+        routingSnapshot = container.routingService.currentSnapshot
+        emergencyLocalOnly = container.deviceOnlyState.emergencyLocalOnly
+
+        let mustRunLocally = forceLocalOnly
+            || isDeviceOnly
+            || emergencyLocalOnly
+            || isVaultUnlocked
+            || isProtectedLocalAiEnabled
+
+        let targetChatId = activeChatId.isEmpty ? createNewChat() : activeChatId
+        let priorMessages = messages
+        let historyTurns = priorMessages.suffix(6).map { turn in
+            "\(turn.isUser ? "User" : "Assistant"): \(turn.markdownBody)"
+        }
+
+        let nowIso = formatUtcInstant()
+        let initialFastTitle = SmartTitleGenerator.deriveFastTitle(
+            from: trimmedTranscript,
+            fallback: SmartTitleGenerator.defaultFallbackTitle
+        )
+        let shouldRefineTitle = registerOrUpdateThreadForPrompt(
+            chatId: targetChatId,
+            fastTitle: initialFastTitle,
+            priorMessageCount: priorMessages.count,
+            nowIso: nowIso
+        )
+
+        let userTurnId = UUID().uuidString.lowercased()
+        let userMessage = ChatMessageUiModel(
+            id: userTurnId,
+            chatId: targetChatId,
+            isUser: true,
+            markdownBody: trimmedTranscript,
+            observedSource: .unknown,
+            createdAt: nowIso
+        )
+        messages.append(userMessage)
+        inMemoryMessagesByChatId[targetChatId] = messages
+
+        let resolvedSelection = resolveEffectiveModeSelection()
+        let effectiveMode: RequestedSdkMode
+        let effectiveModelOverride: String?
+        let effectiveGroundedSearch: Bool
+
+        if mustRunLocally {
+            effectiveMode = .onlyOnDevice
+            effectiveModelOverride = nil
+            effectiveGroundedSearch = false
+        } else {
+            switch resolvedSelection.requestedMode {
+            case .onlyInCloud, .preferInCloud:
+                effectiveMode = resolvedSelection.requestedMode
+                effectiveModelOverride = resolvedSelection.targetModelOverride ?? selectedCloudModelId
+                effectiveGroundedSearch = resolvedSelection.groundedSearchRequested
+            case .preferOnDevice, .onlyOnDevice:
+                effectiveMode = .preferInCloud
+                effectiveModelOverride = selectedCloudModelId
+                effectiveGroundedSearch = groundedSearchEnabled
+            }
+        }
+
+        let voiceRequest = ChatTurnRequest(
+            chatId: targetChatId,
+            profileId: activeProfileId,
+            userPrompt: trimmedTranscript,
+            requestedMode: effectiveMode,
+            targetModelOverride: effectiveModelOverride,
+            vaultUnlocked: isVaultUnlocked,
+            groundedSearchRequested: effectiveGroundedSearch,
+            conversationHistory: historyTurns,
+            skipPromptRedactionConfirmation: true,
+            allowProtectedSecretsForLocalAi: mustRunLocally && isProtectedLocalAiEnabled,
+            urlContextEnabled: !mustRunLocally && urlContextEnabled
+        )
+
+        let voiceResumeContext = PendingTurnResumeContext(
+            chatId: targetChatId,
+            userTurnId: userTurnId,
+            userPrompt: trimmedTranscript,
+            requestedMode: effectiveMode,
+            targetModelOverride: effectiveModelOverride,
+            groundedSearchRequested: effectiveGroundedSearch,
+            attachedImage: nil,
+            attachedDocument: nil,
+            requiresProtectedRedactionReview: false,
+            protectedContextForRedaction: nil,
+            protectedSourceLabel: nil,
+            skipPromptRedactionConfirmation: true,
+            allowProtectedSecretsForLocalAi: mustRunLocally && isProtectedLocalAiEnabled,
+            urlContextEnabled: !mustRunLocally && urlContextEnabled,
+            shouldRefineTitleWithAi: shouldRefineTitle,
+            initialFastTitle: initialFastTitle,
+            history: historyTurns
+        )
+
+        let assistantTurnId = UUID().uuidString.lowercased()
+        do {
+            let response = try await container.chatOrchestrator.executeTurn(voiceRequest)
+            finalizeCompletedTurn(
+                context: voiceResumeContext,
+                assistantTurnId: assistantTurnId,
+                response: response
+            )
+            return response.cleanMarkdown
+        } catch let safeError as SafeError {
+            if !mustRunLocally {
+                let localFallbackRequest = ChatTurnRequest(
+                    chatId: targetChatId,
+                    profileId: activeProfileId,
+                    userPrompt: trimmedTranscript,
+                    requestedMode: .onlyOnDevice,
+                    vaultUnlocked: isVaultUnlocked,
+                    conversationHistory: historyTurns,
+                    skipPromptRedactionConfirmation: true,
+                    allowProtectedSecretsForLocalAi: isProtectedLocalAiEnabled,
+                    urlContextEnabled: false
+                )
+                if let fallbackResponse = try? await container.chatOrchestrator.executeTurn(localFallbackRequest) {
+                    finalizeCompletedTurn(
+                        context: voiceResumeContext,
+                        assistantTurnId: assistantTurnId,
+                        response: fallbackResponse
+                    )
+                    return fallbackResponse.cleanMarkdown
+                }
+            }
+            let message = Self.describeSafeError(safeError)
+            chatStatusBanner = message
+            return message
+        } catch {
+            let fallbackMessage = "Voice response is temporarily unavailable."
+            chatStatusBanner = fallbackMessage
+            return fallbackMessage
+        }
     }
 
     public func cancelStreamingTurn() {
@@ -803,6 +1076,8 @@ public final class VaultLensWorkspaceViewModel {
         let effectiveMode: RequestedSdkMode = forceLocalOnly ? .onlyOnDevice : context.requestedMode
         let effectiveOverride: String? = forceLocalOnly ? nil : context.targetModelOverride
         let effectiveGrounded: Bool = forceLocalOnly ? false : context.groundedSearchRequested
+        let effectiveAllowProtectedSecrets = context.allowProtectedSecretsForLocalAi
+            || (forceLocalOnly && isProtectedLocalAiEnabled)
 
         let request = ChatTurnRequest(
             chatId: context.chatId,
@@ -820,9 +1095,11 @@ public final class VaultLensWorkspaceViewModel {
             conversationHistory: context.history,
             attachedDocumentText: context.attachedDocument?.extractedText,
             attachedDocumentLabel: context.attachedDocument?.fileName,
-            requiresProtectedRedactionReview: forceLocalOnly ? false : context.requiresProtectedRedactionReview,
-            protectedContextForRedaction: forceLocalOnly ? nil : context.protectedContextForRedaction,
-            skipPromptRedactionConfirmation: forceLocalOnly ? true : context.skipPromptRedactionConfirmation
+            requiresProtectedRedactionReview: (forceLocalOnly || effectiveAllowProtectedSecrets) ? false : context.requiresProtectedRedactionReview,
+            protectedContextForRedaction: (forceLocalOnly || effectiveAllowProtectedSecrets) ? nil : context.protectedContextForRedaction,
+            skipPromptRedactionConfirmation: (forceLocalOnly || effectiveAllowProtectedSecrets) ? true : context.skipPromptRedactionConfirmation,
+            allowProtectedSecretsForLocalAi: effectiveAllowProtectedSecrets,
+            urlContextEnabled: forceLocalOnly ? false : context.urlContextEnabled
         )
 
         let assistantTurnId = UUID().uuidString.lowercased()
@@ -831,7 +1108,7 @@ public final class VaultLensWorkspaceViewModel {
             chatId: context.chatId,
             isUser: false,
             markdownBody: "",
-            observedSource: forceLocalOnly || isDeviceOnly ? .onDevice : .unknown,
+            observedSource: (forceLocalOnly || isDeviceOnly || isVaultUnlocked || effectiveAllowProtectedSecrets) ? .onDevice : .unknown,
             createdAt: formatUtcInstant(),
             isStreaming: true
         )
@@ -967,8 +1244,11 @@ public final class VaultLensWorkspaceViewModel {
             inMemoryMessagesByChatId[context.chatId] = messages
         }
 
-        // Persist chat turns ONLY when neither Vault session nor Vault evidence was involved.
-        let touchedVault = isVaultUnlocked || response.evidenceSnippets.contains(where: { $0.storageTier == .vault })
+        // Persist chat turns ONLY when neither Vault session, Protected Local AI, nor Vault/Secret evidence was involved.
+        let touchedVault = isVaultUnlocked
+            || isProtectedLocalAiEnabled
+            || context.allowProtectedSecretsForLocalAi
+            || response.evidenceSnippets.contains(where: { $0.storageTier == .vault || $0.kind == .secret })
         if !touchedVault {
             let persistedAttachmentLabel = context.attachedImage?.label ?? context.attachedDocument?.fileName
             persistChatExchange(
@@ -1084,7 +1364,7 @@ public final class VaultLensWorkspaceViewModel {
             )
             threads.remove(at: idx)
             threads.insert(updated, at: 0)
-            if !isVaultUnlocked {
+            if !isVaultUnlocked && !isProtectedLocalAiEnabled {
                 try? container.database.upsertThread(updated)
             }
             return needsInitialTitle || priorMessageCount == 0
@@ -1098,7 +1378,7 @@ public final class VaultLensWorkspaceViewModel {
                 updatedAt: nowIso
             )
             threads.insert(created, at: 0)
-            if !isVaultUnlocked {
+            if !isVaultUnlocked && !isProtectedLocalAiEnabled {
                 try? container.database.upsertThread(created)
             }
             return true
@@ -1459,13 +1739,35 @@ public final class VaultLensWorkspaceViewModel {
         egressPolicy: EgressPolicy? = nil,
         syncPolicy: SyncPolicy = .never
     ) throws -> NormalRecordEntity {
-        let ingested = try container.documentIngestor.ingest(
+        vaultAutoLockController.recordActivity()
+        let ingested = (try? container.documentIngestor.ingest(
+            data: data,
+            fileName: fileName,
+            mimeTypeHint: mimeTypeHint
+        )) ?? container.documentIngestor.ingestResilient(
             data: data,
             fileName: fileName,
             mimeTypeHint: mimeTypeHint
         )
 
-        let blobHash = try container.blobStore.putBlob(data)
+        return try persistIngestedNormalRecord(
+            ingested: ingested,
+            rawData: data,
+            fileName: fileName,
+            egressPolicy: egressPolicy,
+            syncPolicy: syncPolicy
+        )
+    }
+
+    @discardableResult
+    private func persistIngestedNormalRecord(
+        ingested: IngestedDocumentResult,
+        rawData: Data,
+        fileName: String,
+        egressPolicy: EgressPolicy?,
+        syncPolicy: SyncPolicy
+    ) throws -> NormalRecordEntity {
+        let blobHash = rawData.isEmpty ? nil : (try? container.blobStore.putBlob(rawData))
         let columnsJson: String? = {
             guard let csv = ingested.parsedCsv else { return nil }
             guard let encoded = try? JSONEncoder().encode(csv.headers),
@@ -1489,6 +1791,7 @@ public final class VaultLensWorkspaceViewModel {
             return ingested.extractedText
         }()
 
+        let safeAttachmentName = (fileName as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
         let entity = NormalRecordEntity(
             id: UUID().uuidString.lowercased(),
             profileId: activeProfileId,
@@ -1506,7 +1809,7 @@ public final class VaultLensWorkspaceViewModel {
             contentHash: VaultCipher.sha256Hex(bodyForRecord),
             attachmentBlobHash: blobHash,
             attachmentMimeType: ingested.mimeType,
-            attachmentFileName: (fileName as NSString).lastPathComponent,
+            attachmentFileName: safeAttachmentName.isEmpty ? ingested.title : safeAttachmentName,
             datasetColumnsJson: columnsJson,
             datasetRowCount: ingested.parsedCsv?.totalRowCount,
             createdAt: nowIso,
@@ -1516,6 +1819,12 @@ public final class VaultLensWorkspaceViewModel {
         try container.database.upsertNormalRecord(entity)
         if entity.syncPolicy == .ciphertextOptIn {
             _ = try? container.syncEngine.enqueueUpsert(entity)
+        }
+        if isVaultUnlocked {
+            container.vaultRamIndex.replaceItems(
+                unlockedVaultItems,
+                includeSecrets: protectedLocalAiController.isEnabled
+            )
         }
         refreshKnowledgeRecords()
         refreshSyncState()
@@ -1527,10 +1836,20 @@ public final class VaultLensWorkspaceViewModel {
         do {
             let dataset: ParsedCsvDataset
             if let blobHash = record.attachmentBlobHash,
-               container.blobStore.hasBlob(hash: blobHash) {
-                let rawBytes = try container.blobStore.readBlob(hash: blobHash)
-                let isTsv = (record.attachmentMimeType == "text/tab-separated-values")
-                dataset = try CsvDatasetParser.parse(data: rawBytes, delimiter: isTsv ? "\t" : nil)
+               container.blobStore.hasBlob(hash: blobHash),
+               let rawBytes = try? container.blobStore.readBlob(hash: blobHash) {
+                if record.attachmentMimeType == OfficeDocumentExtractor.xlsxMimeType,
+                   let xlsxCsv = try? OfficeDocumentExtractor.extractXlsxCsv(from: rawBytes),
+                   let parsedXlsx = try? CsvDatasetParser.parse(xlsxCsv, delimiter: ",") {
+                    dataset = parsedXlsx
+                } else {
+                    let isTsv = (record.attachmentMimeType == "text/tab-separated-values")
+                    if let parsedRaw = try? CsvDatasetParser.parse(data: rawBytes, delimiter: isTsv ? "\t" : nil) {
+                        dataset = parsedRaw
+                    } else {
+                        dataset = try CsvDatasetParser.parse(record.markdownBody)
+                    }
+                }
             } else {
                 dataset = try CsvDatasetParser.parse(record.markdownBody)
             }
@@ -1693,7 +2012,124 @@ public final class VaultLensWorkspaceViewModel {
         refreshVaultCapabilitiesAndState()
     }
 
+    /// Verifies the user's Vault password (optionally initializing the Sealed Vault if `createVaultIfNeeded && !isVaultSetupComplete`),
+    /// grants bounded On-Device Local AI access (`This Session`, `15 Minutes`, or `1 Hour`), and indexes all unlocked
+    /// Vault notes, documents, AND `.secret` records in `VaultRamSearchIndex` in milliseconds with zero cloud egress.
+    public func enableProtectedLocalAiAccess(
+        passphrase: String,
+        duration: ProtectedLocalAiDuration = .currentSession,
+        createVaultIfNeeded: Bool = false
+    ) throws {
+        vaultAutoLockController.recordActivity()
+        refreshVaultCapabilitiesAndState()
+
+        if createVaultIfNeeded && !isVaultSetupComplete && container.vaultSession.activeEnvelope == nil {
+            try setupAndUnlockVault(passphrase: passphrase, enrollBiometrics: false)
+        }
+
+        guard let envelope = resolveActiveOrPersistedVaultEnvelope() else {
+            throw VaultCryptoError.invalidInput("Vault has not been set up for this workspace profile yet.")
+        }
+
+        try protectedLocalAiController.enableWithPassphrase(
+            passphrase: passphrase,
+            envelope: envelope,
+            duration: duration
+        )
+
+        _ = try? container.tierTransitionEngine.recoverPendingTransitions(
+            profileId: activeProfileId,
+            namespace: envelope.namespace,
+            vaultSession: container.vaultSession,
+            ramIndex: container.vaultRamIndex
+        )
+
+        groundedSearchEnabled = false
+        vaultErrorMessage = nil
+        refreshVaultCapabilitiesAndState()
+        reloadUnlockedVaultItems()
+        container.vaultRamIndex.replaceItems(unlockedVaultItems, includeSecrets: true)
+
+        isProtectedLocalAiEnabled = true
+        protectedLocalAiRemainingLabel = protectedLocalAiController.remainingLabel()
+        showProtectedLocalAiSheet = false
+        vaultAutoLockController.recordActivity()
+        refreshComposerModes()
+
+        let statusText = "Protected Local AI enabled (\(duration.displayLabel))."
+        chatStatusBanner = statusText
+        vaultStatusMessage = statusText
+        settingsStatusMessage = statusText
+    }
+
+    /// Immediately revokes password-protected Local AI access, scrubs `.secret` tokens from `VaultRamSearchIndex`,
+    /// and stops any active TTS playback.
+    public func disableProtectedLocalAiAccess() {
+        let wasEnabled = isProtectedLocalAiEnabled || protectedLocalAiController.isEnabled
+        protectedLocalAiController.disable()
+        if container.vaultSession.isUnlocked {
+            container.vaultRamIndex.replaceItems(unlockedVaultItems, includeSecrets: false)
+        } else {
+            container.vaultRamIndex.clear()
+        }
+        localTtsController.stop()
+        isProtectedLocalAiEnabled = false
+        protectedLocalAiRemainingLabel = nil
+        showProtectedLocalAiSheet = false
+        refreshComposerModes()
+        if wasEnabled {
+            chatStatusBanner = "Protected Local AI disabled."
+            settingsStatusMessage = "Protected Local AI disabled."
+        }
+    }
+
+    /// Checks whether the idle timeout (`vaultIdleTimeout`) or bounded `ProtectedLocalAiDuration` has elapsed,
+    /// locking the Vault or scrubbing `.secret` RAM tokens if expired.
+    public func checkVaultIdleAutoLockIfNeeded(now: Date = Date()) {
+        if vaultAutoLockController.checkIdleAndLockIfNeeded(now: now) {
+            localTtsController.stop()
+            protectedLocalAiController.disable()
+            isProtectedLocalAiEnabled = false
+            protectedLocalAiRemainingLabel = nil
+            syncVaultLockedUiState()
+            return
+        }
+
+        let currentlyEnabled = protectedLocalAiController.isEnabled(at: now)
+        if isProtectedLocalAiEnabled && !currentlyEnabled {
+            disableProtectedLocalAiAccess()
+        } else if currentlyEnabled {
+            isProtectedLocalAiEnabled = true
+            protectedLocalAiRemainingLabel = protectedLocalAiController.remainingLabel(now: now)
+        }
+    }
+
+    private func syncProtectedLocalAiObserverState(isNowEnabled: Bool) {
+        if isNowEnabled {
+            isProtectedLocalAiEnabled = protectedLocalAiController.isEnabled
+            protectedLocalAiRemainingLabel = protectedLocalAiController.remainingLabel()
+        } else {
+            let hadProtectedState = isProtectedLocalAiEnabled
+            isProtectedLocalAiEnabled = false
+            protectedLocalAiRemainingLabel = nil
+            if container.vaultSession.isUnlocked {
+                container.vaultRamIndex.replaceItems(unlockedVaultItems, includeSecrets: false)
+            } else {
+                container.vaultRamIndex.clear()
+            }
+            if hadProtectedState {
+                localTtsController.stop()
+                refreshComposerModes()
+            }
+        }
+    }
+
     public func lockVault() {
+        localTtsController.stop()
+        protectedLocalAiController.disable()
+        isProtectedLocalAiEnabled = false
+        protectedLocalAiRemainingLabel = nil
+        showProtectedLocalAiSheet = false
         container.vaultSession.lock()
         syncVaultLockedUiState()
     }
@@ -1701,7 +2137,15 @@ public final class VaultLensWorkspaceViewModel {
     /// Immediately zeroes unlocked Vault session keys, purges `VaultRamSearchIndex`, hides revealed secrets,
     /// closes any open Vault note editor, and bumps `PolicyEpochStore` when the app leaves foreground `.active`.
     public func lockVaultImmediatelyOnBackground() {
-        let wasUnlocked = container.vaultSession.isUnlocked || isVaultUnlocked || !revealedSecretIds.isEmpty
+        let wasUnlocked = container.vaultSession.isUnlocked
+            || isVaultUnlocked
+            || isProtectedLocalAiEnabled
+            || !revealedSecretIds.isEmpty
+        localTtsController.stop()
+        protectedLocalAiController.disable()
+        isProtectedLocalAiEnabled = false
+        protectedLocalAiRemainingLabel = nil
+        showProtectedLocalAiSheet = false
         container.vaultSession.lock()
         syncVaultLockedUiState()
         if wasUnlocked {
@@ -1712,6 +2156,11 @@ public final class VaultLensWorkspaceViewModel {
     }
 
     private func syncVaultLockedUiState() {
+        localTtsController.stop()
+        protectedLocalAiController.disable()
+        isProtectedLocalAiEnabled = false
+        protectedLocalAiRemainingLabel = nil
+        showProtectedLocalAiSheet = false
         container.vaultRamIndex.clear()
         isVaultUnlocked = false
         isVaultReadOnly = false
@@ -1926,6 +2375,22 @@ public final class VaultLensWorkspaceViewModel {
         return entries.count
     }
 
+    private func resolveActiveOrPersistedVaultEnvelope() -> KeyEnvelope? {
+        if let active = container.vaultSession.activeEnvelope {
+            return active
+        }
+        if let dbEnvelope = loadPersistedVaultEnvelope() {
+            return dbEnvelope
+        }
+        let defaultsKey = Self.vaultEnvelopeSettingKey(for: activeProfileId)
+        if let rawDefaultsJson = (preferencesDefaults ?? .standard).string(forKey: defaultsKey),
+           let data = rawDefaultsJson.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(KeyEnvelope.self, from: data) {
+            return decoded
+        }
+        return nil
+    }
+
     private func loadPersistedVaultEnvelope() -> KeyEnvelope? {
         guard let rawJson = try? container.database.getSetting(
             key: Self.vaultEnvelopeSettingKey(for: activeProfileId)
@@ -1937,10 +2402,12 @@ public final class VaultLensWorkspaceViewModel {
     }
 
     private func refreshVaultCapabilitiesAndState() {
-        let persistedEnvelope = loadPersistedVaultEnvelope()
+        let persistedEnvelope = loadPersistedVaultEnvelope() ?? container.vaultSession.activeEnvelope
         isVaultSetupComplete = (persistedEnvelope != nil)
         isVaultUnlocked = container.vaultSession.isUnlocked
         isVaultReadOnly = container.vaultSession.isReadOnly
+        isProtectedLocalAiEnabled = protectedLocalAiController.isEnabled
+        protectedLocalAiRemainingLabel = isProtectedLocalAiEnabled ? protectedLocalAiController.remainingLabel() : nil
         biometryKind = container.biometrics.biometryKind
         isBiometricUnlockAvailable = container.biometrics.isBiometricAvailable
         if let env = persistedEnvelope, isBiometricUnlockAvailable {
@@ -1972,7 +2439,10 @@ public final class VaultLensWorkspaceViewModel {
             }
         }
         unlockedVaultItems = opened
-        container.vaultRamIndex.replaceItems(opened)
+        container.vaultRamIndex.replaceItems(
+            opened,
+            includeSecrets: protectedLocalAiController.isEnabled
+        )
     }
 
     // MARK: - Sync Hub & Top-Bar Google Sign-In Lifecycle
@@ -2333,6 +2803,12 @@ public final class VaultLensWorkspaceViewModel {
     public func wipeAllLocalWorkspaceData() {
         backgroundTasks.cancelAll()
         cancelStreamingTurn()
+        localTtsController.stop()
+        protectedLocalAiController.disable()
+        isProtectedLocalAiEnabled = false
+        protectedLocalAiRemainingLabel = nil
+        showProtectedLocalAiSheet = false
+        showLiveVoiceSheet = false
         container.vaultSession.lock()
         container.vaultRamIndex.clear()
         try? container.biometrics.deleteAll()
@@ -2351,6 +2827,15 @@ public final class VaultLensWorkspaceViewModel {
         suppressDeviceOnlyObserver = false
         emergencyLocalOnly = false
         themePreference = .system
+        suppressVaultTimeoutObserver = true
+        vaultIdleTimeout = .fiveMinutes
+        suppressVaultTimeoutObserver = false
+        vaultAutoLockController.timeoutOption = .fiveMinutes
+        (preferencesDefaults ?? .standard).set(VaultIdleTimeoutOption.fiveMinutes.rawValue, forKey: Self.vaultIdleTimeoutDefaultsKey)
+        suppressUrlContextObserver = true
+        urlContextEnabled = true
+        suppressUrlContextObserver = false
+        (preferencesDefaults ?? .standard).set(true, forKey: Self.urlContextDefaultsKey)
         suppressCloudModelObserver = true
         selectedCloudModelId = nil
         suppressCloudModelObserver = false
@@ -2443,7 +2928,8 @@ public final class VaultLensWorkspaceViewModel {
     private func applyRestoredThreadModeIfValid(_ modeId: String) {
         if modeId == ComposerModeOption.onlyOnDeviceId &&
             !onDeviceAiStatus.isFoundationModelAvailable &&
-            !isDeviceOnly {
+            !isDeviceOnly &&
+            !isProtectedLocalAiEnabled {
             suppressModeObserver = true
             selectedModeId = ComposerModeOption.preferOnDeviceId
             suppressModeObserver = false
@@ -2454,7 +2940,8 @@ public final class VaultLensWorkspaceViewModel {
             isDeviceOnly: isDeviceOnly,
             isVaultUnlocked: isVaultUnlocked,
             onDeviceStatus: onDeviceAiStatus,
-            routingSnapshot: routingSnapshot
+            routingSnapshot: routingSnapshot,
+            isProtectedLocalAiEnabled: isProtectedLocalAiEnabled
         )
         let validInFiltered = composerModes.contains(where: { $0.id == modeId && $0.isAvailable })
         let validInMainFour = mainFourModes.contains(where: { $0.id == modeId && $0.isAvailable })
@@ -2469,7 +2956,8 @@ public final class VaultLensWorkspaceViewModel {
         let effectiveModeId: String
         if selectedModeId == ComposerModeOption.onlyOnDeviceId &&
             !onDeviceAiStatus.isFoundationModelAvailable &&
-            !isDeviceOnly {
+            !isDeviceOnly &&
+            !isProtectedLocalAiEnabled {
             effectiveModeId = ComposerModeOption.preferOnDeviceId
         } else {
             effectiveModeId = selectedModeId
@@ -2535,7 +3023,11 @@ public final class VaultLensWorkspaceViewModel {
         prompt: String,
         hasAttachedImage: Bool
     ) -> Bool {
-        guard !isDeviceOnly && !emergencyLocalOnly && routingSnapshot.cloudEnabled else {
+        guard !isDeviceOnly
+            && !emergencyLocalOnly
+            && !isVaultUnlocked
+            && !isProtectedLocalAiEnabled
+            && routingSnapshot.cloudEnabled else {
             return false
         }
         switch selection.requestedMode {
