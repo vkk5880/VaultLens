@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_ask_local_short">Ask Local AI</string>
+    <string name="shortcut_ask_local_long">Ask Local AI Privately</string>
+    <string name="shortcut_ask_local_disabled">Local AI shortcut is unavailable</string>
+
+    <string name="shortcut_new_note_short">New Vault Note</string>
+    <string name="shortcut_new_note_long">Create Encrypted Vault Note</string>
+    <string name="shortcut_new_note_disabled">New note shortcut is unavailable</string>
+
+    <string name="shortcut_vault_short">Open Vault</string>
+    <string name="shortcut_vault_long">Browse Encrypted Vault</string>
+    <string name="shortcut_vault_disabled">Vault shortcut is unavailable</string>
+</resources>
