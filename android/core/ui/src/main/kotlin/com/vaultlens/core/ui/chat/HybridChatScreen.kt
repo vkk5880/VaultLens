@@ -48,6 +48,7 @@ import androidx.compose.material3.adaptive.layout.ListDetailPaneScaffold
 import androidx.compose.material3.adaptive.layout.ListDetailPaneScaffoldRole
 import androidx.compose.material3.adaptive.layout.ThreePaneScaffoldDestinationItem
 import androidx.compose.material3.adaptive.navigation.rememberListDetailPaneScaffoldNavigator
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
@@ -67,6 +68,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -126,6 +128,19 @@ data class ChatTurnUi(
 )
 
 @Immutable
+data class SentPayloadItemUi(
+    val turnId: String,
+    val timestampLabel: String,
+    val userPrompt: String,
+    val sentToModelText: String,
+    val modelOrEngineLabel: String,
+    val privacyPostureLabel: String,
+    val isZeroCloudEgress: Boolean,
+    val redactionCount: Int = 0,
+    val groundedSources: List<String> = emptyList(),
+)
+
+@Immutable
 data class ChatUiState(
     val isDeviceOnly: Boolean = true,
     val isVaultUnlocked: Boolean = false,
@@ -147,7 +162,12 @@ data class ChatUiState(
     val isDictating: Boolean = false,
     val isStrictPending: Boolean = false,
     val dictationStatusLabel: String = "Listening on-device — tap mic to stop",
+    val sendDisabledReason: String? = null,
+    val activeModelShortLabel: String? = null,
+    val sentPayloads: List<SentPayloadItemUi> = emptyList(),
 )
+
+private val SafetyGreen = Color(0xFF10B981)
 
 internal data class ArtifactWorkspaceFocusBridge(
     val isOpen: Boolean = false,
@@ -199,6 +219,7 @@ fun HybridChatScreen(
 ) {
     val trust = LocalTrustColors.current
     val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
     val reducedMotion = LocalReducedMotion.current
     val listState = transcriptListState
     val workspaceFocusBridge = LocalArtifactWorkspaceFocusBridge.current
@@ -265,16 +286,31 @@ fun HybridChatScreen(
     )
     var previousActiveChatId by remember { mutableStateOf(state.activeChatId) }
     LaunchedEffect(state.activeChatId) {
-        if (state.activeChatId != previousActiveChatId && state.activeChatId.isNotBlank()) {
-            navigator.navigateTo(ListDetailPaneScaffoldRole.Detail, state.activeChatId)
+        if (state.activeChatId != previousActiveChatId) {
+            focusManager.clearFocus()
+            if (state.activeChatId.isNotBlank()) {
+                navigator.navigateTo(ListDetailPaneScaffoldRole.Detail, state.activeChatId)
+            }
         }
         previousActiveChatId = state.activeChatId
     }
     val scope = rememberCoroutineScope()
     var showTrustSheet by remember { mutableStateOf(false) }
+    var showSentPayloadSheet by remember { mutableStateOf(false) }
+
+    if (showSentPayloadSheet) {
+        SentPayloadBottomSheet(
+            sentPayloads = state.sentPayloads,
+            onDismiss = { showSentPayloadSheet = false },
+        )
+    }
 
     if (showTrustSheet) {
-        ModalBottomSheet(onDismissRequest = { showTrustSheet = false }) {
+        val trustSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showTrustSheet = false },
+            sheetState = trustSheetState,
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -309,7 +345,7 @@ fun HybridChatScreen(
                         Text(
                             text = if (state.isDeviceOnly) "Device Only — Zero cloud egress" else "Hybrid Online — Approval gated",
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (state.isDeviceOnly) trust.deviceOnlyAmber else trust.approvedCloudSky,
+                            color = if (state.isDeviceOnly) trust.onDeviceTeal else trust.approvedCloudSky,
                         )
                     }
                     Switch(
@@ -352,33 +388,36 @@ fun HybridChatScreen(
         }
     }
 
-    state.lockedModeExplanation?.let { explanation ->
-        Card(
-            colors = CardDefaults.cardColors(containerColor = trust.deviceOnlyContainer),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(8.dp)
-                .testTag("locked_mode_explanation"),
-        ) {
-            Row(
-                modifier = Modifier.padding(12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+    Column(modifier = modifier.fillMaxSize()) {
+        state.lockedModeExplanation?.let { explanation ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = trust.deviceOnlyContainer),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(8.dp)
+                    .testTag("locked_mode_explanation"),
             ) {
-                Text(explanation, color = trust.primaryInk, modifier = Modifier.weight(1f))
-                TextButton(
-                    onClick = onDismissModeExplanation,
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                ) { Text("OK") }
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(explanation, color = trust.primaryInk, modifier = Modifier.weight(1f))
+                    TextButton(
+                        onClick = onDismissModeExplanation,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                    ) { Text("OK") }
+                }
             }
         }
-    }
 
-    ListDetailPaneScaffold(
-        directive = navigator.scaffoldDirective,
-        value = navigator.scaffoldValue,
-        modifier = modifier.fillMaxSize(),
-        listPane = {
+        ListDetailPaneScaffold(
+            directive = navigator.scaffoldDirective,
+            value = navigator.scaffoldValue,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            listPane = {
             AnimatedPane {
                 var threadQuery by remember { mutableStateOf("") }
                 val visibleThreads = remember(state.threads, state.isVaultUnlocked, threadQuery) {
@@ -406,14 +445,42 @@ fun HybridChatScreen(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    val showBackToChat = state.activeChatId.isNotBlank() &&
+                        (navigator.scaffoldDirective.maxHorizontalPartitions == 1 || navigator.canNavigateBack())
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Threads", style = MaterialTheme.typography.titleLarge, color = trust.primaryInk)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (showBackToChat) {
+                                IconButton(
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        scope.launch {
+                                            navigator.navigateTo(ListDetailPaneScaffoldRole.Detail, state.activeChatId)
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .testTag("threads_back_to_chat_btn"),
+                                ) {
+                                    Icon(
+                                        imageVector = VaultIcons.Back,
+                                        contentDescription = "Back to chat",
+                                        tint = trust.primaryInk,
+                                    )
+                                }
+                            }
+                            Text("Threads", style = MaterialTheme.typography.titleLarge, color = trust.primaryInk)
+                        }
                         FilledTonalButton(
                             onClick = {
+                                focusManager.clearFocus()
                                 onNewChat?.invoke()
                                 scope.launch {
                                     navigator.navigateTo(ListDetailPaneScaffoldRole.Detail)
@@ -488,6 +555,7 @@ fun HybridChatScreen(
                                             .fillMaxWidth()
                                             .sizeIn(minHeight = 48.dp)
                                             .clickable(role = Role.Button) {
+                                                focusManager.clearFocus()
                                                 onSelectThread(thread.chatId)
                                                 scope.launch {
                                                     navigator.navigateTo(
@@ -547,7 +615,7 @@ fun HybridChatScreen(
                     derivedStateOf {
                         val info = listState.layoutInfo
                         val total = info.totalItemsCount
-                        if (total == 0) {
+                        if (total == 0 || !listState.canScrollForward) {
                             true
                         } else {
                             val last = info.visibleItemsInfo.lastOrNull()
@@ -562,7 +630,9 @@ fun HybridChatScreen(
                 val lastTurnKey = lastTurn?.let { "${it.turnId}:${it.markdownBody.length}:${it.isStreaming}" }
                 LaunchedEffect(state.turns.size, lastTurnKey) {
                     if (state.turns.isNotEmpty() && isNearBottom) {
-                        if (reducedMotion || lastTurn?.isStreaming == true) {
+                        if (lastTurn?.isStreaming == true) {
+                            listState.scrollToItem(state.turns.lastIndex, scrollOffset = 100_000)
+                        } else if (reducedMotion) {
                             listState.scrollToItem(state.turns.lastIndex)
                         } else {
                             listState.animateScrollToItem(state.turns.lastIndex)
@@ -576,81 +646,192 @@ fun HybridChatScreen(
                         .imePadding()
                         .padding(12.dp),
                 ) {
-                    // Persistent Top Privacy & Engine Trust Pill
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(
-                                if (state.isDeviceOnly) trust.deviceOnlyContainer else trust.approvedCloudContainer,
-                                CircleShape,
-                            )
-                            .clickable(role = Role.Button) { showTrustSheet = true }
-                            .sizeIn(minHeight = 48.dp)
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                            .testTag("trust_pill"),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = if (state.isDeviceOnly) "Device Only Shield" else "Hybrid Online",
-                            color = if (state.isDeviceOnly) trust.deviceOnlyAmber else trust.approvedCloudSky,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                        Text(
-                            text = if (state.nanoReady) "Nano Ready" else "Nano Offline",
-                            color = if (state.nanoReady) trust.onDeviceTeal else trust.mutedMetadata,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
+                    val canBackToThreads = navigator.canNavigateBack()
+                    val selectedModeOpt = state.composerModes.firstOrNull { it.id == state.selectedModeId }
+                    val isOnDeviceHybridMode = state.selectedModeId == "ON_DEVICE" ||
+                        state.selectedModeId == "PREFER_DEVICE" ||
+                        (selectedModeOpt != null && !selectedModeOpt.isCloudCapable && selectedModeOpt.id != "AUTO")
+                    val isSanitizeHybridMode = state.selectedModeId == "SANITIZE_CLOUD"
+                    val isGreenTrustPill = state.isDeviceOnly || isOnDeviceHybridMode || isSanitizeHybridMode
+                    val primaryTrustLabel = when {
+                        state.isDeviceOnly -> "Device Only Shield"
+                        isOnDeviceHybridMode -> "Hybrid · On-Device Nano"
+                        isSanitizeHybridMode -> state.activeModelShortLabel ?: "Hybrid · Sanitize & Cloud"
+                        else -> state.activeModelShortLabel ?: "Hybrid Online"
                     }
 
-                    val showHybridChip = state.isDeviceOnly
-                    val canBackToThreads = navigator.canNavigateBack()
-                    if (showHybridChip || canBackToThreads) {
-                        FlowRow(
+                    // Clean 3-slot Top Header: [Threads] · [Trust / Model Pill] · [Sent Inspector]
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (canBackToThreads) {
+                            Surface(
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    scope.launch {
+                                        navigator.navigateBack()
+                                    }
+                                },
+                                shape = CircleShape,
+                                color = trust.surfaceContainerHigh,
+                                border = BorderStroke(1.dp, trust.outlineSubtle),
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("chat_threads_btn"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = VaultIcons.Chats,
+                                        contentDescription = null,
+                                        tint = trust.primaryInk,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "Threads",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = trust.primaryInk,
+                                    )
+                                }
+                            }
+                        }
+
+                        Surface(
+                            onClick = { showTrustSheet = true },
+                            shape = CircleShape,
+                            color = if (isGreenTrustPill) trust.onDeviceContainer else trust.approvedCloudContainer,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isGreenTrustPill) trust.onDeviceBorder else trust.approvedCloudBorder,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .sizeIn(minHeight = 48.dp)
+                                .testTag("trust_pill"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (state.isDeviceOnly) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(SafetyGreen, CircleShape)
+                                            .testTag("trust_pill_safety_dot"),
+                                    )
+                                    Icon(
+                                        imageVector = VaultIcons.Shield,
+                                        contentDescription = null,
+                                        tint = trust.onDeviceTeal,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .testTag("trust_pill_shield_icon"),
+                                    )
+                                } else {
+                                    val onlineIcon = when {
+                                        isOnDeviceHybridMode -> VaultIcons.Shield
+                                        isSanitizeHybridMode -> VaultIcons.Sparkle
+                                        else -> VaultIcons.Cloud
+                                    }
+                                    val onlineTint = if (isGreenTrustPill) trust.onDeviceTeal else trust.approvedCloudSky
+                                    Icon(
+                                        imageVector = onlineIcon,
+                                        contentDescription = null,
+                                        tint = onlineTint,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .testTag("trust_pill_mode_icon"),
+                                    )
+                                }
+
+                                FlowRow(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = primaryTrustLabel,
+                                        color = if (isGreenTrustPill) trust.onDeviceTeal else trust.approvedCloudSky,
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                    if (state.isDeviceOnly) {
+                                        Text(
+                                            text = if (state.nanoReady) "Nano Ready" else "Local Only",
+                                            color = if (state.nanoReady) trust.onDeviceTeal else trust.mutedMetadata,
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        val sentLabel = if (state.sentPayloads.isEmpty()) {
+                            "Sent"
+                        } else {
+                            "Sent (${state.sentPayloads.size})"
+                        }
+                        Surface(
+                            onClick = { showSentPayloadSheet = true },
+                            shape = CircleShape,
+                            color = if (state.sentPayloads.isNotEmpty()) trust.onDeviceContainer else trust.surfaceContainerHigh,
+                            border = BorderStroke(
+                                1.dp,
+                                if (state.sentPayloads.isNotEmpty()) trust.onDeviceBorder else trust.outlineSubtle,
+                            ),
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("chat_inspect_sent_btn"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = VaultIcons.Eye,
+                                    contentDescription = null,
+                                    tint = if (state.sentPayloads.isNotEmpty()) trust.onDeviceTeal else trust.primaryInk,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = sentLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = trust.primaryInk,
+                                )
+                            }
+                        }
+                    }
+
+                    if (state.isDeviceOnly) {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.Start,
                         ) {
-                            if (canBackToThreads) {
-                                AssistChip(
-                                    onClick = {
-                                        scope.launch {
-                                            navigator.navigateBack()
-                                        }
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = VaultIcons.Chats,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    },
-                                    label = { Text("Threads") },
-                                    modifier = Modifier
-                                        .sizeIn(minHeight = 48.dp)
-                                        .testTag("chat_threads_btn"),
-                                )
-                            }
-                            if (showHybridChip) {
-                                AssistChip(
-                                    onClick = { onToggleDeviceOnly(false) },
-                                    enabled = !state.isStrictPending,
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = VaultIcons.Cloud,
-                                            contentDescription = null,
-                                            tint = trust.approvedCloudSky,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    },
-                                    label = { Text("Switch to Hybrid Online") },
-                                    modifier = Modifier
-                                        .sizeIn(minHeight = 48.dp)
-                                        .testTag("status_switch_hybrid_chip"),
-                                )
-                            }
+                            AssistChip(
+                                onClick = { onToggleDeviceOnly(false) },
+                                enabled = !state.isStrictPending,
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = VaultIcons.Cloud,
+                                        contentDescription = null,
+                                        tint = trust.approvedCloudSky,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                label = { Text("Switch to Hybrid Online") },
+                                modifier = Modifier
+                                    .sizeIn(minHeight = 48.dp)
+                                    .testTag("status_switch_hybrid_chip"),
+                            )
                         }
                     }
 
@@ -738,9 +919,9 @@ fun HybridChatScreen(
                                     onClick = {
                                         scope.launch {
                                             if (reducedMotion) {
-                                                listState.scrollToItem(state.turns.lastIndex)
+                                                listState.scrollToItem(state.turns.lastIndex, scrollOffset = 100_000)
                                             } else {
-                                                listState.animateScrollToItem(state.turns.lastIndex)
+                                                listState.animateScrollToItem(state.turns.lastIndex, scrollOffset = 100_000)
                                             }
                                         }
                                     },
@@ -749,8 +930,8 @@ fun HybridChatScreen(
                                     shadowElevation = 3.dp,
                                     border = BorderStroke(1.dp, trust.outlineStrong),
                                     modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .padding(bottom = 8.dp)
+                                        .align(Alignment.BottomEnd)
+                                        .padding(end = 12.dp, bottom = 8.dp)
                                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                         .testTag("chat_jump_to_latest_pill"),
                                 ) {
@@ -794,13 +975,224 @@ fun HybridChatScreen(
                             isDictating = state.isDictating,
                             onStopDictation = onStopDictation,
                             dictationStatusLabel = state.dictationStatusLabel,
+                            sendDisabledReason = state.sendDisabledReason,
                             modifier = Modifier.widthIn(max = 760.dp),
                         )
                     }
                 }
             }
         },
-    )
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun SentPayloadBottomSheet(
+    sentPayloads: List<SentPayloadItemUi>,
+    onDismiss: () -> Unit,
+) {
+    val trust = LocalTrustColors.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .testTag("sent_payload_sheet"),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Sent to AI Inspector",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = trust.primaryInk,
+                    )
+                    Text(
+                        text = "Exact prompts & context transmitted in this chat",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = trust.mutedMetadata,
+                    )
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("sent_payload_sheet_close_btn"),
+                ) {
+                    Text("Close")
+                }
+            }
+
+            if (sentPayloads.isEmpty()) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = trust.surfaceContainer,
+                    border = BorderStroke(1.dp, trust.outlineSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("sent_payload_empty_state"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = VaultIcons.Shield,
+                            contentDescription = null,
+                            tint = trust.onDeviceTeal,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = "Nothing has been sent to an AI model in this chat yet.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = trust.mutedMetadata,
+                        )
+                    }
+                }
+            } else {
+                sentPayloads.asReversed().forEach { item ->
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = trust.surfaceContainerHigh,
+                        border = BorderStroke(
+                            1.dp,
+                            if (item.isZeroCloudEgress) trust.onDeviceBorder else trust.approvedCloudBorder,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sent_payload_item_${item.turnId}"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (item.isZeroCloudEgress) trust.onDeviceContainer else trust.approvedCloudContainer,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (item.isZeroCloudEgress) trust.onDeviceBorder else trust.approvedCloudBorder,
+                                    ),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (item.isZeroCloudEgress) VaultIcons.Shield else VaultIcons.Cloud,
+                                            contentDescription = null,
+                                            tint = if (item.isZeroCloudEgress) trust.onDeviceTeal else trust.approvedCloudSky,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Text(
+                                            text = if (item.isZeroCloudEgress) {
+                                                "0 Bytes Cloud Egress · Stayed On-Device"
+                                            } else {
+                                                "Sent to ${item.modelOrEngineLabel} · ${item.privacyPostureLabel}"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (item.isZeroCloudEgress) trust.onDeviceTeal else trust.approvedCloudSky,
+                                        )
+                                    }
+                                }
+
+                                Text(
+                                    text = if (item.isZeroCloudEgress) {
+                                        "${item.modelOrEngineLabel} · ${item.timestampLabel}"
+                                    } else {
+                                        item.timestampLabel
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = trust.mutedMetadata,
+                                    modifier = Modifier.align(Alignment.CenterVertically),
+                                )
+                            }
+
+                            if (item.redactionCount > 0) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = trust.onDeviceContainer,
+                                    border = BorderStroke(1.dp, trust.onDeviceBorder),
+                                    modifier = Modifier.testTag("sent_payload_redaction_${item.turnId}"),
+                                ) {
+                                    Text(
+                                        text = "${item.redactionCount} PII item(s) auto-redacted",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = trust.onDeviceTeal,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+
+                            if (item.groundedSources.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    item.groundedSources.forEach { src ->
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = trust.surfaceContainer,
+                                            border = BorderStroke(1.dp, trust.outlineSubtle),
+                                        ) {
+                                            Text(
+                                                text = src,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = trust.primaryInk,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = "Exact Payload Sent to Model",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = trust.mutedMetadata,
+                            )
+
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = trust.canvasBackground,
+                                border = BorderStroke(1.dp, trust.outlineStrong),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("sent_payload_text_${item.turnId}"),
+                            ) {
+                                Text(
+                                    text = item.sentToModelText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = trust.primaryInk,
+                                    modifier = Modifier.padding(12.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
 }
 
 private fun resolveThreadDateBucket(thread: ChatThreadSummaryUi): String {
@@ -1004,13 +1396,13 @@ private fun resolveObservedSourceBadge(turn: ChatTurnUi): ObservedSourceBadgeSty
     val trust = LocalTrustColors.current
     return when (turn.observedSource) {
         ObservedInferenceSource.ON_DEVICE -> ObservedSourceBadgeStyle(
-            label = "On-Device Nano",
+            label = if (turn.isStreaming) "Streaming · On-Device Nano" else "On-Device Nano",
             contentColor = trust.onDeviceTeal,
             containerColor = trust.onDeviceContainer,
             borderColor = trust.onDeviceBorder,
         )
         ObservedInferenceSource.IN_CLOUD -> ObservedSourceBadgeStyle(
-            label = "Gemini Cloud",
+            label = if (turn.isStreaming) "Streaming · Gemini Cloud" else "Gemini Cloud",
             contentColor = trust.approvedCloudSky,
             containerColor = trust.approvedCloudContainer,
             borderColor = trust.approvedCloudBorder,
@@ -1043,7 +1435,7 @@ private fun resolveObservedSourceBadge(turn: ChatTurnUi): ObservedSourceBadgeSty
                     borderColor = trust.onDeviceBorder,
                 )
                 turn.isStreaming -> ObservedSourceBadgeStyle(
-                    label = "Drafting...",
+                    label = "Streaming...",
                     contentColor = trust.mutedMetadata,
                     containerColor = trust.surfaceContainer,
                     borderColor = trust.outlineSubtle,
