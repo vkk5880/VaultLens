@@ -153,6 +153,7 @@ export function ChatControls({
 
   const effectiveOnlyDevice = Boolean(onlyDeviceMode && deviceSupported);
   const effectiveDeviceReady = Boolean(deviceSupported && deviceReady);
+  const strictPending = strictState === 'STRICT_PENDING' && !effectiveOnlyDevice;
   const lockedByPrivacy = !effectiveOnlyDevice && !cloudAvailable && !deviceSupported;
 
   const baseModes =
@@ -178,7 +179,9 @@ export function ChatControls({
     }
     return {
       ...choice,
-      disabled: Boolean(choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice)),
+      disabled: Boolean(
+        choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice || strictPending),
+      ),
     };
   });
 
@@ -188,16 +191,20 @@ export function ChatControls({
       : 'prefer-device'
     : lockedByPrivacy
       ? 'auto'
-      : !deviceSupported && mode === 'prefer-device'
+      : strictPending && isCloudComposerMode(mode)
         ? 'auto'
-        : !cloudAvailable && isCloudComposerMode(mode)
+        : !deviceSupported && mode === 'prefer-device'
           ? 'auto'
-          : mode;
+          : !cloudAvailable && isCloudComposerMode(mode)
+            ? 'auto'
+            : mode;
 
   const activeMode =
     visibleModes.find(choice => choice.value === selected) ?? visibleModes[0]!;
   const lockedReason =
     'Cloud and on-device AI are unavailable in this browser environment.';
+  const strictPendingReason =
+    'Cloud routing modes disabled while Device Only verification is pending.';
 
   const serverModelOptions = showAllModels
     ? serverModels.models
@@ -209,31 +216,43 @@ export function ChatControls({
 
   const showCloudModelPicker =
     !effectiveOnlyDevice &&
+    !strictPending &&
     cloudAvailable &&
-    (isCloudComposerMode(selected) || (selected === 'auto' && !effectiveDeviceReady) || (compact && selected !== 'prefer-device'));
+    (isCloudComposerMode(selected) ||
+      (selected === 'auto' && !effectiveDeviceReady) ||
+      (compact && selected !== 'prefer-device'));
 
   const cloudModelSelectDisabled =
     disabled ||
     lockedByPrivacy ||
+    strictPending ||
     !cloudAvailable ||
     effectiveOnlyDevice ||
     selected === 'prefer-device';
 
   const isLocalActive =
     effectiveOnlyDevice ||
+    strictPending ||
     selected === 'prefer-device' ||
     (selected === 'auto' && effectiveDeviceReady);
 
   const compactPillLabel = (() => {
     if (effectiveOnlyDevice || selected === 'prefer-device') {
-      return deviceSupported ? 'Nano 4 · Local' : 'On-Device (Unavailable)';
+      return deviceSupported ? 'Nano 4 · Local' : 'On-Device';
+    }
+    if (strictPending) {
+      return deviceSupported ? 'Auto · Local' : 'Device Only';
     }
     if (selected === 'sanitize-cloud') {
       return 'Sanitize · Cloud';
     }
     const modelName = formatServerModelName(resolvedSelectedModel);
     if (selected === 'auto') {
-      return effectiveDeviceReady ? 'Auto · Nano 4' : `Auto · ${modelName}`;
+      return effectiveDeviceReady
+        ? 'Auto · Nano 4'
+        : cloudAvailable
+          ? `Auto · ${modelName}`
+          : 'Auto · Local';
     }
     return modelName;
   })();
@@ -248,9 +267,45 @@ export function ChatControls({
     }
   }
 
+  function handleSelectChange(nextValue: string) {
+    if (nextValue === 'prefer-device' && !deviceSupported) {
+      return;
+    }
+    const choice = visibleModes.find(item => item.value === nextValue);
+    if (choice && !choice.disabled) {
+      onChange(choice.value);
+    }
+  }
+
   if (compact) {
     return (
       <div className="vl-mode-select vl-mode-select--compact" ref={pickerRef}>
+        <select
+          aria-label="Routing intent"
+          tabIndex={-1}
+          className="vl-sr-only"
+          value={selected}
+          disabled={disabled || lockedByPrivacy || strictPending}
+          onChange={event => handleSelectChange(event.target.value)}
+        >
+          {visibleModes.map(choice => {
+            const isDisabledChoice =
+              Boolean(choice.disabled) ||
+              (choice.value === 'prefer-device' && !deviceSupported) ||
+              (choice.cloudCapable &&
+                (!cloudAvailable || effectiveOnlyDevice || strictPending));
+            return (
+              <option
+                key={choice.value}
+                value={choice.value}
+                disabled={isDisabledChoice}
+              >
+                {choice.label}
+              </option>
+            );
+          })}
+        </select>
+
         <div className="vl-model-picker">
           <button
             type="button"
@@ -289,7 +344,8 @@ export function ChatControls({
                     const isDisabledChoice =
                       Boolean(choice.disabled) ||
                       (choice.value === 'prefer-device' && !deviceSupported) ||
-                      (choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice));
+                      (choice.cloudCapable &&
+                        (!cloudAvailable || effectiveOnlyDevice || strictPending));
                     return (
                       <button
                         key={choice.value}
@@ -376,17 +432,11 @@ export function ChatControls({
           ) : null}
         </div>
 
-        {lockedByPrivacy ? (
-          <UiBanner
-            tone="privacy"
-            icon="shield"
-            message={lockedReason}
-            className="vl-mode-select__lock"
-          />
-        ) : strictState === 'STRICT_PENDING' && onVerifyDeviceOnly && !effectiveOnlyDevice ? (
+        {strictPending && onVerifyDeviceOnly ? (
           <UiButton
             variant="outline"
             icon="shield"
+            className="vl-model-verify-btn"
             busy={verifying}
             disabled={disabled || verifying}
             onClick={() => void handleVerifyDeviceOnly()}
@@ -399,34 +449,26 @@ export function ChatControls({
   }
 
   return (
-    <div className={compact ? 'vl-mode-select vl-mode-select--compact' : 'vl-mode-select'}>
+    <div className="vl-mode-select">
       <div className="vl-mode-select__header">
         <UiSelect
-          label={compact ? 'Firebase AI mode' : 'Routing intent'}
+          label="Routing intent"
           value={selected}
           title={activeMode.description}
-          disabled={disabled || lockedByPrivacy}
+          disabled={disabled || lockedByPrivacy || strictPending}
           fieldClassName="vl-mode-select__field"
           className="vl-mode-select__control"
-          helperText={compact ? undefined : activeMode.description}
+          helperText={activeMode.description}
           options={visibleModes.map(choice => ({
             value: choice.value,
             label: choice.label,
             disabled:
               Boolean(choice.disabled) ||
               (choice.value === 'prefer-device' && !deviceSupported) ||
-              (choice.cloudCapable && (!cloudAvailable || effectiveOnlyDevice)),
+              (choice.cloudCapable &&
+                (!cloudAvailable || effectiveOnlyDevice || strictPending)),
           }))}
-          onChange={event => {
-            const nextValue = event.target.value;
-            if (nextValue === 'prefer-device' && !deviceSupported) {
-              return;
-            }
-            const choice = visibleModes.find(item => item.value === nextValue);
-            if (choice && !choice.disabled) {
-              onChange(choice.value);
-            }
-          }}
+          onChange={event => handleSelectChange(event.target.value)}
         />
 
         {showCloudModelPicker ? (
@@ -449,29 +491,27 @@ export function ChatControls({
           </div>
         ) : null}
 
-        {!compact ? (
-          effectiveOnlyDevice ? (
-            <UiStatusPill
-              tone="privacy"
-              icon="shield"
-              label="Device only (Cloud hidden by setting)"
-              className="vl-mode-select__badge"
-            />
-          ) : !deviceSupported && selected === 'auto' && cloudAvailable ? (
-            <UiStatusPill
-              tone="cloud"
-              icon="cloud"
-              label="Auto · Cloud fallback active"
-              className="vl-mode-select__badge"
-            />
-          ) : !lockedByPrivacy && activeMode.cloudCapable ? (
-            <UiStatusPill
-              tone="cloud"
-              icon="eye"
-              label="Firebase AI Logic Cloud"
-              className="vl-mode-select__badge"
-            />
-          ) : null
+        {effectiveOnlyDevice ? (
+          <UiStatusPill
+            tone="privacy"
+            icon="shield"
+            label="Device only (Cloud hidden by setting)"
+            className="vl-mode-select__badge"
+          />
+        ) : !strictPending && !deviceSupported && selected === 'auto' && cloudAvailable ? (
+          <UiStatusPill
+            tone="cloud"
+            icon="cloud"
+            label="Auto · Cloud fallback active"
+            className="vl-mode-select__badge"
+          />
+        ) : !strictPending && !lockedByPrivacy && activeMode.cloudCapable ? (
+          <UiStatusPill
+            tone="cloud"
+            icon="eye"
+            label="Firebase AI Logic Cloud"
+            className="vl-mode-select__badge"
+          />
         ) : null}
       </div>
 
@@ -482,16 +522,26 @@ export function ChatControls({
           message={lockedReason}
           className="vl-mode-select__lock"
         />
-      ) : strictState === 'STRICT_PENDING' && onVerifyDeviceOnly && !effectiveOnlyDevice ? (
-        <UiButton
-          variant="outline"
+      ) : strictPending ? (
+        <UiBanner
+          tone="privacy"
           icon="shield"
-          busy={verifying}
-          disabled={disabled || verifying}
-          onClick={() => void handleVerifyDeviceOnly()}
-        >
-          Verify Device Only
-        </UiButton>
+          message={strictPendingReason}
+          className="vl-mode-select__lock"
+          action={
+            onVerifyDeviceOnly ? (
+              <UiButton
+                variant="outline"
+                icon="shield"
+                busy={verifying}
+                disabled={disabled || verifying}
+                onClick={() => void handleVerifyDeviceOnly()}
+              >
+                Verify Device Only
+              </UiButton>
+            ) : undefined
+          }
+        />
       ) : null}
 
       {!compact ? (

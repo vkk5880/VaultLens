@@ -253,7 +253,13 @@ export function ChatSidebar({
                         className="vl-chat-history__entry"
                         data-chat-id={record.metadata.id}
                       >
-                        <div className="vl-chat-history__row">
+                        <div
+                          className={
+                            isSelected
+                              ? 'vl-chat-history__row vl-chat-history__row--selected'
+                              : 'vl-chat-history__row'
+                          }
+                        >
                           <button
                             type="button"
                             className={

@@ -357,12 +357,6 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
 
   const renderSidebarContent = (inDrawer: boolean) => {
     const isCollapsed = inDrawer ? false : collapsed;
-    const sidebarOpenAccountSettings = handleOpenAccountSettings
-      ? () => {
-          setMobileOpen(false);
-          handleOpenAccountSettings();
-        }
-      : undefined;
     const hasScrollContent = Boolean(
       active.onNewChat ||
         active.onSelectSection ||
@@ -375,7 +369,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
           <div className="vl-shell__sidebar-brand">
             {!isCollapsed ? (
               <div className="vl-shell__brand">
-                <UiIcon name="shield" size={24} className="vl-shell__brand-icon" />
+                <UiIcon name="shield" size={18} className="vl-shell__brand-icon" />
                 <h1 className="vl-shell__brand-title">VaultLens</h1>
               </div>
             ) : (
@@ -384,6 +378,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
             <UiButton
               variant="icon"
               icon="chevron"
+              iconSize={16}
               iconDirection={isCollapsed ? 'right' : 'left'}
               aria-label={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
               aria-expanded={!isCollapsed}
@@ -395,28 +390,19 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
           </div>
         ) : null}
 
-        {active.workspace ? (
-          <div className="vl-shell__sidebar-account">
-            <AccountTopbarControl
-              variant="sidebar"
-              collapsed={isCollapsed}
-              workspace={active.workspace}
-              onOpenAccountSettings={sidebarOpenAccountSettings}
-            />
-          </div>
-        ) : null}
-
         {hasScrollContent ? (
           <div className="vl-shell__sidebar-scroll">
             {active.onNewChat ? (
               <div className="vl-shell__sidebar-cta">
                 <UiButton
-                  variant="primary"
-                  icon="plus"
+                  variant="ghost"
+                  icon="edit"
+                  iconSize={16}
                   block={!isCollapsed}
                   disabled={active.newChatDisabled}
                   aria-label="New chat"
                   title="New chat"
+                  className="vl-shell__new-chat-btn"
                   onClick={() => {
                     active.onNewChat?.();
                     setMobileOpen(false);
@@ -429,6 +415,29 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
 
             {active.onSelectSection ? (
               <nav aria-label="Workspace sections" className="vl-shell__nav-list">
+                {active.onSearch ? (
+                  <button
+                    type="button"
+                    className="vl-nav-item vl-text-nav"
+                    aria-label="Search"
+                    title="Search (/)"
+                    onClick={() => {
+                      active.onSearch?.();
+                      setMobileOpen(false);
+                      focusWorkspaceSearchInput();
+                    }}
+                  >
+                    <UiIcon name="search" size={16} />
+                    {isCollapsed ? null : (
+                      <>
+                        <span className="vl-nav-item__label">Search</span>
+                        <kbd className="vl-nav-item__shortcut" aria-hidden="true">
+                          /
+                        </kbd>
+                      </>
+                    )}
+                  </button>
+                ) : null}
                 {PRIMARY_NAV_SECTIONS.map(section => {
                   const isCurrent = active.activeSection === section.id;
                   const iconName: UiIconName =
@@ -467,36 +476,13 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                         setMobileOpen(false);
                       }}
                     >
-                      <UiIcon name={iconName} size={18} />
+                      <UiIcon name={iconName} size={16} />
                       {isCollapsed ? null : (
                         <span className="vl-nav-item__label">{section.label}</span>
                       )}
                     </button>
                   );
                 })}
-                {active.onSearch ? (
-                  <button
-                    type="button"
-                    className="vl-nav-item vl-text-nav"
-                    aria-label="Search"
-                    title="Search (/)"
-                    onClick={() => {
-                      active.onSearch?.();
-                      setMobileOpen(false);
-                      focusWorkspaceSearchInput();
-                    }}
-                  >
-                    <UiIcon name="search" size={18} />
-                    {isCollapsed ? null : (
-                      <>
-                        <span className="vl-nav-item__label">Search</span>
-                        <kbd className="vl-nav-item__shortcut" aria-hidden="true">
-                          /
-                        </kbd>
-                      </>
-                    )}
-                  </button>
-                ) : null}
               </nav>
             ) : null}
 
@@ -539,7 +525,7 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 setMobileOpen(false);
               }}
             >
-              <UiIcon name="info" size={18} />
+              <UiIcon name="info" size={16} />
               {isCollapsed ? null : (
                 <span className="vl-nav-item__label">Settings</span>
               )}
@@ -595,57 +581,62 @@ export function WorkspaceFrame(props: WorkspaceFrameProps) {
                 <UiButton
                   variant="icon"
                   icon="menu"
+                  iconSize={18}
                   tooltipPlacement="bottom"
                   aria-label={resolvedMobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
                   aria-expanded={resolvedMobileOpen}
                   className="vl-shell__mobile-toggle"
                   onClick={() => setMobileOpen(!resolvedMobileOpen)}
                 />
-              {active.topbar ? null : (
-                <span className="vl-shell__topbar-title">{displayTitle}</span>
-              )}
-              {canInspect ? (
-                <UiButton
-                  ref={inspectorTriggerRef}
-                  variant={showInspectorStudio ? 'secondary' : 'ghost'}
-                  icon="info"
-                  iconSize={16}
-                  aria-expanded={showInspectorStudio}
-                  aria-controls={
-                    showInspectorStudio ? 'vl-execution-inspector-drawer' : undefined
-                  }
-                  className="vl-shell__inspector-toggle"
-                  onClick={() => setInspectorOpen(!showInspectorStudio)}
-                >
-                  Execution inspector
-                </UiButton>
-              ) : null}
-            </div>
-            {active.topbar ? (
-              <div className="vl-shell__topbar-slot">{active.topbar}</div>
-            ) : null}
-            {showPrivacyHud ? (
-              <div className="vl-shell__topbar-hud">
-                <InferenceStatus
-                  workspace={active.workspace}
-                  compact
-                  vault={active.vault}
-                  vaultUnlocked={effectiveVaultUnlocked}
-                  onLockVault={active.onLockVault}
-                  onOpenVault={
-                    active.onSelectSection
-                      ? () => active.onSelectSection?.('vault')
-                      : undefined
-                  }
-                />
-                <AccountTopbarControl
-                  variant="topbar"
-                  workspace={active.workspace}
-                  onOpenAccountSettings={handleOpenAccountSettings}
-                />
+                {active.topbar ? null : (
+                  <span className="vl-shell__topbar-title">{displayTitle}</span>
+                )}
               </div>
-            ) : null}
-          </header>
+              {active.topbar ? (
+                <div className="vl-shell__topbar-slot">{active.topbar}</div>
+              ) : null}
+              {showPrivacyHud || canInspect ? (
+                <div className="vl-shell__topbar-hud">
+                  {showPrivacyHud ? (
+                    <InferenceStatus
+                      workspace={active.workspace}
+                      compact
+                      vault={active.vault}
+                      vaultUnlocked={effectiveVaultUnlocked}
+                      onLockVault={active.onLockVault}
+                      onOpenVault={
+                        active.onSelectSection
+                          ? () => active.onSelectSection?.('vault')
+                          : undefined
+                      }
+                    />
+                  ) : null}
+                  {canInspect ? (
+                    <UiButton
+                      ref={inspectorTriggerRef}
+                      variant={showInspectorStudio ? 'secondary' : 'ghost'}
+                      icon="info"
+                      iconSize={16}
+                      aria-expanded={showInspectorStudio}
+                      aria-controls={
+                        showInspectorStudio ? 'vl-execution-inspector-drawer' : undefined
+                      }
+                      className="vl-shell__inspector-toggle"
+                      onClick={() => setInspectorOpen(!showInspectorStudio)}
+                    >
+                      Execution inspector
+                    </UiButton>
+                  ) : null}
+                  {showPrivacyHud ? (
+                    <AccountTopbarControl
+                      variant="topbar"
+                      workspace={active.workspace}
+                      onOpenAccountSettings={handleOpenAccountSettings}
+                    />
+                  ) : null}
+                </div>
+              ) : null}
+            </header>
 
           <UiSplitPane
             open={useSplitStudio}

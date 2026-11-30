@@ -1646,7 +1646,7 @@ export function OnboardingWizard({
   );
 }
 
-export interface FirstTimeSetupModalProps extends Omit<OnboardingWizardProps, 'presentation'> {}
+export type FirstTimeSetupModalProps = Omit<OnboardingWizardProps, 'presentation'>;
 
 export function FirstTimeSetupModal({
   open,

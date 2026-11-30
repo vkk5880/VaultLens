@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { LocalWorkspace } from '../core/knowledge/local-workspace';
 import { browserSpeechSupport } from '../core/tools/local-speech';
-import { UiButton } from './UiButton';
+import { UiButton, UiIcon } from './UiButton';
 import { UiToastStatus } from './UiFeedback';
 import { UiStatusPill } from './UiStatus';
 import './chat.css';
@@ -14,6 +14,7 @@ export interface VoiceControlsProps {
   readonly disabled: boolean;
   readonly onTranscript: (text: string) => void;
   readonly locale?: string | undefined;
+  readonly compact?: boolean | undefined;
 }
 
 function SpeakerIcon() {
@@ -45,6 +46,7 @@ export function VoiceControls({
   disabled,
   onTranscript,
   locale = 'en-US',
+  compact = false,
 }: VoiceControlsProps) {
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
@@ -141,6 +143,47 @@ export function VoiceControls({
   }
 
   const speechAvailable = workspace.localSpeechAvailable;
+
+  if (compact) {
+    return (
+      <div className="vl-voice-compact">
+        {busy ? (
+          <button
+            type="button"
+            className="vl-voice-mic-btn vl-voice-mic-btn--active"
+            aria-label="Stop voice"
+            title="Listening locally — click to stop"
+            onClick={stop}
+          >
+            <UiIcon name="stop" size={14} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="vl-voice-mic-btn"
+            aria-label="Dictate locally"
+            aria-pressed={false}
+            title={
+              speechAvailable
+                ? 'Dictate locally'
+                : 'Local dictation unavailable in this browser'
+            }
+            disabled={disabled || !speechAvailable}
+            onClick={() => void run('dictate')}
+          >
+            <UiIcon name="mic" size={16} />
+          </button>
+        )}
+        {status ? (
+          <UiToastStatus
+            message={status}
+            tone={status.includes('unavailable') ? 'warning' : 'privacy'}
+            className="vl-sr-only"
+          />
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <section

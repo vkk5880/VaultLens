@@ -14,6 +14,7 @@ import { Settings, type SettingsSectionId, type ThemeOption } from './Settings';
 import type { ComposerMode } from '../core/ai/route-policy';
 import {
   FirstTimeSetupModal,
+  SETUP_PREFERENCES_STORAGE_KEY,
   readSetupPreferences,
   useSetupPreferences,
   writeSetupPreferences,
@@ -78,6 +79,27 @@ interface ArtifactStudioTarget {
 const MAX_CHAT_CONTEXT_RECORDS = 8;
 const MAX_CONTEXT_RECORD_EXCERPT_CHARS = 1200;
 const MAX_CHAT_CONTEXT_SEED_CHARS = 8000;
+
+function isSetupSuppressedInRawStorage(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    const raw = window.localStorage.getItem(SETUP_PREFERENCES_STORAGE_KEY);
+    if (!raw) return false;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const obj = parsed as Record<string, unknown>;
+    return Boolean(
+      obj.completed === true ||
+        obj.dismissed === true ||
+        obj.skipped === true ||
+        obj.onboarded === true ||
+        obj.setupCompleted === true ||
+        obj.done === true,
+    );
+  } catch {
+    return false;
+  }
+}
 
 function isSpreadsheetMime(mime: string | null): boolean {
   return mime === 'text/csv' || (mime?.endsWith('spreadsheetml.sheet') ?? false);
@@ -223,6 +245,7 @@ export function LocalKnowledge({
   const [creatingNote, setCreatingNote] = useState(false);
   const [newNoteDraftOpen, setNewNoteDraftOpen] = useState(false);
   const [ephemeralChatKey, setEphemeralChatKey] = useState(0);
+  const [chatSessionKey, setChatSessionKey] = useState(0);
   const [ephemeralSeed, setEphemeralSeed] = useState<{
     readonly draft: string;
     readonly mode?: ComposerMode | undefined;
@@ -235,8 +258,36 @@ export function LocalKnowledge({
   const [settingsInitialSection, setSettingsInitialSection] =
     useState<SettingsSectionId>('general');
   const setupPrefs = useSetupPreferences();
+  const [setupSuppressedForSession, setSetupSuppressedForSession] = useState(
+    () =>
+      setupPrefs.completed ||
+      setupPrefs.dismissed ||
+      isSetupSuppressedInRawStorage(),
+  );
   const artifactTriggerRef = useRef<HTMLElement | null>(null);
   const pendingCreatedChatIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (
+      !setupSuppressedForSession &&
+      (setupPrefs.completed ||
+        setupPrefs.dismissed ||
+        records.length > 0 ||
+        selected !== null ||
+        pendingCreatedChatIdRef.current !== null ||
+        (workspace !== null && workspace.chatAIIdle === false) ||
+        isSetupSuppressedInRawStorage())
+    ) {
+      setSetupSuppressedForSession(true);
+    }
+  }, [
+    setupSuppressedForSession,
+    setupPrefs.completed,
+    setupPrefs.dismissed,
+    records.length,
+    selected,
+    workspace,
+  ]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -263,24 +314,31 @@ export function LocalKnowledge({
   const vaultBootingRef = useRef(false);
   const [moving, setMoving] = useState(false);
 
-  const applySelection = useCallback((id: string | null, explicitRecord?: NormalRecord) => {
-    closeAllSourceViewers();
-    selectedRef.current = id;
-    setSelected(id);
-    if (id) {
-      setNewNoteDraftOpen(false);
-    }
-    setArtifactTarget(null);
-    setFollowUpContext(null);
-    artifactTriggerRef.current = null;
-    if (!id) return;
-    const target = explicitRecord ?? recordsRef.current.find(r => r.metadata.id === id);
-    if (target) {
-      const targetSection = sectionForRecord(target, sectionRef.current);
-      sectionRef.current = targetSection;
-      setSection(targetSection);
-    }
-  }, []);
+  const applySelection = useCallback(
+    (id: string | null, explicitRecord?: NormalRecord, preserveChatSession = false) => {
+      closeAllSourceViewers();
+      const prevId = selectedRef.current;
+      selectedRef.current = id;
+      setSelected(id);
+      if (!preserveChatSession && id !== prevId) {
+        setChatSessionKey(key => key + 1);
+      }
+      if (id) {
+        setNewNoteDraftOpen(false);
+      }
+      setArtifactTarget(null);
+      setFollowUpContext(null);
+      artifactTriggerRef.current = null;
+      if (!id) return;
+      const target = explicitRecord ?? recordsRef.current.find(r => r.metadata.id === id);
+      if (target) {
+        const targetSection = sectionForRecord(target, sectionRef.current);
+        sectionRef.current = targetSection;
+        setSection(targetSection);
+      }
+    },
+    [],
+  );
 
   const hasActiveOperation = useCallback(() => {
     if (moveLease.current) return true;
@@ -635,10 +693,11 @@ export function LocalKnowledge({
     setSearchView(null);
     pendingCreatedChatIdRef.current = null;
     setEphemeralSeed(null);
-    applySelection(null);
+    applySelection(null, undefined, true);
     sectionRef.current = 'chats';
     setSection('chats');
     setEphemeralChatKey(key => key + 1);
+    setChatSessionKey(key => key + 1);
     focusChatsComposer();
   }, [applySelection, focusChatsComposer]);
 
@@ -651,10 +710,11 @@ export function LocalKnowledge({
       setEphemeralSeed({
         draft: `Based on my protected note "${target.title}", `,
       });
-      applySelection(null);
+      applySelection(null, undefined, true);
       sectionRef.current = 'chats';
       setSection('chats');
       setEphemeralChatKey(key => key + 1);
+      setChatSessionKey(key => key + 1);
       focusChatsComposer();
     },
     [applySelection, focusChatsComposer],
@@ -672,10 +732,11 @@ export function LocalKnowledge({
         mode: 'cloud-only',
         cloudVaultTarget: target,
       });
-      applySelection(null);
+      applySelection(null, undefined, true);
       sectionRef.current = 'chats';
       setSection('chats');
       setEphemeralChatKey(key => key + 1);
+      setChatSessionKey(key => key + 1);
     },
     [applySelection],
   );
@@ -1221,6 +1282,9 @@ export function LocalKnowledge({
     setEphemeralSeed(null);
     pendingCreatedChatIdRef.current = null;
     artifactTriggerRef.current = null;
+    if (!selectedRef.current) {
+      setChatSessionKey(key => key + 1);
+    }
   }, [vaultLockEpoch]);
 
   const ephemeralNoteRecord = useMemo<NormalRecord>(() => {
@@ -1265,7 +1329,7 @@ export function LocalKnowledge({
         setRecords(next);
       }
     }
-    applySelection(createdId, saved);
+    applySelection(createdId, saved, true);
   }, [applySelection, refresh]);
 
   const handleKnowledgeCapture = useCallback(
@@ -1586,83 +1650,120 @@ export function LocalKnowledge({
             <>
               {section === 'chats' && (
                 <section id="workspace-chats" aria-label="Chats workspace" className="vl-section">
-                  {activeItem?.metadata.kind === 'chat' ? (
+                  {activeItem && activeItem.metadata.kind !== 'chat' ? (
+                    renderSelectedDetails(activeItem)
+                  ) : (
                     <LocalChat
-                      key={activeItem.metadata.id}
+                      key={`chat-session-${chatSessionKey}`}
+                      ephemeral={!activeItem}
+                      ephemeralKey={ephemeralChatKey}
+                      initialDraft={!activeItem ? ephemeralSeed?.draft : undefined}
+                      initialMode={!activeItem ? ephemeralSeed?.mode : undefined}
+                      initialCloudVaultTarget={
+                        !activeItem ? (ephemeralSeed?.cloudVaultTarget ?? null) : null
+                      }
                       workspace={workspace}
                       record={activeItem}
-                      onChanged={refresh}
+                      defaultEgressPolicy={setupPrefs.defaultEgress}
+                      defaultSyncPolicy={setupPrefs.defaultSync}
+                      onChanged={activeItem ? refresh : handleEphemeralChatChanged}
+                      onSelectCreatedThread={created => {
+                        pendingCreatedChatIdRef.current = created.metadata.id;
+                        setSetupSuppressedForSession(true);
+                      }}
                       lockEpoch={vaultLockEpoch}
-                      hideInspector={inspectorOpen}
-                      followUpContext={followUpContext}
+                      hideInspector
+                      followUpContext={activeItem ? followUpContext : null}
                       onClearFollowUp={() => setFollowUpContext(null)}
                       onBranchSwitch={() => {
                         setArtifactTarget(null);
                         setFollowUpContext(null);
                       }}
                       onOpenWorkspace={(turnId, blockId, triggerEl) => {
-                        if (activeItem.metadata.policy.storage !== 'NORMAL') return;
+                        if (activeItem) {
+                          if (activeItem.metadata.policy.storage !== 'NORMAL') return;
+                          artifactTriggerRef.current = triggerEl;
+                          setInspectorOpen(false);
+                          setArtifactTarget({
+                            threadId: activeItem.metadata.id,
+                            revision: activeItem.metadata.revision,
+                            turnId,
+                            blockId,
+                          });
+                          return;
+                        }
+                        const targetId = pendingCreatedChatIdRef.current;
+                        if (!targetId) return;
                         artifactTriggerRef.current = triggerEl;
                         setInspectorOpen(false);
                         setArtifactTarget({
-                          threadId: activeItem.metadata.id,
-                          revision: activeItem.metadata.revision,
+                          threadId: targetId,
+                          revision: 1,
                           turnId,
                           blockId,
                         });
                       }}
-                      onRenameChat={async title => {
-                        if (moveLease.current || !workspace.chatAIIdle) {
-                          throw new Error('BUSY');
-                        }
-                        try {
-                          await workspace.renameChat(
-                            activeItem.metadata.id,
-                            activeItem.metadata.revision,
-                            title,
-                          );
-                          await refresh();
-                          setStatus('Chat title saved locally.');
-                        } catch {
-                          setStatus('Unable to rename chat.');
-                          throw new Error('RENAME_FAILED');
-                        }
-                      }}
-                      onDeleteChat={async () => {
-                        if (moveLease.current || !workspace.chatAIIdle) {
-                          throw new Error('BUSY');
-                        }
-                        setArtifactTarget(null);
-                        setFollowUpContext(null);
-                        artifactTriggerRef.current = null;
-                        try {
-                          const result = await workspace.delete(
-                            activeItem.metadata.id,
-                            activeItem.metadata.revision,
-                          );
-                          setRecords(old =>
-                            old.filter(row => row.metadata.id !== activeItem.metadata.id),
-                          );
-                          setContextIds(old =>
-                            old.filter(id => id !== activeItem.metadata.id),
-                          );
-                          updateRecordDraft(activeItem.metadata.id, null);
-                          if (selectedRef.current === activeItem.metadata.id) {
-                            applySelection(null);
-                          }
-                          await refresh();
-                          setStatus(
-                            result.cleanup === 'cleaned'
-                              ? 'Deleted locally.'
-                              : 'Record inaccessible. Cleanup pending.',
-                          );
-                        } catch {
-                          setStatus('Delete failed or record changed.');
-                          throw new Error('DELETE_FAILED');
-                        }
-                      }}
+                      onRenameChat={
+                        activeItem
+                          ? async title => {
+                              if (moveLease.current || !workspace.chatAIIdle) {
+                                throw new Error('BUSY');
+                              }
+                              try {
+                                await workspace.renameChat(
+                                  activeItem.metadata.id,
+                                  activeItem.metadata.revision,
+                                  title,
+                                );
+                                await refresh();
+                                setStatus('Chat title saved locally.');
+                              } catch {
+                                setStatus('Unable to rename chat.');
+                                throw new Error('RENAME_FAILED');
+                              }
+                            }
+                          : undefined
+                      }
+                      onDeleteChat={
+                        activeItem
+                          ? async () => {
+                              if (moveLease.current || !workspace.chatAIIdle) {
+                                throw new Error('BUSY');
+                              }
+                              setArtifactTarget(null);
+                              setFollowUpContext(null);
+                              artifactTriggerRef.current = null;
+                              try {
+                                const result = await workspace.delete(
+                                  activeItem.metadata.id,
+                                  activeItem.metadata.revision,
+                                );
+                                setRecords(old =>
+                                  old.filter(row => row.metadata.id !== activeItem.metadata.id),
+                                );
+                                setContextIds(old =>
+                                  old.filter(id => id !== activeItem.metadata.id),
+                                );
+                                updateRecordDraft(activeItem.metadata.id, null);
+                                if (selectedRef.current === activeItem.metadata.id) {
+                                  applySelection(null);
+                                }
+                                await refresh();
+                                setStatus(
+                                  result.cleanup === 'cleaned'
+                                    ? 'Deleted locally.'
+                                    : 'Record inaccessible. Cleanup pending.',
+                                );
+                              } catch {
+                                setStatus('Delete failed or record changed.');
+                                throw new Error('DELETE_FAILED');
+                              }
+                            }
+                          : undefined
+                      }
                       canMoveToVault={Boolean(
-                        workspace.vaultMovesEnabled &&
+                        activeItem &&
+                          workspace.vaultMovesEnabled &&
                           selectedPrivacy &&
                           !selectedPrivacy.locked &&
                           !selectedPrivacy.pending &&
@@ -1670,7 +1771,7 @@ export function LocalKnowledge({
                       )}
                       movingToVault={moving}
                       onMoveToVault={
-                        workspace.vaultMovesEnabled
+                        activeItem && workspace.vaultMovesEnabled
                           ? async () => {
                               if (
                                 moveLease.current ||
@@ -1717,38 +1818,6 @@ export function LocalKnowledge({
                             }
                           : undefined
                       }
-                    />
-                  ) : activeItem ? (
-                    renderSelectedDetails(activeItem)
-                  ) : (
-                    <LocalChat
-                      key={`ephemeral-${ephemeralChatKey}-${vaultLockEpoch}`}
-                      ephemeral
-                      ephemeralKey={ephemeralChatKey}
-                      initialDraft={ephemeralSeed?.draft}
-                      initialMode={ephemeralSeed?.mode}
-                      initialCloudVaultTarget={ephemeralSeed?.cloudVaultTarget ?? null}
-                      workspace={workspace}
-                      defaultEgressPolicy={setupPrefs.defaultEgress}
-                      defaultSyncPolicy={setupPrefs.defaultSync}
-                      onChanged={handleEphemeralChatChanged}
-                      onSelectCreatedThread={created => {
-                        pendingCreatedChatIdRef.current = created.metadata.id;
-                      }}
-                      onOpenWorkspace={(turnId, blockId, triggerEl) => {
-                        const targetId = pendingCreatedChatIdRef.current;
-                        if (!targetId) return;
-                        artifactTriggerRef.current = triggerEl;
-                        setInspectorOpen(false);
-                        setArtifactTarget({
-                          threadId: targetId,
-                          revision: 1,
-                          turnId,
-                          blockId,
-                        });
-                      }}
-                      lockEpoch={vaultLockEpoch}
-                      hideInspector
                     />
                   )}
                 </section>
@@ -2091,10 +2160,24 @@ export function LocalKnowledge({
 
           {workspace ? (
             <FirstTimeSetupModal
+              open={
+                !setupSuppressedForSession &&
+                !setupPrefs.completed &&
+                !setupPrefs.dismissed &&
+                !isSetupSuppressedInRawStorage() &&
+                records.length === 0 &&
+                selected === null &&
+                pendingCreatedChatIdRef.current === null &&
+                workspace.chatAIIdle !== false &&
+                section !== 'settings'
+              }
               workspace={workspace}
               theme={theme}
               onThemeChange={setTheme}
+              onClose={() => setSetupSuppressedForSession(true)}
+              onDismiss={() => setSetupSuppressedForSession(true)}
               onOpenVault={() => {
+                setSetupSuppressedForSession(true);
                 writeSetupPreferences({ dismissed: true });
                 switchSection('vault');
               }}
@@ -2111,6 +2194,7 @@ export function LocalKnowledge({
                   : undefined
               }
               onComplete={() => {
+                setSetupSuppressedForSession(true);
                 setStatus('Workspace setup complete.');
               }}
             />

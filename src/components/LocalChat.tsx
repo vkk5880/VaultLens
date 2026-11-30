@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { ChangeEvent, KeyboardEvent } from 'react';
+import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import { threadSchema, threadBranchTips } from '../core/storage/schema';
 import { CHAT_PROMPT_LIMIT, CHAT_DRAFT_LIMIT, appendChatPreview } from '../core/contracts/runtime';
@@ -44,8 +44,9 @@ import {
   type ProtectedSourceMatch,
 } from './ProtectedCloudConfirmDialog';
 import { UiButton, UiIcon, type UiIconName } from './UiButton';
-import { UiPasswordInput, UiTextarea } from './UiField';
-import { UiBanner, UiToastStatus } from './UiFeedback';
+import { UiPasswordInput, UiTextarea, UiTextInput } from './UiField';
+import { UiBanner, UiMenu, UiToastStatus, type UiMenuItem } from './UiFeedback';
+import { UiDialog } from './UiOverlay';
 import { UiChip, UiStatusPill, UiSwitch } from './UiStatus';
 import type { VisualToolSelection } from '../core/ai/chat-tools-synthesizer';
 import type { VaultAskTarget } from './VaultRecords';
@@ -116,24 +117,28 @@ const STARTER_PROMPTS = [
     id: 'summarize',
     label: 'Summarize my recent notes',
     prompt: 'Summarize the key points from my recent saved notes.',
+    icon: 'note' as UiIconName,
     useTools: true,
   },
   {
     id: 'actions',
     label: 'Find action items',
     prompt: 'Find open action items and next steps across my saved workspace.',
+    icon: 'check' as UiIconName,
     useTools: true,
   },
   {
     id: 'checklist',
     label: 'Draft a checklist',
     prompt: 'Draft a concise, step-by-step checklist for my next review.',
+    icon: 'document' as UiIconName,
     useTools: false,
   },
   {
     id: 'compare',
     label: 'Compare options',
     prompt: 'Compare the pros, cons, and trade-offs of two approaches.',
+    icon: 'table' as UiIconName,
     useTools: false,
   },
 ] as const;
@@ -317,12 +322,19 @@ interface PendingCloudConfirmState {
   readonly modeOverride?: ComposerMode | undefined;
   readonly attachments?: DirectCloudSendOptions['attachments'];
   readonly clearAttachmentsOnSuccess?: boolean | undefined;
+  readonly restoreDraftOnCancel?: string | undefined;
   readonly onReSanitize?:
     | ((
         excludedSourceIds: readonly string[],
         extraOmissions: readonly string[],
       ) => Promise<string> | string)
     | undefined;
+}
+
+interface PendingUserPromptState {
+  readonly text: string;
+  readonly attachments: readonly string[];
+  readonly baseTurnCount: number;
 }
 
 interface WorkspaceExtendedChatApi {
@@ -500,6 +512,7 @@ export function LocalChat({
   const [renameBusy, setRenameBusy] = useState(false);
   const [deletingChat, setDeletingChat] = useState(false);
   const policyTouchedRef = useRef(false);
+  const toolsTouchedRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [cloudActive, setCloudActive] = useState(false);
@@ -528,6 +541,16 @@ export function LocalChat({
   const [vaultUnlockError, setVaultUnlockError] = useState('');
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const [chatOptionsOpen, setChatOptionsOpen] = useState(false);
+  const chatOptionsRef = useRef<HTMLDivElement | null>(null);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [pendingUserPrompt, setPendingUserPrompt] =
+    useState<PendingUserPromptState | null>(null);
+  const [unavailableSendNotice, setUnavailableSendNotice] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const inspectAbortRef = useRef<AbortController | null>(null);
   const liveAbortRef = useRef<AbortController | null>(null);
   const active = useRef<AbortController | null>(null);
   const generatingKindRef = useRef<'local' | 'cloud' | null>(null);
@@ -536,6 +559,7 @@ export function LocalChat({
   const cloudLease = useRef(false);
   const draftDirtyForRev = useRef(false);
   const justMaterializedIdRef = useRef<string | null>(null);
+  const lastMaterializedIdRef = useRef<string | null>(null);
   const materializeInFlightRef = useRef<Promise<MaterializedThreadOutcome> | null>(null);
   const pendingFirstTurnRef = useRef<{
     id: string;
@@ -556,15 +580,19 @@ export function LocalChat({
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
   useEffect(() => {
-    if (!plusMenuOpen) return;
+    if (!plusMenuOpen && !chatOptionsOpen) return;
     function onPointerDown(event: MouseEvent) {
       if (plusMenuRef.current && !plusMenuRef.current.contains(event.target as Node)) {
         setPlusMenuOpen(false);
+      }
+      if (chatOptionsRef.current && !chatOptionsRef.current.contains(event.target as Node)) {
+        setChatOptionsOpen(false);
       }
     }
     function onKeyDown(event: globalThis.KeyboardEvent) {
       if (event.key === 'Escape') {
         setPlusMenuOpen(false);
+        setChatOptionsOpen(false);
       }
     }
     document.addEventListener('mousedown', onPointerDown);
@@ -573,7 +601,13 @@ export function LocalChat({
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [plusMenuOpen]);
+  }, [plusMenuOpen, chatOptionsOpen]);
+
+  useEffect(() => {
+    if (pendingUserPrompt !== null && turns.length > pendingUserPrompt.baseTurnCount) {
+      setPendingUserPrompt(null);
+    }
+  }, [pendingUserPrompt, turns.length]);
 
   const cachedLiveSnapRef = useRef<ReturnType<LocalWorkspace['liveSnapshot']> | null>(null);
   const liveSubscribe = useCallback(
@@ -658,9 +692,38 @@ export function LocalChat({
   const deviceState = workspace.aiState;
   const hostIdle = workspace.chatAIIdle;
 
+  const wsSyncSnapRef = useRef('');
   useEffect(() => {
+    const computeSnapshot = () => {
+      const extWs = workspace as unknown as {
+        syncConnected?: boolean | undefined;
+        vaultUnlocked?: boolean | undefined;
+        cloudAIAvailable?: boolean | undefined;
+        localSpeechAvailable?: boolean | undefined;
+        localSynthesisAvailable?: boolean | undefined;
+      };
+      return [
+        workspace.strictState,
+        workspace.aiState,
+        Boolean(workspace.aiAvailable),
+        String(workspace.deviceReadiness ?? ''),
+        Boolean(workspace.deviceSupported),
+        Boolean(workspace.onlineAllowed),
+        Boolean(workspace.chatAIIdle),
+        Boolean(extWs.cloudAIAvailable),
+        Boolean(extWs.localSynthesisAvailable),
+        Boolean(extWs.localSpeechAvailable),
+        Boolean(extWs.vaultUnlocked),
+        Boolean(extWs.syncConnected),
+      ].join('|');
+    };
+    wsSyncSnapRef.current = computeSnapshot();
     const timer = window.setInterval(() => {
-      setSyncTick(n => (n + 1) % 1_000_000);
+      const nextSnap = computeSnapshot();
+      if (nextSnap !== wsSyncSnapRef.current) {
+        wsSyncSnapRef.current = nextSnap;
+        setSyncTick(n => (n + 1) % 1_000_000);
+      }
     }, 250);
     return () => window.clearInterval(timer);
   }, [workspace]);
@@ -761,17 +824,27 @@ export function LocalChat({
       !propIsEphemeral && prev.recordId !== record?.metadata.id;
 
     if (workspaceChanged || switchedToNewEphemeral || switchedSavedRecord) {
-      if (switchedSavedRecord && record?.metadata.id === justMaterializedIdRef.current) {
+      if (
+        switchedSavedRecord &&
+        record?.metadata.id &&
+        (record.metadata.id === justMaterializedIdRef.current ||
+          record.metadata.id === lastMaterializedIdRef.current)
+      ) {
         setMaterializedRecord(null);
         return;
       }
       justMaterializedIdRef.current = null;
+      lastMaterializedIdRef.current = null;
       pendingFirstTurnRef.current = null;
       setMaterializedRecord(null);
+      setPendingUserPrompt(null);
+      setUnavailableSendNotice(false);
       setPendingCloudConfirm(null);
       setInspectingCloud(false);
       setAdvancedCloudOpen(false);
       setRenamingTitle(false);
+      setConfirmDeleteOpen(false);
+      setChatOptionsOpen(false);
       setTitleDraft('');
       setAttachedFiles([]);
       if (fileInputRef.current) {
@@ -821,7 +894,7 @@ export function LocalChat({
       setReady(true);
       return;
     }
-    if (justMaterializedIdRef.current === id) {
+    if (justMaterializedIdRef.current === id || lastMaterializedIdRef.current === id) {
       setReady(true);
       return;
     }
@@ -936,10 +1009,22 @@ export function LocalChat({
     if (isPinnedToBottom.current) {
       el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
       setShowJumpToLatest(false);
-    } else if (partial || distanceFromBottom(el) > SCROLL_ANCHOR_THRESHOLD_PX) {
+    } else if (
+      partial ||
+      pendingUserPrompt !== null ||
+      distanceFromBottom(el) > SCROLL_ANCHOR_THRESHOLD_PX
+    ) {
       setShowJumpToLatest(true);
     }
-  }, [partial, visible.length, activeBranchTipId, getScrollContainer]);
+  }, [
+    partial,
+    pendingUserPrompt,
+    busy,
+    inspectingCloud,
+    visible.length,
+    activeBranchTipId,
+    getScrollContainer,
+  ]);
 
   const handleTranscriptScroll = () => {
     const el = getScrollContainer();
@@ -966,8 +1051,11 @@ export function LocalChat({
 
   const blocked = busy || inspectingCloud || cloudActive || setup || !!proposal;
   const nano4Ready = hasNano4 && deviceState === 'ready';
+  const localSynthesisFallbackReady =
+    workspace.localSynthesisAvailable === true &&
+    (onlyDeviceMode || !workspace.cloudAIAvailable || strict === 'STRICT_PENDING');
   const canAnswerLocally =
-    hasNano4 && (workspace.aiAvailable || workspace.localSynthesisAvailable === true);
+    (hasNano4 && workspace.aiAvailable) || workspace.localSynthesisAvailable === true;
   const normalizedMode: ComposerMode =
     !hasNano4 && mode === 'prefer-device' ? 'auto' : mode;
   const cloudRoutingPermitted = Boolean(workspace.cloudAIAvailable);
@@ -1001,10 +1089,7 @@ export function LocalChat({
     ? false
     : preferLocal(
         effectiveMode,
-        nano4Ready ||
-          (effectiveMode === 'auto' &&
-            onlyDeviceMode &&
-            workspace.localSynthesisAvailable === true),
+        nano4Ready || (effectiveMode === 'auto' && localSynthesisFallbackReady),
         !onlyDeviceMode && Boolean(workspace.cloudAIAvailable),
       );
   const selectedParent = visible.at(-1)?.id ?? null;
@@ -1013,7 +1098,7 @@ export function LocalChat({
   const localReady =
     localRoute &&
     ready &&
-    (nano4Ready || (onlyDeviceMode && workspace.localSynthesisAvailable === true)) &&
+    (nano4Ready || localSynthesisFallbackReady) &&
     canSwitchToDevice &&
     hostIdle;
   const canAnswerLocallyNow =
@@ -1043,6 +1128,7 @@ export function LocalChat({
   const updateDraft = (value: string) => {
     draftDirtyForRev.current = true;
     setDraft(value);
+    if (unavailableSendNotice) setUnavailableSendNotice(false);
     if (fork?.regenerateUserId !== undefined) setFork({ parentId: fork.parentId });
   };
 
@@ -1225,6 +1311,7 @@ export function LocalChat({
         }
 
         justMaterializedIdRef.current = created.metadata.id;
+        lastMaterializedIdRef.current = created.metadata.id;
         pendingFirstTurnRef.current = {
           id: created.metadata.id,
           prompt: firstPrompt,
@@ -1287,11 +1374,25 @@ export function LocalChat({
       return;
     }
     const wasFirstTurn = isEphemeral || turns.length === 0;
+    const previousDraft = draftRef.current;
+    const attachmentNames =
+      regenerateUserId === undefined ? attachedFiles.map(file => file.name) : [];
     const controller = new AbortController();
     active.current = controller;
     generatingKindRef.current = 'local';
+    setUnavailableSendNotice(false);
+    if (regenerateUserId === undefined) {
+      setPendingUserPrompt({
+        text: question,
+        attachments: attachmentNames,
+        baseTurnCount: turns.length,
+      });
+      draftDirtyForRev.current = false;
+      setDraft('');
+    }
     setBusy(true);
     setPartial('');
+    let persistedTurn = false;
     const current = () => active.current === controller && !controller.signal.aborted;
     try {
       let targetId = id;
@@ -1315,7 +1416,9 @@ export function LocalChat({
 
       const effectiveUseWorkspaceData = toolsOverride ?? tools;
       const hasCustomLocalOptions =
-        !effectiveUseWorkspaceData ||
+        toolsTouchedRef.current ||
+        policyTouchedRef.current ||
+        regenerateUserId !== undefined ||
         visualTools.graph ||
         visualTools.diagram ||
         visualTools.table ||
@@ -1352,6 +1455,7 @@ export function LocalChat({
             regenerateUserId,
           );
       if (!current()) return;
+      persistedTurn = true;
       if (answer.proposal) {
         setProposal(answer.proposal);
         setStatus('Review proposed change. Nothing has been written.');
@@ -1390,16 +1494,23 @@ export function LocalChat({
         setPartial('');
         setBusy(false);
       }
+      if (!persistedTurn && regenerateUserId === undefined) {
+        setPendingUserPrompt(null);
+        if (previousDraft && !draftRef.current) {
+          draftDirtyForRev.current = true;
+          setDraft(previousDraft);
+        }
+      } else if (persistedTurn) {
+        setPendingUserPrompt(null);
+      }
     }
   };
 
-  const handleAttachFilesChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const selectedFiles = event.target.files ? Array.from(event.target.files) : [];
-    event.target.value = '';
-    if (selectedFiles.length === 0) return;
+  const addAttachedFiles = useCallback((incomingFiles: readonly File[]) => {
+    if (incomingFiles.length === 0) return;
     setAttachedFiles(prev => {
       const next = [...prev];
-      for (const file of selectedFiles) {
+      for (const file of incomingFiles) {
         const duplicate = next.some(
           existing =>
             existing.name === file.name &&
@@ -1412,6 +1523,46 @@ export function LocalChat({
       }
       return next;
     });
+  }, []);
+
+  const handleAttachFilesChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = event.target.files ? Array.from(event.target.files) : [];
+    event.target.value = '';
+    addAttachedFiles(selectedFiles);
+  };
+
+  const handleComposerDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!ready || blocked) return;
+    if (Array.from(event.dataTransfer.types).includes('Files')) {
+      event.preventDefault();
+      if (!isDragOver) setIsDragOver(true);
+    }
+  };
+
+  const handleComposerDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setIsDragOver(false);
+    }
+  };
+
+  const handleComposerDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(event.dataTransfer.types).includes('Files') && event.dataTransfer.files.length === 0) {
+      return;
+    }
+    event.preventDefault();
+    setIsDragOver(false);
+    if (!ready || blocked) return;
+    addAttachedFiles(Array.from(event.dataTransfer.files));
+  };
+
+  const handleComposerPaste = (event: ClipboardEvent<HTMLDivElement>) => {
+    if (!ready || blocked) return;
+    const files = Array.from(event.clipboardData.files);
+    if (files.length === 0) return;
+    if (!event.clipboardData.getData('text/plain')) {
+      event.preventDefault();
+    }
+    addAttachedFiles(files);
   };
 
   const handleRemoveAttachedFile = (indexToRemove: number) => {
@@ -1436,6 +1587,7 @@ export function LocalChat({
       readonly attachments?: DirectCloudSendOptions['attachments'];
       readonly skipGate?: boolean | undefined;
       readonly clearAttachmentsOnSuccess?: boolean | undefined;
+      readonly restoreDraftOnFail?: string | undefined;
     },
   ) => {
     if (
@@ -1447,6 +1599,7 @@ export function LocalChat({
     ) {
       return;
     }
+    const previousDraft = options.restoreDraftOnFail ?? draftRef.current;
     const sendMode: ComposerMode =
       options.modeOverride ??
       (effectiveMode === 'auto' && nano4Ready ? 'prefer-cloud' : effectiveMode);
@@ -1454,8 +1607,22 @@ export function LocalChat({
     const controller = new AbortController();
     active.current = controller;
     generatingKindRef.current = 'cloud';
+    setUnavailableSendNotice(false);
+    if (options.regenerateUserId === undefined) {
+      setPendingUserPrompt(
+        prev =>
+          prev ?? {
+            text: options.titlePrompt || promptToSend,
+            attachments: options.attachments?.files.map(f => f.name) ?? [],
+            baseTurnCount: turns.length,
+          },
+      );
+      draftDirtyForRev.current = false;
+      setDraft('');
+    }
     setBusy(true);
     setPartial('');
+    let persistedTurn = false;
     const current = () => active.current === controller && !controller.signal.aborted;
     try {
       let targetId = id;
@@ -1561,6 +1728,7 @@ export function LocalChat({
       }
 
       if (!current()) return;
+      persistedTurn = true;
       pendingFirstTurnRef.current = null;
       draftDirtyForRev.current = false;
       setDraft('');
@@ -1612,6 +1780,15 @@ export function LocalChat({
         setPartial('');
         setBusy(false);
       }
+      if (!persistedTurn && options.regenerateUserId === undefined) {
+        setPendingUserPrompt(null);
+        if (previousDraft && !draftRef.current) {
+          draftDirtyForRev.current = true;
+          setDraft(previousDraft);
+        }
+      } else if (persistedTurn) {
+        setPendingUserPrompt(null);
+      }
     }
   };
 
@@ -1637,6 +1814,18 @@ export function LocalChat({
       return;
     }
 
+    const previousDraft = draftRef.current;
+    setUnavailableSendNotice(false);
+    if (regenerateUserId === undefined) {
+      setPendingUserPrompt({
+        text: effectiveQuestion,
+        attachments: activeAttachments.map(f => f.name),
+        baseTurnCount: turns.length,
+      });
+      draftDirtyForRev.current = false;
+      setDraft('');
+    }
+
     if (activeAttachments.length > 0 && docScanMode === 'none') {
       await runDirectCloudSend(effectiveQuestion, {
         titlePrompt: effectiveQuestion,
@@ -1650,10 +1839,13 @@ export function LocalChat({
         },
         skipGate: true,
         clearAttachmentsOnSuccess: true,
+        restoreDraftOnFail: previousDraft,
       });
       return;
     }
 
+    const inspectCtrl = new AbortController();
+    inspectAbortRef.current = inspectCtrl;
     setInspectingCloud(true);
     try {
       const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
@@ -1679,6 +1871,7 @@ export function LocalChat({
             };
           }),
         );
+        if (inspectCtrl.signal.aborted) return;
 
         const buildAttachmentSanitization = (
           excludedIds: readonly string[],
@@ -1766,6 +1959,7 @@ export function LocalChat({
                 isEphemeral ? undefined : id,
               )
             : null;
+        if (inspectCtrl.signal.aborted) return;
 
         const workspaceMatches = (
           inspection?.protectedMatches ??
@@ -1779,6 +1973,7 @@ export function LocalChat({
           ]),
         );
 
+        inspectAbortRef.current = null;
         setInspectingCloud(false);
         setPendingCloudConfirm({
           originalPrompt: effectiveQuestion,
@@ -1795,6 +1990,7 @@ export function LocalChat({
             scanMode: 'scan',
           },
           clearAttachmentsOnSuccess: true,
+          restoreDraftOnCancel: previousDraft,
           onReSanitize: (excludedSourceIds, extraOmissions) => {
             const nextScan = buildAttachmentSanitization(
               excludedSourceIds,
@@ -1823,6 +2019,7 @@ export function LocalChat({
               sanitizedPrompt: redactSensitiveText(effectiveQuestion, []).redacted,
               removedSummary: [],
             };
+      if (inspectCtrl.signal.aborted) return;
 
       const matches = inspection.protectedMatches ?? inspection.matches ?? [];
       const hasVaultOrDeviceOnlyMatch = matches.some(
@@ -1830,6 +2027,7 @@ export function LocalChat({
       );
 
       if (!inspection.requiresConfirm || (!hasNano4 && !hasVaultOrDeviceOnlyMatch)) {
+        inspectAbortRef.current = null;
         setInspectingCloud(false);
         await runDirectCloudSend(effectiveQuestion, {
           titlePrompt: effectiveQuestion,
@@ -1838,6 +2036,7 @@ export function LocalChat({
           regenerateUserId,
           modeOverride,
           skipGate: Boolean(inspection.requiresConfirm),
+          restoreDraftOnFail: previousDraft,
         });
         return;
       }
@@ -1847,6 +2046,7 @@ export function LocalChat({
         inspection.initialSanitizedPrompt ??
         redactSensitiveText(effectiveQuestion, []).redacted;
       const removedSummary = inspection.removedSummary ?? [];
+      inspectAbortRef.current = null;
       setInspectingCloud(false);
       setPendingCloudConfirm({
         originalPrompt: effectiveQuestion,
@@ -1857,10 +2057,19 @@ export function LocalChat({
         parentId,
         regenerateUserId,
         modeOverride,
+        restoreDraftOnCancel: previousDraft,
         onReSanitize: inspection.reSanitize,
       });
     } catch {
+      inspectAbortRef.current = null;
       setInspectingCloud(false);
+      if (regenerateUserId === undefined) {
+        setPendingUserPrompt(null);
+        if (previousDraft && !draftRef.current) {
+          draftDirtyForRev.current = true;
+          setDraft(previousDraft);
+        }
+      }
       setStatus('Unable to inspect cloud privacy boundary. Nothing was sent.');
     }
   };
@@ -1984,64 +2193,6 @@ export function LocalChat({
       cancelled = true;
     };
   }, [initialCloudVaultTarget, ephemeralKey, workspace]);
-
-  const handleSaveChat = () => {
-    void saveLocal(async () => {
-      try {
-        const wasEphemeral = isEphemeral;
-        const desiredPolicy = policyChoice;
-        const desiredSync = syncChoice;
-        if (wasEphemeral) {
-          const materialized = await materializeThread(draft.trim() || 'New chat');
-          const targetId = materialized.record.metadata.id;
-          const targetRevision = materialized.record.metadata.revision;
-          if (draft.trim() && typeof workspace.draft === 'function') {
-            await workspace.draft(targetId, targetRevision, draft);
-          }
-          if (desiredPolicy !== 'NEVER' || desiredSync !== 'NEVER') {
-            await applyPostCreatePolicy(targetId, desiredPolicy, desiredSync);
-          }
-          draftDirtyForRev.current = false;
-          if (typeof workspace.read === 'function' && propIsEphemeral) {
-            const refreshed = await workspace.read(targetId);
-            if (refreshed) {
-              setMaterializedRecord(refreshed);
-            }
-          }
-          await onChanged();
-          setStatus('Chat saved.');
-          return;
-        }
-        if (draft.trim()) {
-          if (typeof workspace.draft === 'function') {
-            await workspace.draft(id, revision, draft);
-            draftDirtyForRev.current = false;
-            setStatus('Chat saved.');
-          } else {
-            const parentId = fork ? fork.parentId : selectedParent;
-            const parent = turns.find(t => t.id === parentId);
-            const branchId =
-              !fork &&
-              parent &&
-              !turns.some(t => t.branchId === parent.branchId && t.parentId === parent.id)
-                ? parent.branchId
-                : crypto.randomUUID();
-            await workspace.addUserTurn(id, revision, draft, parentId, branchId);
-            pendingFirstTurnRef.current = null;
-            draftDirtyForRev.current = false;
-            setDraft('');
-            setFork(null);
-            setBranchTip(null);
-            onClearFollowUpRef.current?.();
-            await onChanged();
-            setStatus('Chat saved.');
-          }
-        }
-      } catch {
-        setStatus('Chat not saved.');
-      }
-    });
-  };
 
   const handleSaveDraft = () => {
     void saveLocal(async () => {
@@ -2347,6 +2498,7 @@ export function LocalChat({
   const handleMainToolAction = (action: (typeof MAIN_CHAT_TOOL_ACTIONS)[number]) => {
     if (blocked || !ready) return;
     if (action.id === 'workspace-rag') {
+      toolsTouchedRef.current = true;
       setTools(prev => !prev);
       composerTextareaRef.current?.focus();
       return;
@@ -2445,483 +2597,439 @@ export function LocalChat({
     composerTextareaRef.current?.focus();
   };
 
-  const canSaveChatNow = ready && !blocked && (isEphemeral || Boolean(draft.trim()));
+  const showOptimisticUserTurn =
+    pendingUserPrompt !== null && turns.length <= pendingUserPrompt.baseTurnCount;
+  const isGeneratingResponse = busy && active.current !== null && !setup;
+  const showPartialResponse =
+    (isGeneratingResponse && generatingKindRef.current !== null) ||
+    (inspectingCloud && !initialCloudVaultTarget) ||
+    Boolean(partial);
+  const showStopButton = isLocalGenerating || inspectingCloud || cloudActive;
+  const isEmptyConversation =
+    visible.length === 0 &&
+    !showOptimisticUserTurn &&
+    !showPartialResponse &&
+    !busy &&
+    !inspectingCloud;
+
+  const hasSavedChatMenu =
+    !isEphemeral &&
+    Boolean(
+      onRenameChat ||
+        onDeleteChat ||
+        (onMoveToVault && canMoveToVault),
+    );
+
+  const showUnavailableAiBanner =
+    !localReady &&
+    !isDirectCloudMode &&
+    !isCloudRoute &&
+    strict !== 'STRICT_PENDING' &&
+    !blocked &&
+    (unavailableSendNotice ||
+      (Boolean(draft.trim()) && (onlyDeviceMode || effectiveMode === 'prefer-device')));
+
+  const handleSwitchToCloudAi = () => {
+    setUnavailableSendNotice(false);
+    if (onlyDeviceMode) {
+      writeSetupPreferences({
+        onlyDeviceMode: false,
+      } as Partial<WorkspaceSetupPreferences>);
+    }
+    modeTouchedRef.current = true;
+    setMode('prefer-cloud');
+    void handleTwoAxisPolicyChange('ANY_MODEL', activeChatTwoAxis.syncMode);
+    composerTextareaRef.current?.focus();
+  };
+
+  const handleStopActiveRun = () => {
+    const inspectLease = inspectAbortRef.current;
+    if (inspectLease) {
+      inspectAbortRef.current = null;
+      inspectLease.abort();
+      setInspectingCloud(false);
+    }
+    const lease = active.current;
+    active.current = null;
+    const activeKind = generatingKindRef.current;
+    generatingKindRef.current = null;
+    lease?.abort();
+    if (activeKind === 'cloud' || cloudActive) {
+      void workspace.cancelCloudAI().catch(() => {});
+      if (cloudActive) {
+        onCloudActive(false);
+      }
+    } else {
+      workspace.cancelAI();
+    }
+    setBusy(false);
+    setPartial('');
+    setPendingUserPrompt(prev => {
+      if (prev && !draftRef.current) {
+        draftDirtyForRev.current = true;
+        setDraft(prev.text);
+      }
+      return null;
+    });
+    setStatus('Stop requested. Any already committed response remains saved.');
+  };
+
+  const moreMenuItems: readonly UiMenuItem[] = [
+    {
+      id: 'save-draft',
+      label: 'Save draft',
+      icon: 'note',
+      disabled: !ready || blocked,
+      onSelect: handleSaveDraft,
+    },
+    {
+      id: 'save-message',
+      label: 'Save message',
+      icon: 'check',
+      disabled:
+        !ready ||
+        blocked ||
+        !draft.trim() ||
+        fork?.regenerateUserId !== undefined,
+      onSelect: handleSaveMessage,
+    },
+  ];
+
+  const renderBranchBar = () =>
+    tips.length > 1 ? (
+      <div className="vl-branch-bar" role="group" aria-label="Conversation branches">
+        <UiButton
+          variant="ghost"
+          className="vl-branch-bar__btn"
+          disabled={blocked || activeBranchIndex <= 0}
+          onClick={() => {
+            const prev = tips[activeBranchIndex - 1];
+            if (!prev) return;
+            setBranchTip(prev.id === last?.id ? null : prev.id);
+            setFork(null);
+            onClearFollowUpRef.current?.();
+            onBranchSwitch?.();
+          }}
+        >
+          Previous
+        </UiButton>
+        <label className="vl-branch-bar__label">
+          <span className="vl-sr-only">Conversation branch</span>
+          <select
+            aria-label="Conversation branch"
+            className="vl-branch-bar__select"
+            value={activeBranchTipId}
+            disabled={blocked}
+            onChange={e => {
+              setBranchTip(e.target.value === last?.id ? null : e.target.value);
+              setFork(null);
+              onClearFollowUpRef.current?.();
+              onBranchSwitch?.();
+            }}
+          >
+            {tips.map((turn, i) => (
+              <option key={turn.id} value={turn.id}>
+                Branch {i + 1} of {tips.length}
+              </option>
+            ))}
+          </select>
+        </label>
+        <UiButton
+          variant="ghost"
+          className="vl-branch-bar__btn"
+          disabled={blocked || activeBranchIndex >= tips.length - 1}
+          onClick={() => {
+            const next = tips[activeBranchIndex + 1];
+            if (!next) return;
+            setBranchTip(next.id === last?.id ? null : next.id);
+            setFork(null);
+            onClearFollowUpRef.current?.();
+            onBranchSwitch?.();
+          }}
+        >
+          Next
+        </UiButton>
+      </div>
+    ) : null;
 
   return (
-    <section aria-label="Local chat history" className="vl-chat">
-      <div className="vl-chat-header">
-        <div className="vl-chat-header__top">
-          <div className="vl-chat-header__title-group">
-            {renamingTitle ? (
-              <form
-                className="vl-chat-header__rename-form"
-                onSubmit={event => {
-                  event.preventDefault();
-                  void handleRenameSubmit();
-                }}
-              >
-                <input
-                  type="text"
-                  aria-label="Chat title"
-                  className="vl-field__control vl-chat-header__rename-input"
-                  value={titleDraft}
-                  maxLength={120}
-                  autoFocus
-                  disabled={renameBusy}
-                  onChange={event => setTitleDraft(event.target.value)}
-                  onKeyDown={event => {
-                    if (event.key === 'Escape') {
-                      event.preventDefault();
-                      setRenamingTitle(false);
-                    }
-                  }}
-                />
-                <UiButton
-                  type="submit"
-                  variant="primary"
-                  icon="check"
-                  iconSize={16}
-                  className="vl-chat-header__action-btn"
-                  busy={renameBusy}
-                  disabled={renameBusy || !titleDraft.trim()}
-                >
-                  Save
-                </UiButton>
-                <UiButton
-                  type="button"
-                  variant="ghost"
-                  className="vl-chat-header__action-btn"
-                  disabled={renameBusy}
-                  onClick={() => setRenamingTitle(false)}
-                >
-                  Cancel
-                </UiButton>
-              </form>
-            ) : (
-              <>
-                <h3 className="vl-heading-card vl-chat-header__title">{displayTitle}</h3>
-                {canRenameCurrentChat ? (
-                  <UiButton
-                    variant="ghost"
-                    icon="note"
-                    iconSize={16}
-                    className="vl-chat-header__action-btn"
-                    disabled={blocked}
-                    onClick={() => {
-                      setTitleDraft(displayTitle);
-                      setRenamingTitle(true);
-                    }}
-                  >
-                    Rename
-                  </UiButton>
-                ) : null}
-              </>
-            )}
-            <span
-              className={
-                isDirectCloudMode || isCloudRoute
-                  ? 'vl-header-model-pill vl-header-model-pill--cloud'
-                  : 'vl-header-model-pill vl-header-model-pill--local'
-              }
-            >
-              <span className="vl-header-model-pill__dot" aria-hidden="true" />
-              <span>
-                {onlyDeviceMode || effectiveMode === 'prefer-device'
-                  ? 'Nano 4'
-                  : effectiveMode === 'auto' && nano4Ready
-                    ? 'Auto · Nano 4'
-                    : selectedCloudModel || 'Cloud AI'}
-              </span>
-            </span>
-          </div>
+    <section
+      aria-label="Local chat history"
+      className={isEmptyConversation ? 'vl-chat vl-chat--empty' : 'vl-chat'}
+    >
+      {!isEphemeral ? (
+        <span className="vl-sr-only">{`Saved · rev ${revision}`}</span>
+      ) : null}
 
-          <div className="vl-chat-header__meta">
-            {vaultStatus?.unlocked ? (
-              <UiStatusPill
-                tone="privacy"
-                icon="shield"
-                label="Vault unlocked for Local AI"
-              />
-            ) : vaultStatus?.configured ? (
-              <div className="vl-chat-vault-unlock-anchor">
-                <UiButton
-                  variant="outline"
-                  icon="lock"
-                  iconSize={16}
-                  className="vl-chat-header__cloud-cta"
-                  aria-expanded={vaultUnlockOpen}
-                  disabled={blocked || vaultUnlockBusy}
-                  onClick={() => {
-                    setVaultUnlockError('');
-                    setVaultUnlockOpen(prev => !prev);
-                  }}
-                >
-                  Unlock Vault for Local AI
-                </UiButton>
-                {vaultUnlockOpen ? (
-                  <form
-                    className="vl-card vl-chat-vault-popover"
-                    aria-label="Unlock Protected Notes for Local AI"
-                    onSubmit={event => {
-                      event.preventDefault();
-                      void handleInlineVaultUnlock();
-                    }}
-                  >
-                    <UiPasswordInput
-                      label="Vault passphrase"
-                      autoComplete="current-password"
-                      value={vaultPassphrase}
-                      disabled={vaultUnlockBusy}
-                      error={vaultUnlockError || undefined}
-                      onChange={event => {
-                        setVaultPassphrase(event.target.value);
-                        if (vaultUnlockError) setVaultUnlockError('');
-                      }}
-                    />
-                    <div className="vl-chat-vault-popover__actions">
-                      <UiButton
-                        type="button"
-                        variant="ghost"
-                        disabled={vaultUnlockBusy}
-                        onClick={() => {
-                          setVaultUnlockOpen(false);
-                          setVaultPassphrase('');
-                          setVaultUnlockError('');
-                        }}
-                      >
-                        Cancel
-                      </UiButton>
-                      <UiButton
-                        type="submit"
-                        variant="primary"
-                        icon="unlock"
-                        busy={vaultUnlockBusy}
-                        disabled={vaultUnlockBusy || !vaultPassphrase}
-                      >
-                        Unlock
-                      </UiButton>
-                    </div>
-                  </form>
-                ) : null}
-              </div>
-            ) : null}
+      <div role="group" aria-label="Chat AI model access" className="vl-sr-only">
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-pressed={activeChatTwoAxis.aiAccess === 'NANO_ONLY'}
+          disabled={blocked || policySaving}
+          onClick={() =>
+            void handleTwoAxisPolicyChange('NANO_ONLY', activeChatTwoAxis.syncMode)
+          }
+        >
+          AI: Nano 4 Only
+        </button>
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-pressed={activeChatTwoAxis.aiAccess === 'ANY_MODEL'}
+          disabled={blocked || policySaving}
+          onClick={() =>
+            void handleTwoAxisPolicyChange('ANY_MODEL', activeChatTwoAxis.syncMode)
+          }
+        >
+          AI: Any Model
+        </button>
+      </div>
 
-            {!isEphemeral && onMoveToVault && canMoveToVault ? (
-              <UiButton
-                variant="outline"
-                icon="lock"
-                iconSize={16}
-                className="vl-chat-header__action-btn"
-                busy={movingToVault}
-                disabled={blocked || movingToVault}
-                onClick={() => void onMoveToVault()}
-              >
-                Move to Vault
-              </UiButton>
-            ) : null}
-
-            <UiButton
-              variant={isEphemeral ? 'secondary' : 'outline'}
-              icon="check"
-              iconSize={16}
-              className="vl-chat-header__action-btn"
-              disabled={!canSaveChatNow}
-              onClick={handleSaveChat}
-            >
-              Save chat
-            </UiButton>
-
-            {canDeleteCurrentChat ? (
-              <UiButton
-                variant="ghost"
-                icon="close"
-                iconSize={16}
-                className="vl-chat-header__action-btn"
-                busy={deletingChat}
-                disabled={blocked || deletingChat}
-                onClick={() => void handleDeleteCurrentChat()}
-              >
-                Delete
-              </UiButton>
-            ) : null}
-          </div>
-        </div>
-        {!hideInspector ? (
+      {!hideInspector && !isEphemeral ? (
+        <div className="vl-chat-inspector-bar">
           <ExecutionInspector
             workspace={workspace}
             id={isEphemeral ? ephemeralInspectorId : id}
             revision={revision}
             lockEpoch={lockEpoch}
           />
-        ) : null}
-        {tips.length > 1 && (
-          <div className="vl-branch-bar" role="group" aria-label="Conversation branches">
-            <UiButton
-              variant="ghost"
-              disabled={blocked || activeBranchIndex <= 0}
-              onClick={() => {
-                const prev = tips[activeBranchIndex - 1];
-                if (!prev) return;
-                setBranchTip(prev.id === last?.id ? null : prev.id);
-                setFork(null);
-                onClearFollowUpRef.current?.();
-                onBranchSwitch?.();
-              }}
-            >
-              Previous
-            </UiButton>
-            <label className="vl-branch-bar__label">
-              <span className="vl-sr-only">Conversation branch</span>
-              <select
-                aria-label="Conversation branch"
-                className="vl-branch-bar__select"
-                value={activeBranchTipId}
-                disabled={blocked}
-                onChange={e => {
-                  setBranchTip(e.target.value === last?.id ? null : e.target.value);
-                  setFork(null);
-                  onClearFollowUpRef.current?.();
-                  onBranchSwitch?.();
-                }}
-              >
-                {tips.map((turn, i) => (
-                  <option key={turn.id} value={turn.id}>
-                    Branch {i + 1} of {tips.length}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <UiButton
-              variant="ghost"
-              disabled={blocked || activeBranchIndex >= tips.length - 1}
-              onClick={() => {
-                const next = tips[activeBranchIndex + 1];
-                if (!next) return;
-                setBranchTip(next.id === last?.id ? null : next.id);
-                setFork(null);
-                onClearFollowUpRef.current?.();
-                onBranchSwitch?.();
-              }}
-            >
-              Next
-            </UiButton>
-          </div>
-        )}
-      </div>
+        </div>
+      ) : null}
 
       <div
         ref={transcriptRef}
         className="vl-chat-transcript"
         onScroll={handleTranscriptScroll}
       >
-        <div className="vl-container vl-chat-stream">
-          {visible.length === 0 && !partial && (
-            <section className="vl-chat-empty" aria-label="Chat starter prompts">
-              <div className="vl-chat-empty__emblem" aria-hidden="true">
-                <UiIcon name="chat" size={24} />
-              </div>
-              <div className="vl-chat-empty__copy">
-                <h2 className="vl-chat-empty__title">How can I help you today?</h2>
-                <p className="vl-chat-empty__subtitle">
-                  {localReady
-                    ? 'Private on-device Gemini Nano 4 is ready, or switch to Cloud AI anytime.'
-                    : 'Ask anything, attach documents, or choose a hybrid AI model below.'}
-                </p>
-              </div>
-              <div className="vl-chat-starter-chips">
-                {STARTER_PROMPTS.map(chip => (
-                  <button
-                    key={chip.id}
-                    type="button"
-                    className="vl-chat-starter-chip"
-                    disabled={blocked || !ready}
-                    onClick={() => handleStarterPrompt(chip)}
+        {isEmptyConversation ? (
+          <div className="vl-chat-empty__hero">
+            <h2 className="vl-chat-empty__title">What can I help with?</h2>
+            <p className="vl-chat-empty__subtitle">Start a private conversation</p>
+          </div>
+        ) : (
+          <div className="vl-container vl-chat-stream">
+            {visible.map(turn => {
+              if (turn.role === 'user') {
+                return (
+                  <article
+                    key={turn.id}
+                    className="vl-chat-turn vl-chat-turn--user"
+                    aria-label="User message"
                   >
-                    <div className="vl-chat-starter-chip__top">
-                      <span
-                        className={
-                          chip.useTools
-                            ? 'vl-chat-starter-chip__tag vl-chat-starter-chip__tag--data'
-                            : 'vl-chat-starter-chip__tag vl-chat-starter-chip__tag--general'
-                        }
-                      >
-                        {chip.useTools ? 'Workspace Data' : 'Quick Prompt'}
-                      </span>
-                      <UiIcon name="chevron" direction="right" size={14} />
+                    <span className="vl-sr-only">You</span>
+                    <div className="vl-chat-bubble vl-text-chat">
+                      <p className="vl-chat-bubble__text">{turn.text}</p>
                     </div>
-                    <p className="vl-chat-starter-chip__title">{chip.label}</p>
-                    <p className="vl-chat-starter-chip__desc">{chip.prompt}</p>
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
-          {visible.map(turn => {
-            if (turn.role === 'user') {
+                    <div className="vl-chat-turn__actions vl-chat-turn__actions--user">
+                      <UiButton
+                        variant="ghost"
+                        icon="edit"
+                        iconSize={16}
+                        className="vl-chat-action-btn"
+                        disabled={blocked || !ready}
+                        onClick={() => {
+                          draftDirtyForRev.current = true;
+                          setDraft(turn.text);
+                          setFork({ parentId: turn.parentId });
+                          composerTextareaRef.current?.focus();
+                        }}
+                      >
+                        Edit and resend
+                      </UiButton>
+                    </div>
+                  </article>
+                );
+              }
+
+              const meta = parseAssistantTurnMeta(turn.text);
+              const hasTurnPills = Boolean(
+                meta.cloudNotice || meta.partialEvidence || meta.uncitedInference,
+              );
               return (
                 <article
                   key={turn.id}
-                  className="vl-chat-turn vl-chat-turn--user"
-                  aria-label="User message"
+                  className="vl-chat-turn vl-chat-turn--assistant"
+                  aria-label="Assistant response"
                 >
-                  <div className="vl-chat-turn__header">
-                    <strong className="vl-chat-turn__role">You</strong>
-                  </div>
-                  <div className="vl-chat-bubble vl-text-chat">
-                    <p className="vl-chat-bubble__text">{turn.text}</p>
-                  </div>
-                  <div className="vl-chat-turn__actions">
-                    <UiButton
-                      variant="ghost"
-                      icon="refresh"
-                      iconSize={16}
-                      disabled={blocked || !ready}
-                      onClick={() => {
-                        draftDirtyForRev.current = true;
-                        setDraft(turn.text);
-                        setFork({ parentId: turn.parentId });
-                        composerTextareaRef.current?.focus();
-                      }}
-                    >
-                      Edit and resend
-                    </UiButton>
+                  <div className="vl-chat-assistant-row">
+                    <span className="vl-chat-avatar" aria-hidden="true">
+                      <UiIcon name="shield" size={16} />
+                    </span>
+                    <div className="vl-chat-assistant-col">
+                      <strong className="vl-sr-only">Assistant</strong>
+                      {hasTurnPills ? (
+                        <div className="vl-chat-turn__badges">
+                          {meta.cloudNotice ? (
+                            <UiStatusPill tone="cloud" icon="cloud" label={meta.cloudNotice} />
+                          ) : null}
+                          {meta.partialEvidence ? (
+                            <UiStatusPill tone="warning" label="Partial evidence" />
+                          ) : null}
+                          {meta.uncitedInference ? (
+                            <UiStatusPill tone="neutral" label="Uncited inference" />
+                          ) : null}
+                        </div>
+                      ) : null}
+                      <div className="vl-chat-assistant-body vl-text-chat">
+                        {storagePolicy === 'NORMAL' ? (
+                          <RichResponse
+                            turn={turn}
+                            displayText={meta.body}
+                            workspace={workspace}
+                            threadId={id}
+                            revision={revision}
+                            lockEpoch={lockEpoch}
+                            onOpenWorkspace={onOpenWorkspace}
+                          />
+                        ) : (
+                          <SafeMarkdown text={meta.body} enhanced={turn.status === 'complete'} />
+                        )}
+                      </div>
+                      {turn.evidence.length > 0 && (
+                        <div className="vl-chat-citations" aria-label="Citations">
+                          {turn.evidence.map((ref, i) => (
+                            <SourceViewer
+                              key={i}
+                              workspace={workspace}
+                              thread={id}
+                              revision={revision}
+                              turn={turn.id}
+                              reference={ref}
+                              label={'Source ' + (i + 1)}
+                              lockEpoch={lockEpoch}
+                            />
+                          ))}
+                        </div>
+                      )}
+                      <div className="vl-chat-turn__actions vl-chat-turn__actions--assistant">
+                        {turn.status === 'complete' && storagePolicy === 'NORMAL' && (
+                          <UiButton
+                            variant="ghost"
+                            icon={copiedTurnId === turn.id ? 'check' : 'copy'}
+                            iconSize={16}
+                            className="vl-chat-action-btn"
+                            disabled={blocked}
+                            onClick={() => void handleCopyResponse(turn.text, turn.id)}
+                          >
+                            Copy response
+                          </UiButton>
+                        )}
+                        <UiButton
+                          variant="ghost"
+                          icon="refresh"
+                          iconSize={16}
+                          className="vl-chat-action-btn"
+                          disabled={
+                            blocked ||
+                            !ready ||
+                            !hostIdle ||
+                            (!localReady && !isCloudRoute) ||
+                            !turns.some(
+                              t =>
+                                t.id === turn.parentId &&
+                                t.role === 'user' &&
+                                t.text.length <= CHAT_PROMPT_LIMIT,
+                            )
+                          }
+                          onClick={() => {
+                            const question = turns.find(
+                              t => t.id === turn.parentId && t.role === 'user',
+                            );
+                            if (!question || !canStartCloud()) return;
+                            if (localReady) void ask(question.text, question.parentId, question.id);
+                            else if (isDirectCloudMode) {
+                              void handleDirectCloudSubmit(
+                                question.text,
+                                question.parentId,
+                                question.id,
+                              );
+                            } else {
+                              draftDirtyForRev.current = true;
+                              setDraft(question.text);
+                              setFork({
+                                parentId: question.parentId,
+                                regenerateUserId: question.id,
+                              });
+                              composerTextareaRef.current?.focus();
+                              setStatus(
+                                'Loaded prompt into composer — open explicit online review below to regenerate.',
+                              );
+                            }
+                          }}
+                        >
+                          Regenerate
+                        </UiButton>
+                        <SaveNote
+                          workspace={workspace}
+                          thread={id}
+                          revision={revision}
+                          turn={turn}
+                          onSaved={onChanged}
+                          disabled={busy || cloudActive || setup || !!proposal}
+                          lockEpoch={lockEpoch}
+                        />
+                      </div>
+                    </div>
                   </div>
                 </article>
               );
-            }
+            })}
 
-            const meta = parseAssistantTurnMeta(turn.text);
-            return (
+            {renderBranchBar()}
+
+            {showOptimisticUserTurn && pendingUserPrompt ? (
               <article
-                key={turn.id}
-                className="vl-chat-turn vl-chat-turn--assistant"
-                aria-label="Assistant response"
+                className="vl-chat-turn vl-chat-turn--user vl-chat-turn--optimistic"
+                aria-label="User message"
               >
-                <div className="vl-chat-turn__header">
-                  <span className="vl-chat-avatar" aria-hidden="true">
-                    <UiIcon name="shield" size={20} />
-                  </span>
-                  <strong className="vl-chat-turn__role">Assistant</strong>
-                  {meta.cloudNotice && (
-                    <UiStatusPill tone="cloud" icon="cloud" label={meta.cloudNotice} />
-                  )}
-                  {meta.partialEvidence && <UiStatusPill tone="warning" label="Partial evidence" />}
-                  {meta.uncitedInference && <UiStatusPill tone="neutral" label="Uncited inference" />}
-                </div>
-                <div className="vl-chat-assistant-body vl-text-chat">
-                  {storagePolicy === 'NORMAL' ? (
-                    <RichResponse
-                      turn={turn}
-                      displayText={meta.body}
-                      workspace={workspace}
-                      threadId={id}
-                      revision={revision}
-                      lockEpoch={lockEpoch}
-                      onOpenWorkspace={onOpenWorkspace}
-                    />
-                  ) : (
-                    <SafeMarkdown text={meta.body} enhanced={turn.status === 'complete'} />
-                  )}
-                </div>
-                {turn.evidence.length > 0 && (
-                  <div className="vl-chat-citations" aria-label="Citations">
-                    {turn.evidence.map((ref, i) => (
-                      <SourceViewer
-                        key={i}
-                        workspace={workspace}
-                        thread={id}
-                        revision={revision}
-                        turn={turn.id}
-                        reference={ref}
-                        label={'Source ' + (i + 1)}
-                        lockEpoch={lockEpoch}
-                      />
+                <span className="vl-sr-only">You</span>
+                {pendingUserPrompt.attachments.length > 0 ? (
+                  <div className="vl-chat-turn__attachments">
+                    {pendingUserPrompt.attachments.map((name, idx) => (
+                      <span key={`${name}-${idx}`} className="vl-chat-turn__attachment-pill">
+                        <UiIcon name="document" size={14} />
+                        <span>{name}</span>
+                      </span>
                     ))}
                   </div>
-                )}
-                <div className="vl-chat-turn__actions">
-                  <UiButton
-                    variant="ghost"
-                    icon="refresh"
-                    iconSize={16}
-                    disabled={
-                      blocked ||
-                      !ready ||
-                      !hostIdle ||
-                      (!localReady && !isCloudRoute) ||
-                      !turns.some(
-                        t =>
-                          t.id === turn.parentId &&
-                          t.role === 'user' &&
-                          t.text.length <= CHAT_PROMPT_LIMIT,
-                      )
-                    }
-                    onClick={() => {
-                      const question = turns.find(
-                        t => t.id === turn.parentId && t.role === 'user',
-                      );
-                      if (!question || !canStartCloud()) return;
-                      if (localReady) void ask(question.text, question.parentId, question.id);
-                      else if (isDirectCloudMode) {
-                        void handleDirectCloudSubmit(
-                          question.text,
-                          question.parentId,
-                          question.id,
-                        );
-                      } else {
-                        draftDirtyForRev.current = true;
-                        setDraft(question.text);
-                        setFork({ parentId: question.parentId, regenerateUserId: question.id });
-                        composerTextareaRef.current?.focus();
-                        setStatus('Loaded prompt into composer — open explicit online review below to regenerate.');
-                      }
-                    }}
-                  >
-                    Regenerate
-                  </UiButton>
-                  <SaveNote
-                    workspace={workspace}
-                    thread={id}
-                    revision={revision}
-                    turn={turn}
-                    onSaved={onChanged}
-                    disabled={busy || cloudActive || setup || !!proposal}
-                    lockEpoch={lockEpoch}
-                  />
-                  {turn.status === 'complete' && storagePolicy === 'NORMAL' && (
-                    <UiButton
-                      variant="ghost"
-                      icon={copiedTurnId === turn.id ? 'check' : 'copy'}
-                      iconSize={16}
-                      disabled={blocked}
-                      onClick={() => void handleCopyResponse(turn.text, turn.id)}
-                    >
-                      Copy response
-                    </UiButton>
-                  )}
+                ) : null}
+                <div className="vl-chat-bubble vl-text-chat">
+                  <p className="vl-chat-bubble__text">{pendingUserPrompt.text}</p>
                 </div>
               </article>
-            );
-          })}
+            ) : null}
 
-          {partial && (
-            <section className="vl-chat-partial" aria-label="Uncommitted partial response">
-              <div className="vl-chat-partial__header">
-                <span className="vl-chat-partial__dot" aria-hidden="true" />
-                <span>
-                  {generatingKindRef.current === 'cloud'
-                    ? 'Generating with Cloud AI — not yet saved'
-                    : 'Generating locally — not yet saved'}
-                </span>
-              </div>
-              <div className="vl-text-chat">
-                <SafeMarkdown text={partial} streaming />
-              </div>
-            </section>
-          )}
-        </div>
+            {showPartialResponse ? (
+              <section className="vl-chat-partial" aria-label="Uncommitted partial response">
+                <div className="vl-chat-assistant-row">
+                  <span className="vl-chat-avatar" aria-hidden="true">
+                    <UiIcon name="shield" size={16} />
+                  </span>
+                  <div className="vl-chat-assistant-col">
+                    <strong className="vl-sr-only">
+                      {generatingKindRef.current === 'cloud' || inspectingCloud
+                        ? 'Assistant · Generating with Cloud AI'
+                        : 'Assistant · Generating locally'}
+                    </strong>
+                    <div className="vl-chat-assistant-body vl-text-chat">
+                      {partial ? (
+                        <SafeMarkdown text={partial} streaming enhanced />
+                      ) : (
+                        <div className="vl-chat-thinking" aria-label="Thinking">
+                          <span className="vl-chat-partial__dot" aria-hidden="true" />
+                          <span className="vl-sr-only">Thinking…</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            ) : null}
+          </div>
+        )}
 
-        {showJumpToLatest && (
+        {!isEmptyConversation && showJumpToLatest ? (
           <div className="vl-chat-jump">
             <UiButton
               variant="outline"
@@ -2933,618 +3041,448 @@ export function LocalChat({
               Jump to latest
             </UiButton>
           </div>
-        )}
+        ) : null}
       </div>
 
-      <div className="vl-container vl-composer-dock">
-        <div className="vl-composer">
-          {activeFollowUp && (
-            <div className="vl-composer__context">
-              <UiChip
-                icon="chat"
-                selected
-                label={`Ask about: ${activeFollowUp.title}`}
-                locator={`rev ${activeFollowUp.revision}${
-                  activeFollowUp.selectionRange
-                    ? ` · ${activeFollowUp.selectionCount ?? 1} selected cells (${activeFollowUp.selectionRange})`
-                    : ''
-                }`}
-                disabled={blocked}
-                removeLabel="Remove artifact context"
-                onRemove={() => onClearFollowUpRef.current?.()}
-              />
-            </div>
-          )}
-
-          {fork && (
-            <div className="vl-composer__context">
-              <span>
-                {fork.regenerateUserId
-                  ? 'Regeneration creates a new assistant branch after the existing user message.'
-                  : 'Editing a previous message creates a separate local branch.'}
+      <div className="vl-composer-dock">
+        <div className="vl-container vl-composer-shell">
+          {showUnavailableAiBanner ? (
+            <div className="vl-composer-ai-banner" role="status">
+              <span className="vl-composer-ai-banner__text">
+                {workspace.cloudAIAvailable
+                  ? "On-device AI isn't ready in this browser yet."
+                  : "On-device AI isn't ready in this browser yet, and Cloud AI is not configured."}
               </span>
-              <UiButton
-                variant="ghost"
-                icon="close"
-                iconSize={16}
-                disabled={blocked}
-                onClick={() => setFork(null)}
-              >
-                Cancel edit
-              </UiButton>
+              {workspace.cloudAIAvailable ? (
+                <button
+                  type="button"
+                  className="vl-composer-ai-banner__cta"
+                  onClick={handleSwitchToCloudAi}
+                >
+                  <UiIcon name="cloud" size={14} />
+                  <span>Switch to Cloud AI</span>
+                </button>
+              ) : null}
             </div>
-          )}
+          ) : null}
 
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            hidden
-            accept={ACCEPTED_CHAT_ATTACHMENTS}
-            disabled={!ready || blocked}
-            onChange={handleAttachFilesChange}
-          />
+          <div
+            className={isDragOver ? 'vl-composer vl-composer--drag-over' : 'vl-composer'}
+            onDragOver={handleComposerDragOver}
+            onDragLeave={handleComposerDragLeave}
+            onDrop={handleComposerDrop}
+            onPaste={handleComposerPaste}
+          >
+            {activeFollowUp && (
+              <div className="vl-composer__context">
+                <UiChip
+                  icon="chat"
+                  selected
+                  label={`Ask about: ${activeFollowUp.title}`}
+                  locator={`rev ${activeFollowUp.revision}${
+                    activeFollowUp.selectionRange
+                      ? ` · ${activeFollowUp.selectionCount ?? 1} selected cells (${activeFollowUp.selectionRange})`
+                      : ''
+                  }`}
+                  disabled={blocked}
+                  removeLabel="Remove artifact context"
+                  onRemove={() => onClearFollowUpRef.current?.()}
+                />
+              </div>
+            )}
 
-          {attachedFiles.length > 0 && (
-            <div
-              className="vl-composer__attachments"
-              role="region"
-              aria-label="Attached documents"
-            >
-              <div className="vl-composer__attachments-top">
-                <div className="vl-composer__attachments-list">
-                  {attachedFiles.map((file, idx) => (
-                    <UiChip
-                      key={`${file.name}-${file.size}-${file.lastModified}-${idx}`}
-                      icon="document"
-                      selected
-                      label={file.name}
-                      locator={formatAttachmentBytes(file.size)}
-                      disabled={blocked}
-                      removeLabel={`Remove ${file.name}`}
-                      onRemove={() => handleRemoveAttachedFile(idx)}
-                    />
-                  ))}
-                </div>
+            {fork && (
+              <div className="vl-composer__context">
+                <span>
+                  {fork.regenerateUserId
+                    ? 'Regeneration creates a new assistant branch after the existing user message.'
+                    : 'Editing a previous message creates a separate local branch.'}
+                </span>
                 <UiButton
                   variant="ghost"
                   icon="close"
                   iconSize={16}
-                  className="vl-composer__attachments-clear"
                   disabled={blocked}
-                  onClick={handleClearAttachments}
+                  onClick={() => setFork(null)}
                 >
-                  Clear all
+                  Cancel edit
                 </UiButton>
               </div>
-            </div>
-          )}
+            )}
 
-          <UiTextarea
-            ref={composerTextareaRef}
-            label="Draft"
-            placeholder="Message VaultLens…"
-            value={draft}
-            onChange={e => updateDraft(e.target.value)}
-            onKeyDown={handleComposerKeyDown}
-            minRows={1}
-            maxHeight={176}
-            maxLength={CHAT_DRAFT_LIMIT}
-            disabled={!ready || blocked}
-            fieldClassName="vl-composer__field"
-            className="vl-composer__textarea"
-            helperText={promptHelper}
-            error={promptError}
-          />
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              accept={ACCEPTED_CHAT_ATTACHMENTS}
+              disabled={!ready || blocked}
+              onChange={handleAttachFilesChange}
+            />
 
-          <div className="vl-composer__toolbar">
-            <div className="vl-composer__left">
-              <div className="vl-plus-menu" ref={plusMenuRef}>
-                <button
-                  type="button"
-                  className={
-                    plusMenuOpen
-                      ? 'vl-plus-btn vl-plus-btn--open'
-                      : 'vl-plus-btn'
-                  }
-                  aria-haspopup="dialog"
-                  aria-expanded={plusMenuOpen}
-                  aria-label="Attach and tools"
-                  title="Attach & Tools"
-                  disabled={!ready || blocked}
-                  onClick={() => setPlusMenuOpen(prev => !prev)}
-                >
-                  <UiIcon name="plus" size={16} />
-                </button>
-
-                {plusMenuOpen ? (
-                  <div
-                    className="vl-plus-popover"
-                    role="dialog"
-                    aria-label="Attachments, privacy toggles, and visual tools"
+            {attachedFiles.length > 0 && (
+              <div
+                className="vl-composer__attachments"
+                role="region"
+                aria-label="Attached documents"
+              >
+                <div className="vl-composer__attachments-top">
+                  <div className="vl-composer__attachments-list">
+                    {attachedFiles.map((file, idx) => (
+                      <UiChip
+                        key={`${file.name}-${file.size}-${file.lastModified}-${idx}`}
+                        icon="document"
+                        selected
+                        label={file.name}
+                        locator={formatAttachmentBytes(file.size)}
+                        disabled={blocked}
+                        removeLabel={`Remove ${file.name}`}
+                        onRemove={() => handleRemoveAttachedFile(idx)}
+                      />
+                    ))}
+                  </div>
+                  <UiButton
+                    variant="ghost"
+                    icon="close"
+                    iconSize={16}
+                    className="vl-composer__attachments-clear"
+                    disabled={blocked}
+                    onClick={handleClearAttachments}
                   >
-                    <button
-                      type="button"
-                      className="vl-plus-popover__item"
-                      disabled={!ready || blocked}
-                      onClick={() => {
-                        setPlusMenuOpen(false);
-                        fileInputRef.current?.click();
-                      }}
-                    >
-                      <span className="vl-plus-popover__icon">
-                        <UiIcon name="document" size={16} />
-                      </span>
-                      <span className="vl-plus-popover__text">
-                        <span className="vl-plus-popover__title">Upload file or document</span>
-                        <span className="vl-plus-popover__desc">PDF, text, CSV, JSON, or code</span>
-                      </span>
-                    </button>
+                    Clear all
+                  </UiButton>
+                </div>
+              </div>
+            )}
 
+            <UiTextarea
+              ref={composerTextareaRef}
+              label="Draft"
+              placeholder="Ask anything"
+              value={draft}
+              onChange={e => updateDraft(e.target.value)}
+              onKeyDown={handleComposerKeyDown}
+              minRows={2}
+              maxHeight={200}
+              maxLength={CHAT_DRAFT_LIMIT}
+              disabled={!ready || blocked}
+              fieldClassName="vl-composer__field"
+              className="vl-composer__textarea"
+              helperText={promptHelper}
+              error={promptError}
+            />
+
+            <div className="vl-composer__toolbar">
+              <div className="vl-composer__left">
+                <div className="vl-plus-menu" ref={plusMenuRef}>
+                  <button
+                    type="button"
+                    className={
+                      plusMenuOpen
+                        ? 'vl-plus-btn vl-plus-btn--open'
+                        : 'vl-plus-btn'
+                    }
+                    aria-haspopup="dialog"
+                    aria-expanded={plusMenuOpen}
+                    aria-label="Attach and tools"
+                    title="Attach & Tools"
+                    disabled={!ready || blocked}
+                    onClick={() => setPlusMenuOpen(prev => !prev)}
+                  >
+                    <UiIcon name="plus" size={16} />
+                  </button>
+
+                  {plusMenuOpen ? (
                     <div
-                      className="vl-plus-popover__section"
-                      role="group"
-                      aria-label="Chat data, scan, and sync toggles"
+                      className="vl-plus-popover"
+                      role="dialog"
+                      aria-label="Attachments, privacy toggles, and visual tools"
                     >
-                      <div className="vl-plus-popover__heading">Privacy &amp; Data</div>
-                      <UiSwitch
-                        label="Saved data"
-                        checked={tools}
+                      <button
+                        type="button"
+                        className="vl-plus-popover__item"
                         disabled={!ready || blocked}
-                        onCheckedChange={setTools}
-                        className="vl-composer__switch"
-                      />
-                      <UiSwitch
-                        label="Scan docs"
-                        checked={docScanMode === 'scan'}
-                        disabled={!ready || blocked}
-                        onCheckedChange={checked => {
-                          docScanTouchedRef.current = true;
-                          setDocScanMode(checked ? 'scan' : 'none');
+                        onClick={() => {
+                          setPlusMenuOpen(false);
+                          fileInputRef.current?.click();
                         }}
-                        className="vl-composer__switch"
-                      />
-                      <UiSwitch
-                        label="Encrypted sync"
-                        checked={syncChoice === 'CIPHERTEXT_OPT_IN'}
-                        disabled={blocked || policySaving}
-                        onCheckedChange={checked =>
-                          void handleTwoAxisPolicyChange(
-                            activeChatTwoAxis.aiAccess,
-                            checked ? 'ENCRYPTED_CLOUD' : 'LOCAL_ONLY',
-                          )
-                        }
-                        className="vl-composer__switch"
-                      />
-                    </div>
+                      >
+                        <span className="vl-plus-popover__icon">
+                          <UiIcon name="document" size={16} />
+                        </span>
+                        <span className="vl-plus-popover__text">
+                          <span className="vl-plus-popover__title">Upload file or document</span>
+                          <span className="vl-plus-popover__desc">PDF, text, CSV, JSON, or image</span>
+                        </span>
+                      </button>
 
-                    <div className="vl-plus-popover__section">
-                      <div className="vl-plus-popover__heading">Visual Tools</div>
-                      <div className="vl-plus-popover__tools">
-                        {MAIN_CHAT_TOOL_ACTIONS.filter(action => action.id !== 'workspace-rag').map(
-                          action => {
-                            const isActive =
-                              action.id === 'graph' ||
-                              action.id === 'table' ||
-                              action.id === 'diagram'
-                                ? visualTools[action.id]
-                                : false;
-                            return (
+                      <div
+                        className="vl-plus-popover__section"
+                        role="group"
+                        aria-label="Chat data, scan, and sync toggles"
+                      >
+                        <div className="vl-plus-popover__heading">Privacy &amp; Data</div>
+                        <UiSwitch
+                          label="Saved data"
+                          checked={tools}
+                          disabled={!ready || blocked}
+                          onCheckedChange={checked => {
+                            toolsTouchedRef.current = true;
+                            setTools(checked);
+                          }}
+                          className="vl-composer__switch"
+                        />
+                        <UiSwitch
+                          label="Scan docs"
+                          checked={docScanMode === 'scan'}
+                          disabled={!ready || blocked}
+                          onCheckedChange={checked => {
+                            docScanTouchedRef.current = true;
+                            setDocScanMode(checked ? 'scan' : 'none');
+                          }}
+                          className="vl-composer__switch"
+                        />
+                        <UiSwitch
+                          label="Encrypted sync"
+                          checked={syncChoice === 'CIPHERTEXT_OPT_IN'}
+                          disabled={blocked || policySaving}
+                          onCheckedChange={checked =>
+                            void handleTwoAxisPolicyChange(
+                              activeChatTwoAxis.aiAccess,
+                              checked ? 'ENCRYPTED_CLOUD' : 'LOCAL_ONLY',
+                            )
+                          }
+                          className="vl-composer__switch"
+                        />
+                        {vaultStatus?.configured && !vaultStatus.unlocked ? (
+                          <button
+                            type="button"
+                            className="vl-plus-popover__item"
+                            disabled={blocked || vaultUnlockBusy}
+                            onClick={() => {
+                              setPlusMenuOpen(false);
+                              setVaultUnlockError('');
+                              setVaultUnlockOpen(true);
+                            }}
+                          >
+                            <span className="vl-plus-popover__icon">
+                              <UiIcon name="lock" size={16} />
+                            </span>
+                            <span className="vl-plus-popover__text">
+                              <span className="vl-plus-popover__title">Unlock Vault</span>
+                              <span className="vl-plus-popover__desc">
+                                Include protected notes in Local AI
+                              </span>
+                            </span>
+                          </button>
+                        ) : null}
+                      </div>
+
+                      <div className="vl-plus-popover__section">
+                        <div className="vl-plus-popover__heading">Visual Tools</div>
+                        <div className="vl-plus-popover__tools">
+                          {MAIN_CHAT_TOOL_ACTIONS.filter(action => action.id !== 'workspace-rag').map(
+                            action => {
+                              const isActive =
+                                action.id === 'graph' ||
+                                action.id === 'table' ||
+                                action.id === 'diagram'
+                                  ? visualTools[action.id]
+                                  : false;
+                              return (
+                                <button
+                                  key={action.id}
+                                  type="button"
+                                  aria-pressed={isActive}
+                                  className={
+                                    isActive
+                                      ? 'vl-chip vl-selected vl-composer__tool-action'
+                                      : 'vl-chip vl-composer__tool-action'
+                                  }
+                                  disabled={!ready || blocked}
+                                  onClick={() => handleMainToolAction(action)}
+                                >
+                                  <UiIcon name={action.icon} size={14} />
+                                  <span>{action.label}</span>
+                                </button>
+                              );
+                            },
+                          )}
+                        </div>
+                      </div>
+
+                      {(canUseInlineLive || isDirectCloudMode) ? (
+                        <div className="vl-plus-popover__section">
+                          <div className="vl-plus-popover__heading">Live &amp; Review</div>
+                          <div className="vl-plus-popover__tools">
+                            {canUseInlineLive && (
                               <button
-                                key={action.id}
                                 type="button"
-                                aria-pressed={isActive}
                                 className={
-                                  isActive
+                                  showInlineLive
                                     ? 'vl-chip vl-selected vl-composer__tool-action'
                                     : 'vl-chip vl-composer__tool-action'
                                 }
-                                disabled={!ready || blocked}
-                                onClick={() => handleMainToolAction(action)}
+                                aria-pressed={showInlineLive}
+                                disabled={blocked}
+                                onClick={() => {
+                                  setPlusMenuOpen(false);
+                                  handleToggleLiveChat();
+                                }}
                               >
-                                <UiIcon name={action.icon} size={14} />
-                                <span>{action.label}</span>
+                                <UiIcon name="mic" size={14} />
+                                <span>Live chat</span>
                               </button>
-                            );
-                          },
-                        )}
-                      </div>
+                            )}
+                            {isDirectCloudMode && (
+                              <button
+                                type="button"
+                                className={
+                                  advancedCloudOpen
+                                    ? 'vl-chip vl-selected vl-composer__tool-action'
+                                    : 'vl-chip vl-composer__tool-action'
+                                }
+                                aria-pressed={advancedCloudOpen}
+                                disabled={blocked && !advancedCloudOpen}
+                                onClick={() => {
+                                  setPlusMenuOpen(false);
+                                  setAdvancedCloudOpen(prev => !prev);
+                                }}
+                              >
+                                <UiIcon name="cloud" size={14} />
+                                <span>Reviewed cloud</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
+                  ) : null}
+                </div>
 
-                    <div className="vl-plus-popover__section">
-                      <div className="vl-plus-popover__heading">More Options</div>
-                      <div className="vl-plus-popover__tools">
-                        {canUseInlineLive && (
-                          <button
-                            type="button"
-                            className={
-                              showInlineLive
-                                ? 'vl-chip vl-selected vl-composer__tool-action'
-                                : 'vl-chip vl-composer__tool-action'
-                            }
-                            aria-pressed={showInlineLive}
-                            disabled={blocked}
-                            onClick={() => {
-                              setPlusMenuOpen(false);
-                              handleToggleLiveChat();
-                            }}
-                          >
-                            <UiIcon name="mic" size={14} />
-                            <span>Live chat</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="vl-chip vl-composer__tool-action"
-                          disabled={!ready || blocked}
-                          onClick={() => {
-                            setPlusMenuOpen(false);
-                            handleSaveDraft();
-                          }}
-                        >
-                          <UiIcon name="note" size={14} />
-                          <span>Save draft</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="vl-chip vl-composer__tool-action"
-                          disabled={
-                            !ready ||
-                            blocked ||
-                            !draft.trim() ||
-                            fork?.regenerateUserId !== undefined
-                          }
-                          onClick={() => {
-                            setPlusMenuOpen(false);
-                            handleSaveMessage();
-                          }}
-                        >
-                          <UiIcon name="check" size={14} />
-                          <span>Save message</span>
-                        </button>
-                        {isDirectCloudMode && (
-                          <button
-                            type="button"
-                            className={
-                              advancedCloudOpen
-                                ? 'vl-chip vl-selected vl-composer__tool-action'
-                                : 'vl-chip vl-composer__tool-action'
-                            }
-                            aria-pressed={advancedCloudOpen}
-                            disabled={blocked && !advancedCloudOpen}
-                            onClick={() => {
-                              setPlusMenuOpen(false);
-                              setAdvancedCloudOpen(prev => !prev);
-                            }}
-                          >
-                            <UiIcon name="cloud" size={14} />
-                            <span>Reviewed cloud</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-
-              {tools && (
-                <button
-                  type="button"
-                  className="vl-pill-toggle vl-pill-toggle--active-sky"
-                  disabled={!ready || blocked}
-                  onClick={() => setTools(false)}
-                  title="Disable Saved data"
-                >
-                  <UiIcon name="search" size={14} />
-                  <span>Saved data</span>
-                  <UiIcon name="close" size={14} />
-                </button>
-              )}
-
-              {docScanMode === 'none' && (
-                <button
-                  type="button"
-                  className="vl-pill-toggle vl-pill-toggle--active-emerald"
-                  disabled={!ready || blocked}
-                  onClick={() => {
-                    docScanTouchedRef.current = true;
-                    setDocScanMode('scan');
-                  }}
-                  title="Switch back to Scan docs"
-                >
-                  <UiIcon name="cloud" size={14} />
-                  <span>Direct send</span>
-                  <UiIcon name="close" size={14} />
-                </button>
-              )}
-
-              {MAIN_CHAT_TOOL_ACTIONS.filter(
-                action =>
-                  (action.id === 'graph' ||
-                    action.id === 'table' ||
-                    action.id === 'diagram') &&
-                  visualTools[action.id],
-              ).map(action => (
-                <button
-                  key={action.id}
-                  type="button"
-                  className="vl-pill-toggle vl-pill-toggle--active-sky"
-                  disabled={!ready || blocked}
-                  onClick={() => handleMainToolAction(action)}
-                  title={`Disable ${action.label}`}
-                >
-                  <UiIcon name={action.icon} size={14} />
-                  <span>{action.label}</span>
-                  <UiIcon name="close" size={14} />
-                </button>
-              ))}
-
-              <ChatControls
-                compact
-                mode={effectiveMode}
-                disabled={blocked}
-                strictState={strict}
-                cloudAvailable={workspace.cloudAIAvailable}
-                deviceReady={nano4Ready}
-                deviceSupported={hasNano4}
-                onlineAllowed={Boolean(workspace.onlineAllowed)}
-                onlyDeviceMode={onlyDeviceMode}
-                cloudModels={availableCloudModels}
-                selectedCloudModel={selectedCloudModel}
-                onCloudModelChange={handleCloudModelChange}
-                onChange={nextMode => {
-                  modeTouchedRef.current = true;
-                  setMode(nextMode);
-                  if (nextMode === 'prefer-device' && activeChatTwoAxis.aiAccess !== 'NANO_ONLY') {
-                    void handleTwoAxisPolicyChange('NANO_ONLY', activeChatTwoAxis.syncMode);
-                  } else if (
-                    nextMode !== 'prefer-device' &&
-                    activeChatTwoAxis.aiAccess === 'NANO_ONLY'
-                  ) {
-                    void handleTwoAxisPolicyChange('ANY_MODEL', activeChatTwoAxis.syncMode);
-                  }
-                }}
-                onVerifyDeviceOnly={canVerifyDeviceOnly ? handleReturnToDeviceOnly : undefined}
-              />
-
-              {hasNano4 &&
-                workspace.aiAvailable &&
-                deviceState !== 'ready' &&
-                effectiveMode === 'prefer-device' && (
-                  <UiButton
-                    variant="outline"
-                    disabled={blocked || !hostIdle}
-                    onClick={() => {
-                      if (!canStartCloud() || blocked) return;
-                      const controller = new AbortController();
-                      active.current = controller;
-                      setBusy(true);
-                      void workspace
-                        .prepareAI(controller.signal, n => {
-                          if (active.current === controller && !controller.signal.aborted) {
-                            setStatus('Preparing local model: ' + Math.round(n * 100) + '%');
-                          }
-                        })
-                        .then(() => {
-                          if (active.current === controller && !controller.signal.aborted) {
-                            setStatus('Local model ready.');
-                          }
-                        })
-                        .catch(() => {
-                          if (active.current === controller && !controller.signal.aborted) {
-                            setStatus('Model preparation unavailable.');
-                          }
-                        })
-                        .finally(() => {
-                          if (active.current === controller) {
-                            setSyncTick(n => (n + 1) % 1_000_000);
-                            active.current = null;
-                            setBusy(false);
-                          }
-                        });
-                    }}
-                  >
-                    Prepare Nano 4
-                  </UiButton>
-                )}
-            </div>
-
-            <div className="vl-composer__right">
-              <div className="vl-composer__voice-inline">
-                <VoiceControls
-                  workspace={workspace}
-                  id={id}
-                  revision={revision}
-                  lastResponse={
-                    visible
-                      .filter(t => t.role === 'assistant' && t.status === 'complete')
-                      .at(-1)?.id
-                  }
-                  disabled={!ready || busy || cloudActive || setup || !!proposal}
-                  onTranscript={text => {
-                    draftDirtyForRev.current = true;
-                    setDraft(old =>
-                      [old, text].filter(Boolean).join(' ').slice(0, CHAT_DRAFT_LIMIT),
-                    );
-                    setFork(old =>
-                      old?.regenerateUserId !== undefined ? { parentId: old.parentId } : old,
-                    );
-                  }}
-                />
-              </div>
-
-              {isLocalGenerating ? (
-                <button
-                  type="button"
-                  className="vl-stop-circle-btn"
-                  aria-label="Stop"
-                  title="Stop generating"
-                  onClick={() => {
-                    const lease = active.current;
-                    active.current = null;
-                    const activeKind = generatingKindRef.current;
-                    generatingKindRef.current = null;
-                    lease?.abort();
-                    if (activeKind === 'cloud') {
-                      void workspace.cancelCloudAI().catch(() => {});
-                    } else {
-                      workspace.cancelAI();
+                <ChatControls
+                  compact
+                  mode={effectiveMode}
+                  disabled={blocked}
+                  strictState={strict}
+                  cloudAvailable={workspace.cloudAIAvailable}
+                  deviceReady={nano4Ready}
+                  deviceSupported={hasNano4}
+                  onlineAllowed={Boolean(workspace.onlineAllowed)}
+                  onlyDeviceMode={onlyDeviceMode}
+                  cloudModels={availableCloudModels}
+                  selectedCloudModel={selectedCloudModel}
+                  onCloudModelChange={handleCloudModelChange}
+                  onChange={nextMode => {
+                    modeTouchedRef.current = true;
+                    setUnavailableSendNotice(false);
+                    setMode(nextMode);
+                    if (nextMode === 'prefer-device' && activeChatTwoAxis.aiAccess !== 'NANO_ONLY') {
+                      void handleTwoAxisPolicyChange('NANO_ONLY', activeChatTwoAxis.syncMode);
+                    } else if (
+                      nextMode !== 'prefer-device' &&
+                      activeChatTwoAxis.aiAccess === 'NANO_ONLY'
+                    ) {
+                      void handleTwoAxisPolicyChange('ANY_MODEL', activeChatTwoAxis.syncMode);
                     }
-                    setBusy(false);
-                    setPartial('');
-                    setStatus('Stop requested. Any already committed response remains saved.');
                   }}
-                >
-                  <UiIcon name="stop" size={14} />
-                </button>
-              ) : isDirectCloudMode ? (
-                <button
-                  type="button"
-                  className="vl-send-circle-btn"
-                  aria-label="Send"
-                  title="Send message"
-                  disabled={
-                    blocked ||
-                    !ready ||
-                    !hostIdle ||
-                    !hasSendableInput ||
-                    inspectingCloud ||
-                    effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
-                  }
-                  onClick={() =>
-                    void handleDirectCloudSubmit(
-                      effectiveDraftPrompt,
-                      fork
-                        ? fork.parentId
-                        : selectedParent === last?.id
-                          ? undefined
-                          : selectedParent,
-                      fork?.regenerateUserId,
-                    )
-                  }
-                >
-                  <UiIcon name="chevron" direction="up" size={16} />
-                </button>
-              ) : isCloudRoute ? (
-                <button
-                  type="button"
-                  className="vl-send-circle-btn"
-                  aria-label="Send"
-                  title="Send message"
-                  disabled={blocked || !ready}
-                  onClick={() => setAdvancedCloudOpen(true)}
-                >
-                  <UiIcon name="chevron" direction="up" size={16} />
-                </button>
-              ) : canAnswerLocally ? (
-                <button
-                  type="button"
-                  className="vl-send-circle-btn"
-                  aria-label="Send"
-                  title="Send message"
-                  disabled={
-                    blocked ||
-                    !localReady ||
-                    !hasSendableInput ||
-                    effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
-                  }
-                  onClick={() =>
-                    void ask(
-                      effectiveDraftPrompt,
-                      fork
-                        ? fork.parentId
-                        : selectedParent === last?.id
-                          ? undefined
-                          : selectedParent,
-                      fork?.regenerateUserId,
-                    )
-                  }
-                >
-                  <UiIcon name="chevron" direction="up" size={16} />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="vl-send-circle-btn"
-                  aria-label="Send"
-                  title="Save message"
-                  disabled={
-                    !ready ||
-                    blocked ||
-                    !draft.trim() ||
-                    fork?.regenerateUserId !== undefined
-                  }
-                  onClick={handleSaveMessage}
-                >
-                  <UiIcon name="chevron" direction="up" size={16} />
-                </button>
-              )}
-            </div>
-          </div>
+                  onVerifyDeviceOnly={canVerifyDeviceOnly ? handleReturnToDeviceOnly : undefined}
+                />
 
-          {hasNano4 &&
-            workspace.modelDownloadAvailable &&
-            deviceState !== 'ready' &&
-            effectiveMode === 'prefer-device' && (
-              <section aria-label="Model download" className="vl-composer__aux">
-                {!setup ? (
-                  <UiButton
-                    variant="outline"
-                    disabled={blocked || !hostIdle}
+                <UiMenu
+                  label="More actions"
+                  triggerVariant="icon"
+                  triggerIcon="more"
+                  className="vl-composer__more-menu"
+                  items={moreMenuItems}
+                />
+
+                {tools && (
+                  <button
+                    type="button"
+                    className="vl-pill-toggle vl-pill-toggle--active-sky"
+                    disabled={!ready || blocked}
                     onClick={() => {
-                      if (!canStartCloud() || blocked) return;
-                      const controller = new AbortController();
-                      active.current = controller;
-                      setBusy(true);
-                      void workspace
-                        .openModelSetup(controller.signal)
-                        .then(() => {
-                          if (active.current === controller && !controller.signal.aborted) {
-                            setSetup(true);
-                            setStatus('Model download permission opened. No prompt was sent.');
-                          }
-                        })
-                        .catch(() => {
-                          if (active.current === controller) {
-                            active.current = null;
-                            setStatus('Model setup unavailable.');
-                          }
-                        })
-                        .finally(() => setBusy(false));
+                      toolsTouchedRef.current = true;
+                      setTools(false);
                     }}
+                    title="Disable Saved data"
                   >
-                    Authorize model download setup
-                  </UiButton>
-                ) : (
-                  <>
+                    <UiIcon name="search" size={14} />
+                    <span>Saved data</span>
+                    <UiIcon name="close" size={14} />
+                  </button>
+                )}
+
+                {attachedFiles.length > 0 && docScanMode === 'none' && (
+                  <button
+                    type="button"
+                    className="vl-pill-toggle vl-pill-toggle--active-emerald"
+                    disabled={!ready || blocked}
+                    onClick={() => {
+                      docScanTouchedRef.current = true;
+                      setDocScanMode('scan');
+                    }}
+                    title="Switch back to Scan docs"
+                  >
+                    <UiIcon name="cloud" size={14} />
+                    <span>Direct send</span>
+                    <UiIcon name="close" size={14} />
+                  </button>
+                )}
+
+                {MAIN_CHAT_TOOL_ACTIONS.filter(
+                  action =>
+                    (action.id === 'graph' ||
+                      action.id === 'table' ||
+                      action.id === 'diagram') &&
+                    visualTools[action.id],
+                ).map(action => (
+                  <button
+                    key={action.id}
+                    type="button"
+                    className="vl-pill-toggle vl-pill-toggle--active-sky"
+                    disabled={!ready || blocked}
+                    onClick={() => handleMainToolAction(action)}
+                    title={`Disable ${action.label}`}
+                  >
+                    <UiIcon name={action.icon} size={14} />
+                    <span>{action.label}</span>
+                    <UiIcon name="close" size={14} />
+                  </button>
+                ))}
+
+                {hasNano4 &&
+                  workspace.aiAvailable &&
+                  deviceState !== 'ready' &&
+                  effectiveMode === 'prefer-device' && (
                     <UiButton
-                      variant="primary"
-                      disabled={busy}
+                      variant="outline"
+                      className="vl-composer__prepare-btn"
+                      disabled={blocked || !hostIdle}
                       onClick={() => {
-                        const controller = active.current;
-                        if (!controller) return;
+                        if (!canStartCloud() || blocked) return;
+                        const controller = new AbortController();
+                        active.current = controller;
                         setBusy(true);
                         void workspace
-                          .downloadDevice(controller.signal, n => {
+                          .prepareAI(controller.signal, n => {
                             if (active.current === controller && !controller.signal.aborted) {
-                              setStatus('Preparing model: ' + Math.round(n * 100) + '%');
+                              setStatus('Preparing local model: ' + Math.round(n * 100) + '%');
                             }
                           })
                           .then(() => {
                             if (active.current === controller && !controller.signal.aborted) {
-                              setStatus(
-                                'Preparation finished. Offline verification is still required.',
-                              );
+                              setStatus('Local model ready.');
                             }
                           })
                           .catch(() => {
                             if (active.current === controller && !controller.signal.aborted) {
-                              setStatus('Preparation unavailable.');
+                              setStatus('Model preparation unavailable.');
                             }
                           })
                           .finally(() => {
                             if (active.current === controller) {
-                              setSetup(false);
                               setSyncTick(n => (n + 1) % 1_000_000);
                               active.current = null;
                               setBusy(false);
@@ -3552,292 +3490,797 @@ export function LocalChat({
                           });
                       }}
                     >
-                      Start authorized download
+                      Prepare Nano 4
                     </UiButton>
+                  )}
+              </div>
+
+              <div className="vl-composer__right">
+                <div className="vl-composer__voice-inline">
+                  <VoiceControls
+                    compact
+                    workspace={workspace}
+                    id={id}
+                    revision={revision}
+                    lastResponse={
+                      visible
+                        .filter(t => t.role === 'assistant' && t.status === 'complete')
+                        .at(-1)?.id
+                    }
+                    disabled={!ready || busy || cloudActive || setup || !!proposal}
+                    onTranscript={text => {
+                      draftDirtyForRev.current = true;
+                      setDraft(old =>
+                        [old, text].filter(Boolean).join(' ').slice(0, CHAT_DRAFT_LIMIT),
+                      );
+                      setFork(old =>
+                        old?.regenerateUserId !== undefined ? { parentId: old.parentId } : old,
+                      );
+                    }}
+                  />
+                </div>
+
+                {showStopButton ? (
+                  <button
+                    type="button"
+                    className="vl-stop-circle-btn"
+                    aria-label="Stop"
+                    title="Stop generating"
+                    onClick={handleStopActiveRun}
+                  >
+                    <UiIcon name="stop" size={14} />
+                    <span className="vl-sr-only">Stop</span>
+                  </button>
+                ) : isDirectCloudMode ? (
+                  <button
+                    type="button"
+                    className="vl-send-circle-btn"
+                    aria-label="Send"
+                    title="Send message"
+                    disabled={
+                      blocked ||
+                      !ready ||
+                      !hostIdle ||
+                      !hasSendableInput ||
+                      inspectingCloud ||
+                      overPromptLimit ||
+                      effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
+                    }
+                    onClick={() =>
+                      void handleDirectCloudSubmit(
+                        effectiveDraftPrompt,
+                        fork
+                          ? fork.parentId
+                          : selectedParent === last?.id
+                            ? undefined
+                            : selectedParent,
+                        fork?.regenerateUserId,
+                      )
+                    }
+                  >
+                    <svg
+                      className="vl-icon"
+                      width={16}
+                      height={16}
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth={2.25}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 19V5" />
+                      <path d="M5 12l7-7 7 7" />
+                    </svg>
+                    <span className="vl-sr-only">Send</span>
+                  </button>
+                ) : isCloudRoute ? (
+                  <button
+                    type="button"
+                    className="vl-send-circle-btn"
+                    aria-label="Send"
+                    title="Send message"
+                    disabled={
+                      blocked ||
+                      !ready ||
+                      !hasSendableInput ||
+                      overPromptLimit ||
+                      effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
+                    }
+                    onClick={() => setAdvancedCloudOpen(true)}
+                  >
+                    <svg
+                      className="vl-icon"
+                      width={16}
+                      height={16}
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth={2.25}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 19V5" />
+                      <path d="M5 12l7-7 7 7" />
+                    </svg>
+                    <span className="vl-sr-only">Send</span>
+                  </button>
+                ) : canAnswerLocally && localReady ? (
+                  <button
+                    type="button"
+                    className="vl-send-circle-btn"
+                    aria-label="Send"
+                    title="Send message"
+                    disabled={
+                      blocked ||
+                      !localReady ||
+                      !hasSendableInput ||
+                      overPromptLimit ||
+                      effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
+                    }
+                    onClick={() =>
+                      void ask(
+                        effectiveDraftPrompt,
+                        fork
+                          ? fork.parentId
+                          : selectedParent === last?.id
+                            ? undefined
+                            : selectedParent,
+                        fork?.regenerateUserId,
+                      )
+                    }
+                  >
+                    <svg
+                      className="vl-icon"
+                      width={16}
+                      height={16}
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth={2.25}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 19V5" />
+                      <path d="M5 12l7-7 7 7" />
+                    </svg>
+                    <span className="vl-sr-only">Send</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="vl-send-circle-btn"
+                    aria-label="Send"
+                    title="Send message"
+                    disabled={
+                      !ready ||
+                      blocked ||
+                      !hasSendableInput ||
+                      overPromptLimit ||
+                      effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
+                    }
+                    onClick={() => setUnavailableSendNotice(true)}
+                  >
+                    <svg
+                      className="vl-icon"
+                      width={16}
+                      height={16}
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth={2.25}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 19V5" />
+                      <path d="M5 12l7-7 7 7" />
+                    </svg>
+                    <span className="vl-sr-only">Send</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {hasNano4 &&
+              workspace.modelDownloadAvailable &&
+              deviceState !== 'ready' &&
+              effectiveMode === 'prefer-device' && (
+                <section aria-label="Model download" className="vl-composer__aux">
+                  {!setup ? (
                     <UiButton
                       variant="outline"
-                      disabled={busy}
+                      disabled={blocked || !hostIdle}
                       onClick={() => {
-                        const lease = active.current;
-                        if (!lease) return;
-                        lease.abort();
+                        if (!canStartCloud() || blocked) return;
+                        const controller = new AbortController();
+                        active.current = controller;
                         setBusy(true);
                         void workspace
-                          .cancelCloudAI()
+                          .openModelSetup(controller.signal)
                           .then(() => {
-                            if (active.current === lease) {
-                              setStatus(
-                                workspace.strictState === 'STRICT_READY'
-                                  ? 'Setup cancelled. Device Only ready.'
-                                  : 'Setup cancelled; teardown pending.',
-                              );
+                            if (active.current === controller && !controller.signal.aborted) {
+                              setSetup(true);
+                              setStatus('Model download permission opened. No prompt was sent.');
                             }
                           })
                           .catch(() => {
-                            if (active.current === lease) {
-                              setStatus('Device Only teardown pending.');
+                            if (active.current === controller) {
+                              active.current = null;
+                              setStatus('Model setup unavailable.');
                             }
                           })
-                          .finally(() => {
-                            if (active.current === lease) {
-                              active.current = null;
-                              setSetup(false);
-                              setBusy(false);
-                            }
-                          });
+                          .finally(() => setBusy(false));
                       }}
                     >
-                      Cancel download setup
+                      Authorize model download setup
                     </UiButton>
-                  </>
-                )}
-              </section>
-            )}
-        </div>
+                  ) : (
+                    <>
+                      <UiButton
+                        variant="primary"
+                        disabled={busy}
+                        onClick={() => {
+                          const controller = active.current;
+                          if (!controller) return;
+                          setBusy(true);
+                          void workspace
+                            .downloadDevice(controller.signal, n => {
+                              if (active.current === controller && !controller.signal.aborted) {
+                                setStatus('Preparing model: ' + Math.round(n * 100) + '%');
+                              }
+                            })
+                            .then(() => {
+                              if (active.current === controller && !controller.signal.aborted) {
+                                setStatus(
+                                  'Preparation finished. Offline verification is still required.',
+                                );
+                              }
+                            })
+                            .catch(() => {
+                              if (active.current === controller && !controller.signal.aborted) {
+                                setStatus('Preparation unavailable.');
+                              }
+                            })
+                            .finally(() => {
+                              if (active.current === controller) {
+                                setSetup(false);
+                                setSyncTick(n => (n + 1) % 1_000_000);
+                                active.current = null;
+                                setBusy(false);
+                              }
+                            });
+                        }}
+                      >
+                        Start authorized download
+                      </UiButton>
+                      <UiButton
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() => {
+                          const lease = active.current;
+                          if (!lease) return;
+                          lease.abort();
+                          setBusy(true);
+                          void workspace
+                            .cancelCloudAI()
+                            .then(() => {
+                              if (active.current === lease) {
+                                setStatus(
+                                  workspace.strictState === 'STRICT_READY'
+                                    ? 'Setup cancelled. Device Only ready.'
+                                    : 'Setup cancelled; teardown pending.',
+                                );
+                              }
+                            })
+                            .catch(() => {
+                              if (active.current === lease) {
+                                setStatus('Device Only teardown pending.');
+                              }
+                            })
+                            .finally(() => {
+                              if (active.current === lease) {
+                                active.current = null;
+                                setSetup(false);
+                                setBusy(false);
+                              }
+                            });
+                        }}
+                      >
+                        Cancel download setup
+                      </UiButton>
+                    </>
+                  )}
+                </section>
+              )}
+          </div>
 
-        {showInlineLive && (
-          <div
-            className="vl-chat-live-inline"
-            role="region"
-            aria-label="Inline Live chat"
-          >
-            <LivePanel
-              state={liveSnap?.state ?? 'IDLE'}
-              micActive={liveSnap?.micActive ?? false}
-              model={liveSnap?.model ?? undefined}
-              statusDetail={liveStatusMsg || liveSnap?.statusDetail || undefined}
-              startDisabled={busy || liveBusy || !workspace.chatAIIdle}
-              onStart={() => {
-                setLiveStatusMsg('');
-                try {
-                  workspace.requestLiveConsent();
-                } catch {
-                  setLiveStatusMsg(
-                    'Finish any active workspace session or lock Vault before starting Gemini Live.',
-                  );
-                }
-                setSyncTick(n => (n + 1) % 1_000_000);
-              }}
-              onToggleMic={enabled => {
-                void workspace
-                  .toggleLiveMic(enabled)
-                  .then(() => {
-                    setSyncTick(n => (n + 1) % 1_000_000);
-                  })
-                  .catch(() => {
-                    setLiveStatusMsg('Microphone capture unavailable or denied.');
-                  });
-              }}
-              onStop={() => {
-                liveAbortRef.current?.abort();
-                liveAbortRef.current = null;
-                setLiveBusy(true);
-                void workspace
-                  .stopLiveSession()
-                  .catch(() => {})
-                  .finally(() => {
-                    setLiveBusy(false);
-                    setSyncTick(n => (n + 1) % 1_000_000);
-                  });
-              }}
-            />
-            {liveSnap?.state === 'CONSENT' && liveSnap.spec ? (
-              <LiveConsent
-                spec={liveSnap.spec}
-                disabled={busy || liveBusy}
-                onConfirm={() => {
-                  if (liveBusy) return;
-                  liveAbortRef.current?.abort();
-                  const controller = new AbortController();
-                  liveAbortRef.current = controller;
-                  setLiveBusy(true);
+          {showInlineLive && (
+            <div
+              className="vl-chat-live-inline"
+              role="region"
+              aria-label="Inline Live chat"
+            >
+              <LivePanel
+                state={liveSnap?.state ?? 'IDLE'}
+                micActive={liveSnap?.micActive ?? false}
+                model={liveSnap?.model ?? undefined}
+                statusDetail={liveStatusMsg || liveSnap?.statusDetail || undefined}
+                startDisabled={busy || liveBusy || !workspace.chatAIIdle}
+                onStart={() => {
                   setLiveStatusMsg('');
+                  try {
+                    workspace.requestLiveConsent();
+                  } catch {
+                    setLiveStatusMsg(
+                      'Finish any active workspace session or lock Vault before starting Gemini Live.',
+                    );
+                  }
+                  setSyncTick(n => (n + 1) % 1_000_000);
+                }}
+                onToggleMic={enabled => {
                   void workspace
-                    .confirmLiveSession(true, controller.signal)
-                    .catch(() => {
-                      if (liveAbortRef.current === controller) {
-                        setLiveStatusMsg(
-                          'Unable to open Gemini Live session. Verify network access and permissions.',
-                        );
-                      }
+                    .toggleLiveMic(enabled)
+                    .then(() => {
+                      setSyncTick(n => (n + 1) % 1_000_000);
                     })
+                    .catch(() => {
+                      setLiveStatusMsg('Microphone capture unavailable or denied.');
+                    });
+                }}
+                onStop={() => {
+                  liveAbortRef.current?.abort();
+                  liveAbortRef.current = null;
+                  setLiveBusy(true);
+                  void workspace
+                    .stopLiveSession()
+                    .catch(() => {})
                     .finally(() => {
-                      if (liveAbortRef.current === controller) {
-                        liveAbortRef.current = null;
-                      }
                       setLiveBusy(false);
                       setSyncTick(n => (n + 1) % 1_000_000);
                     });
                 }}
-                onCancel={() => {
-                  setLiveStatusMsg('');
-                  workspace.cancelLiveConsent?.();
-                  setSyncTick(n => (n + 1) % 1_000_000);
-                }}
               />
-            ) : null}
-          </div>
-        )}
+              {liveSnap?.state === 'CONSENT' && liveSnap.spec ? (
+                <LiveConsent
+                  spec={liveSnap.spec}
+                  disabled={busy || liveBusy}
+                  onConfirm={() => {
+                    if (liveBusy) return;
+                    liveAbortRef.current?.abort();
+                    const controller = new AbortController();
+                    liveAbortRef.current = controller;
+                    setLiveBusy(true);
+                    setLiveStatusMsg('');
+                    void workspace
+                      .confirmLiveSession(true, controller.signal)
+                      .catch(() => {
+                        if (liveAbortRef.current === controller) {
+                          setLiveStatusMsg(
+                            'Unable to open Gemini Live session. Verify network access and permissions.',
+                          );
+                        }
+                      })
+                      .finally(() => {
+                        if (liveAbortRef.current === controller) {
+                          liveAbortRef.current = null;
+                        }
+                        setLiveBusy(false);
+                        setSyncTick(n => (n + 1) % 1_000_000);
+                      });
+                  }}
+                  onCancel={() => {
+                    setLiveStatusMsg('');
+                    workspace.cancelLiveConsent?.();
+                    setSyncTick(n => (n + 1) % 1_000_000);
+                  }}
+                />
+              ) : null}
+            </div>
+          )}
 
-        {strict === 'ONLINE_ALLOWED' &&
-          !cloudActive &&
-          !busy &&
-          !setup &&
-          canVerifyDeviceOnly && (
-            <UiBanner
-              tone="info"
-              icon="cloud"
-              message="An online session is currently active. Return to Device Only to send a new private or reviewed request."
-              action={
-                <UiButton
-                  variant="outline"
-                  icon="shield"
-                  busy={returningLocal}
-                  disabled={returningLocal}
-                  onClick={handleReturnToDeviceOnly}
-                >
-                  Return to Device Only
-                </UiButton>
-              }
+          {strict === 'ONLINE_ALLOWED' &&
+            !cloudActive &&
+            !busy &&
+            !setup &&
+            canVerifyDeviceOnly && (
+              <UiBanner
+                tone="info"
+                icon="cloud"
+                message="An online session is currently active. Return to Device Only to send a new private or reviewed request."
+                action={
+                  <UiButton
+                    variant="outline"
+                    icon="shield"
+                    busy={returningLocal}
+                    disabled={returningLocal}
+                    onClick={handleReturnToDeviceOnly}
+                  >
+                    Return to Device Only
+                  </UiButton>
+                }
+              />
+            )}
+
+          {proposal && (
+            <MutationReview
+              preview={proposal}
+              onConfirm={async (mutationId, digest) => {
+                await workspace.confirmAI(mutationId, digest);
+                setProposal(null);
+                await onChanged();
+              }}
+              onCancel={() => {
+                workspace.cancelAI();
+                setProposal(null);
+              }}
             />
           )}
 
-        {proposal && (
-          <MutationReview
-            preview={proposal}
-            onConfirm={async (mutationId, digest) => {
-              await workspace.confirmAI(mutationId, digest);
-              setProposal(null);
-              await onChanged();
+          {!onlyDeviceMode &&
+            strict !== 'STRICT_PENDING' &&
+            (advancedCloudOpen || cloudActive || (isCloudRoute && !isDirectCloudMode)) && (
+              <>
+                <CloudComposer
+                  workspace={workspace}
+                  thread={id}
+                  revision={revision}
+                  question={draft}
+                  mode={effectiveMode}
+                  onModeChange={nextMode => {
+                    modeTouchedRef.current = true;
+                    setMode(nextMode);
+                  }}
+                  onEnsureThread={async question => {
+                    const materialized = await materializeThread(question);
+                    return {
+                      id: materialized.record.metadata.id,
+                      revision: materialized.record.metadata.revision,
+                    };
+                  }}
+                  parentId={
+                    fork
+                      ? fork.parentId
+                      : selectedParent === last?.id || !last
+                        ? undefined
+                        : selectedParent
+                  }
+                  regenerateUserId={fork?.regenerateUserId}
+                  canStart={canStartCloud}
+                  disabled={busy || inspectingCloud || setup || !!proposal || !ready}
+                  onActive={onCloudActive}
+                  onChanged={async () => {
+                    const firstTurn = pendingFirstTurnRef.current;
+                    const wasFirstTurn = firstTurn !== null || turns.length === 0;
+                    const targetId = firstTurn?.id ?? id;
+                    const sentPrompt = firstTurn?.prompt ?? draft;
+                    const usedFallback = firstTurn?.usedFallbackNewChat ?? false;
+                    const desiredPolicy = firstTurn?.policy ?? policyChoice;
+                    const desiredSync = firstTurn?.sync ?? syncChoice;
+                    pendingFirstTurnRef.current = null;
+                    draftDirtyForRev.current = false;
+                    setDraft('');
+                    setFork(null);
+                    setBranchTip(null);
+                    onClearFollowUpRef.current?.();
+                    if (wasFirstTurn && targetId && sentPrompt.trim()) {
+                      await runPostFirstTurnEffects(
+                        targetId,
+                        sentPrompt,
+                        usedFallback,
+                        desiredPolicy,
+                        desiredSync,
+                      );
+                    }
+                    if (targetId && typeof workspace.read === 'function' && propIsEphemeral) {
+                      const refreshed = await workspace.read(targetId);
+                      if (refreshed) {
+                        setMaterializedRecord(refreshed);
+                      }
+                    }
+                    await onChanged();
+                  }}
+                />
+                <CloudDrafts
+                  workspace={workspace}
+                  thread={id}
+                  revision={revision}
+                  turns={turns.map(turn => turn.id)}
+                  disabled={
+                    busy || inspectingCloud || cloudActive || setup || !!proposal || isEphemeral
+                  }
+                  defaultExpanded={isCloudRoute}
+                />
+              </>
+            )}
+
+          <ProtectedCloudConfirmDialog
+            open={pendingCloudConfirm !== null}
+            originalPrompt={pendingCloudConfirm?.originalPrompt ?? ''}
+            initialSanitizedPrompt={pendingCloudConfirm?.initialSanitizedPrompt ?? ''}
+            matches={pendingCloudConfirm?.matches ?? []}
+            removedSummary={pendingCloudConfirm?.removedSummary ?? []}
+            usedOnDeviceAI={pendingCloudConfirm?.usedOnDeviceAI ?? false}
+            busy={busy}
+            canAnswerLocally={canAnswerLocallyNow}
+            onReSanitize={pendingCloudConfirm?.onReSanitize}
+            onConfirmSend={async finalSanitizedPrompt => {
+              const pending = pendingCloudConfirm;
+              if (!pending) return;
+              setPendingCloudConfirm(null);
+              await runDirectCloudSend(finalSanitizedPrompt, {
+                titlePrompt: pending.originalPrompt || finalSanitizedPrompt,
+                confirmedSanitized: true,
+                parentId: pending.parentId,
+                regenerateUserId: pending.regenerateUserId,
+                modeOverride: pending.modeOverride,
+                attachments: pending.attachments,
+                clearAttachmentsOnSuccess: pending.clearAttachmentsOnSuccess,
+                restoreDraftOnFail: pending.restoreDraftOnCancel,
+              });
+            }}
+            onAnswerLocally={() => {
+              const pending = pendingCloudConfirm;
+              if (!pending) return;
+              setPendingCloudConfirm(null);
+              setMode('auto');
+              void ask(
+                pending.originalPrompt,
+                pending.parentId,
+                pending.regenerateUserId,
+                undefined,
+                true,
+              );
             }}
             onCancel={() => {
-              workspace.cancelAI();
-              setProposal(null);
-            }}
-          />
-        )}
-
-        {!onlyDeviceMode &&
-          strict !== 'STRICT_PENDING' &&
-          (advancedCloudOpen || cloudActive || (isCloudRoute && !isDirectCloudMode)) && (
-          <>
-            <CloudComposer
-              workspace={workspace}
-              thread={id}
-              revision={revision}
-              question={draft}
-              mode={effectiveMode}
-              onModeChange={nextMode => {
-                modeTouchedRef.current = true;
-                setMode(nextMode);
-              }}
-              onEnsureThread={async question => {
-                const materialized = await materializeThread(question);
-                return {
-                  id: materialized.record.metadata.id,
-                  revision: materialized.record.metadata.revision,
-                };
-              }}
-              parentId={
-                fork
-                  ? fork.parentId
-                  : selectedParent === last?.id || !last
-                    ? undefined
-                    : selectedParent
-              }
-              regenerateUserId={fork?.regenerateUserId}
-              canStart={canStartCloud}
-              disabled={busy || inspectingCloud || setup || !!proposal || !ready}
-              onActive={onCloudActive}
-              onChanged={async () => {
-                const firstTurn = pendingFirstTurnRef.current;
-                const wasFirstTurn = firstTurn !== null || turns.length === 0;
-                const targetId = firstTurn?.id ?? id;
-                const sentPrompt = firstTurn?.prompt ?? draft;
-                const usedFallback = firstTurn?.usedFallbackNewChat ?? false;
-                const desiredPolicy = firstTurn?.policy ?? policyChoice;
-                const desiredSync = firstTurn?.sync ?? syncChoice;
-                pendingFirstTurnRef.current = null;
-                draftDirtyForRev.current = false;
-                setDraft('');
-                setFork(null);
-                setBranchTip(null);
-                onClearFollowUpRef.current?.();
-                if (wasFirstTurn && targetId && sentPrompt.trim()) {
-                  await runPostFirstTurnEffects(
-                    targetId,
-                    sentPrompt,
-                    usedFallback,
-                    desiredPolicy,
-                    desiredSync,
-                  );
-                }
-                if (targetId && typeof workspace.read === 'function' && propIsEphemeral) {
-                  const refreshed = await workspace.read(targetId);
-                  if (refreshed) {
-                    setMaterializedRecord(refreshed);
+              if (!busy) {
+                const pending = pendingCloudConfirm;
+                setPendingCloudConfirm(null);
+                if (pending?.regenerateUserId === undefined) {
+                  setPendingUserPrompt(null);
+                  const restoreText = pending?.restoreDraftOnCancel ?? pending?.originalPrompt;
+                  if (restoreText && !draftRef.current) {
+                    draftDirtyForRev.current = true;
+                    setDraft(restoreText);
                   }
                 }
-                await onChanged();
-              }}
-            />
-            <CloudDrafts
-              workspace={workspace}
-              thread={id}
-              revision={revision}
-              turns={turns.map(turn => turn.id)}
-              disabled={busy || inspectingCloud || cloudActive || setup || !!proposal || isEphemeral}
-              defaultExpanded={isCloudRoute}
-            />
-          </>
-        )}
+              }
+            }}
+          />
 
-        <ProtectedCloudConfirmDialog
-          open={pendingCloudConfirm !== null}
-          originalPrompt={pendingCloudConfirm?.originalPrompt ?? ''}
-          initialSanitizedPrompt={pendingCloudConfirm?.initialSanitizedPrompt ?? ''}
-          matches={pendingCloudConfirm?.matches ?? []}
-          removedSummary={pendingCloudConfirm?.removedSummary ?? []}
-          usedOnDeviceAI={pendingCloudConfirm?.usedOnDeviceAI ?? false}
-          busy={busy}
-          canAnswerLocally={canAnswerLocallyNow}
-          onReSanitize={pendingCloudConfirm?.onReSanitize}
-          onConfirmSend={async finalSanitizedPrompt => {
-            const pending = pendingCloudConfirm;
-            if (!pending) return;
-            setPendingCloudConfirm(null);
-            await runDirectCloudSend(finalSanitizedPrompt, {
-              titlePrompt: pending.originalPrompt || finalSanitizedPrompt,
-              confirmedSanitized: true,
-              parentId: pending.parentId,
-              regenerateUserId: pending.regenerateUserId,
-              modeOverride: pending.modeOverride,
-              attachments: pending.attachments,
-              clearAttachmentsOnSuccess: pending.clearAttachmentsOnSuccess,
-            });
-          }}
-          onAnswerLocally={() => {
-            const pending = pendingCloudConfirm;
-            if (!pending) return;
-            setPendingCloudConfirm(null);
-            setMode('auto');
-            void ask(
-              pending.originalPrompt,
-              pending.parentId,
-              pending.regenerateUserId,
-              undefined,
-              true,
-            );
-          }}
-          onCancel={() => {
-            if (!busy) {
-              setPendingCloudConfirm(null);
-            }
-          }}
-        />
-
-        <UiToastStatus message={status} />
+          <UiToastStatus message={status} />
+        </div>
       </div>
+
+      {isEmptyConversation ? (
+        <section aria-label="Chat starter prompts" className="vl-starter-pills">
+          {STARTER_PROMPTS.map(chip => (
+            <button
+              key={chip.id}
+              type="button"
+              className="vl-starter-pill"
+              disabled={blocked || !ready}
+              onClick={() => handleStarterPrompt(chip)}
+            >
+              <UiIcon name={chip.icon} size={14} />
+              <span>{chip.label}</span>
+            </button>
+          ))}
+        </section>
+      ) : null}
+
+      {hasSavedChatMenu ? (
+        <div className="vl-chat-floating-actions" ref={chatOptionsRef}>
+          {onMoveToVault && canMoveToVault ? (
+            <button
+              type="button"
+              className="vl-chat-vault-pill"
+              disabled={blocked || movingToVault}
+              onClick={() => void onMoveToVault()}
+            >
+              <UiIcon name="lock" size={14} />
+              <span>Move to Vault</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="vl-chat-options-btn"
+            aria-haspopup="dialog"
+            aria-expanded={chatOptionsOpen}
+            aria-label="Chat options"
+            title={displayTitle}
+            disabled={blocked}
+            onClick={() => setChatOptionsOpen(prev => !prev)}
+          >
+            <UiIcon name="more" size={16} />
+          </button>
+          {chatOptionsOpen ? (
+            <div className="vl-chat-options-popover" role="dialog" aria-label="Chat actions">
+              {canRenameCurrentChat ? (
+                <button
+                  type="button"
+                  className="vl-chat-options-popover__item"
+                  disabled={blocked}
+                  onClick={() => {
+                    setChatOptionsOpen(false);
+                    setTitleDraft(displayTitle);
+                    setRenamingTitle(true);
+                  }}
+                >
+                  <UiIcon name="edit" size={16} />
+                  <span>Rename chat</span>
+                </button>
+              ) : null}
+              {onMoveToVault && canMoveToVault ? (
+                <button
+                  type="button"
+                  className="vl-chat-options-popover__item"
+                  disabled={blocked || movingToVault}
+                  onClick={() => {
+                    setChatOptionsOpen(false);
+                    void onMoveToVault();
+                  }}
+                >
+                  <UiIcon name="lock" size={16} />
+                  <span>Move to Vault</span>
+                </button>
+              ) : null}
+              {canDeleteCurrentChat ? (
+                <button
+                  type="button"
+                  className="vl-chat-options-popover__item vl-chat-options-popover__item--danger"
+                  disabled={blocked || deletingChat}
+                  onClick={() => {
+                    setChatOptionsOpen(false);
+                    setConfirmDeleteOpen(true);
+                  }}
+                >
+                  <UiIcon name="trash" size={16} />
+                  <span>Delete chat</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <UiDialog
+        open={renamingTitle}
+        onClose={() => {
+          if (!renameBusy) setRenamingTitle(false);
+        }}
+        title="Rename chat"
+        closeDisabled={renameBusy}
+        footer={
+          <>
+            <UiButton
+              variant="outline"
+              disabled={renameBusy}
+              onClick={() => setRenamingTitle(false)}
+            >
+              Cancel
+            </UiButton>
+            <UiButton
+              variant="primary"
+              busy={renameBusy}
+              disabled={renameBusy || !titleDraft.trim()}
+              onClick={() => void handleRenameSubmit()}
+            >
+              Save
+            </UiButton>
+          </>
+        }
+      >
+        <form
+          onSubmit={event => {
+            event.preventDefault();
+            void handleRenameSubmit();
+          }}
+        >
+          <UiTextInput
+            label="Chat title"
+            value={titleDraft}
+            maxLength={120}
+            autoFocus
+            disabled={renameBusy}
+            onChange={event => setTitleDraft(event.target.value)}
+          />
+        </form>
+      </UiDialog>
+
+      <UiDialog
+        open={confirmDeleteOpen}
+        onClose={() => {
+          if (!deletingChat) setConfirmDeleteOpen(false);
+        }}
+        title="Delete chat?"
+        description={`"${displayTitle}" will be permanently deleted from local storage.`}
+        closeDisabled={deletingChat}
+        footer={
+          <>
+            <UiButton
+              variant="outline"
+              disabled={deletingChat}
+              onClick={() => setConfirmDeleteOpen(false)}
+            >
+              Cancel
+            </UiButton>
+            <UiButton
+              variant="destructive"
+              destructiveTone="solid"
+              busy={deletingChat}
+              onClick={() => {
+                void handleDeleteCurrentChat().finally(() => {
+                  setConfirmDeleteOpen(false);
+                });
+              }}
+            >
+              Delete chat
+            </UiButton>
+          </>
+        }
+      />
+
+      <UiDialog
+        open={vaultUnlockOpen}
+        onClose={() => {
+          if (!vaultUnlockBusy) {
+            setVaultUnlockOpen(false);
+            setVaultPassphrase('');
+            setVaultUnlockError('');
+          }
+        }}
+        title="Unlock Protected Vault"
+        description="Unlock your Vault so on-device AI can ground answers across protected notes."
+        closeDisabled={vaultUnlockBusy}
+        footer={
+          <>
+            <UiButton
+              variant="outline"
+              disabled={vaultUnlockBusy}
+              onClick={() => {
+                setVaultUnlockOpen(false);
+                setVaultPassphrase('');
+                setVaultUnlockError('');
+              }}
+            >
+              Cancel
+            </UiButton>
+            <UiButton
+              variant="primary"
+              icon="unlock"
+              busy={vaultUnlockBusy}
+              disabled={vaultUnlockBusy || !vaultPassphrase}
+              onClick={() => void handleInlineVaultUnlock()}
+            >
+              Unlock
+            </UiButton>
+          </>
+        }
+      >
+        <form
+          aria-label="Unlock Protected Notes for Local AI"
+          onSubmit={event => {
+            event.preventDefault();
+            void handleInlineVaultUnlock();
+          }}
+        >
+          <UiPasswordInput
+            label="Vault passphrase"
+            autoComplete="current-password"
+            value={vaultPassphrase}
+            disabled={vaultUnlockBusy}
+            error={vaultUnlockError || undefined}
+            onChange={event => {
+              setVaultPassphrase(event.target.value);
+              if (vaultUnlockError) setVaultUnlockError('');
+            }}
+          />
+        </form>
+      </UiDialog>
     </section>
   );
 }
