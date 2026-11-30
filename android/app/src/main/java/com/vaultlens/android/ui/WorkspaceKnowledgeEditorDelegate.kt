@@ -191,7 +191,15 @@ internal fun isCloudAllowedNormalEgressPolicy(egressPolicy: String): Boolean {
         normalized.equals("REDACTED_OR_PUBLIC", ignoreCase = true)
 }
 
-internal fun VaultLensWorkspaceViewModel.onAttachImageImpl(filename: String, mime: String, bytes: ByteArray, width: Int, height: Int) {
+internal fun VaultLensWorkspaceViewModel.onAttachImageImpl(
+    filename: String,
+    mime: String,
+    bytes: ByteArray,
+    width: Int,
+    height: Int,
+    thumbnailBytes: ByteArray? = null,
+    append: Boolean = false,
+) {
     val cur = _state.value
     val img = LocalImageInput(
         mime = mime,
@@ -206,20 +214,31 @@ internal fun VaultLensWorkspaceViewModel.onAttachImageImpl(filename: String, mim
         )
         return
     }
-    pendingImageInput = img
+    val attachmentId = "img_${UUID.randomUUID()}"
+    if (!append) {
+        pendingImageInputs.clear()
+    }
+    pendingImageInputs[attachmentId] = img
+    pendingImageInput = pendingImageInputs.values.firstOrNull()
     val tierLabel = if (cur.vault.isUnlocked) "VAULT" else "NORMAL"
     val chip = PendingAttachmentChipUi(
-        attachmentId = "img_${UUID.randomUUID()}",
+        attachmentId = attachmentId,
         displayName = filename,
         sizeLabel = "${bytes.size} B",
         tierLabel = tierLabel,
         isImage = true,
+        thumbnailBytes = thumbnailBytes,
     )
+    val nextAttachments = if (append) {
+        cur.chat.pendingAttachments + chip
+    } else {
+        listOf(chip)
+    }
     _state.value = cur.copy(
-        pendingImageName = filename,
+        pendingImageName = nextAttachments.firstOrNull { it.isImage }?.displayName ?: filename,
         chat = syncChatDerivedFields(
             cur.chat.copy(
-                pendingAttachments = listOf(chip),
+                pendingAttachments = nextAttachments,
                 statusAnnouncement = "Attached image: $filename",
             ),
             isVaultUnlocked = cur.vault.isUnlocked,
@@ -437,6 +456,8 @@ internal fun VaultLensWorkspaceViewModel.onOpenNewNoteEditorImpl() {
         explicitCloudAiOptInNoteIds.remove(newNoteId)
     }
     _state.value = cur.copy(
+        showSyncHub = false,
+        showInspector = false,
         noteEditor = NoteEditorUiState(
             noteId = newNoteId,
             title = "",
@@ -671,6 +692,18 @@ internal fun VaultLensWorkspaceViewModel.onSaveNoteFromEditorImpl() {
                         )
                         reconcileVaultCipherBytesLocked()
                     }
+                    container.vaultRamIndex.indexRecord(
+                        access = access,
+                        policyEpoch = epoch,
+                        recordId = ed.noteId,
+                        revision = nextRevision,
+                        policyVersion = policyVersion,
+                        kind = RecordKind.NOTE,
+                        title = savedTitle,
+                        body = ed.bodyMarkdown,
+                        isSecret = false,
+                        allowProtectedSecrets = localAiProtectedAccessEnabled,
+                    )
                     nextRevision
                 }
             }
@@ -977,10 +1010,36 @@ internal fun VaultLensWorkspaceViewModel.updateRichBlockForSavedNote(
 }
 
 
+internal suspend fun VaultLensWorkspaceViewModel.warmNormalFtsIndexIfNeeded() {
+    runCatching {
+        val normalRows = container.db.normalRecordDao().listByProfile(container.profileId)
+        if (normalRows.isEmpty()) return
+        val indexedIds = container.ftsIndex
+            .listRecentIndexed(container.profileId, cloudEligibleOnly = false, limit = normalRows.size + 16)
+            .mapTo(HashSet()) { it.recordId }
+        for (row in normalRows) {
+            if (row.storageTier == "NORMAL" &&
+                !row.kind.equals("secret", ignoreCase = true) &&
+                row.id !in indexedIds
+            ) {
+                container.ftsIndex.indexNormalRecord(
+                    profileId = container.profileId,
+                    recordId = row.id,
+                    title = row.title,
+                    body = row.recordJson,
+                    storageTier = row.storageTier,
+                    egressPolicy = row.egressPolicy,
+                )
+            }
+        }
+    }
+}
+
 internal suspend fun VaultLensWorkspaceViewModel.loadCanonicalRecordTextAndKind(
     recordId: String,
     activeEpoch: Long,
     vaultAccess: com.vaultlens.core.crypto.VaultAccessScope?,
+    allowProtectedSecrets: Boolean = false,
 ): LoadedCanonicalRecord? {
     val normalRow = container.db.normalRecordDao().getById(container.profileId, recordId)
     if (normalRow != null && normalRow.storageTier == "NORMAL" && !normalRow.kind.equals("secret", ignoreCase = true)) {
@@ -997,7 +1056,8 @@ internal suspend fun VaultLensWorkspaceViewModel.loadCanonicalRecordTextAndKind(
         val opened = runCatching {
             VaultPackageCodec.openPackage(vaultAccess, env.id, env.revision, env.ciphertext)
         }.getOrNull() ?: return null
-        if (opened.value.metadata.kind != RecordKind.SECRET &&
+        val isSecret = opened.value.metadata.kind == RecordKind.SECRET
+        if ((!isSecret || allowProtectedSecrets) &&
             opened.value.metadata.state == RecordState.ACTIVE
         ) {
             return LoadedCanonicalRecord(
@@ -1016,8 +1076,9 @@ internal suspend fun VaultLensWorkspaceViewModel.loadCanonicalEvidenceForRecord(
     recordId: String,
     activeEpoch: Long,
     vaultAccess: com.vaultlens.core.crypto.VaultAccessScope?,
+    allowProtectedSecrets: Boolean = false,
 ): RetrievedEvidence? {
-    val loaded = loadCanonicalRecordTextAndKind(recordId, activeEpoch, vaultAccess) ?: return null
+    val loaded = loadCanonicalRecordTextAndKind(recordId, activeEpoch, vaultAccess, allowProtectedSecrets) ?: return null
     return RetrievedEvidence(
         recordId = recordId,
         revision = loaded.revision,
@@ -1119,13 +1180,11 @@ internal suspend fun VaultLensWorkspaceViewModel.retrieveTieredRagContext(
             vaultAccess = vaultAccess,
             retrievalScope = RetrievalScope.LOCAL_READ,
             limit = maxSnippets,
+            allowProtectedSecrets = localAiProtectedAccessEnabled,
         )
         if (localHits.isEmpty()) {
             return@withContext TieredRagRetrieval()
         }
-        val normalById = container.db.normalRecordDao()
-            .listByProfile(container.profileId)
-            .associateBy { it.id }
 
         val allLocal = ArrayList<RetrievedEvidence>(localHits.size)
         val cloudAllowed = ArrayList<RetrievedEvidence>(localHits.size)
@@ -1138,7 +1197,7 @@ internal suspend fun VaultLensWorkspaceViewModel.retrieveTieredRagContext(
                     protectedOnly.add(hit)
                 }
             } else if (hit.storageTier == StorageTier.NORMAL) {
-                val row = normalById[hit.recordId] ?: continue
+                val row = container.db.normalRecordDao().getById(container.profileId, hit.recordId) ?: continue
                 if (row.storageTier != "NORMAL" || row.kind.equals("secret", ignoreCase = true)) {
                     continue
                 }
@@ -1165,6 +1224,7 @@ internal suspend fun VaultLensWorkspaceViewModel.searchLocalRecordsSmart(
     vaultAccess: com.vaultlens.core.crypto.VaultAccessScope? = null,
     retrievalScope: RetrievalScope = RetrievalScope.LOCAL_READ,
     limit: Int = 5,
+    allowProtectedSecrets: Boolean = (retrievalScope == RetrievalScope.LOCAL_READ && localAiProtectedAccessEnabled),
 ): List<RetrievedEvidence> {
     if (limit <= 0 || prompt.isBlank()) return emptyList()
     return withContext(Dispatchers.IO) {
@@ -1181,26 +1241,9 @@ internal suspend fun VaultLensWorkspaceViewModel.searchLocalRecordsSmart(
                     null
                 }
         }
-
-        val eligibleNormalRows = container.db.normalRecordDao()
-            .listByProfile(container.profileId)
-            .filter { row ->
-                row.storageTier == "NORMAL" &&
-                    !row.kind.equals("secret", ignoreCase = true) &&
-                    (retrievalScope != RetrievalScope.CLOUD_ELIGIBLE || isCloudAllowedNormalEgressPolicy(row.egressPolicy))
-            }
-            .sortedByDescending { it.updatedAt }
-        val eligibleNormalById = eligibleNormalRows.associateBy { it.id }
-
-        fun acceptScopedHit(hit: RetrievedEvidence): Boolean {
-            return when {
-                hit.storageTier == StorageTier.VAULT ->
-                    retrievalScope != RetrievalScope.CLOUD_ELIGIBLE && effectiveVault != null
-                hit.storageTier == StorageTier.NORMAL ->
-                    hit.recordId in eligibleNormalById
-                else -> false
-            }
-        }
+        val effectiveAllowSecrets = retrievalScope == RetrievalScope.LOCAL_READ &&
+            allowProtectedSecrets &&
+            effectiveVault != null
 
         val directHits = runCatching {
             container.scopedRetrieval.search(
@@ -1210,284 +1253,50 @@ internal suspend fun VaultLensWorkspaceViewModel.searchLocalRecordsSmart(
                 policyEpoch = activeEpoch,
                 vaultAccess = effectiveVault,
                 limit = limit,
+                allowProtectedSecrets = effectiveAllowSecrets,
             )
         }.getOrDefault(emptyList())
         for (hit in directHits) {
-            if (acceptScopedHit(hit)) {
-                merged[hit.recordId] = hit
-            }
+            merged[hit.recordId] = hit
         }
 
-        val normalizedPrompt = Normalizer.normalize(prompt, Normalizer.Form.NFKC).lowercase().trim()
-        val rawTokens = RAG_ALPHANUM_TOKEN_REGEX.findAll(normalizedPrompt)
-            .map { it.value }
-            .toList()
-        val rawTokenSet = rawTokens.toSet()
-
-        val allCandidateKeywords = QUERY_TOKEN_REGEX.findAll(normalizedPrompt)
-            .map { it.value }
-            .plus(rawTokens)
-            .filter { token ->
-                (token.length >= 3 && token !in CONVERSATIONAL_STOP_WORDS) ||
-                    (token.length == 2 && (token.any { it.isDigit() } || token in RAG_TWO_CHAR_ALLOWLIST))
-            }
-            .distinct()
-            .toList()
-
-        val specificKeywords = allCandidateKeywords
-            .filter { it !in RAG_COLLECTION_AND_ACTION_STOP_WORDS }
-            .take(8)
-
-        val ftsKeywords = (specificKeywords.ifEmpty { allCandidateKeywords }).take(6)
-        for (kw in ftsKeywords) {
-            val kwHits = runCatching {
-                container.scopedRetrieval.search(
-                    profileId = container.profileId,
-                    query = kw,
-                    scope = retrievalScope,
-                    policyEpoch = activeEpoch,
-                    vaultAccess = effectiveVault,
-                    limit = limit,
-                )
-            }.getOrDefault(emptyList())
-            for (hit in kwHits) {
-                if (!acceptScopedHit(hit)) continue
-                val prev = merged[hit.recordId]
-                if (prev == null || hit.score > prev.score) {
-                    merged[hit.recordId] = hit
+        if (merged.size < limit) {
+            val normalizedPrompt = Normalizer.normalize(prompt, Normalizer.Form.NFKC).lowercase().trim()
+            val rawTokens = RAG_ALPHANUM_TOKEN_REGEX.findAll(normalizedPrompt)
+                .map { it.value }
+                .toList()
+            val allCandidateKeywords = QUERY_TOKEN_REGEX.findAll(normalizedPrompt)
+                .map { it.value }
+                .plus(rawTokens)
+                .filter { token ->
+                    (token.length >= 3 && token !in CONVERSATIONAL_STOP_WORDS) ||
+                        (token.length == 2 && (token.any { it.isDigit() } || token in RAG_TWO_CHAR_ALLOWLIST))
                 }
-            }
-        }
-
-        val classification = LocalRequestClassifier.classify(
-            prompt = prompt,
-            inVaultView = effectiveVault != null,
-        )
-        val wantsDataset = classification.intent == RequestKind.ANALYTICS ||
-            DATASET_QUERY_HINTS.any { normalizedPrompt.contains(it) }
-        val asksAboutVaultOrProtected = rawTokenSet.any { it in RAG_VAULT_PROTECTED_HINTS } ||
-            (_state.value.currentDestination == TopLevelDestination.VAULT && specificKeywords.isEmpty())
-        val asksAboutDocuments = wantsDataset || rawTokenSet.any { it in RAG_DOCUMENT_HINTS }
-        val asksAboutNotesOrKnowledge = rawTokenSet.any { it in RAG_NOTES_KNOWLEDGE_HINTS } ||
-            normalizedPrompt.contains("field note")
-
-        val phraseCandidate = specificKeywords.joinToString(" ").takeIf {
-            specificKeywords.size >= 2 && it.length >= 5
-        }
-
-        for (row in eligibleNormalRows) {
-            var score = 0.0
-            if (phraseCandidate != null) {
-                if (row.title.contains(phraseCandidate, ignoreCase = true)) score += 3.5
-                if (row.recordJson.contains(phraseCandidate, ignoreCase = true)) score += 2.2
-            }
-            var matchedSpecificCount = 0
-            for (kw in specificKeywords) {
-                val inTitle = row.title.contains(kw, ignoreCase = true)
-                val inBody = row.recordJson.contains(kw, ignoreCase = true)
-                if (inTitle) score += 1.8
-                if (inBody) score += 1.0
-                if (inTitle || inBody) matchedSpecificCount++
-            }
-            val isDatasetRow = row.kind.equals("dataset", ignoreCase = true) ||
-                row.title.endsWith(".csv", ignoreCase = true) ||
-                row.title.endsWith(".tsv", ignoreCase = true)
-            val isDocumentRow = isDatasetRow || row.kind.equals("document", ignoreCase = true)
-
-            if (wantsDataset && isDatasetRow) {
-                score += 1.2
-            }
-            if (asksAboutVaultOrProtected && !isCloudAllowedNormalEgressPolicy(row.egressPolicy)) {
-                if (specificKeywords.isEmpty()) {
-                    score += 1.2
-                } else if (matchedSpecificCount > 0) {
-                    score += 0.3
-                }
-            }
-            if (specificKeywords.isEmpty()) {
-                if (asksAboutDocuments && isDocumentRow) {
-                    score += 1.0
-                } else if (asksAboutNotesOrKnowledge) {
-                    score += 0.85
-                }
-            }
-
-            if (score > 0.0) {
-                val snippet = buildRelevantSnippet(row.recordJson, specificKeywords, maxChars = 240)
-                val prev = merged[row.id]
-                if (prev == null || score >= prev.score) {
-                    merged[row.id] = RetrievedEvidence(
-                        recordId = row.id,
-                        revision = row.revision,
-                        policyVersion = row.policyVersion,
-                        storageTier = StorageTier.NORMAL,
-                        title = row.title,
-                        snippet = snippet,
-                        score = maxOf(score, prev?.score ?: 0.0),
+                .distinct()
+                .toList()
+            val specificKeywords = allCandidateKeywords
+                .filter { it !in RAG_COLLECTION_AND_ACTION_STOP_WORDS }
+                .take(4)
+            val ftsKeywords = specificKeywords.ifEmpty { allCandidateKeywords.take(3) }
+            for (kw in ftsKeywords) {
+                val kwHits = runCatching {
+                    container.scopedRetrieval.search(
+                        profileId = container.profileId,
+                        query = kw,
+                        scope = retrievalScope,
+                        policyEpoch = activeEpoch,
+                        vaultAccess = effectiveVault,
+                        limit = limit,
+                        allowProtectedSecrets = effectiveAllowSecrets,
                     )
-                }
-            }
-        }
-
-        val openedVaultItems = ArrayList<OpenedVaultCandidate>()
-        if (effectiveVault != null && container.vaultSession.isCurrent(effectiveVault, activeEpoch)) {
-            val vaultEnvs = container.db.vaultEnvelopeDao().listByProfile(container.profileId)
-            for (env in vaultEnvs) {
-                val opened = runCatching {
-                    VaultPackageCodec.openPackage(effectiveVault, env.id, env.revision, env.ciphertext)
-                }.getOrNull() ?: continue
-                val entry = opened.value
-                if (entry.metadata.kind == RecordKind.SECRET ||
-                    entry.metadata.state != RecordState.ACTIVE
-                ) {
-                    continue
-                }
-                openedVaultItems.add(OpenedVaultCandidate(env = env, entry = entry))
-            }
-            openedVaultItems.sortByDescending { it.entry.metadata.updatedAt }
-
-            for (candidate in openedVaultItems) {
-                val env = candidate.env
-                val entry = candidate.entry
-                var score = 0.0
-                if (phraseCandidate != null) {
-                    if (entry.title.contains(phraseCandidate, ignoreCase = true)) score += 3.5
-                    if (entry.text.contains(phraseCandidate, ignoreCase = true)) score += 2.2
-                }
-                var matchedSpecificCount = 0
-                for (kw in specificKeywords) {
-                    val inTitle = entry.title.contains(kw, ignoreCase = true)
-                    val inBody = entry.text.contains(kw, ignoreCase = true)
-                    if (inTitle) score += 1.8
-                    if (inBody) score += 1.0
-                    if (inTitle || inBody) matchedSpecificCount++
-                }
-                val isDatasetVault = entry.metadata.kind == RecordKind.DATASET ||
-                    entry.title.endsWith(".csv", ignoreCase = true) ||
-                    entry.title.endsWith(".tsv", ignoreCase = true)
-                val isDocumentVault = isDatasetVault || entry.metadata.kind == RecordKind.DOCUMENT
-
-                if (wantsDataset && isDatasetVault) {
-                    score += 1.2
-                }
-                if (asksAboutVaultOrProtected) {
-                    if (specificKeywords.isEmpty()) {
-                        score += 1.6
-                    } else if (matchedSpecificCount > 0) {
-                        score += 0.45
+                }.getOrDefault(emptyList())
+                for (hit in kwHits) {
+                    val prev = merged[hit.recordId]
+                    if (prev == null || hit.score > prev.score) {
+                        merged[hit.recordId] = hit
                     }
                 }
-                if (specificKeywords.isEmpty()) {
-                    if (asksAboutDocuments && isDocumentVault) {
-                        score += 1.05
-                    } else if (asksAboutNotesOrKnowledge) {
-                        score += 0.95
-                    }
-                }
-
-                if (score > 0.0) {
-                    val snippet = buildRelevantSnippet(entry.text, specificKeywords, maxChars = 240)
-                    val prev = merged[env.id]
-                    if (prev == null || score >= prev.score) {
-                        merged[env.id] = RetrievedEvidence(
-                            recordId = env.id,
-                            revision = env.revision,
-                            policyVersion = entry.metadata.policy.version,
-                            storageTier = StorageTier.VAULT,
-                            title = entry.title,
-                            snippet = snippet,
-                            score = maxOf(score, prev?.score ?: 0.0),
-                        )
-                    }
-                }
-            }
-        }
-
-        if (merged.isEmpty() && (asksAboutVaultOrProtected || asksAboutDocuments || asksAboutNotesOrKnowledge)) {
-            if (asksAboutVaultOrProtected) {
-                for (candidate in openedVaultItems.take(limit)) {
-                    merged[candidate.env.id] = RetrievedEvidence(
-                        recordId = candidate.env.id,
-                        revision = candidate.env.revision,
-                        policyVersion = candidate.entry.metadata.policy.version,
-                        storageTier = StorageTier.VAULT,
-                        title = candidate.entry.title,
-                        snippet = buildRelevantSnippet(candidate.entry.text, specificKeywords, maxChars = 240),
-                        score = 0.9,
-                    )
-                }
-                if (merged.size < limit) {
-                    for (row in eligibleNormalRows.filter { !isCloudAllowedNormalEgressPolicy(it.egressPolicy) }) {
-                        if (row.id in merged) continue
-                        merged[row.id] = RetrievedEvidence(
-                            recordId = row.id,
-                            revision = row.revision,
-                            policyVersion = row.policyVersion,
-                            storageTier = StorageTier.NORMAL,
-                            title = row.title,
-                            snippet = buildRelevantSnippet(row.recordJson, specificKeywords, maxChars = 240),
-                            score = 0.75,
-                        )
-                        if (merged.size >= limit) break
-                    }
-                }
-            } else if (asksAboutDocuments) {
-                for (row in eligibleNormalRows.filter {
-                    it.kind.equals("document", ignoreCase = true) ||
-                        it.kind.equals("dataset", ignoreCase = true)
-                }) {
-                    merged[row.id] = RetrievedEvidence(
-                        recordId = row.id,
-                        revision = row.revision,
-                        policyVersion = row.policyVersion,
-                        storageTier = StorageTier.NORMAL,
-                        title = row.title,
-                        snippet = buildRelevantSnippet(row.recordJson, specificKeywords, maxChars = 240),
-                        score = 0.85,
-                    )
-                    if (merged.size >= limit) break
-                }
-                for (candidate in openedVaultItems.filter {
-                    it.entry.metadata.kind == RecordKind.DOCUMENT ||
-                        it.entry.metadata.kind == RecordKind.DATASET
-                }) {
-                    if (merged.size >= limit) break
-                    merged[candidate.env.id] = RetrievedEvidence(
-                        recordId = candidate.env.id,
-                        revision = candidate.env.revision,
-                        policyVersion = candidate.entry.metadata.policy.version,
-                        storageTier = StorageTier.VAULT,
-                        title = candidate.entry.title,
-                        snippet = buildRelevantSnippet(candidate.entry.text, specificKeywords, maxChars = 240),
-                        score = 0.85,
-                    )
-                }
-            } else if (asksAboutNotesOrKnowledge) {
-                for (candidate in openedVaultItems) {
-                    if (merged.size >= limit) break
-                    merged[candidate.env.id] = RetrievedEvidence(
-                        recordId = candidate.env.id,
-                        revision = candidate.env.revision,
-                        policyVersion = candidate.entry.metadata.policy.version,
-                        storageTier = StorageTier.VAULT,
-                        title = candidate.entry.title,
-                        snippet = buildRelevantSnippet(candidate.entry.text, specificKeywords, maxChars = 240),
-                        score = 0.85,
-                    )
-                }
-                for (row in eligibleNormalRows) {
-                    if (merged.size >= limit) break
-                    if (row.id in merged) continue
-                    merged[row.id] = RetrievedEvidence(
-                        recordId = row.id,
-                        revision = row.revision,
-                        policyVersion = row.policyVersion,
-                        storageTier = StorageTier.NORMAL,
-                        title = row.title,
-                        snippet = buildRelevantSnippet(row.recordJson, specificKeywords, maxChars = 240),
-                        score = 0.8,
-                    )
-                }
+                if (merged.size >= limit) break
             }
         }
 

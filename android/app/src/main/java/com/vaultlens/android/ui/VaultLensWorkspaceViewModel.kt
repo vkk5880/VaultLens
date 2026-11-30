@@ -235,8 +235,20 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         activeEpochProvider = { container.epochStore.epoch.value },
     )
 
+    internal val pendingImageInputs = LinkedHashMap<String, LocalImageInput>()
     internal var pendingImageInput: LocalImageInput? = null
     internal var pendingCloudImageInput: LocalImageInput? = null
+    internal var pendingConsentThumbnails: List<ByteArray> = emptyList()
+    internal var pendingConsentLabels: List<String> = emptyList()
+    internal var localAiProtectedAccessEnabled: Boolean = false
+    internal var localAiProtectedExpiryJob: Job? = null
+    internal var localAiProtectedExpiresLabel: String? = null
+    internal var threadSearchQuery: String = ""
+    internal var threadSearchJob: Job? = null
+    internal var unfilteredThreadsSnapshot: List<ChatThreadSummaryUi>? = null
+    internal var pendingCsvExportPayload: String? = null
+    internal var pendingCsvRequiresUnlockedVault: Boolean = false
+    internal var pendingVaultBackupPayload: String? = null
     internal var lastTurnRequest: ChatTurnRequest? = null
     internal var lastTurnScopedRecordId: String? = null
     internal val turnRequestsByTurnId: MutableMap<String, ChatTurnRequest> = ConcurrentHashMap()
@@ -329,6 +341,13 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         ?: 5
                     val isVaultInitialized = settingsDao.get(VAULT_ENVELOPE_KEY)?.stringValue?.isNotBlank() == true
                     val isBiometricEnabled = settingsDao.get(VAULT_BIOMETRIC_ENVELOPE_KEY)?.stringValue?.isNotBlank() == true
+                    val selectedCloudModelId = settingsDao.get(SELECTED_CLOUD_MODEL_KEY)?.stringValue?.trim()?.takeIf { it.isNotEmpty() }
+                    val groundingGateEnabled = settingsDao.get(GROUNDING_GATE_KEY)?.booleanValue
+                    val urlContextGateEnabled = settingsDao.get(URL_CONTEXT_GATE_KEY)?.booleanValue
+                    val liveGateEnabled = settingsDao.get(LIVE_GATE_KEY)?.booleanValue
+                    val thinkingMode = settingsDao.get(THINKING_MODE_KEY)?.stringValue
+                        ?.trim()?.uppercase()?.takeIf { it in setOf("AUTO", "FAST", "DEEP") }
+                        ?: "AUTO"
 
                     val chatDao = container.db.chatDao()
                     val persistedThreads = chatDao.listThreadsByProfile(container.profileId)
@@ -352,6 +371,11 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         persistedThreads = persistedThreads,
                         firstTurns = firstTurns,
                         reboundFirstBlocks = reboundFirstBlocks,
+                        selectedCloudModelId = selectedCloudModelId,
+                        groundingGateEnabled = groundingGateEnabled,
+                        urlContextGateEnabled = urlContextGateEnabled,
+                        liveGateEnabled = liveGateEnabled,
+                        thinkingMode = thinkingMode,
                     )
                 } catch (e: IllegalStateException) {
                     if (!isClosedDbException(e)) throw e
@@ -359,6 +383,9 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 }
             } ?: return@launch
             val cur = _state.value
+            loadedInit.groundingGateEnabled?.let { container.groundedCloudAdapter.groundingGateEnabled = it }
+            loadedInit.urlContextGateEnabled?.let { container.groundedCloudAdapter.urlContextGateEnabled = it }
+            loadedInit.liveGateEnabled?.let { container.liveVoiceSessionController.liveGateEnabled = it }
             container.vaultLockCoordinator.setIdleTimeoutMs(loadedInit.timeoutMinutes * 60_000L)
             val speechReady = container.offlineSpeechController.canActivate()
             val canRestorePersistedChats = cur.chat.turns.isEmpty() &&
@@ -462,6 +489,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     ?: bootModes.firstOrNull { !it.isLocked }?.id
                     ?: bootModes.first().id
             }
+            val nextCloudModelId = cur.chat.selectedCloudModelId ?: loadedInit.selectedCloudModelId
             _state.value = cur.copy(
                 chat = syncChatDerivedFields(
                     cur.chat.copy(
@@ -472,6 +500,9 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                         isDeviceOnly = strictAtBoot,
                         nanoReady = nanoReadyAtBoot,
                         selectedModeId = nextSelectedMode,
+                        selectedCloudModelId = nextCloudModelId,
+                        thinkingMode = loadedInit.thinkingMode,
+                        isVaultInitialized = loadedInit.isVaultInitialized,
                         speechGateEnabled = speechReady,
                         speechDisabledReason = if (speechReady) {
                             "Voice dictation ready"
@@ -503,13 +534,16 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     urlContextGateReason = buildUrlContextGateReason(strictAtBoot),
                     liveGateEnabled = container.liveVoiceSessionController.liveGateEnabled,
                     liveGateReason = buildLiveGateReason(strictAtBoot),
-                    selectedCloudModelId = cur.chat.selectedCloudModelId,
+                    selectedCloudModelId = nextCloudModelId,
                     cloudModelChoices = cur.chat.cloudModelChoices,
                     isSyncAvailable = container.syncEngine.syncReleaseEnabled,
                     syncGateReason = buildSyncGateReason(strictAtBoot),
                 ),
             )
             refreshAllStates()
+            viewModelScope.launch(Dispatchers.IO) {
+                warmNormalFtsIndexIfNeeded()
+            }
         }
 
         viewModelScope.launch {
@@ -726,6 +760,7 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             container.vaultSession.events.collect { sessionEvent ->
                 if (sessionEvent is VaultSessionEvent.Locked) {
+                    disableProtectedLocalAiAccess()
                     val reasonLabel = when (sessionEvent.reason) {
                         LockReason.IDLE_TIMEOUT -> "Auto-locked after inactivity"
                         LockReason.BACKGROUND -> "Locked when app moved to background"
@@ -765,13 +800,19 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                     emptySet()
                 }
                 if (!unlocked) {
+                    disableProtectedLocalAiAccess()
+                    if (pendingCsvRequiresUnlockedVault) {
+                        pendingCsvExportPayload = null
+                        pendingCsvRequiresUnlockedVault = false
+                    }
                     container.vaultLockCoordinator.setSecretRevealed(false)
                     secretRevealJob?.cancel()
                     secretRevealJob = null
                     decryptedVaultSecretsById.clear()
                     datasetBindingsByHandle.entries.removeIf { it.value.storageTier == StorageTier.VAULT }
+                    pendingImageInputs.entries.removeIf { it.value.isPrivateOrVault }
                     if (pendingImageInput?.isPrivateOrVault == true) {
-                        pendingImageInput = null
+                        pendingImageInput = pendingImageInputs.values.firstOrNull()
                     }
                     if (cur.chat.isDictating || dictationActive) {
                         cancelActiveDictation()
@@ -1015,6 +1056,12 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
         }
 
         viewModelScope.launch {
+            container.localTtsController.speechRateFlow.collect { rate ->
+                _state.update { it.copy(chat = it.chat.copy(ttsSpeedLabel = formatTtsSpeedLabel(rate))) }
+            }
+        }
+
+        viewModelScope.launch {
             container.liveVoiceSessionController.state.collect { liveState ->
                 val active = liveState in setOf(LiveSessionState.CONNECTING, LiveSessionState.ACTIVE)
                 val statusLabel = when (liveState) {
@@ -1095,7 +1142,16 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onStripSanitizeAttachment() = onStripSanitizeAttachmentImpl()
     fun onCancelSanitizeConsent() = onCancelSanitizeConsentImpl()
     fun onApproveAndSendCloud() = onApproveAndSendCloudImpl()
-    fun onAttachImage(filename: String, mime: String, bytes: ByteArray, width: Int, height: Int) = onAttachImageImpl(filename, mime, bytes, width, height)
+    @JvmOverloads
+    fun onAttachImage(
+        filename: String,
+        mime: String,
+        bytes: ByteArray,
+        width: Int,
+        height: Int,
+        thumbnailBytes: ByteArray? = null,
+        append: Boolean = false,
+    ) = onAttachImageImpl(filename, mime, bytes, width, height, thumbnailBytes, append)
     fun onImportDocument(filename: String, mime: String, bytes: ByteArray, attachToChatScope: Boolean = false, onComplete: (Boolean) -> Unit = {}) = onImportDocumentImpl(filename, mime, bytes, attachToChatScope, onComplete)
     fun onKnowledgeQueryChange(query: String) = onKnowledgeQueryChangeImpl(query)
     fun onKnowledgeFilterChange(filter: KnowledgeFilterUi) = onKnowledgeFilterChangeImpl(filter)
@@ -1194,6 +1250,41 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     fun onSkipFirstTimeSetup() = onSkipFirstTimeSetupImpl()
     fun onCompleteFirstTimeSetup() = onCompleteFirstTimeSetupImpl()
     fun checkAutoOpenFirstTimeSetup() = checkAutoOpenFirstTimeSetupImpl()
+    fun onToggleProtectedLocalAi() = onToggleProtectedLocalAiImpl()
+    fun onConfirmProtectedLocalAiPassword(passphrase: String, durationMinutes: Int) =
+        onConfirmProtectedLocalAiPasswordImpl(passphrase, durationMinutes)
+    fun onDismissProtectedLocalAiPrompt() = onDismissProtectedLocalAiPromptImpl()
+    fun disableProtectedLocalAiAccess() = disableProtectedLocalAiAccessImpl()
+    fun onTogglePinThread(chatId: String) = onTogglePinThreadImpl(chatId)
+    fun onThreadSearchQueryChange(query: String) = onThreadSearchQueryChangeImpl(query)
+    fun onSelectThinkingMode(mode: String) = onSelectThinkingModeImpl(mode)
+    fun onCycleTtsSpeed() = onCycleTtsSpeedImpl()
+    @JvmOverloads
+    fun onIncomingSharedText(text: String, openChats: Boolean = true) = onIncomingSharedTextImpl(text, openChats)
+    fun onIncomingProcessText(selectedText: String) = onIncomingProcessTextImpl(selectedText)
+    fun onOpenShortcut(shortcutId: String) = onOpenShortcutImpl(shortcutId)
+
+    fun setPendingCsvExport(payload: String, requiresUnlockedVault: Boolean) {
+        pendingCsvExportPayload = payload
+        pendingCsvRequiresUnlockedVault = requiresUnlockedVault
+    }
+
+    fun consumePendingCsvExport(): String? {
+        val out = pendingCsvExportPayload
+        pendingCsvExportPayload = null
+        pendingCsvRequiresUnlockedVault = false
+        return out
+    }
+
+    fun setPendingVaultBackup(payload: String) {
+        pendingVaultBackupPayload = payload
+    }
+
+    fun consumePendingVaultBackup(): String? {
+        val out = pendingVaultBackupPayload
+        pendingVaultBackupPayload = null
+        return out
+    }
 
     internal fun recordUserActivity() {
         container.vaultLockCoordinator.onUserActivity()
@@ -1214,8 +1305,13 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
 
     override fun onCleared() {
         vaultTimeoutJob?.cancel()
+        localAiProtectedExpiryJob?.cancel()
+        threadSearchJob?.cancel()
         secretRevealJob?.cancel()
         decryptedVaultSecretsById.clear()
+        pendingImageInputs.clear()
+        pendingCsvExportPayload = null
+        pendingVaultBackupPayload = null
         runCatching { container.localTtsController.release() }
         if (container.liveVoiceSessionController.state.value in setOf(
                 LiveSessionState.CONSENT,

@@ -189,6 +189,7 @@ internal fun VaultLensWorkspaceViewModel.onNewChatThreadImpl() {
     }
     draftTaintedByVault = false
     clearScopedMetadata()
+    pendingImageInputs.clear()
     pendingImageInput = null
     pendingCloudImageInput = null
     lastTurnRequest = null
@@ -198,7 +199,8 @@ internal fun VaultLensWorkspaceViewModel.onNewChatThreadImpl() {
     if (prevChatId.isNotBlank() && cur.chat.turns.isNotEmpty()) {
         turnsByChatId[prevChatId] = cur.chat.turns
     }
-    val emptyThreadIds = cur.chat.threads
+    val allKnownThreads = unfilteredThreadsSnapshot ?: cur.chat.threads
+    val emptyThreadIds = allKnownThreads
         .filter { thread ->
             (thread.chatId == prevChatId && cur.chat.turns.isEmpty() &&
                 (turnsByChatId[thread.chatId]?.isEmpty() == true || thread.title == "New Field Chat")) ||
@@ -211,7 +213,7 @@ internal fun VaultLensWorkspaceViewModel.onNewChatThreadImpl() {
         threadSelectedModeByChatId.remove(emptyId)
         vaultTouchedChatIds.remove(emptyId)
     }
-    val retainedThreads = cur.chat.threads.filterNot { it.chatId in emptyThreadIds }
+    val retainedThreads = allKnownThreads.filterNot { it.chatId in emptyThreadIds }
     val newChatId = UUID.randomUUID().toString()
     val isVaultChat = cur.vault.isUnlocked && cur.currentDestination == TopLevelDestination.VAULT
     if (isVaultChat) {
@@ -224,6 +226,9 @@ internal fun VaultLensWorkspaceViewModel.onNewChatThreadImpl() {
         updatedLabel = "Now",
         dateBucket = "Today",
     )
+    val updatedThreadList = listOf(newThread) + retainedThreads
+    unfilteredThreadsSnapshot = null
+    threadSearchQuery = ""
     turnsByChatId[newChatId] = emptyList()
     threadSelectedModeByChatId[newChatId] = cur.chat.selectedModeId
     _state.value = cur.copy(
@@ -232,7 +237,7 @@ internal fun VaultLensWorkspaceViewModel.onNewChatThreadImpl() {
         chat = syncChatDerivedFields(
             cur.chat.copy(
                 activeChatId = newChatId,
-                threads = listOf(newThread) + retainedThreads,
+                threads = updatedThreadList,
                 turns = emptyList(),
                 draftText = "",
                 pendingAttachments = emptyList(),
@@ -263,6 +268,7 @@ internal fun VaultLensWorkspaceViewModel.onDeleteChatThreadImpl(chatId: String) 
             cancelActiveDictation()
         }
         draftTaintedByVault = false
+        pendingImageInputs.clear()
         pendingImageInput = null
         pendingCloudImageInput = null
         lastTurnRequest = null
@@ -270,6 +276,7 @@ internal fun VaultLensWorkspaceViewModel.onDeleteChatThreadImpl(chatId: String) 
     }
     turnsByChatId.remove(chatId)
     threadSelectedModeByChatId.remove(chatId)
+    unfilteredThreadsSnapshot = unfilteredThreadsSnapshot?.filterNot { it.chatId == chatId }
     val remaining = cur.chat.threads.filterNot { it.chatId == chatId }
     if (remaining.isEmpty()) {
         val freshId = UUID.randomUUID().toString()
@@ -345,12 +352,15 @@ internal fun VaultLensWorkspaceViewModel.onDeleteChatThreadImpl(chatId: String) 
 
 internal fun VaultLensWorkspaceViewModel.onRemovePendingAttachmentImpl(attachmentId: String) {
     recordUserActivity()
-    pendingImageInput = null
-    pendingCloudImageInput = null
+    pendingImageInputs.remove(attachmentId)
+    pendingImageInput = pendingImageInputs.values.firstOrNull()
+    if (pendingImageInput == null) {
+        pendingCloudImageInput = null
+    }
     val cur = _state.value
     val nextAttachments = cur.chat.pendingAttachments.filterNot { it.attachmentId == attachmentId }
     _state.value = cur.copy(
-        pendingImageName = null,
+        pendingImageName = nextAttachments.firstOrNull { it.isImage }?.displayName,
         chat = syncChatDerivedFields(
             cur.chat.copy(pendingAttachments = nextAttachments),
             isVaultUnlocked = cur.vault.isUnlocked,
@@ -393,6 +403,7 @@ internal fun VaultLensWorkspaceViewModel.onSelectChatThreadImpl(chatId: String) 
                 turnsByChatId[prevChatId] = cur.chat.turns
             }
         }
+        pendingImageInputs.clear()
         pendingImageInput = null
         pendingCloudImageInput = null
         draftTaintedByVault = false
@@ -732,6 +743,23 @@ internal fun VaultLensWorkspaceViewModel.onSelectCloudModelImpl(modelId: String?
     if (cur.chat.activeChatId.isNotBlank() && nextModeId != currentMode) {
         threadSelectedModeByChatId[cur.chat.activeChatId] = nextModeId
     }
+    viewModelScope.launch(Dispatchers.IO) {
+        runCatching {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                if (normalizedModelId == null) {
+                    container.db.settingDao().deleteByKey(SELECTED_CLOUD_MODEL_KEY)
+                } else {
+                    container.db.settingDao().upsert(
+                        SettingEntity(
+                            key = SELECTED_CLOUD_MODEL_KEY,
+                            valueType = "string",
+                            stringValue = normalizedModelId,
+                        )
+                    )
+                }
+            }
+        }
+    }
     _state.value = cur.copy(
         chat = syncChatDerivedFields(
             cur.chat.copy(
@@ -989,11 +1017,12 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
     val vaultUnlockedAtSend = currentChat.isVaultUnlocked || _state.value.vault.isUnlocked
     val isLocalOnlyPath = currentChat.isDeviceOnly ||
         vaultUnlockedAtSend ||
-        (selectedModeId in setOf("ONLY_DEVICE", "ON_DEVICE") && currentChat.nanoReady) ||
-        (selectedModeId == "PREFER_DEVICE" && currentChat.nanoReady)
+        selectedModeId in setOf("ONLY_DEVICE", "PREFER_DEVICE", "ON_DEVICE")
 
     val capturedPendingImageName = _state.value.pendingImageName
-    val attachedImg = pendingImageInput
+    val attachedImg = pendingImageInput ?: pendingImageInputs.values.firstOrNull()
+    val capturedThumbnails = currentChat.pendingAttachments.mapNotNull { it.thumbnailBytes }
+    val capturedAttachedLabels = currentChat.pendingAttachments.map { it.displayName }
     val hasVaultAttachment = attachedImg?.isPrivateOrVault == true ||
         currentChat.pendingAttachments.any { it.tierLabel == "VAULT" }
     val capturedScopedSourceId = scopedContextSourceRecordId
@@ -1011,7 +1040,10 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
         )
     if (syncProtectedForCloud) {
         pendingCloudImageInput = attachedImg?.takeIf { !it.isPrivateOrVault }
+        pendingImageInputs.clear()
         pendingImageInput = null
+        pendingConsentThumbnails = capturedThumbnails
+        pendingConsentLabels = capturedAttachedLabels
         draftTaintedByVault = false
         clearScopedMetadata()
         lastTurnScopedRecordId = capturedScopedSourceId
@@ -1068,6 +1100,8 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
         durationLabel = null,
         citations = emptyList(),
         attachedImageLabel = capturedPendingImageName,
+        attachedThumbnails = capturedThumbnails,
+        attachedLabels = capturedAttachedLabels,
     )
     val vaultAccessFuture = vaultUnlockedAtSend
     val activeThread = currentChat.threads.firstOrNull { it.chatId == chatId }
@@ -1128,9 +1162,14 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
         imageInput = attachedImg,
         richResponsesEnabled = _state.value.richResponsesEnabled,
         scopedRecordId = capturedScopedSourceId,
+        allowProtectedLocalAi = isLocalOnlyPath && localAiProtectedAccessEnabled,
+        thinkingMode = currentChat.thinkingMode,
     )
     pendingCloudImageInput = attachedImg?.takeIf { !it.isPrivateOrVault }
+    pendingImageInputs.clear()
     pendingImageInput = null
+    pendingConsentThumbnails = emptyList()
+    pendingConsentLabels = emptyList()
     draftTaintedByVault = false
     clearScopedMetadata()
     lastTurnRequest = req
@@ -1267,8 +1306,8 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
             )
             val effectiveRoutingConfig = if (routingConfig.cloudEnabled && !routingConfig.emergencyLocalOnly) {
                 routingConfig.copy(
-                    searchGroundingEnabled = true,
-                    urlContextEnabled = true,
+                    searchGroundingEnabled = routingConfig.searchGroundingEnabled && container.groundedCloudAdapter.groundingGateEnabled,
+                    urlContextEnabled = routingConfig.urlContextEnabled && container.groundedCloudAdapter.urlContextGateEnabled,
                 )
             } else {
                 routingConfig
@@ -1289,6 +1328,8 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
                 scopedRecordId = safeScopedId,
                 cloudGrant = grant,
                 targetModelOverride = targetModel,
+                allowProtectedLocalAi = false,
+                thinkingMode = currentChat.thinkingMode,
             )
         } else {
             req.copy(
@@ -1300,6 +1341,8 @@ internal fun VaultLensWorkspaceViewModel.onSendChatImpl() {
                 vaultActive = req.vaultActive || dbScopedVault,
                 publicEligible = false,
                 routingConfig = routingConfig,
+                allowProtectedLocalAi = localAiProtectedAccessEnabled,
+                thinkingMode = currentChat.thinkingMode,
             )
         }
 
@@ -1858,11 +1901,20 @@ internal fun VaultLensWorkspaceViewModel.onRegenerateTurnImpl(turnId: String = "
         } else {
             null
         }
+        val effectiveRoutingConfig = if (wantsDirectCloud && routingConfig.cloudEnabled && !routingConfig.emergencyLocalOnly) {
+            routingConfig.copy(
+                searchGroundingEnabled = routingConfig.searchGroundingEnabled && container.groundedCloudAdapter.groundingGateEnabled,
+                urlContextEnabled = routingConfig.urlContextEnabled && container.groundedCloudAdapter.urlContextGateEnabled,
+            )
+        } else {
+            routingConfig
+        }
+        val isLocalRegen = isDeviceOnly || (!wantsDirectCloud && prev.chatLocalOnly)
         val refreshed = prev.copy(
             prompt = promptForRegen,
             strictDeviceOnly = isDeviceOnly,
-            chatLocalOnly = isDeviceOnly || (!wantsDirectCloud && prev.chatLocalOnly),
-            routingConfig = routingConfig,
+            chatLocalOnly = isLocalRegen,
+            routingConfig = effectiveRoutingConfig,
             vaultAccess = access,
             vaultActive = vaultActive,
             publicEligible = !isDeviceOnly && !vaultUnlocked && !vaultActive && prev.publicEligible,
@@ -1871,6 +1923,8 @@ internal fun VaultLensWorkspaceViewModel.onRegenerateTurnImpl(turnId: String = "
             cloudGrant = refreshedGrant,
             scopedRecordId = prev.scopedRecordId ?: lastTurnScopedRecordId,
             targetModelOverride = resolvedTargetModel,
+            allowProtectedLocalAi = isLocalRegen && localAiProtectedAccessEnabled,
+            thinkingMode = curState.chat.thinkingMode,
         )
         lastTurnRequest = refreshed
         turnRequestsByTurnId[refreshed.turnId] = refreshed
@@ -2076,6 +2130,10 @@ internal fun VaultLensWorkspaceViewModel.onQuickActionAskLocalImpl() {
         threadSelectedModeByChatId[cur.chat.activeChatId] = preferDevice
     }
     _state.value = cur.copy(
+        currentDestination = TopLevelDestination.CHATS,
+        showSyncHub = false,
+        showInspector = false,
+        noteEditor = null,
         chat = syncChatDerivedFields(
             cur.chat.copy(
                 selectedModeId = preferDevice,
@@ -2230,6 +2288,8 @@ internal fun VaultLensWorkspaceViewModel.onStripSanitizeAttachmentImpl() {
 
 internal fun VaultLensWorkspaceViewModel.onCancelSanitizeConsentImpl() {
     pendingCloudImageInput = null
+    pendingConsentThumbnails = emptyList()
+    pendingConsentLabels = emptyList()
     pendingConsentHasUserTurnInTranscript = false
     activeChatRunKey = null
     activeRedactionSession = null
@@ -2249,11 +2309,16 @@ internal fun VaultLensWorkspaceViewModel.onApproveAndSendCloudImpl() {
     if (!consent.isPublicQuestionValid || consent.sanitizedDraft.isBlank()) return
     val approvedPrompt = consent.sanitizedDraft.trim()
     val approvedImage = pendingCloudImageInput
+    val approvedThumbnails = pendingConsentThumbnails
+    val approvedLabels = pendingConsentLabels
     val localRehydrationMap = activeRedactionOriginalValues.toMap()
     val hadUserTurnAlready = pendingConsentHasUserTurnInTranscript
     pendingConsentHasUserTurnInTranscript = false
     pendingCloudImageInput = null
+    pendingImageInputs.clear()
     pendingImageInput = null
+    pendingConsentThumbnails = emptyList()
+    pendingConsentLabels = emptyList()
     activeRedactionSession = null
     activeRedactionChatId = null
     activeRedactionOriginalValues = emptyMap()
@@ -2275,6 +2340,8 @@ internal fun VaultLensWorkspaceViewModel.onApproveAndSendCloudImpl() {
             durationLabel = null,
             citations = emptyList(),
             attachedImageLabel = if (approvedImage != null) curBeforeSend.pendingImageName else null,
+            attachedThumbnails = approvedThumbnails,
+            attachedLabels = approvedLabels,
         )
         appendedUserTurn = userTurn
         appendedSeqIdx = curBeforeSend.chat.turns.size
@@ -2526,6 +2593,14 @@ internal suspend fun VaultLensWorkspaceViewModel.dispatchApprovedCloudTurn(
     hostSentTurnIds.add(turnId)
     val selectedSubModel = _state.value.chat.selectedCloudModelId?.trim()?.takeIf { it.isNotEmpty() }
     val displayModel = selectedSubModel ?: routingConfig.cloudDefaultModelId
+    val effectiveRoutingConfig = if (routingConfig.cloudEnabled && !routingConfig.emergencyLocalOnly) {
+        routingConfig.copy(
+            searchGroundingEnabled = routingConfig.searchGroundingEnabled && container.groundedCloudAdapter.groundingGateEnabled,
+            urlContextEnabled = routingConfig.urlContextEnabled && container.groundedCloudAdapter.urlContextGateEnabled,
+        )
+    } else {
+        routingConfig
+    }
     val req = ChatTurnRequest(
         profileId = container.profileId,
         chatId = chatId,
@@ -2540,13 +2615,14 @@ internal suspend fun VaultLensWorkspaceViewModel.dispatchApprovedCloudTurn(
         exactApproval = true,
         fallbackVerified = true,
         cloudReady = !isStrictNow,
-        routingConfig = routingConfig,
+        routingConfig = effectiveRoutingConfig,
         imageInput = approvedImage,
         cloudGrant = grant,
         richResponsesEnabled = _state.value.richResponsesEnabled,
         singleTurnPublicNoTools = true,
         redactionApplied = redactionApplied,
         targetModelOverride = selectedSubModel,
+        thinkingMode = _state.value.chat.thinkingMode,
     )
     lastTurnRequest = req
     turnRequestsByTurnId[turnId] = req
@@ -2907,6 +2983,7 @@ internal suspend fun VaultLensWorkspaceViewModel.persistNormalThreadAndTurnLocke
                 createdAt = existingThread?.createdAt ?: now,
                 updatedAt = now,
                 selectedModeId = selectedModeId,
+                isPinned = existingThread?.isPinned ?: false,
             )
             val turnEntity = ChatTurnEntity(
                 profileId = container.profileId,
@@ -3211,6 +3288,7 @@ internal fun ChatThreadEntity.toSummaryUi(): ChatThreadSummaryUi = ChatThreadSum
     isVault = false,
     updatedLabel = updatedAt.take(10).ifBlank { "Saved" },
     dateBucket = computeDateBucket(updatedAt),
+    isPinned = isPinned,
 )
 
 internal fun computeDateBucket(updatedAt: String): String {
@@ -3245,4 +3323,170 @@ internal fun ChatTurnEntity.toUi(): ChatTurnUi = ChatTurnUi(
     routeFallbackReason = routeFallbackReason,
     attachedImageLabel = attachedImageLabel,
 )
+
+internal fun VaultLensWorkspaceViewModel.onTogglePinThreadImpl(chatId: String) {
+    recordUserActivity()
+    val cur = _state.value
+    val target = (unfilteredThreadsSnapshot ?: cur.chat.threads).firstOrNull { it.chatId == chatId } ?: return
+    val nextPinned = !target.isPinned
+    fun toggleInList(list: List<ChatThreadSummaryUi>): List<ChatThreadSummaryUi> =
+        list.map { if (it.chatId == chatId) it.copy(isPinned = nextPinned) else it }
+            .sortedByDescending { it.isPinned }
+    unfilteredThreadsSnapshot = unfilteredThreadsSnapshot?.let { toggleInList(it) }
+    val nextThreads = toggleInList(cur.chat.threads)
+    _state.value = cur.copy(
+        chat = cur.chat.copy(
+            threads = nextThreads,
+            statusAnnouncement = if (nextPinned) "Pinned ${target.title}" else "Unpinned ${target.title}",
+        ),
+    )
+    if (!target.isVault) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                    container.db.chatDao().setThreadPinned(container.profileId, chatId, nextPinned)
+                }
+            }
+        }
+    }
+}
+
+internal fun VaultLensWorkspaceViewModel.onThreadSearchQueryChangeImpl(query: String) {
+    val trimmed = query.trim()
+    threadSearchJob?.cancel()
+    if (trimmed.isEmpty()) {
+        threadSearchQuery = ""
+        val restored = unfilteredThreadsSnapshot
+        unfilteredThreadsSnapshot = null
+        if (restored != null) {
+            _state.update { cur ->
+                cur.copy(chat = cur.chat.copy(threads = restored))
+            }
+        }
+        return
+    }
+    val snapshot = unfilteredThreadsSnapshot ?: _state.value.chat.threads.also {
+        unfilteredThreadsSnapshot = it
+    }
+    threadSearchQuery = trimmed
+    threadSearchJob = viewModelScope.launch {
+        val dbMatchIds = withContext(Dispatchers.IO) {
+            runCatching {
+                container.db.chatDao().searchChatIdsByBody(container.profileId, trimmed, limit = 50)
+            }.getOrDefault(emptyList()).toSet()
+        }
+        val inMemoryMatchIds = turnsByChatId.entries
+            .filter { (_, turns) -> turns.any { it.markdownBody.contains(trimmed, ignoreCase = true) } }
+            .mapTo(HashSet()) { it.key }
+        val bodyMatchedIds = dbMatchIds + inMemoryMatchIds
+        if (threadSearchQuery != trimmed) return@launch
+        val filtered = snapshot.filter { thread ->
+            thread.title.contains(trimmed, ignoreCase = true) || thread.chatId in bodyMatchedIds
+        }
+        _state.update { cur ->
+            cur.copy(chat = cur.chat.copy(threads = filtered))
+        }
+    }
+}
+
+internal fun VaultLensWorkspaceViewModel.onSelectThinkingModeImpl(mode: String) {
+    recordUserActivity()
+    val normalized = mode.trim().uppercase().takeIf { it in setOf("AUTO", "FAST", "DEEP") } ?: "AUTO"
+    _state.update { cur ->
+        cur.copy(
+            chat = cur.chat.copy(
+                thinkingMode = normalized,
+                statusAnnouncement = "Cloud reasoning mode: ${normalized.lowercase().replaceFirstChar { it.uppercase() }}",
+            )
+        )
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+        runCatching {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                container.db.settingDao().upsert(
+                    SettingEntity(
+                        key = THINKING_MODE_KEY,
+                        valueType = "string",
+                        stringValue = normalized,
+                    )
+                )
+            }
+        }
+    }
+}
+
+internal fun formatTtsSpeedLabel(rate: Float): String = when {
+    rate >= 1.45f -> "1.5x"
+    rate >= 1.2f -> "1.25x"
+    else -> "1.0x"
+}
+
+internal fun VaultLensWorkspaceViewModel.onCycleTtsSpeedImpl() {
+    recordUserActivity()
+    val nextRate = container.localTtsController.cycleSpeechRate()
+    val label = formatTtsSpeedLabel(nextRate)
+    _state.update { cur ->
+        cur.copy(
+            chat = cur.chat.copy(
+                ttsSpeedLabel = label,
+                statusAnnouncement = "Speech speed $label",
+            )
+        )
+    }
+}
+
+internal fun VaultLensWorkspaceViewModel.onIncomingSharedTextImpl(text: String, openChats: Boolean = true) {
+    val clean = text.trim()
+    if (clean.isEmpty()) return
+    recordUserActivity()
+    val cur = _state.value
+    if (cur.vault.isUnlocked) {
+        draftTaintedByVault = true
+    }
+    val combinedDraft = if (cur.chat.draftText.isBlank()) {
+        clean
+    } else {
+        "${cur.chat.draftText.trimEnd()}\n\n$clean"
+    }
+    _state.value = cur.copy(
+        currentDestination = if (openChats) TopLevelDestination.CHATS else cur.currentDestination,
+        showSyncHub = false,
+        showInspector = false,
+        noteEditor = null,
+        chat = cur.chat.copy(
+            draftText = combinedDraft,
+            statusAnnouncement = "Shared content ready in chat draft.",
+        ),
+    )
+}
+
+internal fun VaultLensWorkspaceViewModel.onIncomingProcessTextImpl(selectedText: String) {
+    val clean = selectedText.trim()
+    if (clean.isEmpty()) return
+    recordUserActivity()
+    val cur = _state.value
+    if (cur.vault.isUnlocked) {
+        draftTaintedByVault = true
+    }
+    _state.value = cur.copy(
+        currentDestination = TopLevelDestination.CHATS,
+        showSyncHub = false,
+        showInspector = false,
+        noteEditor = null,
+        chat = cur.chat.copy(
+            draftText = "Explain / analyze:\n$clean",
+            statusAnnouncement = "Selected text ready to analyze.",
+        ),
+    )
+}
+
+internal fun VaultLensWorkspaceViewModel.onOpenShortcutImpl(shortcutId: String) {
+    recordUserActivity()
+    when (shortcutId.trim().lowercase()) {
+        "ask_local" -> onQuickActionAskLocalImpl()
+        "new_note" -> onOpenNewNoteEditorImpl()
+        "vault" -> selectDestination(TopLevelDestination.VAULT)
+    }
+}
+
 

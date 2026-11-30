@@ -1176,6 +1176,7 @@ internal fun VaultLensWorkspaceViewModel.onDeleteAllLocalDataImpl() {
         settings = _state.value.settings.copy(isBusy = true)
     )
     wipeGeneration.incrementAndGet()
+    disableProtectedLocalAiAccess()
     if (_state.value.chat.isDictating || dictationActive || dictationAwaitingFinal) {
         cancelActiveDictation()
     }
@@ -1188,6 +1189,8 @@ internal fun VaultLensWorkspaceViewModel.onDeleteAllLocalDataImpl() {
             container.writerLock.withProfileWriteLock(container.profileId) {
                 container.db.clearAllTables()
             }
+            runCatching { java.io.File(container.appContext.filesDir, "vaultlens_blobs").deleteRecursively() }
+            runCatching { java.io.File(container.appContext.cacheDir, "camera_captures").deleteRecursively() }
             container.ftsIndex.ensureTables()
             container.deviceOnlyStore.setDeviceOnlyEnabled(true, container.epochStore, container.profileId)
             container.googleAuthAdapter.restorePersistedSession()
@@ -1216,8 +1219,18 @@ internal fun VaultLensWorkspaceViewModel.onDeleteAllLocalDataImpl() {
         pendingLocalFallbackTurnIds.clear()
         pendingConsentHasUserTurnInTranscript = false
         clearScopedMetadata()
+        pendingImageInputs.clear()
         pendingImageInput = null
         pendingCloudImageInput = null
+        pendingConsentThumbnails = emptyList()
+        pendingConsentLabels = emptyList()
+        pendingCsvExportPayload = null
+        pendingCsvRequiresUnlockedVault = false
+        pendingVaultBackupPayload = null
+        threadSearchJob?.cancel()
+        threadSearchJob = null
+        threadSearchQuery = ""
+        unfilteredThreadsSnapshot = null
         lastTurnRequest = null
         lastTurnScopedRecordId = null
         activeChatRunKey = null
@@ -1246,6 +1259,7 @@ internal fun VaultLensWorkspaceViewModel.onDeleteAllLocalDataImpl() {
                     isDictating = false,
                     scopedContext = null,
                     pendingAttachments = emptyList(),
+                    isVaultInitialized = false,
                 ),
                 isVaultUnlocked = false,
             ),

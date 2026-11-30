@@ -583,11 +583,11 @@ fun HybridChatScreen(
             listPane = {
             AnimatedPane {
                 var threadQuery by remember { mutableStateOf("") }
-                val visibleThreads = remember(state.threads, state.isVaultUnlocked, threadQuery) {
+                val visibleThreads = remember(state.threads, state.isVaultUnlocked, threadQuery, onThreadSearchQueryChange) {
                     val q = threadQuery.trim().lowercase()
                     state.threads.filter { thread ->
                         (!thread.isVault || state.isVaultUnlocked) &&
-                            (q.isEmpty() || thread.title.lowercase().contains(q))
+                            (q.isEmpty() || onThreadSearchQueryChange != null || thread.title.lowercase().contains(q))
                     }
                 }
                 val groupedThreads = remember(visibleThreads) {

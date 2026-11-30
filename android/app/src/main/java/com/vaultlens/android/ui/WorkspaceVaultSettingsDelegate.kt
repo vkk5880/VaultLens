@@ -197,6 +197,20 @@ internal fun VaultLensWorkspaceViewModel.onCreateVaultSecretImpl(label: String, 
                     )
                 )
                 sealAndStoreVaultPackage(access, pkg)
+                if (localAiProtectedAccessEnabled) {
+                    container.vaultRamIndex.indexRecord(
+                        access = access,
+                        policyEpoch = epoch,
+                        recordId = secretId,
+                        revision = 1L,
+                        policyVersion = 1L,
+                        kind = RecordKind.SECRET,
+                        title = cleanLabel.take(120),
+                        body = secretValue,
+                        isSecret = true,
+                        allowProtectedSecrets = true,
+                    )
+                }
             }
         }
         saveResult.onFailure { err ->
@@ -424,10 +438,24 @@ internal fun VaultLensWorkspaceViewModel.onMoveToVaultImpl(recordId: String) {
 internal fun VaultLensWorkspaceViewModel.onRevealVaultSecretImpl(secretId: String) {
     recordUserActivity()
     if (!_state.value.vault.isUnlocked) return
-    val plaintext = decryptedVaultSecretsById[secretId] ?: return
     secretRevealJob?.cancel()
     container.vaultLockCoordinator.setSecretRevealed(true)
     secretRevealJob = viewModelScope.launch {
+        val epoch = container.epochStore.epoch.value
+        val access = container.vaultSession.currentAccess(epoch)
+        val plaintext = decryptedVaultSecretsById[secretId] ?: withContext(Dispatchers.IO) {
+            if (access == null || !container.vaultSession.isCurrent(access, epoch)) return@withContext null
+            val env = container.db.vaultEnvelopeDao().getById(container.profileId, secretId) ?: return@withContext null
+            val opened = runCatching {
+                VaultPackageCodec.openPackage(access, env.id, env.revision, env.ciphertext)
+            }.getOrNull() ?: return@withContext null
+            if (opened.value.metadata.kind == RecordKind.SECRET) opened.value.text else null
+        }
+        if (plaintext == null) {
+            container.vaultLockCoordinator.setSecretRevealed(false)
+            return@launch
+        }
+        decryptedVaultSecretsById[secretId] = plaintext
         for (remaining in 15 downTo 1) {
             if (!_state.value.vault.isUnlocked) break
             _state.value = _state.value.copy(
@@ -450,6 +478,7 @@ internal fun VaultLensWorkspaceViewModel.onRevealVaultSecretImpl(secretId: Strin
 internal fun VaultLensWorkspaceViewModel.onHideVaultSecretImpl(secretId: String) {
     secretRevealJob?.cancel()
     secretRevealJob = null
+    decryptedVaultSecretsById.remove(secretId)
     container.vaultLockCoordinator.setSecretRevealed(false)
     _state.value = _state.value.copy(
         vault = _state.value.vault.copy(
@@ -500,6 +529,7 @@ internal fun VaultLensWorkspaceViewModel.onUnlockVaultWithPassphraseImpl(passphr
             vaultLockFailures = 0
             _state.update { cur ->
                 val updated = cur.copy(
+                    chat = cur.chat.copy(isVaultInitialized = true),
                     vault = cur.vault.copy(
                         isBusy = false,
                         isVaultInitialized = true,
@@ -760,6 +790,7 @@ internal fun VaultLensWorkspaceViewModel.onCompleteEnableBiometricImpl(cipher: C
 }
 
 internal fun VaultLensWorkspaceViewModel.onLockVaultNowImpl() {
+    disableProtectedLocalAiAccess()
     val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
         container.vaultLockCoordinator.lockAndBump(LockReason.MANUAL)
     }
@@ -1380,7 +1411,20 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshKnowledgeAndVault() {
                     }.getOrNull()
                     if (opened != null) {
                         if (opened.value.metadata.kind == RecordKind.SECRET) {
-                            newDecryptedSecrets[env.id] = opened.value.text
+                            if (localAiProtectedAccessEnabled && opened.value.metadata.state == RecordState.ACTIVE) {
+                                container.vaultRamIndex.indexRecord(
+                                    access = access,
+                                    policyEpoch = epoch,
+                                    recordId = env.id,
+                                    revision = env.revision,
+                                    policyVersion = opened.value.metadata.policy.version,
+                                    kind = RecordKind.SECRET,
+                                    title = opened.value.title,
+                                    body = opened.value.text,
+                                    isSecret = true,
+                                    allowProtectedSecrets = true,
+                                )
+                            }
                             val existing = existingSecretsSnapshot.firstOrNull { it.secretId == env.id }
                             vaultSecrets += VaultSecretItemUi(
                                 secretId = env.id,
@@ -1400,6 +1444,8 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshKnowledgeAndVault() {
                                     kind = opened.value.metadata.kind,
                                     title = opened.value.title,
                                     body = opened.value.text,
+                                    isSecret = false,
+                                    allowProtectedSecrets = localAiProtectedAccessEnabled,
                                 )
                                 if (opened.value.metadata.kind == RecordKind.DATASET) {
                                     registerDatasetBindingFromCsvText(
@@ -1457,10 +1503,12 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshKnowledgeAndVault() {
         }
     } ?: return
 
-    decryptedVaultSecretsById.clear()
+    val activeSecretIds = loaded.vaultSecrets.mapTo(HashSet()) { it.secretId }
+    decryptedVaultSecretsById.keys.retainAll(activeSecretIds)
     if (access != null) {
-        decryptedVaultSecretsById.putAll(loaded.decryptedSecrets)
         vaultSourceIdsSeen.addAll(loaded.vaultSources.map { it.sourceId })
+    } else {
+        decryptedVaultSecretsById.clear()
     }
 
     allKnowledgeSources = loaded.normalSources + loaded.vaultSources
@@ -1471,6 +1519,7 @@ internal suspend fun VaultLensWorkspaceViewModel.refreshKnowledgeAndVault() {
             }
         }
         val updated = cur.copy(
+            chat = cur.chat.copy(isVaultInitialized = loaded.isVaultInitialized),
             knowledge = cur.knowledge.copy(
                 hasAnyCorpus = allKnowledgeSources.isNotEmpty(),
                 selectedSource = updatedSelected,
@@ -1623,6 +1672,19 @@ internal fun VaultLensWorkspaceViewModel.applyNanoState(nano: NanoReadinessState
 internal fun VaultLensWorkspaceViewModel.onToggleGroundingSettingImpl(enabled: Boolean) {
     recordUserActivity()
     container.groundedCloudAdapter.groundingGateEnabled = enabled
+    viewModelScope.launch(Dispatchers.IO) {
+        runCatching {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                container.db.settingDao().upsert(
+                    SettingEntity(
+                        key = GROUNDING_GATE_KEY,
+                        valueType = "boolean",
+                        booleanValue = enabled,
+                    )
+                )
+            }
+        }
+    }
     refreshPrivacyHeaders(
         status = if (enabled) {
             "Google Search grounding enabled."
@@ -1635,6 +1697,19 @@ internal fun VaultLensWorkspaceViewModel.onToggleGroundingSettingImpl(enabled: B
 internal fun VaultLensWorkspaceViewModel.onToggleUrlContextSettingImpl(enabled: Boolean) {
     recordUserActivity()
     container.groundedCloudAdapter.urlContextGateEnabled = enabled
+    viewModelScope.launch(Dispatchers.IO) {
+        runCatching {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                container.db.settingDao().upsert(
+                    SettingEntity(
+                        key = URL_CONTEXT_GATE_KEY,
+                        valueType = "boolean",
+                        booleanValue = enabled,
+                    )
+                )
+            }
+        }
+    }
     refreshPrivacyHeaders(
         status = if (enabled) {
             "URL Context grounding enabled."
@@ -1647,6 +1722,19 @@ internal fun VaultLensWorkspaceViewModel.onToggleUrlContextSettingImpl(enabled: 
 internal fun VaultLensWorkspaceViewModel.onToggleLiveVoiceSettingImpl(enabled: Boolean) {
     recordUserActivity()
     container.liveVoiceSessionController.liveGateEnabled = enabled
+    viewModelScope.launch(Dispatchers.IO) {
+        runCatching {
+            container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                container.db.settingDao().upsert(
+                    SettingEntity(
+                        key = LIVE_GATE_KEY,
+                        valueType = "boolean",
+                        booleanValue = enabled,
+                    )
+                )
+            }
+        }
+    }
     if (!enabled && container.liveVoiceSessionController.state.value in setOf(
             LiveSessionState.CONSENT,
             LiveSessionState.CONNECTING,
@@ -1664,6 +1752,211 @@ internal fun VaultLensWorkspaceViewModel.onToggleLiveVoiceSettingImpl(enabled: B
             "Gemini Live Voice disabled."
         },
     )
+}
+
+internal fun VaultLensWorkspaceViewModel.onToggleProtectedLocalAiImpl() {
+    recordUserActivity()
+    if (localAiProtectedAccessEnabled) {
+        disableProtectedLocalAiAccess()
+    } else {
+        _state.update { cur ->
+            cur.copy(
+                chat = cur.chat.copy(
+                    showProtectedAiPasswordPrompt = true,
+                    protectedAiPasswordError = null,
+                )
+            )
+        }
+    }
+}
+
+internal fun VaultLensWorkspaceViewModel.onDismissProtectedLocalAiPromptImpl() {
+    _state.update { cur ->
+        cur.copy(
+            chat = cur.chat.copy(
+                showProtectedAiPasswordPrompt = false,
+                protectedAiPasswordError = null,
+            )
+        )
+    }
+}
+
+internal fun VaultLensWorkspaceViewModel.disableProtectedLocalAiAccessImpl() {
+    val wasEnabled = localAiProtectedAccessEnabled
+    localAiProtectedExpiryJob?.cancel()
+    localAiProtectedExpiryJob = null
+    localAiProtectedAccessEnabled = false
+    localAiProtectedExpiresLabel = null
+    container.toolRegistry.allowProtectedForLocalAi = false
+    container.vaultRamIndex.purgeSecrets()
+    _state.update { cur ->
+        cur.copy(
+            chat = cur.chat.copy(
+                localAiProtectedAccessEnabled = false,
+                localAiProtectedExpiresLabel = null,
+                showProtectedAiPasswordPrompt = false,
+                protectedAiPasswordError = null,
+                statusAnnouncement = if (wasEnabled) "Protected Local AI access disabled." else cur.chat.statusAnnouncement,
+            ),
+            vault = cur.vault.copy(
+                localAiProtectedAccessEnabled = false,
+                localAiProtectedExpiresLabel = null,
+            ),
+        )
+    }
+}
+
+internal fun VaultLensWorkspaceViewModel.onConfirmProtectedLocalAiPasswordImpl(
+    passphrase: String,
+    durationMinutes: Int,
+) {
+    recordUserActivity()
+    if (passphrase.isBlank()) {
+        _state.update { cur ->
+            cur.copy(
+                chat = cur.chat.copy(
+                    protectedAiPasswordError = "Password is required.",
+                ),
+                vault = cur.vault.copy(
+                    errorMessage = "Password is required.",
+                ),
+            )
+        }
+        return
+    }
+    viewModelScope.launch {
+        _state.update { cur ->
+            cur.copy(
+                chat = cur.chat.copy(protectedAiPasswordError = null),
+                vault = cur.vault.copy(isBusy = true, errorMessage = null),
+            )
+        }
+        try {
+            manualVaultLockJob?.join()
+            val epoch = container.epochStore.epoch.value
+            withContext(Dispatchers.IO) {
+                val existingJson = container.db.settingDao().get(VAULT_ENVELOPE_KEY)?.stringValue
+                if (existingJson == null) {
+                    val created = KeyEnvelopeService.createKeyEnvelope(passphrase, container.namespace)
+                    container.writerLock.withProfileTransaction(container.db, container.profileId) {
+                        container.db.settingDao().upsert(
+                            SettingEntity(
+                                key = VAULT_ENVELOPE_KEY,
+                                valueType = "string",
+                                stringValue = json.encodeToString(created),
+                            )
+                        )
+                    }
+                    container.vaultSession.unlock(
+                        profileId = container.profileId,
+                        password = passphrase,
+                        envelope = created,
+                        policyEpoch = epoch,
+                    )
+                } else {
+                    val envelope = json.decodeFromString(KeyEnvelope.serializer(), existingJson)
+                    val alreadyUnlocked = container.vaultSession.isUnlocked.value &&
+                        container.vaultSession.currentAccess(epoch) != null
+                    if (alreadyUnlocked) {
+                        val verifiedDek = KeyEnvelopeService.unlockReadOnlyKey(
+                            password = passphrase,
+                            envelope = envelope,
+                            namespace = envelope.namespace,
+                            keyId = envelope.keyId,
+                        )
+                        runCatching { verifiedDek.key.destroy() }
+                    } else {
+                        container.vaultSession.unlock(
+                            profileId = container.profileId,
+                            password = passphrase,
+                            envelope = envelope,
+                            policyEpoch = epoch,
+                        )
+                    }
+                }
+            }
+
+            val currentEpoch = container.epochStore.epoch.value
+            val access = container.vaultSession.currentAccess(currentEpoch)
+                ?: throw CryptoPolicyException("POLICY_DENIED")
+
+            localAiProtectedAccessEnabled = true
+            container.toolRegistry.allowProtectedForLocalAi = true
+            localAiProtectedExpiryJob?.cancel()
+            val expiresLabel = if (durationMinutes > 0) {
+                "${durationMinutes}m"
+            } else {
+                "Session"
+            }
+            localAiProtectedExpiresLabel = expiresLabel
+            localAiProtectedExpiryJob = if (durationMinutes > 0) {
+                viewModelScope.launch {
+                    delay(durationMinutes * 60_000L)
+                    disableProtectedLocalAiAccess()
+                }
+            } else {
+                null
+            }
+
+            withContext(Dispatchers.IO) {
+                val vaultRows = container.db.vaultEnvelopeDao().listByProfile(container.profileId)
+                for (env in vaultRows) {
+                    val opened = runCatching {
+                        VaultPackageCodec.openPackage(access, env.id, env.revision, env.ciphertext)
+                    }.getOrNull() ?: continue
+                    if (opened.value.metadata.state != RecordState.ACTIVE) continue
+                    container.vaultRamIndex.indexRecord(
+                        access = access,
+                        policyEpoch = currentEpoch,
+                        recordId = env.id,
+                        revision = env.revision,
+                        policyVersion = opened.value.metadata.policy.version,
+                        kind = opened.value.metadata.kind,
+                        title = opened.value.title,
+                        body = opened.value.text,
+                        isSecret = opened.value.metadata.kind == RecordKind.SECRET,
+                        allowProtectedSecrets = true,
+                    )
+                }
+            }
+
+            _state.update { cur ->
+                val updated = cur.copy(
+                    chat = cur.chat.copy(
+                        localAiProtectedAccessEnabled = true,
+                        localAiProtectedExpiresLabel = expiresLabel,
+                        showProtectedAiPasswordPrompt = false,
+                        protectedAiPasswordError = null,
+                        isVaultInitialized = true,
+                        statusAnnouncement = "Protected Local AI access enabled ($expiresLabel).",
+                    ),
+                    vault = cur.vault.copy(
+                        isBusy = false,
+                        isVaultInitialized = true,
+                        errorMessage = null,
+                        localAiProtectedAccessEnabled = true,
+                        localAiProtectedExpiresLabel = expiresLabel,
+                    ),
+                )
+                updated.copy(firstTimeSetup = syncFirstTimeSetupState(updated))
+            }
+            refreshKnowledgeAndVault()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            val errMsg = "Incorrect password — please try again."
+            _state.update { cur ->
+                cur.copy(
+                    chat = cur.chat.copy(
+                        protectedAiPasswordError = errMsg,
+                    ),
+                    vault = cur.vault.copy(
+                        isBusy = false,
+                        errorMessage = errMsg,
+                    ),
+                )
+            }
+        }
+    }
 }
 
 internal fun VaultLensWorkspaceViewModel.buildSpeechGateReason(speechReady: Boolean): String = if (speechReady) {

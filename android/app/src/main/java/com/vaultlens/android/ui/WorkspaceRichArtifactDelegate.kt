@@ -1943,8 +1943,14 @@ internal suspend fun VaultLensWorkspaceViewModel.resolveAutoRichTurnData(
         }
     }
 
+    val effectiveAllowProtectedSecrets = retrievalScope == RetrievalScope.LOCAL_READ && localAiProtectedAccessEnabled
     if (scopedRecordId != null && scopedRecordId !in hitsByRecordId) {
-        loadCanonicalEvidenceForRecord(scopedRecordId, activeEpoch, effectiveVaultAccess)?.let { ev ->
+        loadCanonicalEvidenceForRecord(
+            recordId = scopedRecordId,
+            activeEpoch = activeEpoch,
+            vaultAccess = effectiveVaultAccess,
+            allowProtectedSecrets = effectiveAllowProtectedSecrets,
+        )?.let { ev ->
             if (isScopeAllowed(ev)) {
                 val h = mergedEvTable.register(ev)
                 mergedEvTable.resolve(h, container.profileId, activeEpoch)?.let { reg ->
@@ -1962,6 +1968,7 @@ internal suspend fun VaultLensWorkspaceViewModel.resolveAutoRichTurnData(
             vaultAccess = effectiveVaultAccess,
             retrievalScope = retrievalScope,
             limit = 5,
+            allowProtectedSecrets = effectiveAllowProtectedSecrets,
         )
         for (ev in searched) {
             if (ev.recordId !in hitsByRecordId && isScopeAllowed(ev)) {
@@ -1984,7 +1991,12 @@ internal suspend fun VaultLensWorkspaceViewModel.resolveAutoRichTurnData(
     var noteIdx = 0
     for ((recordId, evHandle) in handleByRecordId) {
         if (blocks.size >= RichProposalCaps.MAX_BLOCKS_PER_TURN) break
-        val loaded = loadCanonicalRecordTextAndKind(recordId, activeEpoch, effectiveVaultAccess) ?: continue
+        val loaded = loadCanonicalRecordTextAndKind(
+            recordId = recordId,
+            activeEpoch = activeEpoch,
+            vaultAccess = effectiveVaultAccess,
+            allowProtectedSecrets = effectiveAllowProtectedSecrets,
+        ) ?: continue
         val (title, kind, revision, tier, rawText) = loaded
         val safeTitle = sanitizeProposalLabel(title, fallback = "Record")
 

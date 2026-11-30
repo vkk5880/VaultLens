@@ -359,6 +359,11 @@ internal data class LoadedInitData(
     val persistedThreads: List<ChatThreadEntity>,
     val firstTurns: List<ChatTurnUi>,
     val reboundFirstBlocks: Map<String, List<RichArtifactBlockUi>> = emptyMap(),
+    val selectedCloudModelId: String? = null,
+    val groundingGateEnabled: Boolean? = null,
+    val urlContextGateEnabled: Boolean? = null,
+    val liveGateEnabled: Boolean? = null,
+    val thinkingMode: String = "AUTO",
 )
 
 internal val FIXED_MILLIS_INSTANT_FORMATTER: DateTimeFormatter =
@@ -372,6 +377,11 @@ internal const val APPEARANCE_MODE_KEY = "ui:appearance_mode"
 internal const val REDUCED_MOTION_KEY = "ui:reduced_motion"
 internal const val ONBOARDING_COMPLETED_KEY = "ui:onboarding_completed"
 internal const val VAULT_TIMEOUT_MINUTES_KEY = "vault:timeout_minutes"
+internal const val SELECTED_CLOUD_MODEL_KEY = "ai:selected_cloud_model"
+internal const val GROUNDING_GATE_KEY = "ai:grounding_gate_enabled"
+internal const val URL_CONTEXT_GATE_KEY = "ai:url_context_gate_enabled"
+internal const val LIVE_GATE_KEY = "ai:live_gate_enabled"
+internal const val THINKING_MODE_KEY = "ai:thinking_mode"
 internal val VALID_VAULT_TIMEOUTS = setOf(1, 5, 15)
 internal const val NANO_UNAVAILABLE_SEND_DISABLED_REASON =
     "Gemini Nano 4 is unavailable on this device — tap 'Device Only Shield' at top to switch to Hybrid Online."

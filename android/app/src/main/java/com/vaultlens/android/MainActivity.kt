@@ -3,15 +3,16 @@ package com.vaultlens.android
 import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -102,8 +103,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
+import java.io.File
 import javax.crypto.Cipher
 
 /**
@@ -145,6 +145,98 @@ class MainActivity : FragmentActivity() {
         setContent {
             val state by viewModel.state.collectAsStateWithLifecycle()
             VaultLensRootContent(state = state, viewModel = viewModel)
+        }
+
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(incoming: Intent?) {
+        if (incoming == null) return
+        when (incoming.action) {
+            Intent.ACTION_VIEW -> {
+                val data = incoming.data ?: return
+                if (data.scheme == "vaultlens" && data.host == "shortcut") {
+                    viewModel.onOpenShortcut(data.lastPathSegment.orEmpty())
+                }
+            }
+            Intent.ACTION_PROCESS_TEXT -> {
+                val selectedText = incoming.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty()
+                if (selectedText.isNotBlank()) {
+                    viewModel.onIncomingProcessText(selectedText)
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val sharedText = incoming.getStringExtra(Intent.EXTRA_TEXT)
+                    ?: incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                if (!sharedText.isNullOrBlank()) {
+                    viewModel.onIncomingSharedText(sharedText, openChats = true)
+                }
+                val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    incoming.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    incoming.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (streamUri != null) {
+                    ingestSharedUris(listOf(streamUri))
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    incoming.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    incoming.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (!uris.isNullOrEmpty()) {
+                    ingestSharedUris(uris)
+                }
+            }
+        }
+    }
+
+    private fun ingestSharedUris(uris: List<Uri>) {
+        val reader = BoundedAttachmentReader(ContentResolverAttachmentStreamOpener(contentResolver))
+        lifecycleScope.launch {
+            uris.forEachIndexed { index, uri ->
+                val claimedMime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
+                if (claimedMime.startsWith("image/", ignoreCase = true)) {
+                    when (val outcome = reader.read(uri, decodeImageBounds = true)) {
+                        is BoundedReadOutcome.Success -> {
+                            viewModel.onAttachImage(
+                                filename = outcome.displayName,
+                                mime = outcome.mimeType,
+                                bytes = outcome.bytes,
+                                width = outcome.imageWidth ?: 0,
+                                height = outcome.imageHeight ?: 0,
+                                thumbnailBytes = outcome.thumbnailBytes,
+                                append = index > 0,
+                            )
+                        }
+                        else -> Unit
+                    }
+                } else {
+                    when (val outcome = reader.read(uri, markIndexingOnSuccess = true)) {
+                        is BoundedReadOutcome.Success -> {
+                            viewModel.onImportDocument(
+                                filename = outcome.displayName,
+                                mime = outcome.mimeType,
+                                bytes = outcome.bytes,
+                                attachToChatScope = true,
+                            )
+                        }
+                        else -> Unit
+                    }
+                }
+            }
         }
     }
 
@@ -291,70 +383,16 @@ private fun VaultLensRootContent(
         }
     }
 
+    var pendingCameraCaptureUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraCaptureFile by remember { mutableStateOf<File?>(null) }
+
     val pickPhotoLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri != null) {
+        contract = ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
             activeImportJob?.cancel()
             activeImportJob = coroutineScope.launch {
-                when (val outcome = attachmentReader.read(uri, decodeImageBounds = true)) {
-                    is BoundedReadOutcome.Success -> {
-                        viewModel.onAttachImage(
-                            filename = outcome.displayName,
-                            mime = outcome.mimeType,
-                            bytes = outcome.bytes,
-                            width = outcome.imageWidth ?: 0,
-                            height = outcome.imageHeight ?: 0,
-                        )
-                    }
-                    is BoundedReadOutcome.QuotaExceeded,
-                    is BoundedReadOutcome.InvalidInput,
-                    is BoundedReadOutcome.Cancelled,
-                    is BoundedReadOutcome.IoFailure -> Unit
-                }
-            }
-        }
-    }
-
-    val takeCameraPictureLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicturePreview(),
-    ) { bitmap: Bitmap? ->
-        if (bitmap != null) {
-            activeImportJob?.cancel()
-            activeImportJob = coroutineScope.launch {
-                val bytes = withContext(Dispatchers.Default) {
-                    ByteArrayOutputStream().use { out ->
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                        out.toByteArray()
-                    }
-                }
-                viewModel.onAttachImage(
-                    filename = "camera_${System.currentTimeMillis()}.png",
-                    mime = "image/png",
-                    bytes = bytes,
-                    width = bitmap.width,
-                    height = bitmap.height,
-                )
-            }
-        }
-    }
-
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            runCatching { takeCameraPictureLauncher.launch(null) }
-        }
-    }
-
-    val pickChatDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            activeImportJob?.cancel()
-            activeImportJob = coroutineScope.launch {
-                val claimedMime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
-                if (claimedMime.startsWith("image/", ignoreCase = true)) {
+                uris.forEachIndexed { index, uri ->
                     when (val outcome = attachmentReader.read(uri, decodeImageBounds = true)) {
                         is BoundedReadOutcome.Success -> {
                             viewModel.onAttachImage(
@@ -363,6 +401,8 @@ private fun VaultLensRootContent(
                                 bytes = outcome.bytes,
                                 width = outcome.imageWidth ?: 0,
                                 height = outcome.imageHeight ?: 0,
+                                thumbnailBytes = outcome.thumbnailBytes,
+                                append = index > 0,
                             )
                         }
                         is BoundedReadOutcome.QuotaExceeded,
@@ -370,30 +410,116 @@ private fun VaultLensRootContent(
                         is BoundedReadOutcome.Cancelled,
                         is BoundedReadOutcome.IoFailure -> Unit
                     }
-                } else {
-                    when (val outcome = attachmentReader.read(uri, markIndexingOnSuccess = true)) {
+                }
+            }
+        }
+    }
+
+    val takeCameraPictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture(),
+    ) { saved ->
+        val captureUri = pendingCameraCaptureUri
+        val captureFile = pendingCameraCaptureFile
+        pendingCameraCaptureUri = null
+        pendingCameraCaptureFile = null
+        if (saved && captureUri != null) {
+            activeImportJob?.cancel()
+            activeImportJob = coroutineScope.launch {
+                try {
+                    when (val outcome = attachmentReader.read(captureUri, decodeImageBounds = true)) {
                         is BoundedReadOutcome.Success -> {
-                            viewModel.onImportDocument(
+                            viewModel.onAttachImage(
                                 filename = outcome.displayName,
                                 mime = outcome.mimeType,
                                 bytes = outcome.bytes,
-                                attachToChatScope = true,
-                                onComplete = { ok ->
-                                    if (ok) {
-                                        attachmentReader.markReady()
-                                    } else {
-                                        attachmentReader.markFailed(
-                                            viewModel.state.value.chat.statusAnnouncement
-                                                .ifBlank { "Unable to import attachment." },
-                                        )
-                                    }
-                                },
+                                width = outcome.imageWidth ?: 0,
+                                height = outcome.imageHeight ?: 0,
+                                thumbnailBytes = outcome.thumbnailBytes,
+                                append = true,
                             )
                         }
                         is BoundedReadOutcome.QuotaExceeded,
                         is BoundedReadOutcome.InvalidInput,
                         is BoundedReadOutcome.Cancelled,
                         is BoundedReadOutcome.IoFailure -> Unit
+                    }
+                } finally {
+                    runCatching { captureFile?.delete() }
+                }
+            }
+        } else {
+            runCatching { captureFile?.delete() }
+        }
+    }
+
+    fun launchFullResCamera() {
+        runCatching {
+            val (uri, file) = attachmentReader.createTempCameraCaptureUri(context)
+            pendingCameraCaptureUri = uri
+            pendingCameraCaptureFile = file
+            takeCameraPictureLauncher.launch(uri)
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            launchFullResCamera()
+        }
+    }
+
+    val pickChatDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            activeImportJob?.cancel()
+            activeImportJob = coroutineScope.launch {
+                uris.forEachIndexed { index, uri ->
+                    val claimedMime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
+                    if (claimedMime.startsWith("image/", ignoreCase = true)) {
+                        when (val outcome = attachmentReader.read(uri, decodeImageBounds = true)) {
+                            is BoundedReadOutcome.Success -> {
+                                viewModel.onAttachImage(
+                                    filename = outcome.displayName,
+                                    mime = outcome.mimeType,
+                                    bytes = outcome.bytes,
+                                    width = outcome.imageWidth ?: 0,
+                                    height = outcome.imageHeight ?: 0,
+                                    thumbnailBytes = outcome.thumbnailBytes,
+                                    append = index > 0,
+                                )
+                            }
+                            is BoundedReadOutcome.QuotaExceeded,
+                            is BoundedReadOutcome.InvalidInput,
+                            is BoundedReadOutcome.Cancelled,
+                            is BoundedReadOutcome.IoFailure -> Unit
+                        }
+                    } else {
+                        when (val outcome = attachmentReader.read(uri, markIndexingOnSuccess = true)) {
+                            is BoundedReadOutcome.Success -> {
+                                viewModel.onImportDocument(
+                                    filename = outcome.displayName,
+                                    mime = outcome.mimeType,
+                                    bytes = outcome.bytes,
+                                    attachToChatScope = true,
+                                    onComplete = { ok ->
+                                        if (ok) {
+                                            attachmentReader.markReady()
+                                        } else {
+                                            attachmentReader.markFailed(
+                                                viewModel.state.value.chat.statusAnnouncement
+                                                    .ifBlank { "Unable to import attachment." },
+                                            )
+                                        }
+                                    },
+                                )
+                            }
+                            is BoundedReadOutcome.QuotaExceeded,
+                            is BoundedReadOutcome.InvalidInput,
+                            is BoundedReadOutcome.Cancelled,
+                            is BoundedReadOutcome.IoFailure -> Unit
+                        }
                     }
                 }
             }
@@ -949,7 +1075,7 @@ private fun VaultLensRootContent(
                                                 ) {
                                                     cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                                 } else {
-                                                    runCatching { takeCameraPictureLauncher.launch(null) }
+                                                    launchFullResCamera()
                                                 }
                                             },
                                             onToggleAttachmentScanMode = viewModel::onToggleAttachmentScanMode,
@@ -965,6 +1091,13 @@ private fun VaultLensRootContent(
                                                     liveVoiceAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                                 }
                                             },
+                                            onToggleProtectedLocalAi = viewModel::onToggleProtectedLocalAi,
+                                            onConfirmProtectedLocalAiPassword = viewModel::onConfirmProtectedLocalAiPassword,
+                                            onDismissProtectedLocalAiPrompt = viewModel::onDismissProtectedLocalAiPrompt,
+                                            onTogglePinThread = viewModel::onTogglePinThread,
+                                            onThreadSearchQueryChange = viewModel::onThreadSearchQueryChange,
+                                            onSelectThinkingMode = viewModel::onSelectThinkingMode,
+                                            onCycleTtsSpeed = viewModel::onCycleTtsSpeed,
                                         )
                                     }
                                 },
@@ -1064,6 +1197,19 @@ private fun VaultLensRootContent(
                                 onCreateVaultNote = viewModel::onCreateVaultNote,
                                 onOpenVaultPackage = viewModel::onOpenVaultPackage,
                                 onDeleteVaultItem = viewModel::onDeleteVaultItem,
+                                onEnableProtectedLocalAi = viewModel::onConfirmProtectedLocalAiPassword,
+                                onDisableProtectedLocalAi = viewModel::onToggleProtectedLocalAi,
+                                onCopySecretValue = { secretValue ->
+                                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                    val clip = ClipData.newPlainText("VaultLens Secret", secretValue).apply {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            description.extras = PersistableBundle().apply {
+                                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                            }
+                                        }
+                                    }
+                                    clipboard?.setPrimaryClip(clip)
+                                },
                             )
                         }
                         TopLevelDestination.SETTINGS -> {

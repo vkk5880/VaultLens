@@ -151,7 +151,10 @@ class SyncEngine(
             )
         }
         val rows = outbox.listPendingAndUncertain(profileId)
-            .filterNot { respectBackoff && it.retryAtMs > nowMs }
+            .filterNot {
+                val retryAtMs = it.retryAtMs
+                respectBackoff && retryAtMs != null && retryAtMs > nowMs
+            }
             .withIndex()
             .sortedWith(
                 compareBy<IndexedValue<com.vaultlens.core.storage.OutboxEntity>>(
