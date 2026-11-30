@@ -189,6 +189,7 @@ export function ChatSidebar({
     <>
       <nav
         aria-label="Chat history"
+        data-chat-count={chats.length}
         className={className ? `vl-chat-history ${className}` : 'vl-chat-history'}
       >
         {chats.length === 0 ? (
@@ -247,7 +248,11 @@ export function ChatSidebar({
                     }
 
                     return (
-                      <li key={record.metadata.id} className="vl-chat-history__entry">
+                      <li
+                        key={record.metadata.id}
+                        className="vl-chat-history__entry"
+                        data-chat-id={record.metadata.id}
+                      >
                         <div className="vl-chat-history__row">
                           <button
                             type="button"

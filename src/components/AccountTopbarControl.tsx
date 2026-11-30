@@ -22,6 +22,8 @@ export interface ResolvedAccountIdentity {
 export interface AccountTopbarControlProps {
   workspace?: LocalWorkspace | null | undefined;
   onOpenAccountSettings?: (() => void) | undefined;
+  variant?: 'topbar' | 'sidebar' | undefined;
+  collapsed?: boolean | undefined;
   className?: string | undefined;
 }
 
@@ -102,14 +104,38 @@ export function resolveAccountIdentity(
   };
 }
 
+function isSignInCancellation(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string') {
+    if (
+      error.code === 'auth/popup-closed-by-user' ||
+      error.code === 'auth/cancelled-popup-request' ||
+      error.code === 'auth/user-cancelled'
+    ) {
+      return true;
+    }
+  }
+  if (error instanceof Error) {
+    if (
+      error.name === 'AbortError' ||
+      error.message === 'CANCELLED' ||
+      error.message.includes('auth/popup-closed-by-user') ||
+      error.message.includes('auth/cancelled-popup-request') ||
+      error.message.includes('auth/user-cancelled')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function mapSignInErrorMessage(error: unknown): AccountControlNotice {
-  const code = error instanceof Error ? error.message : '';
-  if (code === 'CANCELLED') {
+  if (isSignInCancellation(error)) {
     return {
       tone: 'info',
       message: 'Sign-in cancelled. Device Only remains active.',
     };
   }
+  const code = error instanceof Error ? error.message : '';
   if (code === 'BUSY') {
     return {
       tone: 'warning',
@@ -131,6 +157,8 @@ function mapSignInErrorMessage(error: unknown): AccountControlNotice {
 export function AccountTopbarControl({
   workspace,
   onOpenAccountSettings,
+  variant = 'topbar',
+  collapsed = false,
   className,
 }: AccountTopbarControlProps) {
   const menuId = useId();
@@ -148,6 +176,7 @@ export function AccountTopbarControl({
   const syncSelected = Boolean(workspace?.syncSelected);
 
   useEffect(() => {
+    setPending(false);
     if (!workspace) return;
     const refresh = () => setSyncTick(n => n + 1);
     const unsubscribe =
@@ -172,12 +201,23 @@ export function AccountTopbarControl({
   }, [workspace, strictState]);
 
   useEffect(() => {
+    setPending(false);
     if (syncSelected) {
       setNotice(null);
     } else {
       setMenuOpen(false);
     }
   }, [syncSelected]);
+
+  useEffect(() => {
+    if (notice?.tone !== 'info' || typeof window === 'undefined') return;
+    const timer = window.setTimeout(() => {
+      setNotice(current => (current?.tone === 'info' ? null : current));
+    }, 3500);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [notice]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -218,12 +258,19 @@ export function AccountTopbarControl({
     return null;
   }
 
+  const isSidebar = variant === 'sidebar';
+  const isCollapsed = isSidebar && Boolean(collapsed);
   const syncEnabled = Boolean(workspace.syncEnabled);
   const strictPending = strictState === 'STRICT_PENDING';
   const signInDisabled = !syncEnabled || strictPending || pending;
   const tiers = workspace.syncTiers ?? { normal: false, vault: false };
 
-  const rootClasses = ['vl-account-control', className ?? '']
+  const rootClasses = [
+    'vl-account-control',
+    isSidebar ? 'vl-account-control--sidebar' : 'vl-account-control--topbar',
+    isCollapsed ? 'vl-account-control--collapsed' : '',
+    className ?? '',
+  ]
     .filter(Boolean)
     .join(' ');
 
@@ -356,20 +403,31 @@ export function AccountTopbarControl({
         : 'Sign in with Google for optional encrypted sync';
 
     return (
-      <div ref={wrapRef} className={rootClasses}>
+      <div
+        ref={wrapRef}
+        className={rootClasses}
+        data-variant={variant}
+        data-collapsed={isCollapsed ? 'true' : 'false'}
+      >
         <UiButton
           variant="outline"
           icon="cloud"
           iconSize={16}
+          block={isSidebar && !isCollapsed}
           busy={pending}
           disabled={signInDisabled}
+          aria-label={isCollapsed ? 'Sign in with Google' : undefined}
           title={signInTitle}
-          className="vl-account-control__signin"
+          className={
+            isCollapsed
+              ? 'vl-account-control__signin vl-account-control__signin--collapsed'
+              : 'vl-account-control__signin'
+          }
           onClick={() => {
             void handleSignIn();
           }}
         >
-          Sign in with Google
+          {isCollapsed ? null : 'Sign in with Google'}
         </UiButton>
 
         {notice ? (
@@ -407,14 +465,32 @@ export function AccountTopbarControl({
   }
 
   const identity = resolveAccountIdentity(workspace);
+  const profileTitle = identity.email
+    ? `${identity.displayName} (${identity.email})`
+    : identity.displayName;
+  const menuClassName = isSidebar
+    ? 'vl-menu vl-account-menu vl-account-menu--sidebar'
+    : 'vl-menu vl-menu--end vl-account-menu';
 
   return (
-    <div ref={wrapRef} className={`${rootClasses} vl-menu-wrap`}>
+    <div
+      ref={wrapRef}
+      className={`${rootClasses} vl-menu-wrap`}
+      data-variant={variant}
+      data-collapsed={isCollapsed ? 'true' : 'false'}
+    >
       <button
         ref={triggerRef}
         type="button"
-        className="vl-account-pill"
+        className={
+          isCollapsed
+            ? 'vl-account-pill vl-account-pill--collapsed'
+            : isSidebar
+              ? 'vl-account-pill vl-account-pill--sidebar'
+              : 'vl-account-pill'
+        }
         aria-label="Google account profile"
+        title={profileTitle}
         aria-haspopup="menu"
         aria-expanded={menuOpen}
         aria-controls={menuOpen ? menuId : undefined}
@@ -430,18 +506,22 @@ export function AccountTopbarControl({
         <span className="vl-account-pill__avatar" aria-hidden="true">
           {identity.initials}
         </span>
-        <span className="vl-account-pill__text">
-          <span className="vl-account-pill__name">{identity.displayName}</span>
-          {identity.email ? (
-            <span className="vl-account-pill__email">{identity.email}</span>
-          ) : null}
-        </span>
-        <UiIcon
-          name="chevron"
-          size={14}
-          direction={menuOpen ? 'up' : 'down'}
-          className="vl-account-pill__chevron"
-        />
+        {isCollapsed ? null : (
+          <>
+            <span className="vl-account-pill__text">
+              <span className="vl-account-pill__name">{identity.displayName}</span>
+              {identity.email ? (
+                <span className="vl-account-pill__email">{identity.email}</span>
+              ) : null}
+            </span>
+            <UiIcon
+              name="chevron"
+              size={14}
+              direction={menuOpen ? 'up' : 'down'}
+              className="vl-account-pill__chevron"
+            />
+          </>
+        )}
       </button>
 
       {menuOpen ? (
@@ -449,7 +529,7 @@ export function AccountTopbarControl({
           id={menuId}
           role="menu"
           aria-label="Google account profile"
-          className="vl-menu vl-menu--end vl-account-menu"
+          className={menuClassName}
           onKeyDown={handleMenuKeyDown}
         >
           <div role="none" className="vl-account-menu__header">
