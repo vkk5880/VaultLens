@@ -1,0 +1,1135 @@
+import Foundation
+import VaultLensContracts
+import VaultLensPolicy
+import VaultLensStorage
+import VaultLensTools
+
+/// System/prompt schema suffix instructing Gemini 3/4 models how to emit grounded `vaultlens-rich-v1`
+/// structured artifacts (`kpi_metrics`, `chart`, `data_table`, `diagram`, `source_evidence`, `callout`)
+/// referencing verified `res_*` / `ev_*` opaque handles or validated illustrative values.
+public let RICH_RESPONSE_SCHEMA_GUIDE: String = """
+[VaultLens Rich Response Schema v1]
+Write clear, well-structured Markdown prose first so your explanation streams smoothly to the user.
+When the prompt asks for KPI metrics (`kpi_metrics`), charts (`chart`), data tables (`data_table`), diagrams (`diagram`), comparisons (`callout`), or source previews (`source_evidence`) — or when visual structure clarifies the answer — append ONE fenced JSON envelope at the very end using ```vaultlens-rich-v1:
+```vaultlens-rich-v1
+{"schemaVersion":1,"blocks":[...]}
+```
+Strict rules:
+1. Emit a single valid JSON object inside the fence with no trailing prose after the closing ```.
+2. Identifiers (`blockId`, `nodeId`) must match `[A-Za-z0-9_-]{1,64}` and be unique.
+3. Never include HTML/script tags, external media URLs, security-override keys, NaN/Infinity, or spreadsheet formulas starting with `=`, `+`, `-`, or `@`.
+4. When exact local analytics handles (`res_*`) are provided in context, reference `"groundingMode":"EXACT_BIG_DECIMAL"` and `"resultHandle":"res_..."` without fabricating numbers. Otherwise use `"groundingMode":"ILLUSTRATIVE"` with finite POSIX decimal strings.
+Supported block `"kind"` shapes:
+- KPI Metrics (`kpi_metrics`): `{"kind":"KPI_METRICS","blockId":"kpi_1","title":"...","groundingMode":"EXACT_BIG_DECIMAL","resultHandle":"res_...","tiles":[{"label":"Total","metricKey":"sum","unitOrCurrency":"USD"}]}` or `"ILLUSTRATIVE"` with `"illustrativeValue":"42.5"`.
+- Chart (`chart`): `{"kind":"CHART","blockId":"chart_1","title":"...","geometry":"HORIZONTAL_BAR","groundingMode":"ILLUSTRATIVE","xAxisLabel":"Category","yAxisLabel":"Value","series":[{"seriesName":"Series","unitOrCurrency":"USD","points":[{"label":"Item","illustrativeValue":"10.5"}]}]}` (`geometry`: `HORIZONTAL_BAR|VERTICAL_BAR|GROUPED_BAR|LINE|AREA_TREND|SCATTER|VALIDATED_DONUT`).
+- Data Table (`data_table`): `{"kind":"DATA_TABLE","blockId":"tbl_1","title":"...","groundingMode":"ILLUSTRATIVE","inlinePreviewRowCount":8,"pageRowSize":100,"columns":[{"name":"Column","typeHint":"TEXT"}],"illustrativeRows":[["Value"]]}` (`typeHint`: `TEXT|INTEGER|DECIMAL|MONEY|DATE_ONLY|BOOLEAN`).
+- Diagram (`diagram`): `{"kind":"DIAGRAM","blockId":"diag_1","title":"...","diagramKind":"FLOWCHART","groundingMode":"ILLUSTRATIVE","nodes":[{"nodeId":"n1","label":"Step 1"},{"nodeId":"n2","label":"Step 2"}],"edges":[{"fromNodeId":"n1","toNodeId":"n2","label":"next","directed":true}]}` (`diagramKind`: `FLOWCHART|SEQUENCE|HIERARCHY|COMPARISON`).
+- Comparison Callout (`callout`): `{"kind":"COMPARISON_CALLOUT","blockId":"cmp_1","title":"...","leftHeader":"Option A","rightHeader":"Option B","groundingMode":"ILLUSTRATIVE","rows":[{"criterion":"Factor","leftValue":"...","rightValue":"..."}]}`.
+- Source Evidence (`source_evidence`): `{"kind":"SOURCE_PREVIEW","blockId":"src_1","title":"...","evidenceHandle":"ev_0_1","page":1}`.
+"""
+
+public struct ChatTurnRequest: Sendable, Equatable {
+    public let chatId: String
+    public let profileId: String
+    public let userPrompt: String
+    public let requestedMode: RequestedSdkMode
+    public let targetModelOverride: String?
+    public let attachedImageData: Data?
+    public let attachedImageMimeType: String?
+    public let attachedImageLabel: String?
+    public let vaultUnlocked: Bool
+    public let approvedRedactedPrompt: String?
+    public let humanConfirmedCloudSend: Bool
+    public let groundedSearchRequested: Bool
+    public let conversationHistory: [String]
+    public let customRedactionOmissions: [String]
+
+    public init(
+        chatId: String = UUID().uuidString.lowercased(),
+        profileId: String,
+        userPrompt: String,
+        requestedMode: RequestedSdkMode = .onlyOnDevice,
+        targetModelOverride: String? = nil,
+        attachedImageData: Data? = nil,
+        attachedImageMimeType: String? = nil,
+        attachedImageLabel: String? = nil,
+        vaultUnlocked: Bool = false,
+        approvedRedactedPrompt: String? = nil,
+        humanConfirmedCloudSend: Bool = false,
+        groundedSearchRequested: Bool = false,
+        conversationHistory: [String] = [],
+        customRedactionOmissions: [String] = []
+    ) {
+        self.chatId = chatId
+        self.profileId = profileId
+        self.userPrompt = userPrompt
+        self.requestedMode = requestedMode
+        self.targetModelOverride = targetModelOverride
+        self.attachedImageData = attachedImageData
+        self.attachedImageMimeType = attachedImageMimeType
+        self.attachedImageLabel = attachedImageLabel
+        self.vaultUnlocked = vaultUnlocked
+        self.approvedRedactedPrompt = approvedRedactedPrompt
+        self.humanConfirmedCloudSend = humanConfirmedCloudSend
+        self.groundedSearchRequested = groundedSearchRequested
+        self.conversationHistory = conversationHistory
+        self.customRedactionOmissions = customRedactionOmissions
+    }
+}
+
+public struct ChatOrchestratorResponse: Codable, Sendable, Equatable {
+    public let cleanMarkdown: String
+    public let richProposals: [RichResponseProposal]
+    public let analyticsResults: [AnalyticsResultSummary]
+    public let evidenceSnippets: [RetrievedEvidenceSnippet]
+    public let webCitations: [GroundedWebCitation]
+    public let observedSource: ObservedInferenceSource
+    public let trace: ExecutionTrace
+
+    public init(
+        cleanMarkdown: String,
+        richProposals: [RichResponseProposal] = [],
+        analyticsResults: [AnalyticsResultSummary] = [],
+        evidenceSnippets: [RetrievedEvidenceSnippet] = [],
+        webCitations: [GroundedWebCitation] = [],
+        observedSource: ObservedInferenceSource,
+        trace: ExecutionTrace
+    ) {
+        self.cleanMarkdown = cleanMarkdown
+        self.richProposals = richProposals
+        self.analyticsResults = analyticsResults
+        self.evidenceSnippets = evidenceSnippets
+        self.webCitations = webCitations
+        self.observedSource = observedSource
+        self.trace = trace
+    }
+}
+
+public enum ChatStreamUpdate: Sendable, Equatable {
+    case started(mode: ObservedInferenceSource)
+    case partialText(String)
+    case requiresRedactionApproval(RedactionResult)
+    case completed(ChatOrchestratorResponse)
+    case failed(SafeError)
+}
+
+/// Coordinates end-to-end hybrid chat turns across:
+/// 1. `ScopedRetrieval` (`.localRead` for on-device modes; `.cloudEligible` strictly for cloud modes)
+/// 2. Local `DeterministicAnalyticsEngine` exact `Decimal` dataset computation (`res_*` handles)
+/// 3. 3-pass `RedactionEngine` PII gate (`SanitizeConsentSheet` approval flow + local rehydration)
+/// 4. On-device `OnDeviceFoundationModelManager` OR policy-brokered `HybridInferenceAdapter` / `GroundedCloudAdapter`
+/// 5. `StructuredOutputValidator` `vaultlens-rich-v1` validation and metadata-only `ExecutionTrace`.
+public final class HybridChatOrchestrator: @unchecked Sendable {
+    public static let richResponseSchemaGuide: String = RICH_RESPONSE_SCHEMA_GUIDE
+    public static let maxEvidenceSnippetsInPrompt = 6
+    public static let maxSnippetCharsInPrompt = 360
+    public static let maxAnalyticsDatasetsPerTurn = 3
+    public static let maxHistoryCharsInPrompt = 8_000
+
+    public let database: VaultLensDatabase
+    public let retrieval: ScopedRetrieval
+    public let blobStore: AttachmentBlobStore?
+    public let toolRegistry: BoundedToolRegistry
+    public let analyticsEngine: DeterministicAnalyticsEngine
+    public let broker: NetworkAdmissionBroker
+    public let deviceOnlyState: DeviceOnlyState
+    public let epochStore: PolicyEpochStore
+    public let routingService: RemoteRoutingConfigService
+    public let onDeviceManager: OnDeviceFoundationModelManager
+    public let cloudAdapter: HybridInferenceAdapter
+    public let groundedAdapter: GroundedCloudAdapter
+
+    private let nowElapsedMsProvider: @Sendable () -> Int64
+    private let lock = NSLock()
+    private var activeTask: Task<Void, Never>?
+
+    public init(
+        database: VaultLensDatabase,
+        retrieval: ScopedRetrieval,
+        blobStore: AttachmentBlobStore? = nil,
+        toolRegistry: BoundedToolRegistry? = nil,
+        analyticsEngine: DeterministicAnalyticsEngine = DeterministicAnalyticsEngine(),
+        broker: NetworkAdmissionBroker,
+        deviceOnlyState: DeviceOnlyState? = nil,
+        epochStore: PolicyEpochStore? = nil,
+        routingService: RemoteRoutingConfigService? = nil,
+        onDeviceManager: OnDeviceFoundationModelManager = OnDeviceFoundationModelManager(),
+        cloudTransport: CloudTransportClient = FirebaseAiLogicTransportClient(),
+        cloudAdapter: HybridInferenceAdapter? = nil,
+        groundedAdapter: GroundedCloudAdapter? = nil,
+        nowElapsedMsProvider: @escaping @Sendable () -> Int64 = {
+            Int64(ProcessInfo.processInfo.systemUptime * 1_000.0)
+        }
+    ) {
+        let resolvedDeviceOnly = deviceOnlyState ?? broker.deviceOnlyState
+        let resolvedEpochStore = epochStore ?? broker.epochStore
+
+        self.database = database
+        self.retrieval = retrieval
+        self.blobStore = blobStore
+        self.analyticsEngine = analyticsEngine
+        self.broker = broker
+        self.deviceOnlyState = resolvedDeviceOnly
+        self.epochStore = resolvedEpochStore
+        self.toolRegistry = toolRegistry ?? BoundedToolRegistry(
+            retrieval: retrieval,
+            database: database,
+            blobStore: blobStore,
+            analyticsEngine: analyticsEngine,
+            epochStore: resolvedEpochStore,
+            nowElapsedMsProvider: nowElapsedMsProvider
+        )
+        self.routingService = routingService ?? RemoteRoutingConfigService(
+            broker: broker,
+            deviceOnlyState: resolvedDeviceOnly,
+            epochStore: resolvedEpochStore
+        )
+        self.onDeviceManager = onDeviceManager
+        self.cloudAdapter = cloudAdapter ?? HybridInferenceAdapter(
+            broker: broker,
+            transport: cloudTransport
+        )
+        self.groundedAdapter = groundedAdapter ?? GroundedCloudAdapter(
+            broker: broker,
+            transport: cloudTransport
+        )
+        self.nowElapsedMsProvider = nowElapsedMsProvider
+    }
+
+    public func stopActiveTurn() {
+        let taskToCancel: Task<Void, Never>? = lock.withLock {
+            let current = activeTask
+            activeTask = nil
+            return current
+        }
+        taskToCancel?.cancel()
+    }
+
+    /// Streams `ChatStreamUpdate` events for a single chat turn, cancelling any superseded in-flight turn.
+    public func streamTurn(_ request: ChatTurnRequest) -> AsyncStream<ChatStreamUpdate> {
+        AsyncStream { continuation in
+            let turnTask = Task { [self] in
+                await self.runPipeline(request: request) { update in
+                    continuation.yield(update)
+                }
+                continuation.finish()
+            }
+
+            self.lock.withLock {
+                self.activeTask?.cancel()
+                self.activeTask = turnTask
+            }
+
+            continuation.onTermination = { _ in
+                turnTask.cancel()
+            }
+        }
+    }
+
+    /// Convenience single-shot execution returning the completed `ChatOrchestratorResponse`
+    /// or throwing a `SafeError` (including `.policyDenied` if unconfirmed PII redaction approval is required).
+    public func executeTurn(_ request: ChatTurnRequest) async throws -> ChatOrchestratorResponse {
+        var finalResponse: ChatOrchestratorResponse?
+        var terminalError: SafeError?
+
+        for await update in streamTurn(request) {
+            switch update {
+            case .started, .partialText:
+                continue
+            case .requiresRedactionApproval:
+                terminalError = SafeError.of(.policyDenied)
+            case .completed(let response):
+                finalResponse = response
+            case .failed(let error):
+                terminalError = error
+            }
+        }
+
+        if let error = terminalError {
+            throw error
+        }
+        guard let response = finalResponse else {
+            throw SafeError.of(.internalError)
+        }
+        return response
+    }
+
+    // MARK: - Core Pipeline
+
+    private func runPipeline(
+        request: ChatTurnRequest,
+        emit: @Sendable (ChatStreamUpdate) -> Void
+    ) async {
+        let startMs = nowElapsedMsProvider()
+        let initialSnapshot = epochStore.snapshot()
+        let startEpoch = initialSnapshot.epoch
+
+        let canonicalProfileId: String
+        do {
+            canonicalProfileId = try requireCanonicalUuid(request.profileId, fieldName: "profileId")
+        } catch {
+            emit(.failed(SafeError.of(.invalidInput)))
+            return
+        }
+
+        if canonicalProfileId.caseInsensitiveCompare(initialSnapshot.profileId) != .orderedSame {
+            emit(.failed(SafeError.of(.staleOperation)))
+            return
+        }
+
+        let trimmedPrompt = request.userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else {
+            emit(.failed(SafeError.of(.invalidInput)))
+            return
+        }
+        guard trimmedPrompt.utf8.count <= ContractBudgets.chatDraftLimit else {
+            emit(.failed(SafeError.of(.quota)))
+            return
+        }
+
+        let opContext: OperationContext
+        do {
+            opContext = try OperationContext(
+                profileId: canonicalProfileId,
+                policyEpoch: startEpoch,
+                purpose: .infer,
+                deadlineElapsedMs: startMs + ContractBudgets.maxOperationDurationMs
+            )
+        } catch {
+            emit(.failed(SafeError.of(.invalidInput)))
+            return
+        }
+
+        // 1. Pre-classify prompt and resolve initial route against DeviceOnlyState, Vault, and Remote Config.
+        let baseClassification = LocalRequestClassifier.classify(
+            prompt: trimmedPrompt,
+            hasCsvContext: false,
+            vaultUnlocked: request.vaultUnlocked
+        )
+        let onDeviceStatus = onDeviceManager.currentStatus()
+        let remoteSnapshot = routingService.currentSnapshot
+
+        var routeDetail = RoutePolicyEngine.resolveDetailed(
+            requestedMode: request.requestedMode,
+            isDeviceOnly: deviceOnlyState.effectiveDeviceOnly,
+            vaultUnlocked: request.vaultUnlocked,
+            hasVaultEvidence: false,
+            remoteSnapshot: remoteSnapshot,
+            onDeviceStatus: onDeviceStatus,
+            targetModelOverride: request.targetModelOverride,
+            classification: baseClassification,
+            groundedSearchRequested: request.groundedSearchRequested
+        )
+
+        if case .blocked(let code, _) = routeDetail.route {
+            emit(.failed(SafeError.of(code)))
+            return
+        }
+
+        // 2. Scoped Retrieval: `.localRead` for on-device modes; `.cloudEligible` STRICTLY for cloud modes
+        //    so `NEVER` and `VAULT` records NEVER enter a cloud prompt.
+        let isCloudRoute = routeDetail.route.isCloudRoute
+        let retrievalScope: RetrievalScope = isCloudRoute ? .cloudEligible : .localRead
+        let includeVault = !isCloudRoute && request.vaultUnlocked
+
+        let evidenceTable = EvidenceTable(profileId: canonicalProfileId, policyEpoch: startEpoch)
+        let retrievedSnippets: [RetrievedEvidenceSnippet]
+
+        if case .groundedGoogleSearch = routeDetail.route {
+            // Grounded Google Search queries only public web context and never attaches workspace notes.
+            retrievedSnippets = []
+        } else {
+            retrievedSnippets = performScopedSearch(
+                prompt: trimmedPrompt,
+                classification: baseClassification,
+                profileId: canonicalProfileId,
+                scope: retrievalScope,
+                includeVault: includeVault,
+                evidenceTable: evidenceTable
+            )
+        }
+
+        // Re-verify route if any Vault evidence matched locally
+        let hasVaultEvidence = retrievedSnippets.contains(where: { $0.storageTier == .vault })
+        if hasVaultEvidence && routeDetail.route.isCloudRoute {
+            routeDetail = RoutePolicyEngine.resolveDetailed(
+                requestedMode: request.requestedMode,
+                isDeviceOnly: deviceOnlyState.effectiveDeviceOnly,
+                vaultUnlocked: request.vaultUnlocked,
+                hasVaultEvidence: true,
+                remoteSnapshot: remoteSnapshot,
+                onDeviceStatus: onDeviceStatus,
+                targetModelOverride: request.targetModelOverride,
+                classification: baseClassification,
+                groundedSearchRequested: request.groundedSearchRequested
+            )
+            if case .blocked(let code, _) = routeDetail.route {
+                emit(.failed(SafeError.of(code)))
+                return
+            }
+        }
+
+        // 3. Deterministic CSV Analytics (`DeterministicAnalyticsEngine`) locally first when CSV datasets
+        //    match or exist in the workspace and the prompt asks for numbers, analytics, charts, or tables.
+        let analyticsResults: [AnalyticsResultSummary]
+        let analyticsRecordPolicies: [RecordPolicy]
+        if case .groundedGoogleSearch = routeDetail.route {
+            analyticsResults = []
+            analyticsRecordPolicies = []
+        } else {
+            let computed = computeLocalCsvAnalyticsIfApplicable(
+                classification: baseClassification,
+                retrievedSnippets: retrievedSnippets,
+                profileId: canonicalProfileId,
+                scope: retrievalScope,
+                context: opContext,
+                evidenceTable: evidenceTable
+            )
+            analyticsResults = computed.summaries
+            analyticsRecordPolicies = computed.policies
+        }
+
+        if Task.isCancelled {
+            emit(.failed(SafeError.of(.cancelled)))
+            return
+        }
+        guard isContextStillCurrent(opContext) else {
+            emit(.failed(SafeError.of(.staleOperation)))
+            return
+        }
+
+        // 4. Redaction Gate (`SanitizeConsentSheet` hook) for Cloud Routes.
+        var rehydrationMap: [String: String] = [:]
+        var redactionCount = 0
+        let outboundUserPrompt: String
+
+        if routeDetail.route.isCloudRoute {
+            let promptRedaction = RedactionEngine.redact(
+                trimmedPrompt,
+                omissions: request.customRedactionOmissions
+            )
+
+            if let approvedPrompt = request.approvedRedactedPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !approvedPrompt.isEmpty {
+                // Re-scrub approved prompt defensively so user edits cannot accidentally re-introduce raw PII/secrets.
+                let secondaryScrub = RedactionEngine.redact(
+                    approvedPrompt,
+                    omissions: request.customRedactionOmissions
+                )
+                outboundUserPrompt = secondaryScrub.sanitizedText
+                rehydrationMap = promptRedaction.rehydrationMap.merging(secondaryScrub.rehydrationMap) { first, _ in first }
+                redactionCount = max(promptRedaction.redactions.count, secondaryScrub.redactions.count)
+            } else {
+                if promptRedaction.hasRedactions && !request.humanConfirmedCloudSend {
+                    emit(.requiresRedactionApproval(promptRedaction))
+                    return
+                }
+                outboundUserPrompt = promptRedaction.hasRedactions ? promptRedaction.sanitizedText : trimmedPrompt
+                rehydrationMap = promptRedaction.rehydrationMap
+                redactionCount = promptRedaction.redactions.count
+            }
+        } else {
+            outboundUserPrompt = trimmedPrompt
+        }
+
+        // Build set of valid opaque handles (`ev_*`, `res_*`) for StructuredOutputValidator handle verification.
+        var allowedHandles = Set<String>()
+        for entry in evidenceTable.allEntries() {
+            allowedHandles.insert(entry.handle)
+        }
+        for summary in analyticsResults {
+            allowedHandles.insert(summary.handleId)
+        }
+
+        // 5. Execute Inference (On-Device Local vs Firebase Cloud vs Grounded Google Search).
+        switch routeDetail.route {
+        case .blocked(let code, _):
+            emit(.failed(SafeError.of(code)))
+            return
+
+        case .onDeviceLocal:
+            emit(.started(mode: .onDevice))
+            await executeOnDeviceBranch(
+                request: request,
+                userPrompt: outboundUserPrompt,
+                opContext: opContext,
+                startMs: startMs,
+                onDeviceStatus: onDeviceStatus,
+                routeFallbackReason: routeDetail.fallbackReason,
+                evidenceTable: evidenceTable,
+                evidenceSnippets: retrievedSnippets,
+                analyticsResults: analyticsResults,
+                allowedHandles: allowedHandles,
+                emit: emit
+            )
+
+        case .firebaseCloud(let modelName):
+            emit(.started(mode: .inCloud))
+            await executeFirebaseCloudBranch(
+                request: request,
+                modelName: modelName,
+                sanitizedUserPrompt: outboundUserPrompt,
+                rehydrationMap: rehydrationMap,
+                redactionCount: redactionCount,
+                opContext: opContext,
+                startMs: startMs,
+                routeFallbackReason: routeDetail.fallbackReason,
+                evidenceTable: evidenceTable,
+                evidenceSnippets: retrievedSnippets,
+                analyticsResults: analyticsResults,
+                analyticsRecordPolicies: analyticsRecordPolicies,
+                allowedHandles: allowedHandles,
+                emit: emit
+            )
+
+        case .groundedGoogleSearch(let modelName):
+            emit(.started(mode: .inCloud))
+            await executeGroundedSearchBranch(
+                request: request,
+                modelName: modelName,
+                sanitizedPublicPrompt: outboundUserPrompt,
+                rehydrationMap: rehydrationMap,
+                redactionCount: redactionCount,
+                opContext: opContext,
+                startMs: startMs,
+                routeFallbackReason: routeDetail.fallbackReason,
+                allowedHandles: allowedHandles,
+                emit: emit
+            )
+        }
+    }
+
+    // MARK: - Execution Branches
+
+    private func executeOnDeviceBranch(
+        request: ChatTurnRequest,
+        userPrompt: String,
+        opContext: OperationContext,
+        startMs: Int64,
+        onDeviceStatus: OnDeviceAiStatus,
+        routeFallbackReason: String?,
+        evidenceTable: EvidenceTable,
+        evidenceSnippets: [RetrievedEvidenceSnippet],
+        analyticsResults: [AnalyticsResultSummary],
+        allowedHandles: Set<String>,
+        emit: @Sendable (ChatStreamUpdate) -> Void
+    ) async {
+        do {
+            let systemPrompt = Self.buildSystemPrompt(includeRichSchemaGuide: true, isOnDevice: true)
+            let groundedLocalPrompt = buildPromptWithContext(
+                userPrompt: userPrompt,
+                history: request.conversationHistory,
+                evidenceEntries: evidenceTable.allEntries(),
+                analyticsResults: analyticsResults,
+                attachedImageLabel: request.attachedImageLabel,
+                maxBytes: ContractBudgets.chatDraftLimit
+            )
+
+            let modelReply = try await onDeviceManager.generateOnDevice(
+                systemPrompt: systemPrompt,
+                userPrompt: groundedLocalPrompt
+            )
+
+            guard isContextStillCurrent(opContext) else {
+                emit(.failed(SafeError.of(.staleOperation)))
+                return
+            }
+
+            let rawText: String
+            let resolvedModelLabel: String
+            let effectiveFallback: String?
+
+            if let modelReply, !modelReply.isEmpty {
+                rawText = modelReply
+                resolvedModelLabel = "apple-foundation-models"
+                effectiveFallback = routeFallbackReason
+            } else {
+                rawText = onDeviceManager.synthesizeDeterministicLocalAnswer(
+                    userPrompt: userPrompt,
+                    evidenceSnippets: evidenceSnippets,
+                    analyticsResults: analyticsResults,
+                    attachedImageLabel: request.attachedImageLabel
+                )
+                resolvedModelLabel = "local-deterministic-synthesis"
+                effectiveFallback = routeFallbackReason ?? (onDeviceStatus == .available ? nil : "on_device_deterministic_synthesis")
+            }
+
+            let extracted = StructuredOutputValidator.extractAndValidate(
+                from: rawText,
+                allowedHandles: allowedHandles
+            )
+            let mergedProposals = Self.mergeRichProposals(
+                analyticsResults: analyticsResults,
+                modelProposals: extracted.proposals,
+                allowedHandles: allowedHandles
+            )
+            let cleanMarkdown = extracted.cleanMarkdown
+
+            if !cleanMarkdown.isEmpty {
+                emit(.partialText(cleanMarkdown))
+            }
+
+            let latencyMs = max(0, nowElapsedMsProvider() - startMs)
+            let trace = ExecutionTrace(
+                requestedMode: request.requestedMode,
+                observedSource: .onDevice,
+                resolvedModelName: resolvedModelLabel,
+                policyEpoch: opContext.policyEpoch,
+                deviceOnlyActive: deviceOnlyState.effectiveDeviceOnly,
+                permitId: nil,
+                localEvidenceCount: evidenceSnippets.count,
+                analyticsHandleIds: analyticsResults.map(\.handleId),
+                redactionCount: 0,
+                webSearchQueries: [],
+                latencyMs: latencyMs,
+                routeFallbackReason: effectiveFallback,
+                sentPromptPreview: ExecutionTrace.deviceOnlySentPromptMessage
+            )
+
+            let response = ChatOrchestratorResponse(
+                cleanMarkdown: cleanMarkdown,
+                richProposals: mergedProposals,
+                analyticsResults: analyticsResults,
+                evidenceSnippets: evidenceSnippets,
+                webCitations: [],
+                observedSource: .onDevice,
+                trace: trace
+            )
+            emit(.completed(response))
+        } catch {
+            emit(.failed(SafeInferenceErrorMapper.map(error)))
+        }
+    }
+
+    private func executeFirebaseCloudBranch(
+        request: ChatTurnRequest,
+        modelName: String,
+        sanitizedUserPrompt: String,
+        rehydrationMap: [String: String],
+        redactionCount: Int,
+        opContext: OperationContext,
+        startMs: Int64,
+        routeFallbackReason: String?,
+        evidenceTable: EvidenceTable,
+        evidenceSnippets: [RetrievedEvidenceSnippet],
+        analyticsResults: [AnalyticsResultSummary],
+        analyticsRecordPolicies: [RecordPolicy],
+        allowedHandles: Set<String>,
+        emit: @Sendable (ChatStreamUpdate) -> Void
+    ) async {
+        do {
+            // Double-check every evidence snippet is strictly NORMAL + APPROVED_CLOUD and scrub any residual PII.
+            var combinedRehydration = rehydrationMap
+            var totalRedactions = redactionCount
+            var scrubbedEntries: [OpaqueEvidenceHandle] = []
+            var recordPolicies: [RecordPolicy] = analyticsRecordPolicies
+
+            for entry in evidenceTable.allEntries() {
+                let snippet = entry.snippet
+                guard snippet.storageTier == .normal,
+                      snippet.egressPolicy == .approvedCloud,
+                      snippet.kind != .secret else {
+                    continue
+                }
+                let policy = try RecordPolicy(
+                    storage: .normal,
+                    egress: .approvedCloud,
+                    sync: .never,
+                    version: max(1, snippet.policyVersion)
+                )
+                recordPolicies.append(policy)
+
+                let scrubbedTitle = RedactionEngine.redact(snippet.title, omissions: request.customRedactionOmissions)
+                let scrubbedBody = RedactionEngine.redact(snippet.snippet, omissions: request.customRedactionOmissions)
+                totalRedactions += scrubbedTitle.redactions.count + scrubbedBody.redactions.count
+                combinedRehydration.merge(scrubbedTitle.rehydrationMap) { first, _ in first }
+                combinedRehydration.merge(scrubbedBody.rehydrationMap) { first, _ in first }
+
+                let sanitizedSnippet = RetrievedEvidenceSnippet(
+                    recordId: snippet.recordId,
+                    title: scrubbedTitle.sanitizedText,
+                    kind: snippet.kind,
+                    snippet: scrubbedBody.sanitizedText,
+                    score: snippet.score,
+                    egressPolicy: .approvedCloud,
+                    contentHash: snippet.contentHash,
+                    attachmentBlobHash: snippet.attachmentBlobHash,
+                    attachmentMimeType: snippet.attachmentMimeType,
+                    storageTier: .normal,
+                    revision: snippet.revision,
+                    policyVersion: snippet.policyVersion
+                )
+                scrubbedEntries.append(
+                    OpaqueEvidenceHandle(
+                        handle: entry.handle,
+                        profileId: entry.profileId,
+                        recordId: entry.recordId,
+                        revision: entry.revision,
+                        policyEpoch: entry.policyEpoch,
+                        snippet: sanitizedSnippet
+                    )
+                )
+            }
+
+            let scrubbedHistory = request.conversationHistory.map { turn in
+                let r = RedactionEngine.redact(turn, omissions: request.customRedactionOmissions)
+                totalRedactions += r.redactions.count
+                combinedRehydration.merge(r.rehydrationMap) { first, _ in first }
+                return r.sanitizedText
+            }
+
+            let outboundPrompt = buildPromptWithContext(
+                userPrompt: sanitizedUserPrompt,
+                history: scrubbedHistory,
+                evidenceEntries: scrubbedEntries,
+                analyticsResults: analyticsResults,
+                attachedImageLabel: request.attachedImageLabel,
+                maxBytes: ContractBudgets.chatDraftLimit - 512
+            )
+
+            let systemInstruction = Self.buildSystemPrompt(includeRichSchemaGuide: true, isOnDevice: false)
+            let cloudRequest = HybridCloudCallRequest(
+                context: opContext,
+                modelName: modelName,
+                systemInstruction: systemInstruction,
+                promptText: outboundPrompt,
+                recordPolicies: recordPolicies,
+                vaultActive: request.vaultUnlocked,
+                humanConfirmed: true,
+                attachedImageData: request.attachedImageData,
+                attachedImageMimeType: request.attachedImageMimeType
+            )
+
+            var permitId: String?
+            var rawAccumulated = ""
+            var lastEmittedPartial = ""
+
+            for try await event in cloudAdapter.stream(cloudRequest) {
+                switch event {
+                case .permitAcquired(let id):
+                    permitId = id
+                case .delta(let delta):
+                    rawAccumulated = appendChatPreview(previous: rawAccumulated, chunk: delta)
+                    let stripped = StructuredOutputValidator.stripStreamingRichFence(rawAccumulated)
+                    let rehydratedPartial = RedactionEngine.rehydrate(stripped, map: combinedRehydration)
+                    if !rehydratedPartial.isEmpty && rehydratedPartial != lastEmittedPartial {
+                        lastEmittedPartial = rehydratedPartial
+                        emit(.partialText(rehydratedPartial))
+                    }
+                }
+            }
+
+            guard isContextStillCurrent(opContext), !deviceOnlyState.effectiveDeviceOnly else {
+                emit(.failed(SafeError.of(deviceOnlyState.effectiveDeviceOnly ? .policyDenied : .staleOperation)))
+                return
+            }
+
+            let extracted = StructuredOutputValidator.extractAndValidate(
+                from: rawAccumulated,
+                allowedHandles: allowedHandles
+            )
+            let mergedProposals = Self.mergeRichProposals(
+                analyticsResults: analyticsResults,
+                modelProposals: extracted.proposals,
+                allowedHandles: allowedHandles
+            )
+            let rehydratedMarkdown = RedactionEngine.rehydrate(
+                extracted.cleanMarkdown,
+                map: combinedRehydration
+            )
+
+            let latencyMs = max(0, nowElapsedMsProvider() - startMs)
+            let trace = ExecutionTrace(
+                requestedMode: request.requestedMode,
+                observedSource: .inCloud,
+                resolvedModelName: modelName,
+                policyEpoch: opContext.policyEpoch,
+                deviceOnlyActive: false,
+                permitId: permitId,
+                localEvidenceCount: scrubbedEntries.count,
+                analyticsHandleIds: analyticsResults.map(\.handleId),
+                redactionCount: totalRedactions,
+                webSearchQueries: [],
+                latencyMs: latencyMs,
+                routeFallbackReason: routeFallbackReason,
+                sentPromptPreview: outboundPrompt
+            )
+
+            let response = ChatOrchestratorResponse(
+                cleanMarkdown: rehydratedMarkdown,
+                richProposals: mergedProposals,
+                analyticsResults: analyticsResults,
+                evidenceSnippets: evidenceSnippets,
+                webCitations: [],
+                observedSource: .inCloud,
+                trace: trace
+            )
+            emit(.completed(response))
+        } catch {
+            emit(.failed(SafeInferenceErrorMapper.map(error)))
+        }
+    }
+
+    private func executeGroundedSearchBranch(
+        request: ChatTurnRequest,
+        modelName: String,
+        sanitizedPublicPrompt: String,
+        rehydrationMap: [String: String],
+        redactionCount: Int,
+        opContext: OperationContext,
+        startMs: Int64,
+        routeFallbackReason: String?,
+        allowedHandles: Set<String>,
+        emit: @Sendable (ChatStreamUpdate) -> Void
+    ) async {
+        do {
+            let boundedPublicPrompt = String(sanitizedPublicPrompt.prefix(PublicQuestionGuard.maxQuestionUtf8Bytes))
+            let systemInstruction = Self.buildSystemPrompt(includeRichSchemaGuide: true, isOnDevice: false)
+
+            let groundedRequest = GroundedSearchRequest(
+                context: opContext,
+                modelName: modelName,
+                systemInstruction: systemInstruction,
+                publicPrompt: boundedPublicPrompt,
+                omissions: request.customRedactionOmissions,
+                recordPolicies: [],
+                vaultActive: request.vaultUnlocked,
+                humanConfirmed: true
+            )
+
+            var permitId: String?
+            var rawAccumulated = ""
+            var lastEmittedPartial = ""
+            var webQueries: [String] = []
+            var webCitations: [GroundedWebCitation] = []
+
+            for try await event in groundedAdapter.stream(groundedRequest) {
+                switch event {
+                case .permitAcquired(let id):
+                    permitId = id
+                case .delta(let delta):
+                    rawAccumulated = appendChatPreview(previous: rawAccumulated, chunk: delta)
+                    let stripped = StructuredOutputValidator.stripStreamingRichFence(rawAccumulated)
+                    let rehydratedPartial = RedactionEngine.rehydrate(stripped, map: rehydrationMap)
+                    if !rehydratedPartial.isEmpty && rehydratedPartial != lastEmittedPartial {
+                        lastEmittedPartial = rehydratedPartial
+                        emit(.partialText(rehydratedPartial))
+                    }
+                case .groundingMetadata(let queries, let citations):
+                    webQueries = queries
+                    webCitations = citations
+                }
+            }
+
+            guard isContextStillCurrent(opContext), !deviceOnlyState.effectiveDeviceOnly else {
+                emit(.failed(SafeError.of(deviceOnlyState.effectiveDeviceOnly ? .policyDenied : .staleOperation)))
+                return
+            }
+
+            let extracted = StructuredOutputValidator.extractAndValidate(
+                from: rawAccumulated,
+                allowedHandles: allowedHandles
+            )
+            let rehydratedMarkdown = RedactionEngine.rehydrate(
+                extracted.cleanMarkdown,
+                map: rehydrationMap
+            )
+
+            let latencyMs = max(0, nowElapsedMsProvider() - startMs)
+            let trace = ExecutionTrace(
+                requestedMode: request.requestedMode,
+                observedSource: .inCloud,
+                resolvedModelName: modelName,
+                policyEpoch: opContext.policyEpoch,
+                deviceOnlyActive: false,
+                permitId: permitId,
+                localEvidenceCount: 0,
+                analyticsHandleIds: [],
+                redactionCount: redactionCount,
+                webSearchQueries: webQueries,
+                latencyMs: latencyMs,
+                routeFallbackReason: routeFallbackReason,
+                sentPromptPreview: boundedPublicPrompt
+            )
+
+            let response = ChatOrchestratorResponse(
+                cleanMarkdown: rehydratedMarkdown,
+                richProposals: extracted.proposals,
+                analyticsResults: [],
+                evidenceSnippets: [],
+                webCitations: webCitations,
+                observedSource: .inCloud,
+                trace: trace
+            )
+            emit(.completed(response))
+        } catch {
+            emit(.failed(SafeInferenceErrorMapper.map(error)))
+        }
+    }
+
+    // MARK: - Retrieval, Local Analytics & Prompt Builders
+
+    private func performScopedSearch(
+        prompt: String,
+        classification: LocalPromptClassification,
+        profileId: String,
+        scope: RetrievalScope,
+        includeVault: Bool,
+        evidenceTable: EvidenceTable
+    ) -> [RetrievedEvidenceSnippet] {
+        var collected: [RetrievedEvidenceSnippet] = []
+        var seenIds = Set<String>()
+
+        func appendVerified(_ candidates: [RetrievedEvidenceSnippet]) {
+            for item in candidates {
+                guard item.kind != .secret else { continue }
+                if scope == .cloudEligible {
+                    guard item.storageTier == .normal && item.egressPolicy == .approvedCloud else {
+                        continue
+                    }
+                }
+                if seenIds.insert(item.recordId).inserted {
+                    evidenceTable.register(item)
+                    collected.append(item)
+                }
+            }
+        }
+
+        // Primary query using extracted keywords or full prompt
+        let keywordQuery = classification.searchKeywords.joined(separator: " ")
+        let primaryQuery = keywordQuery.isEmpty ? prompt : keywordQuery
+        if let hits = try? retrieval.search(
+            query: primaryQuery,
+            profileId: profileId,
+            scope: scope,
+            includeVault: includeVault,
+            limit: Self.maxEvidenceSnippetsInPrompt
+        ) {
+            appendVerified(hits)
+        }
+
+        // Fallback to individual high-signal keywords when multi-word implicit-AND FTS returns empty
+        if collected.isEmpty && classification.searchKeywords.count > 1 {
+            let sortedTerms = classification.searchKeywords.sorted { $0.count > $1.count }.prefix(3)
+            for term in sortedTerms {
+                if collected.count >= Self.maxEvidenceSnippetsInPrompt { break }
+                if let termHits = try? retrieval.search(
+                    query: term,
+                    profileId: profileId,
+                    scope: scope,
+                    includeVault: includeVault,
+                    limit: Self.maxEvidenceSnippetsInPrompt
+                ) {
+                    appendVerified(termHits)
+                }
+            }
+        }
+
+        return Array(collected.prefix(Self.maxEvidenceSnippetsInPrompt))
+    }
+
+    private func computeLocalCsvAnalyticsIfApplicable(
+        classification: LocalPromptClassification,
+        retrievedSnippets: [RetrievedEvidenceSnippet],
+        profileId: String,
+        scope: RetrievalScope,
+        context: OperationContext,
+        evidenceTable: EvidenceTable
+    ) -> (summaries: [AnalyticsResultSummary], policies: [RecordPolicy]) {
+        let hasMatchedDataset = retrievedSnippets.contains {
+            $0.kind == .dataset
+                || $0.attachmentMimeType == "text/csv"
+                || $0.attachmentMimeType == "text/tab-separated-values"
+        }
+
+        guard hasMatchedDataset || classification.needsAnalytics || classification.requestsVisualArtifact else {
+            return ([], [])
+        }
+
+        var candidateRecordIds: [String] = []
+        var seenIds = Set<String>()
+
+        for snippet in retrievedSnippets where snippet.storageTier == .normal {
+            if snippet.kind == .dataset
+                || snippet.attachmentMimeType == "text/csv"
+                || snippet.attachmentMimeType == "text/tab-separated-values" {
+                if seenIds.insert(snippet.recordId).inserted {
+                    candidateRecordIds.append(snippet.recordId)
+                }
+            }
+        }
+
+        // If user asked for analytics/numbers/charts/tables and FTS did not match the dataset title directly,
+        // inspect active workspace dataset records strictly within the allowed retrieval scope.
+        if candidateRecordIds.isEmpty && (classification.needsAnalytics || classification.requestsVisualArtifact) {
+            let candidateRecords: [NormalRecordEntity]
+            if scope == .cloudEligible {
+                candidateRecords = (try? database.listCloudEligibleNormalRecords(profileId: profileId)) ?? []
+            } else {
+                candidateRecords = (try? database.listNormalRecords(profileId: profileId)) ?? []
+            }
+            for rec in candidateRecords {
+                guard rec.state == .active && rec.kind != .secret else { continue }
+                if scope == .cloudEligible && (rec.storageTier != .normal || rec.egressPolicy != .approvedCloud) {
+                    continue
+                }
+                if rec.kind == .dataset
+                    || rec.attachmentMimeType == "text/csv"
+                    || rec.attachmentMimeType == "text/tab-separated-values" {
+                    if seenIds.insert(rec.id).inserted {
+                        candidateRecordIds.append(rec.id)
+                    }
+                }
+            }
+        }
+
+        var summaries: [AnalyticsResultSummary] = []
+        var policies: [RecordPolicy] = []
+
+        for recordId in candidateRecordIds.prefix(Self.maxAnalyticsDatasetsPerTurn) {
+            let result = toolRegistry.dispatch(
+                toolName: BoundedToolName.analyzeCsvDataset.rawValue,
+                arguments: ["recordId": recordId],
+                context: context,
+                scope: scope,
+                includeVault: false,
+                evidenceTable: evidenceTable
+            )
+            if case .success(let output) = result, let summary = output.analyticsSummary {
+                summaries.append(summary)
+                if let rec = try? database.getNormalRecord(id: recordId, profileId: profileId) {
+                    policies.append(rec.recordPolicy)
+                }
+            }
+        }
+
+        // Also support in-RAM Vault CSV snippets when running locally with Vault unlocked
+        if scope == .localRead {
+            for snippet in retrievedSnippets where snippet.storageTier == .vault && snippet.kind == .dataset {
+                guard summaries.count < Self.maxAnalyticsDatasetsPerTurn else { break }
+                let seed = String(snippet.recordId.replacingOccurrences(of: "-", with: "").prefix(12))
+                let handleId = "res_vault_\(seed)_r\(snippet.revision)"
+                if let vaultSummary = try? DeterministicAnalyticsEngine.analyze(
+                    csvText: snippet.snippet,
+                    title: snippet.title,
+                    handleId: handleId
+                ) {
+                    evidenceTable.registerAnalyticsResult(vaultSummary)
+                    summaries.append(vaultSummary)
+                }
+            }
+        }
+
+        return (summaries, policies)
+    }
+
+    private func buildPromptWithContext(
+        userPrompt: String,
+        history: [String],
+        evidenceEntries: [OpaqueEvidenceHandle],
+        analyticsResults: [AnalyticsResultSummary],
+        attachedImageLabel: String?,
+        maxBytes: Int
+    ) -> String {
+        var sections: [String] = []
+
+        if !analyticsResults.isEmpty {
+            var analyticsLines = ["[Deterministic Local Decimal Analytics]"]
+            for summary in analyticsResults {
+                let metricsPairs = summary.metrics
+                    .sorted { $0.key < $1.key }
+                    .prefix(12)
+                    .map { "\($0.key)=\($0.value)" }
+                    .joined(separator: ", ")
+                analyticsLines.append("- Handle `\(summary.handleId)` (\(summary.title)): \(metricsPairs)")
+            }
+            sections.append(analyticsLines.joined(separator: "\n"))
+        }
+
+        if !evidenceEntries.isEmpty {
+            var evidenceLines = ["[Grounded Workspace Evidence]"]
+            for entry in evidenceEntries.prefix(Self.maxEvidenceSnippetsInPrompt) {
+                let cleanTitle = SafeContentPolicy.stripHtmlAndScripts(entry.snippet.title)
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanBody = SafeContentPolicy.stripHtmlAndScripts(entry.snippet.snippet)
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let clippedBody = String(cleanBody.prefix(Self.maxSnippetCharsInPrompt))
+                evidenceLines.append("- [\(entry.handle)] \(cleanTitle): \(clippedBody)")
+            }
+            sections.append(evidenceLines.joined(separator: "\n"))
+        }
+
+        if !history.isEmpty {
+            let cappedHistory = Self.capHistory(history, maxChars: Self.maxHistoryCharsInPrompt)
+            if !cappedHistory.isEmpty {
+                sections.append("[Recent Conversation]\n\(cappedHistory)")
+            }
+        }
+
+        var userLine = userPrompt
+        if let label = attachedImageLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            let cleanLabel = SafeContentPolicy.stripHtmlAndScripts(label)
+            userLine = "[Attached Image: \(cleanLabel)]\n\(userPrompt)"
+        }
+        sections.append(userLine)
+
+        let assembled = sections.joined(separator: "\n\n")
+        if assembled.utf8.count <= maxBytes {
+            return assembled
+        }
+        return String(userLine.prefix(max(256, maxBytes / 2)))
+    }
+
+    private static func buildSystemPrompt(includeRichSchemaGuide: Bool, isOnDevice: Bool) -> String {
+        let base = isOnDevice
+            ? "You are VaultLens, a privacy-first local AI assistant running strictly on-device. Ground every claim in the provided workspace evidence and exact Decimal analytics handles (`res_*`, `ev_*`) without inventing figures."
+            : "You are VaultLens, a grounded analytical assistant. Cite provided opaque handles (`ev_*`, `res_*`), respect redacted placeholders such as `[EMAIL_1]` verbatim so the device can rehydrate them locally, and never fabricate exact metrics."
+        guard includeRichSchemaGuide else { return base }
+        return "\(base)\n\n\(RICH_RESPONSE_SCHEMA_GUIDE)"
+    }
+
+    private static func mergeRichProposals(
+        analyticsResults: [AnalyticsResultSummary],
+        modelProposals: [RichResponseProposal],
+        allowedHandles: Set<String>
+    ) -> [RichResponseProposal] {
+        var combined: [RichResponseProposal] = []
+        for summary in analyticsResults {
+            combined.append(contentsOf: summary.richBlocks)
+        }
+        combined.append(contentsOf: modelProposals)
+        return StructuredOutputValidator.filterValidProposals(combined, allowedHandles: allowedHandles)
+    }
+
+    private static func capHistory(_ history: [String], maxChars: Int) -> String {
+        guard !history.isEmpty, maxChars > 0 else { return "" }
+        var keptReversed: [String] = []
+        var remaining = maxChars
+        for turn in history.suffix(6).reversed() {
+            let trimmed = turn.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.count <= remaining {
+                keptReversed.append(trimmed)
+                remaining -= (trimmed.count + 1)
+            } else if keptReversed.isEmpty {
+                keptReversed.append(String(trimmed.prefix(remaining)))
+                break
+            } else {
+                break
+            }
+        }
+        return keptReversed.reversed().joined(separator: "\n")
+    }
+
+    private func isContextStillCurrent(_ context: OperationContext) -> Bool {
+        let state = epochStore.snapshot()
+        return context.isCurrent(
+            activeEpoch: state.epoch,
+            activeProfileId: state.profileId,
+            nowElapsedMs: nowElapsedMsProvider(),
+            cancelled: Task.isCancelled
+        )
+    }
+}
