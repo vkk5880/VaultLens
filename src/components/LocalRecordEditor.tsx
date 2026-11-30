@@ -21,6 +21,78 @@ export interface RecordEditorDraft {
   readonly tags: string;
 }
 
+export interface AutoNameWorkspaceLike {
+  autoNameRecord?: (
+    text: string,
+    kind?: string,
+  ) => Promise<string | { title?: string | null | undefined } | null | undefined>;
+}
+
+export function isBlankOrDefaultNoteTitle(
+  title: string,
+  includeChatDefault = false,
+): boolean {
+  const normalized = title.trim().toLowerCase();
+  if (!normalized || normalized === 'untitled note') return true;
+  if (includeChatDefault && normalized === 'note from chat') return true;
+  return false;
+}
+
+export function suggestSmartTitle(text: string, fallback = 'Untitled note'): string {
+  const lines = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .split(/\r?\n/)
+    .map(line =>
+      line
+        .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+[.)]\s+)/, '')
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/[*_`~]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    )
+    .filter(line => line.length > 0 && /[A-Za-z0-9]/.test(line));
+
+  const first = lines[0];
+  if (!first) return fallback;
+
+  let candidate = first.replace(/[:;,\-–—]+$/g, '').trim();
+  if (candidate.length > 60) {
+    const sliced = candidate.slice(0, 60);
+    const lastSpace = sliced.lastIndexOf(' ');
+    candidate = (lastSpace >= 20 ? sliced.slice(0, lastSpace) : sliced)
+      .replace(/[:;,\-–—]+$/g, '')
+      .trim();
+  }
+  return candidate.slice(0, 256) || fallback;
+}
+
+export async function resolveAutoNoteTitle(
+  workspace: unknown,
+  text: string,
+  kind = 'note',
+  fallback = 'Untitled note',
+): Promise<string> {
+  const trimmed = text.trim();
+  if (!trimmed) return fallback;
+  const candidateFn = (workspace as AutoNameWorkspaceLike | null | undefined)?.autoNameRecord;
+  if (typeof candidateFn === 'function') {
+    try {
+      const result = await candidateFn.call(workspace, trimmed, kind);
+      const raw =
+        typeof result === 'string'
+          ? result
+          : result && typeof result === 'object' && typeof result.title === 'string'
+            ? result.title
+            : '';
+      const cleaned = raw.replace(/\s+/g, ' ').trim().slice(0, 256);
+      if (cleaned) return cleaned;
+    } catch {
+      // Fall back to local smart title generation when AI auto-naming is unavailable.
+    }
+  }
+  return suggestSmartTitle(trimmed, fallback);
+}
+
 export interface LocalRecordEditorProps {
   record: NormalRecord;
   workspace: LocalWorkspace;
@@ -28,6 +100,11 @@ export interface LocalRecordEditorProps {
   lockEpoch?: number | undefined;
   savedDraft?: RecordEditorDraft | undefined;
   onDraftChange?: ((draft: RecordEditorDraft | null) => void) | undefined;
+  draftMode?: boolean | undefined;
+  onSaveNew?:
+    | ((input: { title: string; text: string; tags: string[] }) => Promise<void>)
+    | undefined;
+  onCancelNew?: (() => void) | undefined;
 }
 
 function parseTagList(raw: string): { tags: string[]; error?: string } {
@@ -55,6 +132,9 @@ export function LocalRecordEditor({
   lockEpoch = 0,
   savedDraft,
   onDraftChange,
+  draftMode = false,
+  onSaveNew,
+  onCancelNew,
 }: LocalRecordEditorProps) {
   const fields = record.payload.fields as { text: string; parser?: unknown };
   const initialTags = record.payload.tags.join(', ');
@@ -63,6 +143,7 @@ export function LocalRecordEditor({
   const [text, setText] = useState(() => savedDraft?.text ?? fields.text);
   const [tags, setTags] = useState(() => savedDraft?.tags ?? initialTags);
   const [busy, setBusy] = useState(false);
+  const [autoNaming, setAutoNaming] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
   const [savedRevision, setSavedRevision] = useState<number | null>(null);
@@ -70,6 +151,8 @@ export function LocalRecordEditor({
   const formRef = useRef<HTMLFormElement | null>(null);
   const justSavedRef = useRef(false);
   const prevLockEpochRef = useRef(lockEpoch);
+  const currentRecordIdRef = useRef(record.metadata.id);
+  currentRecordIdRef.current = record.metadata.id;
   const lastRecordPayloadRef = useRef({
     id: record.metadata.id,
     title: record.payload.title,
@@ -119,6 +202,7 @@ export function LocalRecordEditor({
     setTitle(restored?.title ?? record.payload.title);
     setText(restored?.text ?? nextFields.text);
     setTags(restored?.tags ?? nextTags);
+    setAutoNaming(false);
     setError('');
     setStatus('');
     if (!sameRecord) {
@@ -135,6 +219,7 @@ export function LocalRecordEditor({
   useEffect(() => {
     if (prevLockEpochRef.current === lockEpoch) return;
     prevLockEpochRef.current = lockEpoch;
+    setAutoNaming(false);
     setStatus('');
     setError('');
     setSavedRevision(null);
@@ -148,7 +233,7 @@ export function LocalRecordEditor({
 
   useEffect(() => {
     const notify = onDraftChangeRef.current;
-    if (!notify) return;
+    if (!notify || draftMode) return;
     if (dirty) {
       notify({
         baseRevision: record.metadata.revision,
@@ -159,10 +244,14 @@ export function LocalRecordEditor({
     } else {
       notify(null);
     }
-  }, [dirty, record.metadata.revision, title, text, tags]);
+  }, [dirty, draftMode, record.metadata.revision, title, text, tags]);
 
   function handleDiscard() {
-    if (busy) return;
+    if (busy || autoNaming) return;
+    if (draftMode) {
+      onCancelNew?.();
+      return;
+    }
     setTitle(record.payload.title);
     setText(fields.text);
     setTags(initialTags);
@@ -171,23 +260,66 @@ export function LocalRecordEditor({
     onDraftChangeRef.current?.(null);
   }
 
-  async function saveCurrentDraft() {
-    if (busy) return;
-    if (!title.trim()) {
-      setError('Title is required.');
-      return;
+  async function handleAutoName() {
+    if (busy || autoNaming || !text.trim()) return;
+    const targetId = record.metadata.id;
+    setAutoNaming(true);
+    setError('');
+    setStatus('');
+    try {
+      const suggested = await resolveAutoNoteTitle(
+        workspace,
+        text,
+        record.metadata.kind,
+        record.metadata.kind === 'note' ? 'Untitled note' : `Untitled ${record.metadata.kind}`,
+      );
+      if (currentRecordIdRef.current !== targetId) return;
+      setTitle(suggested);
+      setStatus('Title generated from content.');
+    } finally {
+      if (currentRecordIdRef.current === targetId) {
+        setAutoNaming(false);
+      }
     }
+  }
+
+  async function saveCurrentDraft() {
+    if (busy || autoNaming) return;
     const parsedTags = parseTagList(tags);
     if (parsedTags.error) {
       setError(parsedTags.error);
       return;
     }
+    if (isBlankOrDefaultNoteTitle(title) && !text.trim()) {
+      setError(draftMode ? 'Enter a title or note content before saving.' : 'Title is required.');
+      return;
+    }
+
     setBusy(true);
     setError('');
     setStatus('');
     try {
+      const resolvedTitle = isBlankOrDefaultNoteTitle(title)
+        ? await resolveAutoNoteTitle(
+            workspace,
+            text,
+            record.metadata.kind,
+            record.metadata.kind === 'note' ? 'Untitled note' : `Untitled ${record.metadata.kind}`,
+          )
+        : title;
+      setTitle(resolvedTitle);
+
+      if (draftMode && onSaveNew) {
+        await onSaveNew({
+          title: resolvedTitle,
+          text,
+          tags: parsedTags.tags,
+        });
+        return;
+      }
+
       const result = await workspace.edit(record.metadata.id, record.metadata.revision, {
-        title,
+        title: resolvedTitle,
         tags: parsedTags.tags,
         fields: { ...fields, text },
       });
@@ -203,7 +335,7 @@ export function LocalRecordEditor({
       setStatus(`Saved · Revision ${nextRev} stored locally.`);
     } catch {
       justSavedRef.current = false;
-      setError('Could not save this revision.');
+      setError(draftMode ? 'Could not save this note.' : 'Could not save this revision.');
     } finally {
       setBusy(false);
     }
@@ -217,23 +349,30 @@ export function LocalRecordEditor({
   function handleFormKeyDown(event: ReactKeyboardEvent<HTMLFormElement>) {
     if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 's') {
       event.preventDefault();
-      if (!busy && dirty) void saveCurrentDraft();
+      if (!busy && !autoNaming && (draftMode ? Boolean(title.trim() || text.trim()) : dirty)) {
+        void saveCurrentDraft();
+      }
     }
   }
+
+  const canSubmit = draftMode ? Boolean(title.trim() || text.trim()) : dirty;
 
   return (
     <form
       ref={formRef}
       className="vl-card vl-record-editor"
-      aria-label="Edit local record"
+      aria-label={draftMode ? 'Create local note' : 'Edit local record'}
+      noValidate
       onSubmit={event => void handleSubmit(event)}
       onKeyDown={handleFormKeyDown}
     >
       <div className="vl-record-editor__header">
         <div className="vl-record-editor__meta">
-          <span className="vl-record-card__kind">{record.metadata.kind}</span>
+          <span className="vl-record-card__kind">
+            {draftMode ? 'New note' : record.metadata.kind}
+          </span>
           <span className="vl-text-meta vl-tabular">
-            Revision {record.metadata.revision}
+            {draftMode ? 'Unsaved draft' : `Revision ${record.metadata.revision}`}
           </span>
         </div>
         {dirty ? (
@@ -250,18 +389,35 @@ export function LocalRecordEditor({
         />
       ) : null}
 
-      <UiTextInput
-        label="Title"
-        value={title}
-        maxLength={256}
-        required
-        disabled={busy}
-        onChange={event => {
-          setTitle(event.target.value);
-          if (status) setStatus('');
-          if (error) setError('');
-        }}
-      />
+      <div style={{ display: 'flex', alignItems: 'flex-end', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+        <div style={{ flex: '1 1 14rem', minWidth: 0 }}>
+          <UiTextInput
+            label="Title"
+            value={title}
+            maxLength={256}
+            placeholder={
+              record.metadata.kind === 'note'
+                ? 'Leave blank to auto-name from your note'
+                : undefined
+            }
+            disabled={busy || autoNaming}
+            onChange={event => {
+              setTitle(event.target.value);
+              if (status) setStatus('');
+              if (error) setError('');
+            }}
+          />
+        </div>
+        <UiButton
+          type="button"
+          variant="outline"
+          busy={autoNaming}
+          disabled={busy || autoNaming || !text.trim()}
+          onClick={() => void handleAutoName()}
+        >
+          Auto-name
+        </UiButton>
+      </div>
 
       {record.metadata.kind === 'note' ? (
         <MarkdownEditor
@@ -270,6 +426,7 @@ export function LocalRecordEditor({
           onChange={nextText => {
             setText(nextText);
             if (status) setStatus('');
+            if (error) setError('');
           }}
           disabled={busy || isParsedDocument}
           styleNonce={workspace.markdownEditorNonce}
@@ -287,6 +444,7 @@ export function LocalRecordEditor({
           onChange={event => {
             setText(event.target.value);
             if (status) setStatus('');
+            if (error) setError('');
           }}
         />
       )}
@@ -312,19 +470,19 @@ export function LocalRecordEditor({
           variant="primary"
           icon="check"
           busy={busy}
-          disabled={busy || !dirty}
+          disabled={busy || autoNaming || !canSubmit}
         >
-          Save revision
+          {draftMode ? 'Save note' : 'Save revision'}
         </UiButton>
-        {dirty ? (
+        {dirty || draftMode ? (
           <UiButton
             type="button"
             variant="ghost"
             icon="close"
-            disabled={busy}
+            disabled={busy || autoNaming}
             onClick={handleDiscard}
           >
-            Discard changes
+            {draftMode ? 'Cancel' : 'Discard changes'}
           </UiButton>
         ) : null}
         <p role="status" aria-live="polite" className="vl-text-meta">

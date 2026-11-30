@@ -17,25 +17,31 @@ export interface LocalRecordPolicyProps {
 }
 
 const EGRESS_OPTIONS = [
-  { value: 'NEVER', label: 'Device only — no transfer' },
-  { value: 'CIPHERTEXT_ONLY', label: 'Encrypted transfer only' },
-  { value: 'APPROVED_CLOUD', label: 'Eligible for reviewed public cloud requests' },
+  { value: 'NEVER', label: 'Private — Device only (no transfer)' },
+  { value: 'CIPHERTEXT_ONLY', label: 'Encrypted cloud sync only (blocked from Cloud AI)' },
+  { value: 'APPROVED_CLOUD', label: 'Allow Cloud AI (non-private record eligible for Gemini)' },
 ];
 
 const SYNC_OPTIONS = [
-  { value: 'NEVER', label: 'Not permitted' },
-  { value: 'CIPHERTEXT_OPT_IN', label: 'Permit separately authorized encrypted sync' },
+  { value: 'NEVER', label: 'Not permitted (device only)' },
+  { value: 'CIPHERTEXT_OPT_IN', label: 'Permit encrypted cloud sync' },
 ];
 
 const EGRESS_LABELS: Record<Policy['egress'], string> = {
-  NEVER: 'Device only — no transfer',
-  CIPHERTEXT_ONLY: 'Encrypted transfer only',
-  APPROVED_CLOUD: 'Eligible for reviewed public cloud requests',
+  NEVER: 'Private — Device only (no transfer)',
+  CIPHERTEXT_ONLY: 'Encrypted cloud sync only (blocked from Cloud AI)',
+  APPROVED_CLOUD: 'Allow Cloud AI (non-private record eligible for Gemini)',
+};
+
+const EGRESS_HELPER_TEXT: Record<Policy['egress'], string> = {
+  NEVER: 'Local RAG only — blocked from Cloud AI and encrypted cloud sync.',
+  CIPHERTEXT_ONLY: 'Encrypted cloud sync only — blocked from Cloud AI.',
+  APPROVED_CLOUD: 'Non-private record allowed for direct Cloud Gemini RAG answers.',
 };
 
 const SYNC_LABELS: Record<Policy['sync'], string> = {
-  NEVER: 'Not permitted',
-  CIPHERTEXT_OPT_IN: 'Permit separately authorized encrypted sync',
+  NEVER: 'Not permitted (device only)',
+  CIPHERTEXT_OPT_IN: 'Permit encrypted cloud sync',
 };
 
 export function LocalRecordPolicy({
@@ -144,6 +150,7 @@ export function LocalRecordPolicy({
             label="Allowed transfer"
             value={egress}
             options={EGRESS_OPTIONS}
+            helperText={EGRESS_HELPER_TEXT[egress]}
             onChange={event => {
               const value = event.target.value;
               if (
@@ -214,6 +221,10 @@ export function LocalRecordPolicy({
           </label>
         ) : null}
 
+        <p className="vl-text-meta">
+          Allow Cloud AI lets Gemini answer questions directly from this non-private record. Keep
+          private records on Device only or move sensitive secrets to the Encrypted Vault.
+        </p>
         <p className="vl-text-meta">
           Changing permissions does not send data, enable sync, or turn off global Device Only.
           Every cloud request still requires review.
