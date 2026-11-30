@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CaptureInput } from '../core/knowledge/capture';
 import { threadSchema, type NormalRecord } from '../core/storage/schema';
 import type { WorkspaceRelease } from '../core/knowledge/local-workspace';
 import { LocalWorkspace } from '../core/knowledge/local-workspace';
@@ -20,8 +21,18 @@ import {
   type BrowserFilters,
 } from './KnowledgeBrowser';
 import { ChatSidebar } from './ChatSidebar';
-import { KnowledgeCapture, type ManualKnowledgeKind } from './KnowledgeCapture';
-import { LocalRecordEditor, type RecordEditorDraft } from './LocalRecordEditor';
+import {
+  KnowledgeCapture,
+  type CaptureSharingSelection,
+  type ManualKnowledgeKind,
+} from './KnowledgeCapture';
+import {
+  LocalRecordEditor,
+  isBlankOrDefaultNoteTitle,
+  resolveAutoNoteTitle,
+  suggestSmartTitle,
+  type RecordEditorDraft,
+} from './LocalRecordEditor';
 import { AttachmentPanel } from './AttachmentPanel';
 import { CsvAttachmentPanel } from './CsvAttachmentPanel';
 import { LocalChat } from './LocalChat';
@@ -204,9 +215,22 @@ export function LocalKnowledge({
   const [contextIds, setContextIds] = useState<string[]>([]);
   const [unsavedDrafts, setUnsavedDrafts] = useState<Record<string, RecordEditorDraft>>({});
   const [creatingNote, setCreatingNote] = useState(false);
+  const [newNoteDraftOpen, setNewNoteDraftOpen] = useState(false);
+  const [ephemeralChatKey, setEphemeralChatKey] = useState(0);
+  const [focusComposerTick, setFocusComposerTick] = useState(0);
+  const pendingFocusComposerRef = useRef(false);
   const [captureDefaultKind, setCaptureDefaultKind] = useState<ManualKnowledgeKind>('note');
   const [theme, setTheme] = useState<ThemeOption>('system');
   const artifactTriggerRef = useRef<HTMLElement | null>(null);
+  const materializedChatRef = useRef<{
+    ephemeralId: string;
+    id: string;
+    revision: number;
+  } | null>(null);
+  const materializingPromiseRef = useRef<{
+    ephemeralId: string;
+    promise: Promise<{ id: string; revision: number }>;
+  } | null>(null);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -237,6 +261,9 @@ export function LocalKnowledge({
     closeAllSourceViewers();
     selectedRef.current = id;
     setSelected(id);
+    if (id) {
+      setNewNoteDraftOpen(false);
+    }
     setArtifactTarget(null);
     setFollowUpContext(null);
     artifactTriggerRef.current = null;
@@ -275,6 +302,9 @@ export function LocalKnowledge({
       setArtifactTarget(null);
       setFollowUpContext(null);
       artifactTriggerRef.current = null;
+      if (nextSection !== 'notes') {
+        setNewNoteDraftOpen(false);
+      }
       if (nextSection !== 'settings') {
         applySelection(null);
       }
@@ -510,19 +540,84 @@ export function LocalKnowledge({
     return vault.subscribe(syncVaultSnapshot);
   }, [vault, onVaultLock]);
 
-  const createNewChat = useCallback(async () => {
-    const w = current.current;
-    if (!w) return;
-    try {
-      const receipt = await w.newChat('New chat');
-      await refresh();
-      if (current.current === w) {
-        applySelection(receipt.id);
-      }
-    } catch {
-      setStatus('Unable to create chat.');
+  const focusChatsComposer = useCallback(() => {
+    pendingFocusComposerRef.current = true;
+    setFocusComposerTick(tick => tick + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingFocusComposerRef.current || section !== 'chats' || selected !== null) {
+      return;
     }
-  }, [applySelection, refresh]);
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      pendingFocusComposerRef.current = false;
+      return;
+    }
+    let cancelled = false;
+    let observer: MutationObserver | null = null;
+    let rafId: number | undefined;
+
+    const cleanup = () => {
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      if (rafId !== undefined && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+        rafId = undefined;
+      }
+    };
+
+    const tryFocus = (): boolean => {
+      if (cancelled || !pendingFocusComposerRef.current) return true;
+      const textarea = document.querySelector<HTMLTextAreaElement>(
+        '#workspace-chats textarea',
+      );
+      if (textarea && !textarea.disabled) {
+        textarea.focus();
+        pendingFocusComposerRef.current = false;
+        cleanup();
+        return true;
+      }
+      return false;
+    };
+
+    if (!tryFocus()) {
+      const root = document.getElementById('workspace-chats') ?? document.body;
+      if (typeof MutationObserver === 'function' && root) {
+        observer = new MutationObserver(() => {
+          tryFocus();
+        });
+        observer.observe(root, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['disabled'],
+        });
+      }
+      if (typeof window.requestAnimationFrame === 'function') {
+        rafId = window.requestAnimationFrame(() => {
+          tryFocus();
+        });
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      cleanup();
+    };
+  }, [focusComposerTick, section, selected, ephemeralChatKey, workspace]);
+
+  const resetToEphemeralChat = useCallback(() => {
+    closeAllSourceViewers();
+    searchGeneration.current++;
+    setSearchView(null);
+    applySelection(null);
+    sectionRef.current = 'chats';
+    setSection('chats');
+    setEphemeralChatKey(key => key + 1);
+    focusChatsComposer();
+  }, [applySelection, focusChatsComposer]);
 
   const requestNewChat = useCallback(() => {
     if (!current.current) return;
@@ -530,44 +625,62 @@ export function LocalKnowledge({
       setPendingNav({ kind: 'new-chat' });
       return;
     }
-    void createNewChat();
-  }, [createNewChat, hasActiveOperation]);
+    resetToEphemeralChat();
+  }, [hasActiveOperation, resetToEphemeralChat]);
 
-  const createNewNote = useCallback(async () => {
-    const w = current.current;
-    if (!w || creatingNote) return;
-    setCreatingNote(true);
-    try {
-      const result = await w.capture({
-        kind: 'note',
-        title: 'Untitled note',
-        tags: [],
-        fields: { text: '' },
-      });
-      await refresh();
-      if (current.current === w) {
-        let created = recordsRef.current.find(r => r.metadata.id === result.receipt.id);
-        if (!created && typeof w.read === 'function') {
-          created = (await w.read(result.receipt.id)) ?? undefined;
-          if (created && !recordsRef.current.some(r => r.metadata.id === created!.metadata.id)) {
-            const next = [...recordsRef.current, created];
-            recordsRef.current = next;
-            setRecords(next);
+  const openNewNoteDraft = useCallback(() => {
+    closeAllSourceViewers();
+    searchGeneration.current++;
+    setSearchView(null);
+    applySelection(null);
+    sectionRef.current = 'notes';
+    setSection('notes');
+    setNewNoteDraftOpen(true);
+  }, [applySelection]);
+
+  const saveNewNoteDraft = useCallback(
+    async ({ title, text, tags }: { title: string; text: string; tags: string[] }) => {
+      const w = current.current;
+      if (!w || creatingNote) return;
+      setCreatingNote(true);
+      try {
+        const resolvedTitle = isBlankOrDefaultNoteTitle(title)
+          ? await resolveAutoNoteTitle(w, text, 'note', 'Untitled note')
+          : title;
+        const result = await w.capture({
+          kind: 'note',
+          title: resolvedTitle,
+          tags,
+          fields: { text },
+        });
+        await refresh();
+        if (current.current === w) {
+          let created = recordsRef.current.find(r => r.metadata.id === result.receipt.id);
+          if (!created && typeof w.read === 'function') {
+            created = (await w.read(result.receipt.id)) ?? undefined;
+            if (created && !recordsRef.current.some(r => r.metadata.id === created!.metadata.id)) {
+              const next = [...recordsRef.current, created];
+              recordsRef.current = next;
+              setRecords(next);
+            }
           }
+          setNewNoteDraftOpen(false);
+          applySelection(result.receipt.id, created);
+          setStatus(
+            result.index !== 'READY'
+              ? 'New note saved locally. Indexing pending.'
+              : 'New note saved locally.',
+          );
         }
-        applySelection(result.receipt.id, created);
-        setStatus(
-          result.index !== 'READY'
-            ? 'New note created locally. Indexing pending.'
-            : 'New note created locally.',
-        );
+      } catch {
+        setStatus('Unable to save note.');
+        throw new Error('SAVE_NOTE_FAILED');
+      } finally {
+        setCreatingNote(false);
       }
-    } catch {
-      setStatus('Unable to create note.');
-    } finally {
-      setCreatingNote(false);
-    }
-  }, [applySelection, creatingNote, refresh]);
+    },
+    [applySelection, creatingNote, refresh],
+  );
 
   const requestNewNote = useCallback(() => {
     if (!current.current || creatingNote) return;
@@ -575,8 +688,8 @@ export function LocalKnowledge({
       setPendingNav({ kind: 'new-note' });
       return;
     }
-    void createNewNote();
-  }, [createNewNote, creatingNote, hasActiveOperation]);
+    openNewNoteDraft();
+  }, [creatingNote, hasActiveOperation, openNewNoteDraft]);
 
   const startChatWithContext = useCallback(
     async (selectedRecords: readonly NormalRecord[]) => {
@@ -666,9 +779,9 @@ export function LocalKnowledge({
       } else if (target.kind === 'record') {
         applySelection(target.id, target.record);
       } else if (target.kind === 'new-chat') {
-        await createNewChat();
+        resetToEphemeralChat();
       } else if (target.kind === 'new-note') {
-        await createNewNote();
+        openNewNoteDraft();
       } else if (target.kind === 'context-chat') {
         await startChatWithContext(target.records);
       }
@@ -1040,8 +1153,382 @@ export function LocalKnowledge({
     setFollowUpContext(null);
     setContextIds([]);
     setUnsavedDrafts({});
+    setNewNoteDraftOpen(false);
     artifactTriggerRef.current = null;
   }, [vaultLockEpoch]);
+
+  const ephemeralChatRecord = useMemo<NormalRecord>(() => {
+    const now = new Date().toISOString();
+    return {
+      metadata: {
+        schemaVersion: 1,
+        id: crypto.randomUUID(),
+        profileId: '00000000-0000-4000-8000-000000000000',
+        revision: 1,
+        kind: 'chat',
+        policy: { storage: 'NORMAL', egress: 'NEVER', sync: 'NEVER', version: 1 },
+        createdAt: now,
+        updatedAt: now,
+        state: 'active',
+        lineage: [],
+        origin: 'captured',
+      },
+      payload: {
+        title: 'New chat',
+        tags: [],
+        capturedAt: now,
+        mime: null,
+        hash: null,
+        fields: { text: '', turns: [] },
+      },
+    };
+  }, [ephemeralChatKey, vaultLockEpoch]);
+
+  const ephemeralNoteRecord = useMemo<NormalRecord>(() => {
+    const now = new Date().toISOString();
+    return {
+      metadata: {
+        schemaVersion: 1,
+        id: crypto.randomUUID(),
+        profileId: '00000000-0000-4000-8000-000000000000',
+        revision: 1,
+        kind: 'note',
+        policy: { storage: 'NORMAL', egress: 'NEVER', sync: 'NEVER', version: 1 },
+        createdAt: now,
+        updatedAt: now,
+        state: 'active',
+        lineage: [],
+        origin: 'captured',
+      },
+      payload: {
+        title: '',
+        tags: [],
+        capturedAt: now,
+        mime: null,
+        hash: null,
+        fields: { text: '' },
+      },
+    };
+  }, [newNoteDraftOpen, vaultLockEpoch]);
+
+  useEffect(() => {
+    materializedChatRef.current = null;
+    materializingPromiseRef.current = null;
+  }, [workspace, ephemeralChatRecord]);
+
+  const ephemeralWorkspace = useMemo<LocalWorkspace | null>(() => {
+    if (!workspace) return null;
+    const ephemeralId = ephemeralChatRecord.metadata.id;
+
+    const ensureMaterialized = async (
+      seedText: string,
+    ): Promise<{ id: string; revision: number }> => {
+      const existing = materializedChatRef.current;
+      if (existing && existing.ephemeralId === ephemeralId) {
+        return { id: existing.id, revision: existing.revision };
+      }
+      const inFlight = materializingPromiseRef.current;
+      if (inFlight && inFlight.ephemeralId === ephemeralId) {
+        return inFlight.promise;
+      }
+      const promise = (async () => {
+        const chatTitle = seedText.trim()
+          ? await resolveAutoNoteTitle(workspace, seedText, 'chat', 'New chat')
+          : 'New chat';
+        const receipt = await workspace.newChat(chatTitle);
+        materializedChatRef.current = {
+          ephemeralId,
+          id: receipt.id,
+          revision: receipt.revision,
+        };
+        return { id: receipt.id, revision: receipt.revision };
+      })().catch(error => {
+        if (materializingPromiseRef.current?.ephemeralId === ephemeralId) {
+          materializingPromiseRef.current = null;
+        }
+        throw error;
+      });
+      materializingPromiseRef.current = { ephemeralId, promise };
+      return promise;
+    };
+
+    return new Proxy<LocalWorkspace>(workspace, {
+      get(target, prop) {
+        if (prop === 'loadDraft') {
+          return async (threadId: string, revision: number) => {
+            if (threadId === ephemeralId) {
+              const mat = materializedChatRef.current;
+              if (mat && mat.ephemeralId === ephemeralId && typeof target.loadDraft === 'function') {
+                return target.loadDraft(mat.id, mat.revision);
+              }
+              return null;
+            }
+            return typeof target.loadDraft === 'function'
+              ? target.loadDraft(threadId, revision)
+              : null;
+          };
+        }
+        if (prop === 'loadCloudReview') {
+          return async (threadId: string, revision: number) => {
+            if (threadId === ephemeralId) {
+              const mat = materializedChatRef.current;
+              if (
+                mat &&
+                mat.ephemeralId === ephemeralId &&
+                typeof target.loadCloudReview === 'function'
+              ) {
+                return target.loadCloudReview(mat.id, mat.revision);
+              }
+              return null;
+            }
+            return typeof target.loadCloudReview === 'function'
+              ? target.loadCloudReview(threadId, revision)
+              : null;
+          };
+        }
+        if (prop === 'executionTrace') {
+          return async (threadId: string, revision: number) => {
+            if (threadId === ephemeralId) {
+              const mat = materializedChatRef.current;
+              if (
+                mat &&
+                mat.ephemeralId === ephemeralId &&
+                typeof target.executionTrace === 'function'
+              ) {
+                return target.executionTrace(mat.id, mat.revision);
+              }
+              return null;
+            }
+            return typeof target.executionTrace === 'function'
+              ? target.executionTrace(threadId, revision)
+              : null;
+          };
+        }
+        if (prop === 'answerChat') {
+          return async (
+            threadId: string,
+            expected: number,
+            text: string,
+            signal: AbortSignal,
+            tools: boolean,
+            onChunk?: (value: string) => void,
+            parentId?: string | null,
+            regenerateUserId?: string,
+          ) => {
+            if (threadId === ephemeralId) {
+              const real = await ensureMaterialized(text);
+              return target.answerChat(
+                real.id,
+                real.revision,
+                text,
+                signal,
+                tools,
+                onChunk,
+                parentId,
+                regenerateUserId,
+              );
+            }
+            return target.answerChat(
+              threadId,
+              expected,
+              text,
+              signal,
+              tools,
+              onChunk,
+              parentId,
+              regenerateUserId,
+            );
+          };
+        }
+        if (prop === 'prepareCloudAI') {
+          return async (
+            threadId: string,
+            expected: number,
+            text: string,
+            mode: Parameters<LocalWorkspace['prepareCloudAI']>[3],
+            signal: AbortSignal,
+            media?: Parameters<LocalWorkspace['prepareCloudAI']>[5],
+            aggregate?: Parameters<LocalWorkspace['prepareCloudAI']>[6],
+            parentId?: string | null,
+            regenerateUserId?: string,
+            grounding?: Parameters<LocalWorkspace['prepareCloudAI']>[9],
+          ) => {
+            if (threadId === ephemeralId) {
+              const real = await ensureMaterialized(text);
+              return target.prepareCloudAI(
+                real.id,
+                real.revision,
+                text,
+                mode,
+                signal,
+                media,
+                aggregate,
+                parentId,
+                regenerateUserId,
+                grounding,
+              );
+            }
+            return target.prepareCloudAI(
+              threadId,
+              expected,
+              text,
+              mode,
+              signal,
+              media,
+              aggregate,
+              parentId,
+              regenerateUserId,
+              grounding,
+            );
+          };
+        }
+        if (prop === 'addUserTurn') {
+          return async (
+            threadId: string,
+            revision: number,
+            text: string,
+            parentId: string | null,
+            branchId: string,
+          ) => {
+            if (threadId === ephemeralId) {
+              const real = await ensureMaterialized(text);
+              return target.addUserTurn(real.id, real.revision, text, parentId, branchId);
+            }
+            return target.addUserTurn(threadId, revision, text, parentId, branchId);
+          };
+        }
+        if (prop === 'draft') {
+          return async (threadId: string, revision: number, text: string) => {
+            if (threadId === ephemeralId) {
+              if (!text.trim()) return;
+              const real = await ensureMaterialized(text);
+              return target.draft(real.id, real.revision, text);
+            }
+            return target.draft(threadId, revision, text);
+          };
+        }
+        if (prop === 'deferCloudReview') {
+          return async (
+            threadId: string,
+            expected: number,
+            mode: Parameters<LocalWorkspace['deferCloudReview']>[2],
+            selectedTurns: readonly string[],
+          ) => {
+            if (threadId === ephemeralId) {
+              const real = await ensureMaterialized('');
+              return target.deferCloudReview(real.id, real.revision, mode, selectedTurns);
+            }
+            return target.deferCloudReview(threadId, expected, mode, selectedTurns);
+          };
+        }
+        if (prop === 'cancelAI') {
+          return typeof target.cancelAI === 'function' ? target.cancelAI.bind(target) : () => {};
+        }
+        if (prop === 'cancelCloudAI') {
+          return typeof target.cancelCloudAI === 'function'
+            ? target.cancelCloudAI.bind(target)
+            : async () => {};
+        }
+        const value: unknown = Reflect.get(target, prop, target);
+        return typeof value === 'function'
+          ? (value as (...args: unknown[]) => unknown).bind(target)
+          : value;
+      },
+    });
+  }, [workspace, ephemeralChatRecord]);
+
+  const handleEphemeralChatChanged = useCallback(async () => {
+    await refresh();
+    const w = current.current;
+    const mat = materializedChatRef.current;
+    if (!w || !mat || mat.ephemeralId !== ephemeralChatRecord.metadata.id) return;
+    let saved = recordsRef.current.find(r => r.metadata.id === mat.id);
+    if (!saved && typeof w.read === 'function') {
+      saved = (await w.read(mat.id)) ?? undefined;
+      if (saved && !recordsRef.current.some(r => r.metadata.id === saved!.metadata.id)) {
+        const next = [...recordsRef.current, saved];
+        recordsRef.current = next;
+        setRecords(next);
+      }
+    }
+    applySelection(mat.id, saved);
+  }, [applySelection, ephemeralChatRecord.metadata.id, refresh]);
+
+  const handleKnowledgeCapture = useCallback(
+    async (input: CaptureInput, sharing?: CaptureSharingSelection) => {
+      const w = current.current;
+      if (!w) return;
+      const fallbackText =
+        typeof (input.fields as { text?: unknown } | null)?.text === 'string'
+          ? (input.fields as { text: string }).text
+          : suggestSmartTitle(input.title, `Untitled ${input.kind}`);
+      const resolvedTitle = isBlankOrDefaultNoteTitle(input.title)
+        ? await resolveAutoNoteTitle(
+            w,
+            fallbackText,
+            input.kind,
+            input.kind === 'note' ? 'Untitled note' : `Untitled ${input.kind}`,
+          )
+        : input.title;
+      const result = await w.capture({ ...input, title: resolvedTitle });
+      let policyWarning = false;
+      if (sharing && sharing.egress !== 'NEVER' && typeof w.changePolicy === 'function') {
+        try {
+          await w.changePolicy(
+            result.receipt.id,
+            result.receipt.revision,
+            1,
+            { egress: sharing.egress, sync: sharing.sync },
+            {
+              confirmed: true,
+              independentPublic: sharing.independentPublic,
+              ciphertextOptIn: sharing.ciphertextOptIn,
+            },
+          );
+        } catch {
+          policyWarning = true;
+        }
+      }
+      await refresh();
+      if (current.current === w) {
+        const created =
+          recordsRef.current.find(r => r.metadata.id === result.receipt.id) ??
+          (typeof w.read === 'function'
+            ? ((await w.read(result.receipt.id)) ?? undefined)
+            : undefined);
+        if (created && !recordsRef.current.some(r => r.metadata.id === created.metadata.id)) {
+          const next = [...recordsRef.current, created];
+          recordsRef.current = next;
+          setRecords(next);
+        }
+        if (input.kind === 'document' && created) {
+          applySelection(result.receipt.id, created);
+        }
+      }
+      if (policyWarning) {
+        setStatus('Saved locally as Device only, but sharing permission update failed.');
+      } else if (sharing?.egress === 'APPROVED_CLOUD') {
+        setStatus(
+          result.index !== 'READY'
+            ? 'Saved locally with Cloud AI allowed. Indexing pending.'
+            : 'Saved locally with Cloud AI allowed.',
+        );
+      } else if (sharing?.egress === 'CIPHERTEXT_ONLY') {
+        setStatus(
+          result.index !== 'READY'
+            ? 'Saved locally with encrypted cloud sync enabled. Indexing pending.'
+            : 'Saved locally with encrypted cloud sync enabled.',
+        );
+      } else {
+        setStatus(
+          result.index !== 'READY'
+            ? 'Saved locally. Indexing pending.'
+            : 'Saved locally.',
+        );
+      }
+    },
+    [applySelection, refresh],
+  );
 
   useEffect(() => {
     if (typeof BroadcastChannel !== 'function') return;
@@ -1256,33 +1743,45 @@ export function LocalKnowledge({
                   {activeItem ? (
                     renderSelectedDetails(activeItem)
                   ) : (
-                    <WorkspaceWelcome
-                      workspace={workspace}
-                      storageError={storageError}
-                      busy={moving}
-                      onPrepareModel={
-                        typeof workspace.prepareAI === 'function'
-                          ? () => {
-                              void workspace
-                                .prepareAI(AbortSignal.timeout(120000), pct => {
-                                  setStatus(`Preparing on-device model: ${Math.round(pct * 100)}%`);
-                                })
-                                .then(() => setStatus('On-device model ready.'))
-                                .catch(() => setStatus('On-device model preparation unavailable.'));
-                            }
-                          : undefined
-                      }
-                      onAskKnowledge={requestNewChat}
-                      onExploreDocument={() => {
-                        setCaptureDefaultKind('document');
-                        switchSection('knowledge');
-                      }}
-                      onAnalyzeSpreadsheet={() => switchSection('analytics')}
-                      onCaptureKnowledge={() => {
-                        setCaptureDefaultKind('note');
-                        switchSection('knowledge');
-                      }}
-                    />
+                    <>
+                      {ephemeralWorkspace ? (
+                        <LocalChat
+                          key={`ephemeral-${ephemeralChatKey}-${vaultLockEpoch}`}
+                          workspace={ephemeralWorkspace}
+                          record={ephemeralChatRecord}
+                          onChanged={handleEphemeralChatChanged}
+                          lockEpoch={vaultLockEpoch}
+                          hideInspector
+                        />
+                      ) : null}
+                      <WorkspaceWelcome
+                        workspace={workspace}
+                        storageError={storageError}
+                        busy={moving}
+                        onPrepareModel={
+                          typeof workspace.prepareAI === 'function'
+                            ? () => {
+                                void workspace
+                                  .prepareAI(AbortSignal.timeout(120000), pct => {
+                                    setStatus(`Preparing on-device model: ${Math.round(pct * 100)}%`);
+                                  })
+                                  .then(() => setStatus('On-device model ready.'))
+                                  .catch(() => setStatus('On-device model preparation unavailable.'));
+                              }
+                            : undefined
+                        }
+                        onAskKnowledge={requestNewChat}
+                        onExploreDocument={() => {
+                          setCaptureDefaultKind('document');
+                          switchSection('knowledge');
+                        }}
+                        onAnalyzeSpreadsheet={() => switchSection('analytics')}
+                        onCaptureKnowledge={() => {
+                          setCaptureDefaultKind('note');
+                          switchSection('knowledge');
+                        }}
+                      />
+                    </>
                   )}
                 </section>
               )}
@@ -1295,32 +1794,13 @@ export function LocalKnowledge({
                 >
                   <h2>Knowledge</h2>
                   <KnowledgeCapture
+                    workspace={workspace}
                     defaultKind={captureDefaultKind}
                     lockEpoch={vaultLockEpoch}
                     onCapture={async input => {
-                      const result = await workspace.capture(input);
-                      await refresh();
-                      if (current.current === workspace) {
-                        const created =
-                          recordsRef.current.find(r => r.metadata.id === result.receipt.id) ??
-                          (typeof workspace.read === 'function'
-                            ? ((await workspace.read(result.receipt.id)) ?? undefined)
-                            : undefined);
-                        if (created && !recordsRef.current.some(r => r.metadata.id === created.metadata.id)) {
-                          const next = [...recordsRef.current, created];
-                          recordsRef.current = next;
-                          setRecords(next);
-                        }
-                        if (input.kind === 'document' && created) {
-                          applySelection(result.receipt.id, created);
-                        }
-                      }
-                      setStatus(
-                        result.index !== 'READY'
-                          ? 'Saved locally. Indexing pending.'
-                          : 'Saved locally.',
-                      );
+                      await handleKnowledgeCapture(input);
                     }}
+                    onCaptureWithPolicy={handleKnowledgeCapture}
                   />
                   <KnowledgeBrowser
                     query={query}
@@ -1492,7 +1972,7 @@ export function LocalKnowledge({
                       message="Showing a bounded subset of saved records on this device."
                     />
                   ) : null}
-                  {noteRecords.length === 0 ? (
+                  {noteRecords.length === 0 && !newNoteDraftOpen ? (
                     <UiEmptyState
                       icon="note"
                       title="No saved notes."
@@ -1509,9 +1989,21 @@ export function LocalKnowledge({
                         </UiButton>
                       }
                     />
-                  ) : (
+                  ) : noteRecords.length > 0 ? (
                     renderRecordList(noteRecords, 'Saved notes', 'Untitled note')
-                  )}
+                  ) : null}
+                  {newNoteDraftOpen && !activeItem ? (
+                    <LocalRecordEditor
+                      key={`new-note-draft-${vaultLockEpoch}`}
+                      workspace={workspace}
+                      record={ephemeralNoteRecord}
+                      onChanged={refresh}
+                      lockEpoch={vaultLockEpoch}
+                      draftMode
+                      onSaveNew={saveNewNoteDraft}
+                      onCancelNew={() => setNewNoteDraftOpen(false)}
+                    />
+                  ) : null}
                   {activeItem && renderSelectedDetails(activeItem)}
                 </section>
               )}

@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import type { Policy } from '../core/contracts/domain';
 import type { CaptureInput } from '../core/knowledge/capture';
+import type { LocalWorkspace } from '../core/knowledge/local-workspace';
+import { isBlankOrDefaultNoteTitle, resolveAutoNoteTitle } from './LocalRecordEditor';
 import { UiButton } from './UiButton';
 import { UiBanner } from './UiFeedback';
 import { UiSelect, UiTextarea, UiTextInput } from './UiField';
@@ -40,11 +43,100 @@ const KIND_LABELS: Record<ManualKnowledgeKind, string> = {
 
 const KIND_OPTIONS = MANUAL_KINDS.map(k => ({ value: k, label: KIND_LABELS[k] }));
 
+export type SharingMode = 'NEVER' | 'CIPHERTEXT_ONLY' | 'APPROVED_CLOUD';
+
+export interface CaptureSharingSelection {
+  readonly egress: Policy['egress'];
+  readonly sync: Policy['sync'];
+  readonly independentPublic: boolean;
+  readonly ciphertextOptIn: boolean;
+}
+
+export const SETUP_PREFERENCES_STORAGE_KEY = 'vaultlens:setup-preferences:v1';
+
+const SHARING_OPTIONS: ReadonlyArray<{ value: SharingMode; label: string }> = [
+  { value: 'NEVER', label: 'Private — Device only' },
+  { value: 'CIPHERTEXT_ONLY', label: 'Encrypted cloud sync' },
+  { value: 'APPROVED_CLOUD', label: 'Allow Cloud AI' },
+];
+
+const SHARING_HELPER_TEXT: Record<SharingMode, string> = {
+  NEVER: 'Local RAG only — blocked from Cloud AI and cloud sync.',
+  CIPHERTEXT_ONLY: 'Encrypted cloud sync only — blocked from Cloud AI.',
+  APPROVED_CLOUD: 'Non-private record allowed for direct Cloud Gemini RAG answers.',
+};
+
+function parseSharingMode(value: unknown): SharingMode | null {
+  if (value === 'NEVER' || value === 'CIPHERTEXT_ONLY' || value === 'APPROVED_CLOUD') {
+    return value;
+  }
+  return null;
+}
+
+export function readSetupDefaultSharingMode(): SharingMode {
+  if (typeof window === 'undefined') return 'NEVER';
+  try {
+    const raw = window.localStorage.getItem(SETUP_PREFERENCES_STORAGE_KEY);
+    if (!raw) return 'NEVER';
+    const direct = parseSharingMode(raw.trim());
+    if (direct) return direct;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return 'NEVER';
+    const record = parsed as Record<string, unknown>;
+    const candidates = [
+      record.defaultSharingMode,
+      record.sharingMode,
+      record.defaultEgress,
+      record.egress,
+      record.defaultRecordPolicy,
+      record.cloudSharing,
+      (record.preferences as Record<string, unknown> | undefined)?.defaultSharingMode,
+      (record.policy as Record<string, unknown> | undefined)?.egress,
+    ];
+    for (const candidate of candidates) {
+      const mode = parseSharingMode(candidate);
+      if (mode) return mode;
+    }
+    return 'NEVER';
+  } catch {
+    return 'NEVER';
+  }
+}
+
+function buildSharingSelection(
+  mode: SharingMode,
+  publicConfirmed: boolean,
+): CaptureSharingSelection {
+  if (mode === 'CIPHERTEXT_ONLY') {
+    return {
+      egress: 'CIPHERTEXT_ONLY',
+      sync: 'CIPHERTEXT_OPT_IN',
+      independentPublic: false,
+      ciphertextOptIn: true,
+    };
+  }
+  if (mode === 'APPROVED_CLOUD') {
+    return {
+      egress: 'APPROVED_CLOUD',
+      sync: 'NEVER',
+      independentPublic: publicConfirmed,
+      ciphertextOptIn: false,
+    };
+  }
+  return {
+    egress: 'NEVER',
+    sync: 'NEVER',
+    independentPublic: false,
+    ciphertextOptIn: false,
+  };
+}
+
 type FieldErrors = Partial<
   Record<
     | 'title'
     | 'text'
     | 'tags'
+    | 'sharing'
     | 'subject'
     | 'predicate'
     | 'value'
@@ -59,7 +151,13 @@ type FieldErrors = Partial<
 >;
 
 export interface KnowledgeCaptureProps {
-  onCapture: (input: CaptureInput) => Promise<void>;
+  onCapture: (
+    input: CaptureInput,
+  ) => Promise<void | { receipt?: { id?: string; revision?: number } }>;
+  onCaptureWithPolicy?:
+    | ((input: CaptureInput, sharing: CaptureSharingSelection) => Promise<void>)
+    | undefined;
+  workspace?: LocalWorkspace | undefined;
   defaultKind?: ManualKnowledgeKind | undefined;
   defaultExpanded?: boolean | undefined;
   lockEpoch?: number | undefined;
@@ -67,6 +165,8 @@ export interface KnowledgeCaptureProps {
 
 export function KnowledgeCapture({
   onCapture,
+  onCaptureWithPolicy,
+  workspace,
   defaultKind = 'note',
   defaultExpanded = true,
   lockEpoch = 0,
@@ -77,11 +177,15 @@ export function KnowledgeCapture({
   const [text, setText] = useState('');
   const [tags, setTags] = useState('');
   const [extras, setExtras] = useState<Record<string, string>>({});
+  const [sharingMode, setSharingMode] = useState<SharingMode>(() => readSetupDefaultSharingMode());
+  const [publicConfirmed, setPublicConfirmed] = useState(false);
   const [errors, setErrors] = useState<FieldErrors>({});
   const [busy, setBusy] = useState(false);
+  const [autoNaming, setAutoNaming] = useState(false);
   const [status, setStatus] = useState('');
   const prevLockEpochRef = useRef(lockEpoch);
   const prevDefaultKindRef = useRef(defaultKind);
+  const autoNameTicketRef = useRef(0);
 
   useEffect(() => {
     if (prevDefaultKindRef.current === defaultKind) return;
@@ -96,15 +200,35 @@ export function KnowledgeCapture({
   useEffect(() => {
     if (prevLockEpochRef.current === lockEpoch) return;
     prevLockEpochRef.current = lockEpoch;
+    autoNameTicketRef.current += 1;
     setTitle('');
     setText('');
     setTags('');
     setExtras({});
+    setSharingMode(readSetupDefaultSharingMode());
+    setPublicConfirmed(false);
+    setAutoNaming(false);
     setErrors({});
     setStatus('');
   }, [lockEpoch]);
 
   const resolvedTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+
+  function deriveCaptureSourceText(): string {
+    if (text.trim()) return text.trim();
+    const fallbackParts = [
+      extras.subject,
+      extras.predicate,
+      extras.value,
+      extras.name,
+      extras.vendor,
+      extras.status,
+      extras.date,
+    ]
+      .map(part => (part ?? '').trim())
+      .filter(Boolean);
+    return fallbackParts.join(' ');
+  }
 
   function clearError(name: keyof FieldErrors) {
     setErrors(old => {
@@ -122,14 +246,42 @@ export function KnowledgeCapture({
   }
 
   function resetDraft(collapse: boolean) {
+    autoNameTicketRef.current += 1;
     setTitle('');
     setText('');
     setTags('');
     setExtras({});
+    setSharingMode(readSetupDefaultSharingMode());
+    setPublicConfirmed(false);
+    setAutoNaming(false);
     setErrors({});
     setStatus('');
     if (collapse) {
       setExpanded(false);
+    }
+  }
+
+  async function handleAutoName() {
+    const sourceText = deriveCaptureSourceText();
+    if (busy || autoNaming || !sourceText) return;
+    const ticket = ++autoNameTicketRef.current;
+    setAutoNaming(true);
+    clearError('title');
+    if (status) setStatus('');
+    try {
+      const suggested = await resolveAutoNoteTitle(
+        workspace,
+        sourceText,
+        kind,
+        kind === 'note' ? 'Untitled note' : `Untitled ${kind}`,
+      );
+      if (autoNameTicketRef.current !== ticket) return;
+      setTitle(suggested);
+      setStatus('Title generated from content.');
+    } finally {
+      if (autoNameTicketRef.current === ticket) {
+        setAutoNaming(false);
+      }
     }
   }
 
@@ -140,12 +292,17 @@ export function KnowledgeCapture({
     parsedTags: string[];
   } {
     const nextErrors: FieldErrors = {};
+    const sourceText = deriveCaptureSourceText();
 
-    if (!title.trim()) {
+    if (isBlankOrDefaultNoteTitle(title) && !sourceText) {
       nextErrors.title = 'Title is required.';
     }
     if (kind !== 'document' && !text.trim()) {
       nextErrors.text = `${kind === 'note' ? 'Note' : 'Content'} is required.`;
+    }
+    if (sharingMode === 'APPROVED_CLOUD' && !publicConfirmed) {
+      nextErrors.sharing =
+        'Confirm that this non-private record is safe for direct Cloud Gemini RAG answers.';
     }
 
     const parsedTags = Array.from(
@@ -216,7 +373,7 @@ export function KnowledgeCapture({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || autoNaming) return;
     setStatus('');
 
     const check = validate();
@@ -229,16 +386,56 @@ export function KnowledgeCapture({
     setErrors({});
     setBusy(true);
     try {
-      await onCapture({
+      const sourceText = deriveCaptureSourceText();
+      const resolvedTitle = isBlankOrDefaultNoteTitle(title)
+        ? await resolveAutoNoteTitle(
+            workspace,
+            sourceText,
+            kind,
+            kind === 'note' ? 'Untitled note' : `Untitled ${kind}`,
+          )
+        : title;
+      const captureInput: CaptureInput = {
         kind,
-        title,
+        title: resolvedTitle,
         tags: check.parsedTags,
         fields: check.fields,
-      });
+      };
+      const sharing = buildSharingSelection(sharingMode, publicConfirmed);
+
+      if (onCaptureWithPolicy) {
+        await onCaptureWithPolicy(captureInput, sharing);
+      } else {
+        const result = await onCapture(captureInput);
+        if (
+          sharing.egress !== 'NEVER' &&
+          workspace &&
+          typeof workspace.changePolicy === 'function' &&
+          result &&
+          typeof result === 'object' &&
+          result.receipt?.id &&
+          result.receipt.revision !== undefined
+        ) {
+          await workspace.changePolicy(
+            result.receipt.id,
+            result.receipt.revision,
+            1,
+            { egress: sharing.egress, sync: sharing.sync },
+            {
+              confirmed: true,
+              independentPublic: sharing.independentPublic,
+              ciphertextOptIn: sharing.ciphertextOptIn,
+            },
+          );
+        }
+      }
+
       setTitle('');
       setText('');
       setTags('');
       setExtras({});
+      setSharingMode(readSetupDefaultSharingMode());
+      setPublicConfirmed(false);
       setErrors({});
       setStatus('Saved locally');
     } catch {
@@ -248,12 +445,21 @@ export function KnowledgeCapture({
     }
   }
 
+  const headerPill =
+    sharingMode === 'APPROVED_CLOUD' ? (
+      <UiStatusPill tone="cloud" icon="cloud" label="Allow Cloud AI" />
+    ) : sharingMode === 'CIPHERTEXT_ONLY' ? (
+      <UiStatusPill tone="vault" icon="lock" label="Encrypted cloud sync" />
+    ) : (
+      <UiStatusPill tone="privacy" icon="shield" label="Device only" />
+    );
+
   return (
     <section className="vl-card vl-capture-card" aria-label="Add knowledge">
       <div className="vl-capture-card__header">
         <div className="vl-capture-card__title-group">
           <h3 className="vl-heading-card">Add knowledge</h3>
-          <UiStatusPill tone="privacy" icon="shield" label="Device only" />
+          {headerPill}
         </div>
         <UiButton
           variant="outline"
@@ -292,19 +498,34 @@ export function KnowledgeCapture({
               }}
             />
 
-            <UiTextInput
-              label="Title"
-              required
-              maxLength={256}
-              value={title}
-              error={errors.title}
-              disabled={busy}
-              onChange={event => {
-                setTitle(event.target.value);
-                clearError('title');
-                if (status) setStatus('');
-              }}
-            />
+            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+              <div style={{ flex: '1 1 14rem', minWidth: 0 }}>
+                <UiTextInput
+                  label="Title"
+                  maxLength={256}
+                  placeholder={
+                    kind === 'note' ? 'Leave blank to auto-name from your note' : undefined
+                  }
+                  value={title}
+                  error={errors.title}
+                  disabled={busy || autoNaming}
+                  onChange={event => {
+                    setTitle(event.target.value);
+                    clearError('title');
+                    if (status) setStatus('');
+                  }}
+                />
+              </div>
+              <UiButton
+                type="button"
+                variant="outline"
+                busy={autoNaming}
+                disabled={busy || autoNaming || !deriveCaptureSourceText()}
+                onClick={() => void handleAutoName()}
+              >
+                Auto-name
+              </UiButton>
+            </div>
           </div>
 
           <UiTextarea
@@ -465,13 +686,56 @@ export function KnowledgeCapture({
             }}
           />
 
+          <div style={{ display: 'grid', gap: 'var(--space-2)' }}>
+            <UiSelect
+              label="AI & Cloud Sharing"
+              value={sharingMode}
+              options={SHARING_OPTIONS}
+              disabled={busy}
+              helperText={SHARING_HELPER_TEXT[sharingMode]}
+              onChange={event => {
+                const next = event.target.value;
+                if (
+                  next === 'NEVER' ||
+                  next === 'CIPHERTEXT_ONLY' ||
+                  next === 'APPROVED_CLOUD'
+                ) {
+                  setSharingMode(next);
+                  setPublicConfirmed(false);
+                  clearError('sharing');
+                  if (status) setStatus('');
+                }
+              }}
+            />
+            {sharingMode === 'APPROVED_CLOUD' ? (
+              <label className="vl-record-policy__check">
+                <input
+                  type="checkbox"
+                  checked={publicConfirmed}
+                  disabled={busy}
+                  onChange={event => {
+                    setPublicConfirmed(event.target.checked);
+                    clearError('sharing');
+                    if (status) setStatus('');
+                  }}
+                />
+                <span>
+                  I confirm this non-private record is independently public or synthetic,
+                  contains no secrets or sensitive personal data, and is eligible for direct
+                  Cloud Gemini RAG answers.
+                </span>
+              </label>
+            ) : null}
+            {errors.sharing ? <UiBanner tone="danger" message={errors.sharing} /> : null}
+          </div>
+
           <div className="vl-capture-actions">
             <UiButton
               type="submit"
               variant="primary"
               icon="plus"
               busy={busy}
-              disabled={busy}
+              disabled={busy || autoNaming}
             >
               Save {kind}
             </UiButton>
