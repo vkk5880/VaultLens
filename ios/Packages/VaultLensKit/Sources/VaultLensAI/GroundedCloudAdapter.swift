@@ -11,6 +11,7 @@ public struct GroundedSearchRequest: Sendable, Equatable {
     public let recordPolicies: [RecordPolicy]
     public let vaultActive: Bool
     public let humanConfirmed: Bool
+    public let urlContextUrls: [String]
 
     public init(
         context: OperationContext,
@@ -20,7 +21,8 @@ public struct GroundedSearchRequest: Sendable, Equatable {
         omissions: [String] = [],
         recordPolicies: [RecordPolicy] = [],
         vaultActive: Bool = false,
-        humanConfirmed: Bool = true
+        humanConfirmed: Bool = true,
+        urlContextUrls: [String] = []
     ) {
         self.context = context
         self.modelName = modelName
@@ -30,6 +32,7 @@ public struct GroundedSearchRequest: Sendable, Equatable {
         self.recordPolicies = recordPolicies
         self.vaultActive = vaultActive
         self.humanConfirmed = humanConfirmed
+        self.urlContextUrls = urlContextUrls
     }
 }
 
@@ -61,11 +64,12 @@ public enum GroundedStreamEvent: Sendable, Equatable {
     case groundingMetadata(queries: [String], citations: [GroundedWebCitation])
 }
 
-/// Policy-gated Google Search grounding adapter.
+/// Policy-gated Google Search and public URL context grounding adapter.
 /// Enforces:
 /// 1. `PublicQuestionGuard` public-safety check before outbound transmission
-/// 2. `NetworkAdmissionBroker` `.groundedSearch` permit acquisition + mid-stream verification + `defer` release
-/// 3. Strict URL filtering via `SafeContentPolicy.isSafeUrl(..., allowInternalSource: false)` on every `GroundedWebCitation`.
+/// 2. `UrlContextGrounding` public HTTPS link verification when `urlContextUrls` is provided
+/// 3. `NetworkAdmissionBroker` `.groundedSearch` permit acquisition + mid-stream verification + `defer` release
+/// 4. Strict URL filtering via `SafeContentPolicy.isSafeUrl(..., allowInternalSource: false)` (`https://` only) on every `GroundedWebCitation`.
 public final class GroundedCloudAdapter: @unchecked Sendable {
     public let broker: NetworkAdmissionBroker
     public let transport: CloudTransportClient
@@ -79,7 +83,7 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
     }
 
     public func query(_ request: GroundedSearchRequest) async throws -> GroundedSearchResult {
-        let normalizedPrompt = try validateGroundedPreFlight(request)
+        let prepared = try prepareGroundedExecution(request)
 
         let effectRequest = EffectRequest(
             kind: .groundedSearch,
@@ -87,7 +91,7 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
             recordPolicies: request.recordPolicies,
             vaultActive: request.vaultActive,
             humanConfirmed: request.humanConfirmed,
-            payloadBytes: normalizedPrompt.utf8.count
+            payloadBytes: prepared.outboundPrompt.utf8.count
         )
 
         let permit = try broker.acquirePermit(effectRequest)
@@ -101,7 +105,7 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
         let response = try await transport.generate(
             modelName: request.modelName,
             systemInstruction: request.systemInstruction,
-            promptText: normalizedPrompt,
+            promptText: prepared.outboundPrompt,
             attachedImageData: nil,
             attachedImageMimeType: nil,
             enableGoogleSearch: true
@@ -112,7 +116,9 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
         }
         try broker.verifyActive(permit)
 
-        let safeCitations = Self.filterAndDeduplicateCitations(response.citations)
+        let safeCitations = Self.filterAndDeduplicateCitations(
+            response.citations + prepared.urlContextCitations
+        )
         let cleanQueries = Self.deduplicateQueries(response.webSearchQueries)
 
         return GroundedSearchResult(
@@ -128,7 +134,7 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
         AsyncThrowingStream { [self] continuation in
             let task = Task { [self] in
                 do {
-                    let normalizedPrompt = try self.validateGroundedPreFlight(request)
+                    let prepared = try self.prepareGroundedExecution(request)
 
                     let effectRequest = EffectRequest(
                         kind: .groundedSearch,
@@ -136,7 +142,7 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
                         recordPolicies: request.recordPolicies,
                         vaultActive: request.vaultActive,
                         humanConfirmed: request.humanConfirmed,
-                        payloadBytes: normalizedPrompt.utf8.count
+                        payloadBytes: prepared.outboundPrompt.utf8.count
                     )
 
                     let permit = try self.broker.acquirePermit(effectRequest)
@@ -158,7 +164,7 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
                     let upstream = self.transport.stream(
                         modelName: request.modelName,
                         systemInstruction: request.systemInstruction,
-                        promptText: normalizedPrompt,
+                        promptText: prepared.outboundPrompt,
                         attachedImageData: nil,
                         attachedImageMimeType: nil,
                         enableGoogleSearch: true
@@ -189,9 +195,15 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
                             }
                         }
                         for c in chunk.citations {
-                            if SafeContentPolicy.isSafeUrl(c.uri, allowInternalSource: false),
-                               seenUris.insert(c.uri).inserted {
-                                collectedCitations.append(c)
+                            if let verified = GroundedWebCitation.makeSafe(
+                                id: c.id,
+                                title: c.title,
+                                rawUri: c.uri,
+                                domain: c.domain
+                            ),
+                               verified.uri.lowercased().hasPrefix("https://"),
+                               seenUris.insert(verified.uri).inserted {
+                                collectedCitations.append(verified)
                                 addedMeta = true
                             }
                         }
@@ -204,6 +216,20 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
                         throw SafeError.of(.cancelled)
                     }
                     try self.broker.verifyActive(permit)
+
+                    var mergedUrlContextCitation = false
+                    for c in prepared.urlContextCitations {
+                        if c.uri.lowercased().hasPrefix("https://"),
+                           SafeContentPolicy.isSafeUrl(c.uri, allowInternalSource: false),
+                           seenUris.insert(c.uri).inserted {
+                            collectedCitations.append(c)
+                            mergedUrlContextCitation = true
+                        }
+                    }
+                    if mergedUrlContextCitation {
+                        continuation.yield(.groundingMetadata(queries: collectedQueries, citations: collectedCitations))
+                    }
+
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: SafeInferenceErrorMapper.map(error))
@@ -216,7 +242,15 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
         }
     }
 
-    private func validateGroundedPreFlight(_ request: GroundedSearchRequest) throws -> String {
+    // MARK: - Pre-Flight Validation & Citation Helpers
+
+    private struct PreparedGroundedExecution {
+        let outboundPrompt: String
+        let safeContextUrls: [URL]
+        let urlContextCitations: [GroundedWebCitation]
+    }
+
+    private func prepareGroundedExecution(_ request: GroundedSearchRequest) throws -> PreparedGroundedExecution {
         guard CloudModelAllowlist.isAllowed(request.modelName) else {
             throw SafeError.of(.invalidInput)
         }
@@ -227,15 +261,130 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
         if normalized.utf8.count > PublicQuestionGuard.maxQuestionUtf8Bytes {
             throw SafeError.of(.quota)
         }
-        guard PublicQuestionGuard.isPublicQuestionValid(
-            normalized,
-            omissions: request.omissions,
+
+        let safeContextUrls = Self.resolveSafeUrlContextUrls(request.urlContextUrls)
+
+        if safeContextUrls.isEmpty {
+            guard PublicQuestionGuard.isPublicQuestionValid(
+                normalized,
+                omissions: request.omissions,
+                maxUtf8Bytes: PublicQuestionGuard.maxQuestionUtf8Bytes,
+                allowPublicHttpsUrls: true
+            ) else {
+                throw SafeError.of(.policyDenied)
+            }
+        } else {
+            guard Self.isPromptValidWithVerifiedUrlContext(
+                normalized,
+                verifiedUrls: safeContextUrls,
+                omissions: request.omissions
+            ) else {
+                throw SafeError.of(.policyDenied)
+            }
+        }
+
+        let outboundPrompt: String
+        if safeContextUrls.isEmpty {
+            outboundPrompt = normalized
+        } else {
+            let directive = UrlContextGrounding.buildUrlContextPromptPrefix(urls: safeContextUrls)
+            if directive.isEmpty || normalized.contains("[URL Context Grounding]") {
+                outboundPrompt = normalized
+            } else {
+                outboundPrompt = "\(directive)\n\n\(normalized)"
+            }
+        }
+
+        if outboundPrompt.utf8.count > ContractBudgets.chatPromptLimit {
+            throw SafeError.of(.quota)
+        }
+
+        let urlContextCitations = Self.makeUrlContextCitations(from: safeContextUrls)
+        return PreparedGroundedExecution(
+            outboundPrompt: outboundPrompt,
+            safeContextUrls: safeContextUrls,
+            urlContextCitations: urlContextCitations
+        )
+    }
+
+    internal static func resolveSafeUrlContextUrls(_ rawUrls: [String]) -> [URL] {
+        guard !rawUrls.isEmpty else { return [] }
+        var verified: [URL] = []
+        var seen = Set<String>()
+        for raw in rawUrls {
+            if let valid = UrlContextGrounding.validateSinglePublicHttpsUrl(raw),
+               seen.insert(valid.absoluteString).inserted {
+                verified.append(valid)
+            } else {
+                let extracted = UrlContextGrounding.extractSafePublicHttpsUrls(from: raw, maxUrls: 1)
+                if let first = extracted.first,
+                   seen.insert(first.absoluteString).inserted {
+                    verified.append(first)
+                }
+            }
+        }
+        return verified
+    }
+
+    internal static func makeUrlContextCitations(from urls: [URL]) -> [GroundedWebCitation] {
+        var citations: [GroundedWebCitation] = []
+        var seen = Set<String>()
+        for url in urls {
+            let rawUri = url.absoluteString
+            guard rawUri.lowercased().hasPrefix("https://"),
+                  let safe = GroundedWebCitation.makeSafe(
+                      id: rawUri,
+                      title: url.host ?? rawUri,
+                      rawUri: rawUri,
+                      domain: url.host
+                  ),
+                  seen.insert(safe.uri).inserted else {
+                continue
+            }
+            citations.append(safe)
+        }
+        return citations
+    }
+
+    private static func isPromptValidWithVerifiedUrlContext(
+        _ normalizedPrompt: String,
+        verifiedUrls: [URL],
+        omissions: [String]
+    ) -> Bool {
+        if PublicQuestionGuard.isPublicQuestionValid(
+            normalizedPrompt,
+            omissions: omissions,
             maxUtf8Bytes: PublicQuestionGuard.maxQuestionUtf8Bytes,
             allowPublicHttpsUrls: true
-        ) else {
-            throw SafeError.of(.policyDenied)
+        ) {
+            return true
         }
-        return normalized
+
+        // Ensure no marked private omission appears anywhere in the full prompt or URL strings.
+        let lowerFull = normalizedPrompt.precomposedStringWithCompatibilityMapping.lowercased()
+        for item in omissions {
+            let normItem = item.precomposedStringWithCompatibilityMapping
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !normItem.isEmpty && lowerFull.contains(normItem) {
+                return false
+            }
+        }
+
+        // Replace ONLY exact verified public HTTPS URLs with their bare origin so benign public URL paths/params
+        // do not false-positive while all surrounding text and any unverified URLs still undergo full PublicQuestionGuard inspection.
+        var promptForGuard = normalizedPrompt
+        for url in verifiedUrls.sorted(by: { $0.absoluteString.count > $1.absoluteString.count }) {
+            let host = url.host ?? "example.com"
+            promptForGuard = promptForGuard.replacingOccurrences(of: url.absoluteString, with: "https://\(host)")
+        }
+
+        return PublicQuestionGuard.isPublicQuestionValid(
+            promptForGuard,
+            omissions: omissions,
+            maxUtf8Bytes: PublicQuestionGuard.maxQuestionUtf8Bytes,
+            allowPublicHttpsUrls: true
+        )
     }
 
     internal static func filterAndDeduplicateCitations(_ candidates: [GroundedWebCitation]) -> [GroundedWebCitation] {
@@ -248,6 +397,7 @@ public final class GroundedCloudAdapter: @unchecked Sendable {
                 rawUri: c.uri,
                 domain: c.domain
             ),
+                  verified.uri.lowercased().hasPrefix("https://"),
                   seen.insert(verified.uri).inserted else {
                 continue
             }
