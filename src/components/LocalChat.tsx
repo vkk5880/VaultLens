@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { KeyboardEvent } from 'react';
+import type { ChangeEvent, KeyboardEvent } from 'react';
 import type { NormalRecord } from '../core/storage/schema';
 import { threadSchema, threadBranchTips } from '../core/storage/schema';
 import { CHAT_PROMPT_LIMIT, CHAT_DRAFT_LIMIT, appendChatPreview } from '../core/contracts/runtime';
@@ -45,6 +45,63 @@ import './chat.css';
 
 const SCROLL_ANCHOR_THRESHOLD_PX = 80;
 const PROMPT_BUDGET_WARN_THRESHOLD = Math.floor(CHAT_PROMPT_LIMIT * 0.85);
+const DEFAULT_ATTACHMENT_PROMPT = 'Analyze and summarize the attached document(s).';
+const ACCEPTED_CHAT_ATTACHMENTS =
+  '.pdf,.txt,.md,.csv,.json,.png,.jpg,.jpeg,.wav,.mp4,text/plain,text/markdown,text/csv,application/json,application/pdf,image/png,image/jpeg,audio/wav,video/mp4';
+const MAX_SCANNED_FILE_CHARS = 32_000;
+
+function formatAttachmentBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) {
+    const kb = bytes / 1024;
+    return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isTextBasedAttachment(file: File): boolean {
+  const mime = file.type.toLowerCase();
+  if (
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    mime === 'application/xml' ||
+    mime === 'application/csv'
+  ) {
+    return true;
+  }
+  return /\.(txt|md|markdown|csv|tsv|json|log|xml|yaml|yml)$/i.test(file.name);
+}
+
+function composeBoundedPromptWithExcerpts(
+  basePrompt: string,
+  sections: ReadonlyArray<{ readonly name: string; readonly text: string }>,
+): string {
+  const trimmedBase = basePrompt.trim() || DEFAULT_ATTACHMENT_PROMPT;
+  if (sections.length === 0) {
+    return trimmedBase.slice(0, CHAT_PROMPT_LIMIT);
+  }
+  const availableBudget = Math.max(0, CHAT_PROMPT_LIMIT - trimmedBase.length - 4);
+  if (availableBudget < 48) {
+    return trimmedBase.slice(0, CHAT_PROMPT_LIMIT);
+  }
+  const perFileBudget = Math.max(48, Math.floor(availableBudget / sections.length));
+  const formattedSections: string[] = [];
+  for (const section of sections) {
+    const header = `[Attached document: ${section.name}]\n`;
+    const bodyBudget = Math.max(0, perFileBudget - header.length - 4);
+    if (bodyBudget <= 0) continue;
+    const rawBody = section.text.trim();
+    if (!rawBody) continue;
+    const clipped =
+      rawBody.length > bodyBudget ? `${rawBody.slice(0, Math.max(1, bodyBudget - 1))}…` : rawBody;
+    formattedSections.push(`${header}${clipped}`);
+  }
+  if (formattedSections.length === 0) {
+    return trimmedBase.slice(0, CHAT_PROMPT_LIMIT);
+  }
+  return `${trimmedBase}\n\n${formattedSections.join('\n\n')}`.slice(0, CHAT_PROMPT_LIMIT);
+}
 
 const STARTER_PROMPTS = [
   {
@@ -230,6 +287,13 @@ interface DirectCloudSendOptions {
   readonly regenerateUserId?: string | undefined;
   readonly mode?: ComposerMode | undefined;
   readonly preferredModel?: string | undefined;
+  readonly attachments?:
+    | {
+        readonly files: readonly File[];
+        readonly scanMode?: 'none' | 'scan' | undefined;
+      }
+    | undefined;
+  readonly skipGate?: boolean | undefined;
 }
 
 interface PendingCloudConfirmState {
@@ -240,6 +304,9 @@ interface PendingCloudConfirmState {
   readonly usedOnDeviceAI: boolean;
   readonly parentId?: string | null | undefined;
   readonly regenerateUserId?: string | undefined;
+  readonly modeOverride?: ComposerMode | undefined;
+  readonly attachments?: DirectCloudSendOptions['attachments'];
+  readonly clearAttachmentsOnSuccess?: boolean | undefined;
   readonly onReSanitize?:
     | ((
         excludedSourceIds: readonly string[],
@@ -480,7 +547,9 @@ export function LocalChat({
     setCloudActive(value);
   }, []);
   const setupPrefs = useSetupPreferences() as ExtendedSetupPreferences;
-  const onlyDeviceMode = Boolean(setupPrefs.onlyDeviceMode);
+  const rawOnlyDeviceMode = Boolean(setupPrefs.onlyDeviceMode);
+  const hasNano4 = Boolean(workspace.deviceSupported);
+  const onlyDeviceMode = Boolean(rawOnlyDeviceMode && hasNano4);
   const preferredComposerMode = setupPrefs.preferredComposerMode;
   const selectedCloudModel =
     typeof setupPrefs.preferredCloudModel === 'string' ? setupPrefs.preferredCloudModel : '';
@@ -489,6 +558,19 @@ export function LocalChat({
       preferredCloudModel: nextModel,
     } as Partial<WorkspaceSetupPreferences>);
   }, []);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
+  const [docScanMode, setDocScanMode] = useState<'none' | 'scan'>(() =>
+    workspace.deviceSupported ? 'scan' : 'none',
+  );
+  const docScanTouchedRef = useRef(false);
+
+  useEffect(() => {
+    if (!hasNano4 && !docScanTouchedRef.current && docScanMode !== 'none') {
+      setDocScanMode('none');
+    }
+  }, [hasNano4, docScanMode]);
 
   const canStartLocalAction = () => !active.current && !localWrite.current && !cloudLease.current;
   const canStartCloud = () => canStartLocalAction() && workspace.chatAIIdle;
@@ -612,6 +694,10 @@ export function LocalChat({
       setPendingCloudConfirm(null);
       setInspectingCloud(false);
       setAdvancedCloudOpen(false);
+      setAttachedFiles([]);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
       if (propIsEphemeral) {
         draftDirtyForRev.current = Boolean(initialDraft);
         setDraft(initialDraft ?? '');
@@ -795,35 +881,64 @@ export function LocalChat({
   }, [initialMode, preferredComposerMode]);
 
   const blocked = busy || inspectingCloud || cloudActive || setup || !!proposal;
-  const canAnswerLocally = workspace.aiAvailable || workspace.localSynthesisAvailable === true;
+  const nano4Ready = hasNano4 && deviceState === 'ready';
+  const canAnswerLocally =
+    hasNano4 && (workspace.aiAvailable || workspace.localSynthesisAvailable === true);
+  const normalizedMode: ComposerMode =
+    !hasNano4 && mode === 'prefer-device' ? 'auto' : mode;
   const effectiveMode: ComposerMode = onlyDeviceMode
-    ? mode === 'auto'
+    ? normalizedMode === 'auto'
       ? 'auto'
       : 'prefer-device'
-    : workspace.cloudAIAvailable && (strict !== 'STRICT_PENDING' || cloudActive)
-      ? mode
-      : 'auto';
-  const localRoute = preferLocal(
-    effectiveMode,
-    deviceState === 'ready' || (effectiveMode === 'auto' && workspace.localSynthesisAvailable === true),
-    !onlyDeviceMode && workspace.cloudAIAvailable,
-  );
+    : workspace.cloudAIAvailable
+      ? normalizedMode
+      : !hasNano4
+        ? 'auto'
+        : normalizedMode === 'prefer-device'
+          ? 'prefer-device'
+          : 'auto';
+
+  const hasAttachments = attachedFiles.length > 0;
+  const effectiveDraftPrompt = draft.trim()
+    ? draft
+    : hasAttachments
+      ? DEFAULT_ATTACHMENT_PROMPT
+      : '';
+  const hasSendableInput = Boolean(draft.trim()) || hasAttachments;
+
+  const autoCloudFallback =
+    effectiveMode === 'auto' &&
+    (!nano4Ready || hasAttachments) &&
+    !onlyDeviceMode &&
+    Boolean(workspace.cloudAIAvailable);
+
+  const localRoute = autoCloudFallback
+    ? false
+    : preferLocal(
+        effectiveMode,
+        nano4Ready ||
+          (effectiveMode === 'auto' &&
+            onlyDeviceMode &&
+            workspace.localSynthesisAvailable === true),
+        !onlyDeviceMode && Boolean(workspace.cloudAIAvailable),
+      );
   const selectedParent = visible.at(-1)?.id ?? null;
   const localReady =
     localRoute &&
     ready &&
-    (deviceState === 'ready' || workspace.localSynthesisAvailable === true) &&
+    (nano4Ready || (onlyDeviceMode && workspace.localSynthesisAvailable === true)) &&
     strict !== 'ONLINE_ALLOWED' &&
     hostIdle;
   const canAnswerLocallyNow =
     canAnswerLocally &&
     ready &&
-    (deviceState === 'ready' || workspace.localSynthesisAvailable === true) &&
+    (nano4Ready || workspace.localSynthesisAvailable === true) &&
     strict !== 'ONLINE_ALLOWED' &&
     hostIdle;
   const isCloudRoute =
-    !onlyDeviceMode && !localRoute && workspace.cloudAIAvailable && strict !== 'STRICT_PENDING';
-  const isDirectCloudMode = isCloudRoute && isCloudComposerMode(effectiveMode);
+    !onlyDeviceMode && !localRoute && Boolean(workspace.cloudAIAvailable);
+  const isDirectCloudMode =
+    isCloudRoute && (isCloudComposerMode(effectiveMode) || effectiveMode === 'auto');
   const readiness = workspace.deviceReadiness ?? deviceState;
   const workspaceExtModels = workspace as unknown as {
     verifiedCloudModels?: readonly string[] | undefined;
@@ -1135,6 +1250,38 @@ export function LocalChat({
     }
   };
 
+  const handleAttachFilesChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = event.target.files ? Array.from(event.target.files) : [];
+    event.target.value = '';
+    if (selectedFiles.length === 0) return;
+    setAttachedFiles(prev => {
+      const next = [...prev];
+      for (const file of selectedFiles) {
+        const duplicate = next.some(
+          existing =>
+            existing.name === file.name &&
+            existing.size === file.size &&
+            existing.lastModified === file.lastModified,
+        );
+        if (!duplicate) {
+          next.push(file);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleRemoveAttachedFile = (indexToRemove: number) => {
+    setAttachedFiles(prev => prev.filter((_, idx) => idx !== indexToRemove));
+  };
+
+  const handleClearAttachments = () => {
+    setAttachedFiles([]);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
   const runDirectCloudSend = async (
     promptToSend: string,
     options: {
@@ -1142,6 +1289,10 @@ export function LocalChat({
       readonly confirmedSanitized: boolean;
       readonly parentId?: string | null | undefined;
       readonly regenerateUserId?: string | undefined;
+      readonly modeOverride?: ComposerMode | undefined;
+      readonly attachments?: DirectCloudSendOptions['attachments'];
+      readonly skipGate?: boolean | undefined;
+      readonly clearAttachmentsOnSuccess?: boolean | undefined;
     },
   ) => {
     if (
@@ -1153,6 +1304,9 @@ export function LocalChat({
     ) {
       return;
     }
+    const sendMode: ComposerMode =
+      options.modeOverride ??
+      (effectiveMode === 'auto' && nano4Ready ? 'prefer-cloud' : effectiveMode);
     const wasFirstTurn = isEphemeral || turns.length === 0;
     const controller = new AbortController();
     active.current = controller;
@@ -1181,41 +1335,42 @@ export function LocalChat({
 
       const preferredModel = selectedCloudModel || undefined;
       if (typeof extWorkspace.sendDirectCloudChat === 'function') {
-        if (extWorkspace.sendDirectCloudChat.length === 6) {
-          await (
-            extWorkspace.sendDirectCloudChat as unknown as (
-              id: string,
-              revision: number,
-              question: string,
-              signal: AbortSignal,
-              onDelta: (value: string) => void,
-              options?: DirectCloudSendOptions,
-            ) => Promise<unknown>
-          )(targetId, targetRevision, promptToSend, controller.signal, onDelta, {
-            confirmedSanitized: options.confirmedSanitized,
+        const invokeDirectSend = async (confirmedFlag: boolean) => {
+          const directOptions: DirectCloudSendOptions = {
+            confirmedSanitized: confirmedFlag,
             parentId: options.parentId,
             regenerateUserId: options.regenerateUserId,
-            mode: effectiveMode,
+            mode: sendMode,
             preferredModel,
-          });
-        } else {
-          await extWorkspace.sendDirectCloudChat(
+            attachments: options.attachments,
+            skipGate: options.skipGate,
+          };
+          await extWorkspace.sendDirectCloudChat!(
             targetId,
             targetRevision,
             promptToSend,
-            effectiveMode,
+            sendMode,
             controller.signal,
             onDelta,
-            {
-              confirmedSanitized: options.confirmedSanitized,
-              parentId: options.parentId,
-              regenerateUserId: options.regenerateUserId,
-              mode: effectiveMode,
-              preferredModel,
-            },
+            directOptions,
           );
+        };
+        try {
+          await invokeDirectSend(options.confirmedSanitized);
+        } catch (err) {
+          if (
+            options.skipGate &&
+            !options.confirmedSanitized &&
+            err instanceof Error &&
+            err.message === 'CONFIRM_REQUIRED'
+          ) {
+            await invokeDirectSend(true);
+          } else {
+            throw err;
+          }
         }
       } else {
+        const fallbackMode: ComposerMode = sendMode === 'auto' ? 'prefer-cloud' : sendMode;
         const preview = await (
           workspace.prepareCloudAI as (
             thread: string,
@@ -1234,7 +1389,7 @@ export function LocalChat({
           targetId,
           targetRevision,
           promptToSend,
-          effectiveMode,
+          fallbackMode,
           controller.signal,
           undefined,
           undefined,
@@ -1259,6 +1414,12 @@ export function LocalChat({
       pendingFirstTurnRef.current = null;
       draftDirtyForRev.current = false;
       setDraft('');
+      if (options.clearAttachmentsOnSuccess) {
+        setAttachedFiles([]);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+        }
+      }
       setFork(null);
       setBranchTip(null);
       onClearFollowUpRef.current?.();
@@ -1307,59 +1468,244 @@ export function LocalChat({
     question: string,
     parentId?: string | null,
     regenerateUserId?: string,
+    modeOverride?: ComposerMode,
   ) => {
+    const canSendToCloud = !onlyDeviceMode && Boolean(workspace.cloudAIAvailable);
+    const activeAttachments = regenerateUserId === undefined ? attachedFiles : [];
+    const effectiveQuestion =
+      question.trim() || (activeAttachments.length > 0 ? DEFAULT_ATTACHMENT_PROMPT : '');
     if (
       !canStartCloud() ||
       blocked ||
       !ready ||
-      !isDirectCloudMode ||
-      !question.trim() ||
-      question.length > CHAT_PROMPT_LIMIT
+      !canSendToCloud ||
+      (!isDirectCloudMode && !modeOverride) ||
+      !effectiveQuestion.trim() ||
+      effectiveQuestion.length > CHAT_PROMPT_LIMIT
     ) {
       return;
     }
+
+    if (activeAttachments.length > 0 && docScanMode === 'none') {
+      await runDirectCloudSend(effectiveQuestion, {
+        titlePrompt: effectiveQuestion,
+        confirmedSanitized: false,
+        parentId,
+        regenerateUserId,
+        modeOverride,
+        attachments: {
+          files: [...activeAttachments],
+          scanMode: 'none',
+        },
+        skipGate: true,
+        clearAttachmentsOnSuccess: true,
+      });
+      return;
+    }
+
     setInspectingCloud(true);
     try {
       const extWorkspace = workspace as unknown as WorkspaceExtendedChatApi;
-      const inspection: CloudSendInspectionResult =
-        typeof extWorkspace.inspectCloudSendRequirement === 'function'
-          ? await extWorkspace.inspectCloudSendRequirement(
-              question,
-              isEphemeral ? undefined : id,
-            )
-          : {
-              requiresConfirm: !publicQuestion(question, []),
-              protectedMatches: [],
-              sanitizedPrompt: redactSensitiveText(question, []).redacted,
-              removedSummary: [],
-            };
 
-      if (!inspection.requiresConfirm) {
+      if (activeAttachments.length > 0 && docScanMode === 'scan') {
+        const scannedEntries = await Promise.all(
+          activeAttachments.map(async (file, index) => {
+            const sourceId = `attachment:${index}:${file.name}`;
+            if (!isTextBasedAttachment(file)) {
+              return {
+                id: sourceId,
+                file,
+                isText: false,
+                rawText: '',
+              };
+            }
+            const rawText = (await file.text()).slice(0, MAX_SCANNED_FILE_CHARS);
+            return {
+              id: sourceId,
+              file,
+              isText: true,
+              rawText,
+            };
+          }),
+        );
+
+        const buildAttachmentSanitization = (
+          excludedIds: readonly string[],
+          extraOmissions: readonly string[],
+        ) => {
+          const excludedSet = new Set(excludedIds);
+          const promptRedaction = redactSensitiveText(effectiveQuestion, extraOmissions);
+          const sanitizedSections: Array<{ readonly name: string; readonly text: string }> = [];
+          const fileMatches: ProtectedSourceMatch[] = [];
+          const findings = new Set<string>(promptRedaction.findings);
+          const sanitizedFiles: File[] = [];
+
+          for (const entry of scannedEntries) {
+            if (excludedSet.has(entry.id)) continue;
+            if (entry.isText) {
+              const redactedFile = redactSensitiveText(entry.rawText, extraOmissions);
+              for (const f of redactedFile.findings) {
+                findings.add(f);
+              }
+              const excerpt = entry.rawText.replace(/\s+/g, ' ').trim().slice(0, 360);
+              const sanitizedExcerpt = redactedFile.redacted
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 360);
+              fileMatches.push({
+                id: entry.id,
+                title: entry.file.name,
+                tier: 'DEVICE_ONLY',
+                originalExcerpt: excerpt || '(Empty text document)',
+                sanitizedExcerpt: sanitizedExcerpt || '(No public text)',
+                removedFindings:
+                  redactedFile.findings.length > 0
+                    ? redactedFile.findings
+                    : ['document-scanned'],
+              });
+              sanitizedSections.push({
+                name: entry.file.name,
+                text: redactedFile.redacted,
+              });
+              sanitizedFiles.push(
+                new File([redactedFile.redacted], entry.file.name, {
+                  type: entry.file.type || 'text/plain',
+                  lastModified: entry.file.lastModified,
+                }),
+              );
+            } else {
+              findings.add('binary-attachment-review');
+              fileMatches.push({
+                id: entry.id,
+                title: entry.file.name,
+                tier: 'DEVICE_ONLY',
+                originalExcerpt: `Binary attachment (${entry.file.name}, ${formatAttachmentBytes(entry.file.size)}) — review before sending to Cloud AI.`,
+                sanitizedExcerpt: `[Binary attachment included: ${entry.file.name}]`,
+                removedFindings: ['binary-attachment-review'],
+              });
+              sanitizedFiles.push(entry.file);
+            }
+          }
+
+          const combinedSanitizedPrompt = composeBoundedPromptWithExcerpts(
+            promptRedaction.redacted || effectiveQuestion,
+            sanitizedSections,
+          );
+          return {
+            combinedSanitizedPrompt,
+            fileMatches,
+            findings: [...findings],
+            sanitizedFiles,
+          };
+        };
+
+        const initialAttachmentScan = buildAttachmentSanitization([], []);
+        const activeSanitizedFiles: File[] = [...initialAttachmentScan.sanitizedFiles];
+        const rawCombinedForInspect = composeBoundedPromptWithExcerpts(
+          effectiveQuestion,
+          scannedEntries
+            .filter(entry => entry.isText)
+            .map(entry => ({ name: entry.file.name, text: entry.rawText })),
+        );
+
+        const inspection: CloudSendInspectionResult | null =
+          typeof extWorkspace.inspectCloudSendRequirement === 'function'
+            ? await extWorkspace.inspectCloudSendRequirement(
+                rawCombinedForInspect,
+                isEphemeral ? undefined : id,
+              )
+            : null;
+
+        const workspaceMatches = (
+          inspection?.protectedMatches ??
+          inspection?.matches ??
+          []
+        ).filter(m => m.tier !== 'PROMPT_SENSITIVE');
+        const mergedFindings = Array.from(
+          new Set([
+            ...initialAttachmentScan.findings,
+            ...(inspection?.removedSummary ?? []),
+          ]),
+        );
+
         setInspectingCloud(false);
-        await runDirectCloudSend(question, {
-          titlePrompt: question,
-          confirmedSanitized: false,
+        setPendingCloudConfirm({
+          originalPrompt: effectiveQuestion,
+          initialSanitizedPrompt: initialAttachmentScan.combinedSanitizedPrompt,
+          matches: [...initialAttachmentScan.fileMatches, ...workspaceMatches],
+          removedSummary:
+            mergedFindings.length > 0 ? mergedFindings : ['document-scanned'],
+          usedOnDeviceAI: Boolean(inspection?.usedOnDeviceAI),
           parentId,
           regenerateUserId,
+          modeOverride,
+          attachments: {
+            files: activeSanitizedFiles,
+            scanMode: 'scan',
+          },
+          clearAttachmentsOnSuccess: true,
+          onReSanitize: (excludedSourceIds, extraOmissions) => {
+            const nextScan = buildAttachmentSanitization(
+              excludedSourceIds,
+              extraOmissions,
+            );
+            activeSanitizedFiles.splice(
+              0,
+              activeSanitizedFiles.length,
+              ...nextScan.sanitizedFiles,
+            );
+            return nextScan.combinedSanitizedPrompt;
+          },
         });
         return;
       }
 
+      const inspection: CloudSendInspectionResult =
+        typeof extWorkspace.inspectCloudSendRequirement === 'function'
+          ? await extWorkspace.inspectCloudSendRequirement(
+              effectiveQuestion,
+              isEphemeral ? undefined : id,
+            )
+          : {
+              requiresConfirm: !publicQuestion(effectiveQuestion, []),
+              protectedMatches: [],
+              sanitizedPrompt: redactSensitiveText(effectiveQuestion, []).redacted,
+              removedSummary: [],
+            };
+
       const matches = inspection.protectedMatches ?? inspection.matches ?? [];
+      const hasVaultOrDeviceOnlyMatch = matches.some(
+        m => m.tier === 'VAULT' || m.tier === 'DEVICE_ONLY',
+      );
+
+      if (!inspection.requiresConfirm || (!hasNano4 && !hasVaultOrDeviceOnlyMatch)) {
+        setInspectingCloud(false);
+        await runDirectCloudSend(effectiveQuestion, {
+          titlePrompt: effectiveQuestion,
+          confirmedSanitized: false,
+          parentId,
+          regenerateUserId,
+          modeOverride,
+          skipGate: Boolean(inspection.requiresConfirm),
+        });
+        return;
+      }
+
       const initialSanitized =
         inspection.sanitizedPrompt ??
         inspection.initialSanitizedPrompt ??
-        redactSensitiveText(question, []).redacted;
+        redactSensitiveText(effectiveQuestion, []).redacted;
       const removedSummary = inspection.removedSummary ?? [];
       setInspectingCloud(false);
       setPendingCloudConfirm({
-        originalPrompt: question,
+        originalPrompt: effectiveQuestion,
         initialSanitizedPrompt: initialSanitized,
         matches,
         removedSummary,
         usedOnDeviceAI: Boolean(inspection.usedOnDeviceAI),
         parentId,
         regenerateUserId,
+        modeOverride,
         onReSanitize: inspection.reSanitize,
       });
     } catch {
@@ -1601,12 +1947,18 @@ export function LocalChat({
         window.matchMedia('(pointer: coarse)').matches);
     if (isMobileOrCoarse) return;
     if (isDirectCloudMode) {
-      if (blocked || !ready || !hostIdle || !draft.trim() || draft.length > CHAT_PROMPT_LIMIT) {
+      if (
+        blocked ||
+        !ready ||
+        !hostIdle ||
+        !hasSendableInput ||
+        effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
+      ) {
         return;
       }
       event.preventDefault();
       void handleDirectCloudSubmit(
-        draft,
+        effectiveDraftPrompt,
         fork ? fork.parentId : selectedParent === last?.id ? undefined : selectedParent,
         fork?.regenerateUserId,
       );
@@ -1643,17 +1995,17 @@ export function LocalChat({
   const isCloudModeSelected = !onlyDeviceMode && isCloudComposerMode(effectiveMode);
   const isLiveCloudActive =
     !onlyDeviceMode &&
-    strict !== 'STRICT_PENDING' &&
     Boolean(workspace.cloudAIAvailable) &&
-    (Boolean(workspace.onlineAllowed) || isCloudModeSelected);
+    (Boolean(workspace.onlineAllowed) || isDirectCloudMode);
   const showCloudReadyBadge =
-    !onlyDeviceMode && Boolean(workspace.cloudAIAvailable) && deviceState !== 'ready';
+    !onlyDeviceMode && Boolean(workspace.cloudAIAvailable) && !nano4Ready;
   const showUseCloudNowButton =
     !onlyDeviceMode &&
     strict !== 'STRICT_PENDING' &&
-    deviceState !== 'ready' &&
+    !nano4Ready &&
     Boolean(workspace.cloudAIAvailable) &&
-    !isCloudModeSelected;
+    !isCloudModeSelected &&
+    !isDirectCloudMode;
 
   const isLiveSessionActive =
     liveSnap !== null &&
@@ -1780,16 +2132,22 @@ export function LocalChat({
     composerTextareaRef.current?.focus();
   };
 
-  const headerStatusPill = workspace.aiAvailable ? (
-    readiness === 'ready' ? (
-      <UiStatusPill tone="privacy" icon="check" label="On-device AI ready" />
-    ) : readiness === 'downloading' ? (
-      <UiStatusPill tone="warning" pending label="Preparing on-device AI" />
+  const headerStatusPill = hasNano4 ? (
+    workspace.aiAvailable ? (
+      readiness === 'ready' ? (
+        <UiStatusPill tone="privacy" icon="check" label="On-device AI ready" />
+      ) : readiness === 'downloading' ? (
+        <UiStatusPill tone="warning" pending label="Preparing on-device AI" />
+      ) : (
+        <UiStatusPill tone="warning" icon="info" label="On-device AI setup needed" />
+      )
+    ) : workspace.localSynthesisAvailable ? (
+      <UiStatusPill tone="privacy" icon="shield" label="Local workspace chat ready" />
     ) : (
-      <UiStatusPill tone="warning" icon="info" label="On-device AI setup needed" />
+      <UiStatusPill tone="neutral" icon="note" label="Local save only" />
     )
-  ) : workspace.localSynthesisAvailable ? (
-    <UiStatusPill tone="privacy" icon="shield" label="Local workspace chat ready" />
+  ) : workspace.cloudAIAvailable ? (
+    <UiStatusPill tone="neutral" icon="info" label="No Nano 4 on device · Cloud fallback" />
   ) : (
     <UiStatusPill tone="neutral" icon="note" label="Local save only" />
   );
@@ -2268,6 +2626,94 @@ export function LocalChat({
             error={promptError}
           />
 
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            hidden
+            accept={ACCEPTED_CHAT_ATTACHMENTS}
+            disabled={!ready || blocked}
+            onChange={handleAttachFilesChange}
+          />
+
+          {attachedFiles.length > 0 && (
+            <div
+              className="vl-composer__attachments"
+              role="region"
+              aria-label="Attached documents"
+            >
+              <div className="vl-composer__attachments-top">
+                <div className="vl-composer__attachments-list">
+                  {attachedFiles.map((file, idx) => (
+                    <UiChip
+                      key={`${file.name}-${file.size}-${file.lastModified}-${idx}`}
+                      icon="document"
+                      selected
+                      label={file.name}
+                      locator={formatAttachmentBytes(file.size)}
+                      disabled={blocked}
+                      removeLabel={`Remove ${file.name}`}
+                      onRemove={() => handleRemoveAttachedFile(idx)}
+                    />
+                  ))}
+                </div>
+                <UiButton
+                  variant="ghost"
+                  icon="close"
+                  iconSize={16}
+                  className="vl-composer__attachments-clear"
+                  disabled={blocked}
+                  onClick={handleClearAttachments}
+                >
+                  Clear all
+                </UiButton>
+              </div>
+              <div
+                className="vl-composer__scan-bar"
+                role="group"
+                aria-label="Document attachment privacy mode"
+              >
+                <span className="vl-composer__scan-label">Document send mode</span>
+                <div className="vl-composer__scan-pills">
+                  <button
+                    type="button"
+                    className={
+                      docScanMode === 'none'
+                        ? 'vl-chip vl-selected vl-composer__scan-pill'
+                        : 'vl-chip vl-composer__scan-pill'
+                    }
+                    aria-pressed={docScanMode === 'none'}
+                    disabled={blocked}
+                    onClick={() => {
+                      docScanTouchedRef.current = true;
+                      setDocScanMode('none');
+                    }}
+                  >
+                    <UiIcon name="cloud" size={14} />
+                    <span>Send directly (no scan)</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={
+                      docScanMode === 'scan'
+                        ? 'vl-chip vl-selected vl-composer__scan-pill'
+                        : 'vl-chip vl-composer__scan-pill'
+                    }
+                    aria-pressed={docScanMode === 'scan'}
+                    disabled={blocked}
+                    onClick={() => {
+                      docScanTouchedRef.current = true;
+                      setDocScanMode('scan');
+                    }}
+                  >
+                    <UiIcon name="shield" size={14} />
+                    <span>Scan sensitive content first</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div
             className="vl-composer__tools-bar"
             role="group"
@@ -2275,6 +2721,19 @@ export function LocalChat({
           >
             <span className="vl-composer__tools-label">AI tools</span>
             <div className="vl-composer__tools-chips">
+              <button
+                type="button"
+                className={
+                  attachedFiles.length > 0
+                    ? 'vl-chip vl-selected vl-composer__tool-action'
+                    : 'vl-chip vl-composer__tool-action'
+                }
+                disabled={!ready || blocked}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <UiIcon name="plus" size={14} />
+                <span>Attach doc</span>
+              </button>
               {MAIN_CHAT_TOOL_ACTIONS.map(action => (
                 <button
                   key={action.id}
@@ -2301,7 +2760,8 @@ export function LocalChat({
                 disabled={blocked}
                 strictState={strict}
                 cloudAvailable={workspace.cloudAIAvailable}
-                deviceReady={deviceState === 'ready'}
+                deviceReady={nano4Ready}
+                deviceSupported={hasNano4}
                 onlineAllowed={Boolean(workspace.onlineAllowed)}
                 onlyDeviceMode={onlyDeviceMode}
                 cloudModels={availableCloudModels}
@@ -2325,7 +2785,7 @@ export function LocalChat({
                   Live chat
                 </UiButton>
               )}
-              {workspace.aiAvailable && (
+              {hasNano4 && workspace.aiAvailable && (
                 <label
                   className={
                     tools
@@ -2343,7 +2803,7 @@ export function LocalChat({
                   <span>Use local knowledge tools</span>
                 </label>
               )}
-              {workspace.aiAvailable && deviceState !== 'ready' && (
+              {hasNano4 && workspace.aiAvailable && deviceState !== 'ready' && (
                 <UiButton
                   variant="outline"
                   disabled={blocked || !hostIdle}
@@ -2444,11 +2904,15 @@ export function LocalChat({
                   icon="cloud"
                   busy={inspectingCloud}
                   disabled={
-                    blocked || !ready || !hostIdle || !draft.trim() || draft.length > CHAT_PROMPT_LIMIT
+                    blocked ||
+                    !ready ||
+                    !hostIdle ||
+                    !hasSendableInput ||
+                    effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
                   }
                   onClick={() =>
                     void handleDirectCloudSubmit(
-                      draft,
+                      effectiveDraftPrompt,
                       fork
                         ? fork.parentId
                         : selectedParent === last?.id
@@ -2458,7 +2922,7 @@ export function LocalChat({
                     )
                   }
                 >
-                  Send to Cloud AI
+                  Send with Cloud AI
                 </UiButton>
               ) : isCloudRoute ? (
                 <UiButton
@@ -2473,26 +2937,59 @@ export function LocalChat({
                   Review below to send
                 </UiButton>
               ) : canAnswerLocally ? (
-                <UiButton
-                  variant="primary"
-                  icon="shield"
-                  disabled={
-                    blocked || !localReady || !draft.trim() || draft.length > CHAT_PROMPT_LIMIT
-                  }
-                  onClick={() =>
-                    void ask(
-                      draft,
-                      fork
-                        ? fork.parentId
-                        : selectedParent === last?.id
-                          ? undefined
-                          : selectedParent,
-                      fork?.regenerateUserId,
-                    )
-                  }
-                >
-                  Send privately
-                </UiButton>
+                <>
+                  {effectiveMode === 'auto' &&
+                    nano4Ready &&
+                    !onlyDeviceMode &&
+                    Boolean(workspace.cloudAIAvailable) && (
+                      <UiButton
+                        variant="secondary"
+                        icon="cloud"
+                        busy={inspectingCloud}
+                        disabled={
+                          blocked ||
+                          !ready ||
+                          !hostIdle ||
+                          !hasSendableInput ||
+                          effectiveDraftPrompt.length > CHAT_PROMPT_LIMIT
+                        }
+                        onClick={() =>
+                          void handleDirectCloudSubmit(
+                            effectiveDraftPrompt,
+                            fork
+                              ? fork.parentId
+                              : selectedParent === last?.id
+                                ? undefined
+                                : selectedParent,
+                            fork?.regenerateUserId,
+                            'prefer-cloud',
+                          )
+                        }
+                      >
+                        Ask Cloud AI
+                      </UiButton>
+                    )}
+                  <UiButton
+                    variant="primary"
+                    icon="shield"
+                    disabled={
+                      blocked || !localReady || !draft.trim() || draft.length > CHAT_PROMPT_LIMIT
+                    }
+                    onClick={() =>
+                      void ask(
+                        draft,
+                        fork
+                          ? fork.parentId
+                          : selectedParent === last?.id
+                            ? undefined
+                            : selectedParent,
+                        fork?.regenerateUserId,
+                      )
+                    }
+                  >
+                    Send privately
+                  </UiButton>
+                </>
               ) : (
                 <UiStatusPill
                   tone="neutral"
@@ -2502,7 +2999,8 @@ export function LocalChat({
             </div>
           </div>
 
-          {localRoute &&
+          {hasNano4 &&
+            localRoute &&
             workspace.aiAvailable &&
             deviceState !== 'ready' &&
             !isCloudRoute &&
@@ -2524,7 +3022,7 @@ export function LocalChat({
                   .filter(t => t.role === 'assistant' && t.status === 'complete')
                   .at(-1)?.id
               }
-              disabled={!ready || isEphemeral || busy || cloudActive || setup || !!proposal}
+              disabled={!ready || busy || cloudActive || setup || !!proposal}
               onTranscript={text => {
                 draftDirtyForRev.current = true;
                 setDraft(old =>
@@ -2536,7 +3034,7 @@ export function LocalChat({
               }}
             />
 
-            {workspace.modelDownloadAvailable && deviceState !== 'ready' && (
+            {hasNano4 && workspace.modelDownloadAvailable && deviceState !== 'ready' && (
               <section aria-label="Model download">
                 {!setup ? (
                   <UiButton
@@ -2873,6 +3371,9 @@ export function LocalChat({
               confirmedSanitized: true,
               parentId: pending.parentId,
               regenerateUserId: pending.regenerateUserId,
+              modeOverride: pending.modeOverride,
+              attachments: pending.attachments,
+              clearAttachmentsOnSuccess: pending.clearAttachmentsOnSuccess,
             });
           }}
           onAnswerLocally={() => {
