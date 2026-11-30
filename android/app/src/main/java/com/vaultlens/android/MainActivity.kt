@@ -782,11 +782,10 @@ private fun VaultLensRootContent(
     ) {
         if (showFirstLaunchLanding) {
             VaultLensLandingScreen(
-                onEnterMainApp = {
+                onEnter = {
                     landingPrefs.edit().putBoolean("has_entered_main_app", true).apply()
                     showFirstLaunchLanding = false
                 },
-                reducedMotion = state.settings.reducedMotion,
             )
         } else {
             if (state.firstTimeSetup.isOpen) {
