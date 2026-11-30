@@ -440,10 +440,14 @@ export class WorkspaceOnlineRuntime{
  }
  async endOnline(signal:AbortSignal){if(this.#liveLease||this.#liveTask||this.#liveState==='CONSENT')return this.stopLiveSession();if(this.#inferenceLease||this.#inferenceClosing)return this.endInference();if(this.#backupSession||this.#backupClosing)return this.endBackupSession();await this.sync.disconnect(signal);}
  async prepare(explicit:boolean,signal:AbortSignal):Promise<void>{
-  if(!explicit||this.#closed||this.#running||this.#connecting||this.#backupSession||this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.onlineAllowed||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
+  if(!explicit||this.#closed||this.#running||this.#connecting||this.#backupSession||this.#backupClosing||this.#inferenceLease||this.#inferenceClosing||this.#liveLease||this.#liveTask||this.#liveState==='CONSENT'||signal.aborted||!isSecureContext||!navigator.serviceWorker)throw new Error('POLICY_DENIED');
   this.#running=true;
   const timeout=AbortSignal.timeout(120000),combined=AbortSignal.any([signal,timeout]);
   try{
+   if(this.onlineAllowed){
+    await this.sync.disconnect(combined);
+    if(await this.#runtime.enterStrict(combined)==='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
+   }
    // This is the existing Group 03 broker with a narrow setup-only admission mode.
    await this.#runtime.boot(combined);
    if(!await this.#runtime.beginStaticSetup(explicit,combined))throw new Error('POLICY_DENIED');
@@ -455,15 +459,23 @@ export class WorkspaceOnlineRuntime{
    const run=async <T>(path:string,action:(ticket:AbortSignal)=>Promise<T>):Promise<T>=>{
     if(!current())throw new Error('CANCELLED');
     let result:T|undefined;
-    const adapter=staticAdapter(path,async ticket=>{result=await action(ticket);});
-    this.#adapters.set(STATIC_ADAPTER,adapter);
+    let actionError:unknown;
+    const adapterId=`${STATIC_ADAPTER}:${crypto.randomUUID()}`;
+    const adapter=staticAdapter(path,async ticket=>{
+     try{result=await action(ticket);}
+     catch(err){actionError=err;throw err;}
+    });
+    this.#adapters.set(adapterId,adapter);
     const candidate=freezePayload(staticPayload(adapter.destination),STATIC_MAX_BYTES);
     const token=this.#runtime.grants.approveControl(ctx,candidate,binding,true);
     try{
-     const outcome=await this.#runtime.broker.dispatch({context:ctx,binding,candidate,token},STATIC_ADAPTER,()=>{});
-     if(outcome.status!=='applied'||!current()||result===undefined)throw new Error('SETUP_FAILED');
+     const outcome=await this.#runtime.broker.dispatch({context:ctx,binding,candidate,token},adapterId,()=>{});
+     if(outcome.status!=='applied'||!current()||result===undefined){
+      if(actionError instanceof Error&&['INVALID_ASSET','INCOMPATIBLE_SCHEMA','CANCELLED','POLICY_DENIED','SETUP_REQUIRES_UNCONTROLLED_SHELL'].includes(actionError.message))throw actionError;
+      throw new Error(outcome.status==='cancelled'?'CANCELLED':'SETUP_FAILED');
+     }
      return result;
-    }finally{this.#adapters.delete(STATIC_ADAPTER);this.#runtime.grants.revoke(token);}
+    }finally{this.#adapters.delete(adapterId);this.#runtime.grants.revoke(token);}
    };
    try{
     const manifest=await run<OfflineManifest>('/offline-manifest.json',ticket=>controlled?workerManifest(grant,ticket):fetchManifest(ticket));

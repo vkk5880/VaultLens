@@ -18,7 +18,7 @@ async function current(request:SetupRequest):Promise<boolean>{
 export async function workerStaticFetch(raw:unknown,clientId:string,origin:string,port:MessagePort):Promise<void>{
  const denied=()=>{try{port.postMessage({ok:false});}catch{/* caller gone */}};
  const controller=new AbortController();
- let timer=setTimeout(()=>controller.abort(),30000);
+ let timer=setTimeout(()=>controller.abort(),115000);
  port.onmessage=()=>controller.abort();
  try{
   if(!raw||typeof raw!=='object'||!clientId||!navigator.locks)throw new Error('POLICY_DENIED');
@@ -27,7 +27,7 @@ export async function workerStaticFetch(raw:unknown,clientId:string,origin:strin
    typeof r.lease!=='string'||staticSetupLeaseRemaining(r.lease)<=0||
    !staticSetupDestination(origin+r.path,origin)||r.path==='/service-worker.js')throw new Error('POLICY_DENIED');
   clearTimeout(timer);
-  timer=setTimeout(()=>controller.abort(),Math.min(30000,staticSetupLeaseRemaining(r.lease)));
+  timer=setTimeout(()=>controller.abort(),Math.min(115000,staticSetupLeaseRemaining(r.lease)));
   const existing=sessions.get(clientId);
   const asset=existing?.lease===r.lease&&existing.epoch===r.epoch?existing.manifest.assets.find(a=>a.path===r.path):undefined;
   if(r.path!=='/offline-manifest.json'&&!asset)throw new Error('POLICY_DENIED');

@@ -45,7 +45,30 @@ function shellPillConfig(state: OfflineShellState): {
   }
 }
 
-function shellStatusMessage(state: OfflineShellState): string {
+function describeFailure(err: unknown, userCancelled: boolean): string {
+  const base = 'Offline setup failed or was cancelled. Existing data is unchanged.';
+  if (userCancelled) return base;
+  const code = err instanceof Error ? err.message : '';
+  const name = err instanceof Error ? err.name : '';
+  if (code === 'INVALID_ASSET') {
+    return `${base} Static build manifest is unavailable—use a production build (npm run build && npm run preview) instead of the dev server.`;
+  }
+  if (code === 'BUSY') {
+    return `${base} Wait for active local indexing, Vault, or AI work to finish and try again.`;
+  }
+  if (code === 'INCOMPATIBLE_SCHEMA') {
+    return `${base} Reload VaultLens to load the latest application version first.`;
+  }
+  if (name === 'TimeoutError' || code === 'CANCELLED') {
+    return `${base} Download timed out—click Prepare offline application again to resume remaining files.`;
+  }
+  if (globalThis.isSecureContext === false || !navigator.serviceWorker) {
+    return `${base} Open VaultLens over HTTPS or localhost to enable Service Worker caching.`;
+  }
+  return base;
+}
+
+function shellStatusMessage(state: OfflineShellState, failureDetail: string | null): string {
   switch (state) {
     case 'ready':
       return 'Static offline shell is cached. Local AI readiness is separate and not verified by shell caching.';
@@ -54,7 +77,7 @@ function shellStatusMessage(state: OfflineShellState): string {
     case 'pending':
       return 'Shell installation pending. Finish active work before closing or reopening VaultLens.';
     case 'failed':
-      return 'Offline setup failed or was cancelled. Existing data is unchanged.';
+      return failureDetail ?? 'Offline setup failed or was cancelled. Existing data is unchanged.';
     case 'checking':
       return 'Checking local shell…';
     case 'missing':
@@ -72,7 +95,9 @@ export function OfflineSetup({
   const [state, setState] = useState<OfflineShellState>('checking');
   const [running, setRunning] = useState(false);
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  const [failureDetail, setFailureDetail] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
+  const userCancelledRef = useRef(false);
   const checkedForUpdateRef = useRef(false);
   const recheckRef = useRef<(() => void) | null>(null);
   const onStateChangeRef = useRef(onStateChange);
@@ -225,9 +250,11 @@ export function OfflineSetup({
     const wasReady = state === 'ready';
     const controller = new AbortController();
     active.current = controller;
+    userCancelledRef.current = false;
     checkedForUpdateRef.current = wasReady;
     setRunning(true);
     setUpdate(null);
+    setFailureDetail(null);
     setState('setup');
     try {
       await workspace.prepareOffline(true, controller.signal);
@@ -236,8 +263,9 @@ export function OfflineSetup({
         active.current = null;
         recheckRef.current?.();
       }
-    } catch {
+    } catch (err) {
       checkedForUpdateRef.current = false;
+      setFailureDetail(describeFailure(err, userCancelledRef.current));
       setState('failed');
     } finally {
       active.current = null;
@@ -277,7 +305,7 @@ export function OfflineSetup({
         />
       </div>
 
-      <p role="status">{shellStatusMessage(state)}</p>
+      <p role="status">{shellStatusMessage(state, failureDetail)}</p>
 
       {state === 'setup' ? (
         <UiProgress label="Preparing static application files" variant="bar" />
@@ -300,7 +328,13 @@ export function OfflineSetup({
           </UiButton>
         ) : null}
         {running ? (
-          <UiButton variant="outline" onClick={() => active.current?.abort()}>
+          <UiButton
+            variant="outline"
+            onClick={() => {
+              userCancelledRef.current = true;
+              active.current?.abort();
+            }}
+          >
             Cancel setup
           </UiButton>
         ) : null}

@@ -337,6 +337,18 @@ describe('UI-04.02 device readiness and first-use guidance', () => {
       });
       expect(capturedSignal?.aborted).toBe(true);
       expect(offlineView.host.textContent).toContain('Offline setup failed or was cancelled');
+
+      // Surfacing specific content-free diagnostic on INVALID_ASSET (e.g., dev server)
+      prepareOffline.mockRejectedValueOnce(new Error('INVALID_ASSET'));
+      confirmSpy.mockReturnValueOnce(true);
+      const retryOfflineBtn = Array.from(offlineView.host.querySelectorAll('button')).find(b =>
+        b.textContent?.includes('Prepare offline application'),
+      ) as HTMLButtonElement;
+      await act(async () => {
+        retryOfflineBtn.click();
+        await Promise.resolve();
+      });
+      expect(offlineView.host.textContent).toContain('Static build manifest is unavailable');
       void rejectPrepare;
     } finally {
       offlineView.unmount();

@@ -45,6 +45,17 @@ export async function checkedAssetBytes(bytes:Uint8Array,asset:AssetEntry,origin
  }});
  verified.set(response,origin+asset.path);return response;
 }
+const STAGE_CONCURRENCY=8;
+async function hasVerifiedCachedAsset(cache:Cache,asset:AssetEntry,origin:string,signal:AbortSignal):Promise<boolean>{
+ try{
+  const cached=await cache.match(origin+asset.path);
+  if(!cached)return false;
+  const mime=cached.headers.get('content-type')??'';
+  const bytes=new Uint8Array(await cached.arrayBuffer());
+  await checkedAssetBytes(bytes,asset,origin,mime,signal);
+  return true;
+ }catch{return false;}
+}
 /** Loader must hand off each exact asset through the host's authorized setup path.
  * This module does not fetch, grant consent, download browser models or queue requests.
  */
@@ -54,21 +65,42 @@ export async function stageCache(manifest:OfflineManifest,origin:string,signal:A
  await navigator.locks.request('vaultlens:static-cache:'+manifest.buildId,{mode:'exclusive',signal},async()=>{
   if(signal.aborted||!current())throw new Error('CANCELLED');
   if(await cacheReady(manifest,origin))return;
-  const name=cacheName(manifest), existed=await caches.has(name),cache=await caches.open(name);
+  const name=cacheName(manifest),existed=await caches.has(name),cache=await caches.open(name);
+  let stagedCount=0;
   try{
    await cache.delete(origin+READY_PATH);
-   for(const asset of manifest.assets){
-    if(signal.aborted||!current())throw new Error('CANCELLED');
-    const response=await checkedAsset(await load(asset,signal),asset,origin,signal);
-    if(signal.aborted||!current())throw new Error('CANCELLED');
-    await cache.put(origin+asset.path,response);
-   }
+   const workerAbort=new AbortController();
+   const combined=AbortSignal.any([signal,workerAbort.signal]);
+   let nextIndex=0;
+   let firstError:unknown=null;
+   const runWorker=async()=>{
+    while(firstError===null){
+     if(combined.aborted||!current())throw new Error('CANCELLED');
+     const asset=manifest.assets[nextIndex++];
+     if(!asset)return;
+     if(await hasVerifiedCachedAsset(cache,asset,origin,combined)){
+      stagedCount++;
+      continue;
+     }
+     const response=await checkedAsset(await load(asset,combined),asset,origin,combined);
+     if(combined.aborted||!current())throw new Error('CANCELLED');
+     await cache.put(origin+asset.path,response);
+     stagedCount++;
+    }
+   };
+   const workers=Array.from({length:Math.min(STAGE_CONCURRENCY,manifest.assets.length)},()=>
+    runWorker().catch(err=>{
+     if(firstError===null){firstError=err;workerAbort.abort();}
+    })
+   );
+   await Promise.all(workers);
+   if(firstError!==null)throw firstError;
    if(signal.aborted||!current())throw new Error('CANCELLED');
    await cache.put(origin+READY_PATH,new Response(manifest.buildId));
    if(!await cacheReady(manifest,origin))throw new Error('CACHE_INCOMPLETE');
   }catch(error){
    await cache.delete(origin+READY_PATH);
-   if(!existed)await caches.delete(name);
+   if(!existed&&stagedCount===0)await caches.delete(name);
    throw error;
   }
  });

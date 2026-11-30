@@ -41,7 +41,22 @@ export class StrictMode implements AdmissionCoordinator {
  #requested:boolean|null=null;
  #reason:'TEARDOWN_PENDING'|'COORDINATION_UNAVAILABLE'|'FRESH_SESSION_REQUIRED'|null='TEARDOWN_PENDING';
  #reconcileAbort:AbortController|undefined;
- #wake=()=>{if(document.visibilityState==='visible')this.#changed();};
+ #recheckOrInvalidate=()=>{
+  if(this.#disposed)return;
+  if(!this.staticSetupActive){this.#changed();return;}
+  const lease=this.#setupLease,epoch=this.#epoch,generation=this.#generation;
+  void this.db.transaction('r',this.db.settings,async()=>{
+   const state=await this.#tabs.read();
+   const saved=(await this.db.settings.get(STATIC_SETUP_KEY))?.value;
+   return !state.deviceOnly&&state.epoch===epoch&&saved===lease&&staticSetupLeaseRemaining(lease)>0;
+  }).then(valid=>{
+   if(!valid&&!this.#disposed&&this.#generation===generation)this.#changed();
+  },()=>{
+   if(!this.#disposed&&this.#generation===generation)this.#changed();
+  });
+ };
+ #onPageShow=(event:PageTransitionEvent)=>{if(event.persisted)this.#changed();else this.#recheckOrInvalidate();};
+ #wake=()=>{if(document.visibilityState==='visible')this.#recheckOrInvalidate();};
  #invalidate=()=>{
   this.#staticSetup=false;this.#setupLease=null;this.#generation++;this.#state='STRICT_PENDING';this.#epoch=-1;this.#requested=null;this.#reason='TEARDOWN_PENDING';
   this.#reconcileAbort?.abort();
@@ -74,9 +89,9 @@ export class StrictMode implements AdmissionCoordinator {
   private readonly protectedEffects?:ProtectedEffectAuthority){
   this.#tabs=new TabCoordinator(db,this.#changed);
   if(typeof window!=='undefined'){
-   window.addEventListener('pageshow',this.#changed);
+   window.addEventListener('pageshow',this.#onPageShow);
    window.addEventListener('pagehide',this.#invalidate);
-   window.addEventListener('online',this.#changed);
+   window.addEventListener('online',this.#recheckOrInvalidate);
    window.addEventListener('offline',this.#changed);
    document.addEventListener('visibilitychange',this.#wake);
   }
@@ -240,9 +255,9 @@ export class StrictMode implements AdmissionCoordinator {
  close():void{
   this.#disposed=true;this.#invalidate();this.#tabs.close();
   if(typeof window!=='undefined'){
-   window.removeEventListener('pageshow',this.#changed);
+   window.removeEventListener('pageshow',this.#onPageShow);
    window.removeEventListener('pagehide',this.#invalidate);
-   window.removeEventListener('online',this.#changed);
+   window.removeEventListener('online',this.#recheckOrInvalidate);
    window.removeEventListener('offline',this.#changed);
    document.removeEventListener('visibilitychange',this.#wake);
   }
