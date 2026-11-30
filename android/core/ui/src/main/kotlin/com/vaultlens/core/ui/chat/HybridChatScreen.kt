@@ -1164,11 +1164,46 @@ private fun SentPayloadBottomSheet(
                                 }
                             }
 
-                            Text(
-                                text = "Exact Payload Sent to Model",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = trust.mutedMetadata,
-                            )
+                            var showRawSystemSchema by remember(item.turnId) { mutableStateOf(false) }
+                            val rawText = item.sentToModelText
+                            val hasSchemaHeader = rawText.startsWith("[VaultLens Rich Response Schema")
+                            val cleanUserPayload = remember(rawText) {
+                                if (!hasSchemaHeader) {
+                                    rawText
+                                } else {
+                                    val splitIdx = rawText.indexOf("\n\n[Grounded Local Evidence]")
+                                        .takeIf { it >= 0 }
+                                        ?: rawText.lastIndexOf("\n\n")
+                                    if (splitIdx >= 0 && splitIdx + 2 < rawText.length) {
+                                        rawText.substring(splitIdx + 2).trim()
+                                    } else {
+                                        item.userPrompt.ifBlank { rawText }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (showRawSystemSchema) "Full Raw System & User Payload" else "Exact Prompt & Context Sent",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = trust.mutedMetadata,
+                                )
+                                if (hasSchemaHeader) {
+                                    TextButton(
+                                        onClick = { showRawSystemSchema = !showRawSystemSchema },
+                                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 36.dp),
+                                    ) {
+                                        Text(
+                                            text = if (showRawSystemSchema) "Hide schema" else "Full raw prompt",
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                    }
+                                }
+                            }
 
                             Surface(
                                 shape = MaterialTheme.shapes.small,
@@ -1179,8 +1214,8 @@ private fun SentPayloadBottomSheet(
                                     .testTag("sent_payload_text_${item.turnId}"),
                             ) {
                                 Text(
-                                    text = item.sentToModelText,
-                                    style = MaterialTheme.typography.labelMedium,
+                                    text = if (showRawSystemSchema) rawText else cleanUserPayload,
+                                    style = MaterialTheme.typography.bodyMedium,
                                     color = trust.primaryInk,
                                     modifier = Modifier.padding(12.dp),
                                 )

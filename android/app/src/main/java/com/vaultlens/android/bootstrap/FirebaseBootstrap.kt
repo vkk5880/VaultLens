@@ -68,7 +68,7 @@ object AndroidFirebaseBackendPort : FirebaseBackendPort {
             if (appCheckInstalled.compareAndSet(false, true)) {
                 try {
                     Firebase.appCheck(app).installAppCheckProviderFactory(
-                        AppCheckProviderSelector.createProviderFactory()
+                        AppCheckProviderSelector.createProviderFactory(appContext, app)
                     )
                 } catch (_: IllegalStateException) {
                     // Another Firebase SDK component or prior bootstrap already locked App Check.

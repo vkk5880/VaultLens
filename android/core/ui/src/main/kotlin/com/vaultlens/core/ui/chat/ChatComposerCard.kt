@@ -53,12 +53,14 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.vaultlens.core.ui.theme.LocalTrustColors
 import com.vaultlens.core.ui.theme.LocalVaultMotion
@@ -366,122 +368,125 @@ fun ChatComposerCard(
             }
             val modePillIconTint = if (isGreenPrivacyPill) trust.onDeviceTeal else trust.approvedCloudSky
 
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+            val fontScale = LocalDensity.current.fontScale
+            val useSingleRow = fontScale <= 1.35f
+
+            @Composable
+            fun ModePillButton(pillModifier: Modifier = Modifier) {
+                Surface(
+                    onClick = { showModeSheet = true },
+                    shape = CircleShape,
+                    color = if (isGreenPrivacyPill) trust.onDeviceContainer else trust.approvedCloudContainer,
+                    border = BorderStroke(1.dp, if (isGreenPrivacyPill) trust.onDeviceBorder else trust.approvedCloudBorder),
+                    modifier = pillModifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("composer_mode_pill"),
                 ) {
-                    Surface(
-                        onClick = { showModeSheet = true },
-                        shape = CircleShape,
-                        color = if (isGreenPrivacyPill) trust.onDeviceContainer else trust.approvedCloudContainer,
-                        border = BorderStroke(1.dp, if (isGreenPrivacyPill) trust.onDeviceBorder else trust.approvedCloudBorder),
-                        modifier = Modifier
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("composer_mode_pill"),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Icon(
-                                imageVector = modePillIcon,
-                                contentDescription = null,
-                                tint = modePillIconTint,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                text = selectedMode.label,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = trust.primaryInk,
-                            )
-                        }
-                    }
-
-                    IconButton(
-                        onClick = onPickPhoto,
-                        modifier = Modifier
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("composer_attach_photo_btn"),
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Icon(
-                            imageVector = ComposerIcons.Photo,
-                            contentDescription = "Attach photo",
-                            tint = trust.primaryInk,
+                            imageVector = modePillIcon,
+                            contentDescription = null,
+                            tint = modePillIconTint,
+                            modifier = Modifier.size(16.dp),
                         )
-                    }
-
-                    IconButton(
-                        onClick = onPickDocument,
-                        modifier = Modifier
-                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("composer_attach_doc_btn"),
-                    ) {
-                        Icon(
-                            imageVector = VaultIcons.Document,
-                            contentDescription = "Attach document",
-                            tint = trust.primaryInk,
+                        Text(
+                            text = selectedMode.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = trust.primaryInk,
+                            maxLines = if (useSingleRow) 1 else 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    }
-
-                    Box(
-                        modifier = if (!speechGateEnabled) {
-                            Modifier.clickable(
-                                role = Role.Button,
-                                onClickLabel = "Show voice dictation availability reason",
-                            ) {
-                                showSpeechNotice = !showSpeechNotice
-                            }
-                        } else {
-                            Modifier
-                        },
-                    ) {
-                        IconButton(
-                            onClick = {
-                                if (speechGateEnabled) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    if (isDictating) onStopDictation() else onStartDictation()
-                                } else {
-                                    showSpeechNotice = !showSpeechNotice
-                                }
-                            },
-                            enabled = speechGateEnabled,
-                            modifier = Modifier
-                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                .then(
-                                    if (micActive) {
-                                        Modifier.background(trust.onDeviceContainer, CircleShape)
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .semantics {
-                                    contentDescription = when {
-                                        micActive -> "Stop voice dictation"
-                                        speechGateEnabled -> "Start voice dictation"
-                                        else -> "Voice dictation unavailable: $speechDisabledReason"
-                                    }
-                                }
-                                .testTag("composer_mic_btn"),
-                        ) {
-                            Icon(
-                                imageVector = ComposerIcons.Mic,
-                                contentDescription = null,
-                                tint = when {
-                                    micActive -> trust.onDeviceTeal
-                                    speechGateEnabled -> trust.primaryInk
-                                    else -> trust.mutedMetadata.copy(alpha = 0.5f)
-                                },
-                            )
-                        }
                     }
                 }
+            }
 
+            @Composable
+            fun ToolAndSendButtons() {
+                IconButton(
+                    onClick = onPickPhoto,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("composer_attach_photo_btn"),
+                ) {
+                    Icon(
+                        imageVector = ComposerIcons.Photo,
+                        contentDescription = "Attach photo",
+                        tint = trust.primaryInk,
+                    )
+                }
+
+                IconButton(
+                    onClick = onPickDocument,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .testTag("composer_attach_doc_btn"),
+                ) {
+                    Icon(
+                        imageVector = VaultIcons.Document,
+                        contentDescription = "Attach document",
+                        tint = trust.primaryInk,
+                    )
+                }
+
+                Box(
+                    modifier = if (!speechGateEnabled) {
+                        Modifier.clickable(
+                            role = Role.Button,
+                            onClickLabel = "Show voice dictation availability reason",
+                        ) {
+                            showSpeechNotice = !showSpeechNotice
+                        }
+                    } else {
+                        Modifier
+                    },
+                ) {
+                    IconButton(
+                        onClick = {
+                            if (speechGateEnabled) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (isDictating) onStopDictation() else onStartDictation()
+                            } else {
+                                showSpeechNotice = !showSpeechNotice
+                            }
+                        },
+                        enabled = speechGateEnabled,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .then(
+                                if (micActive) {
+                                    Modifier.background(trust.onDeviceContainer, CircleShape)
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .semantics {
+                                contentDescription = when {
+                                    micActive -> "Stop voice dictation"
+                                    speechGateEnabled -> "Start voice dictation"
+                                    else -> "Voice dictation unavailable: $speechDisabledReason"
+                                }
+                            }
+                            .testTag("composer_mic_btn"),
+                    ) {
+                        Icon(
+                            imageVector = ComposerIcons.Mic,
+                            contentDescription = null,
+                            tint = when {
+                                micActive -> trust.onDeviceTeal
+                                speechGateEnabled -> trust.primaryInk
+                                else -> trust.mutedMetadata.copy(alpha = 0.5f)
+                            },
+                        )
+                    }
+                }
+            }
+
+            @Composable
+            fun SendOrStopButton() {
                 Surface(
                     onClick = {
                         if (isGenerating) {
@@ -506,6 +511,34 @@ fun ChatComposerCard(
                             modifier = Modifier.size(20.dp),
                         )
                     }
+                }
+            }
+
+            if (useSingleRow) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    ModePillButton(pillModifier = Modifier.weight(1f, fill = false))
+                    Spacer(modifier = Modifier.weight(0.01f))
+                    ToolAndSendButtons()
+                    SendOrStopButton()
+                }
+            } else {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        ModePillButton()
+                        ToolAndSendButtons()
+                    }
+                    SendOrStopButton()
                 }
             }
 
