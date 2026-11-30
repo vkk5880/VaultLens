@@ -171,6 +171,8 @@ function racePopupWithCloseDetector(
   });
 }
 
+const PERSISTED_AUTH_READY_TIMEOUT_MS=5000;
+
 /** Subscribes to Firebase Auth state changes and reports validated Google identity or null. */
 export async function observeAuthState(
   auth:Auth,
@@ -178,6 +180,40 @@ export async function observeAuthState(
 ):Promise<()=>void>{
   const sdk=await import('firebase/auth');
   return sdk.onAuthStateChanged(auth,user=>onChange(selectedGoogleIdentity(user),user));
+}
+
+/** Waits for persisted Firebase Auth state hydration and returns validated Google identity and profile metadata. */
+export async function waitForPersistedGoogleUser(
+  auth:Auth,
+  signal?:AbortSignal,
+):Promise<{identity:GoogleIdentity;profile:GoogleProfileMetadata}|null>{
+  if(signal?.aborted)return null;
+  if(typeof auth.authStateReady==='function'){
+    await new Promise<void>(resolve=>{
+      let settled=false;
+      const finish=()=>{
+        if(settled)return;
+        settled=true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort',finish);
+        resolve();
+      };
+      const timer=setTimeout(finish,PERSISTED_AUTH_READY_TIMEOUT_MS);
+      signal?.addEventListener('abort',finish,{once:true});
+      auth.authStateReady().then(finish,finish);
+    });
+  }
+  if(signal?.aborted)return null;
+  const user=auth.currentUser;
+  const identity=selectedGoogleIdentity(user);
+  if(!identity)return null;
+  const profile:GoogleProfileMetadata=readGoogleProfileMetadata(user)??Object.freeze({
+    uid:identity.uid,
+    email:user?.email??null,
+    displayName:user?.displayName??null,
+    photoURL:user?.photoURL??null,
+  });
+  return {identity,profile};
 }
 
 /** Signs out the current Firebase Auth session. */

@@ -7,10 +7,20 @@ import type {PrivacyRuntime} from '../policy/host-runtime';
 import type {EffectAdapter,EffectRequest,ScopedEffect,EffectApproval} from '../policy/scoped-effect';
 import type {GrantBinding} from '../policy/consent';
 import type {FirebaseOnlineController} from '../../firebase/online-controller';
-import {prepareSessionServices} from '../../firebase/session-services';
-import {prepareAccountSelectionAdapter,readGoogleProfileMetadata,selectedGoogleIdentity} from '../../firebase/auth';
+import {ONLINE_FIREBASE_APP_NAME,prepareSessionServices} from '../../firebase/session-services';
+import {
+ prepareAccountSelectionAdapter,
+ readGoogleProfileMetadata,
+ selectedGoogleIdentity,
+ signOutGoogle,
+ waitForPersistedGoogleUser,
+} from '../../firebase/auth';
 import type {SelectionOutcome} from '../../firebase/auth';
-import {AccountScope} from './account-scope';
+import {
+ GOOGLE_AUTH_SESSION_STORAGE_KEY,
+ type PersistedGoogleAuthSession,
+} from '../policy/server-models-and-privacy';
+import {AccountScope,googleIdentity} from './account-scope';
 import type {AccountSelection,Tier} from './account-scope';
 import {NormalKeyStore} from './normal-key-store';
 import {prepareSyncAdapter,prepareReceiptAdapter} from './firestore-store';
@@ -55,6 +65,49 @@ import {createDerivedAnalyticsExportEffect} from '../tools/analytics-export';
 type Control=Extract<ScopedEffect,{purpose:'sync-control'}>;
 type Approved={effect:ScopedEffect;binding:GrantBinding;check:()=>boolean};
 type DerivedAnalyticsIntent={receipt:DerivedAnalyticsExportProof;effect:Extract<ScopedEffect,{purpose:'user-transfer';encoding:'derived-analytics-csv'}>;check:()=>boolean};
+type StoredGoogleAuthSession=PersistedGoogleAuthSession&{
+ readonly profileId?:string;
+};
+
+function nonEmptyField(value:unknown):string|null{
+ if(typeof value!=='string')return null;
+ const trimmed=value.trim();
+ return trimmed.length>0?trimmed:null;
+}
+
+function parsePersistedGoogleAuthSession(raw:unknown,expectedProfileId:string):StoredGoogleAuthSession|null{
+ let parsed:unknown=raw;
+ if(typeof raw==='string'){
+  try{parsed=JSON.parse(raw);}catch{return null;}
+ }
+ if(typeof parsed!=='object'||parsed===null)return null;
+ const candidate=parsed as {
+  profileId?:unknown;
+  uid?:unknown;
+  email?:unknown;
+  displayName?:unknown;
+  photoURL?:unknown;
+  updatedAt?:unknown;
+ };
+ if(candidate.profileId!==undefined&&candidate.profileId!==null){
+  if(typeof candidate.profileId!=='string'||candidate.profileId!==expectedProfileId)return null;
+ }
+ const validated=googleIdentity.safeParse({
+  uid:candidate.uid,
+  provider:'google.com',
+  anonymous:false,
+ });
+ if(!validated.success)return null;
+ return Object.freeze({
+  profileId:expectedProfileId,
+  uid:validated.data.uid,
+  email:nonEmptyField(candidate.email),
+  displayName:nonEmptyField(candidate.displayName),
+  photoURL:nonEmptyField(candidate.photoURL),
+  updatedAt:typeof candidate.updatedAt==='number'&&Number.isFinite(candidate.updatedAt)?candidate.updatedAt:Date.now(),
+ });
+}
+
 export interface SyncRelease {
  current():boolean;
  authDestination:string;
@@ -89,8 +142,115 @@ export class SyncSessionHost{
  #services:Awaited<ReturnType<typeof prepareSessionServices>>|null=null;
  constructor(private readonly db:KnowledgeDb,private readonly profileId:string,private readonly release:SyncRelease){
   this.keys=new NormalKeyStore(db,this.accounts);this.backups=new BackupExports(db);
+  if(this.release.current()&&identity.safeParse(this.profileId).success){
+   const saved=this.readPersistedGoogleSession();
+   if(saved){
+    const hydratedSelection=this.accounts.select(
+     this.profileId,
+     {uid:saved.uid,provider:'google.com',anonymous:false},
+     0,
+     true,
+    );
+    const hydratedAccount:ConnectedSyncAccount=Object.freeze({
+     uid:saved.uid,
+     email:saved.email,
+     displayName:saved.displayName,
+     photoURL:saved.photoURL??null,
+    });
+    this.#selection=hydratedSelection;
+    this.#account=hydratedAccount;
+    void readEpoch(this.db).then(ep=>{
+     if(this.#selection!==hydratedSelection||!this.release.current())return;
+     if(ep!==hydratedSelection.policyEpoch){
+      const normalEnabled=this.accounts.enabled(hydratedSelection,'NORMAL');
+      const vaultEnabled=this.accounts.enabled(hydratedSelection,'VAULT');
+      const aligned=this.accounts.select(
+       this.profileId,
+       {uid:saved.uid,provider:'google.com',anonymous:false},
+       ep,
+       true,
+      );
+      this.#selection=aligned;
+      this.#account=hydratedAccount;
+      if(normalEnabled)this.accounts.optIn(aligned,'NORMAL',true,true,this.enabled);
+      if(vaultEnabled)this.accounts.optIn(aligned,'VAULT',true,true,this.enabled);
+      this.syncRuntimeAccountGeneration();
+      this.changed();
+     }
+    }).catch(()=>{});
+   }
+  }
  }
- attach(runtime:PrivacyRuntime){if(this.#runtime)throw new Error('CONFLICT');this.#runtime=runtime;}
+ private get googleAccountSettingsKey():string{return 'sync:googleAccount:'+this.profileId;}
+ private get googleSignedOutSettingsKey():string{return 'sync:googleSignedOut:'+this.profileId;}
+ private readPersistedGoogleSession():StoredGoogleAuthSession|null{
+  try{
+   const storage=typeof globalThis!=='undefined'?globalThis.localStorage:undefined;
+   const raw=storage?storage.getItem(GOOGLE_AUTH_SESSION_STORAGE_KEY):null;
+   if(!raw)return null;
+   return parsePersistedGoogleAuthSession(raw,this.profileId);
+  }catch{
+   return null;
+  }
+ }
+ private writePersistedGoogleSession(account:ConnectedSyncAccount,updatedAt=Date.now()):StoredGoogleAuthSession{
+  const payload:StoredGoogleAuthSession=Object.freeze({
+   profileId:this.profileId,
+   uid:account.uid,
+   email:account.email,
+   displayName:account.displayName,
+   photoURL:account.photoURL??null,
+   updatedAt,
+  });
+  try{
+   const storage=typeof globalThis!=='undefined'?globalThis.localStorage:undefined;
+   storage?.setItem(GOOGLE_AUTH_SESSION_STORAGE_KEY,JSON.stringify(payload));
+  }catch{
+   // Ignore storage quota or restricted environment errors
+  }
+  return payload;
+ }
+ private clearPersistedGoogleSession():void{
+  try{
+   const storage=typeof globalThis!=='undefined'?globalThis.localStorage:undefined;
+   storage?.removeItem(GOOGLE_AUTH_SESSION_STORAGE_KEY);
+  }catch{
+   // Ignore restricted environment storage errors
+  }
+ }
+ private syncRuntimeAccountGeneration():void{
+  if(!this.#runtime||!this.#selection)return;
+  try{
+   this.#runtime.prepareAccountGeneration(this.#selection.generation);
+  }catch{
+   // Runtime already at or past current account generation
+  }
+ }
+ private async resolveExistingOnlineAuth():Promise<Auth|null>{
+  if(this.#auth)return this.#auth;
+  try{
+   const appSdk=await import('firebase/app');
+   const existingApp=appSdk.getApps().find(a=>a.name===ONLINE_FIREBASE_APP_NAME);
+   if(!existingApp)return null;
+   const authSdk=await import('firebase/auth');
+   try{
+    this.#auth=authSdk.initializeAuth(existingApp,{
+     persistence:[
+      authSdk.indexedDBLocalPersistence,
+      authSdk.browserLocalPersistence,
+      authSdk.inMemoryPersistence,
+     ],
+     popupRedirectResolver:authSdk.browserPopupRedirectResolver,
+    });
+   }catch{
+    this.#auth=authSdk.getAuth(existingApp);
+   }
+   return this.#auth;
+  }catch{
+   return null;
+  }
+ }
+ attach(runtime:PrivacyRuntime){if(this.#runtime)throw new Error('CONFLICT');this.#runtime=runtime;this.syncRuntimeAccountGeneration();}
  attachController(controller:FirebaseOnlineController){if(this.#controller)throw new Error('CONFLICT');this.#controller=controller;}
  subscribe=(listener:()=>void)=>{this.#listeners.add(listener);return ()=>{this.#listeners.delete(listener);};};
  private changed(){for(const listener of this.#listeners)try{listener();}catch{/* UI cannot authorize an effect */}}
@@ -98,7 +258,13 @@ export class SyncSessionHost{
  get account():ConnectedSyncAccount|null{return this.#selection&&this.selected(this.#selection)?this.#account:null;}
  get enabled(){return this.release.current();}
  private get runtime(){if(!this.#runtime)throw new Error('POLICY_DENIED');return this.#runtime;}
- private selected(s:AccountSelection){return this.release.current()&&this.accounts.current(s)&&selectedGoogleIdentity(this.#auth?.currentUser??null)?.uid===s.uid;}
+ private selected(s:AccountSelection){
+  if(!this.release.current()||!this.accounts.current(s))return false;
+  if(this.#auth!==null&&this.#auth.currentUser!==null){
+   return selectedGoogleIdentity(this.#auth.currentUser)?.uid===s.uid;
+  }
+  return true;
+ }
  private exact(effect:ScopedEffect,binding:GrantBinding){
   const intent=this.#intent;
   const releaseOk=effect.purpose==='backup-export'?this.release.backupCurrent?.()===true:
@@ -142,10 +308,85 @@ export class SyncSessionHost{
    return !!this.#proof&&await verifyQueuedVaultSync(this.db,this.accounts,s,request,effect,this.release.firestoreDestination,()=>this.release.current(),this.#proof);
   }
  };
+ invalidateTransient():void{
+  this.#intent=null;this.#derivedAnalytics=null;this.#proof=null;this.backups.clear();this.adapters.clear();this.#firestore=null;
+  this.#controller?.close();
+ }
  invalidate(){
   this.#intent=null;this.#derivedAnalytics=null;this.#proof=null;this.backups.clear();this.adapters.clear();this.#auth=null;this.#firestore=null;
   this.#controller?.close();
   if(this.#selection)this.accounts.clear();this.#selection=null;this.#account=null;this.changed();
+ }
+ async rehydrateFromFirebase(signal?:AbortSignal):Promise<boolean>{
+  if(!this.release.current()||signal?.aborted||!identity.safeParse(this.profileId).success)return false;
+  let persisted=this.readPersistedGoogleSession();
+  if(!persisted){
+   const row=await this.db.settings.get(this.googleAccountSettingsKey).catch(()=>undefined);
+   if(signal?.aborted||!this.release.current())return false;
+   if(row?.value!==undefined){
+    persisted=parsePersistedGoogleAuthSession(row.value,this.profileId);
+   }
+  }
+  const auth=await this.resolveExistingOnlineAuth();
+  if(signal?.aborted||!this.release.current())return false;
+  let firebaseUser:Awaited<ReturnType<typeof waitForPersistedGoogleUser>>=null;
+  if(auth){
+   const signedOutMarker=await this.db.settings.get(this.googleSignedOutSettingsKey).catch(()=>undefined);
+   if(signedOutMarker?.value===true&&!persisted){
+    await signOutGoogle(auth).catch(()=>{});
+    await this.db.settings.delete(this.googleSignedOutSettingsKey).catch(()=>{});
+    return false;
+   }
+   firebaseUser=await waitForPersistedGoogleUser(auth,signal);
+   if(signal?.aborted||!this.release.current())return false;
+  }
+  const resolvedAccount:ConnectedSyncAccount|null=firebaseUser
+   ?Object.freeze({
+     uid:firebaseUser.identity.uid,
+     email:firebaseUser.profile.email??persisted?.email??null,
+     displayName:firebaseUser.profile.displayName??persisted?.displayName??null,
+     photoURL:firebaseUser.profile.photoURL??persisted?.photoURL??null,
+    })
+   :persisted
+    ?Object.freeze({
+      uid:persisted.uid,
+      email:persisted.email,
+      displayName:persisted.displayName,
+      photoURL:persisted.photoURL??null,
+     })
+    :null;
+  if(!resolvedAccount)return false;
+  const stored=this.writePersistedGoogleSession(
+   resolvedAccount,
+   firebaseUser?Date.now():(persisted?.updatedAt??Date.now()),
+  );
+  if(firebaseUser){
+   void this.db.settings.put({key:this.googleAccountSettingsKey,value:JSON.stringify(stored)}).catch(()=>{});
+   void this.db.settings.delete(this.googleSignedOutSettingsKey).catch(()=>{});
+  }
+  const ep=await readEpoch(this.db).catch(()=>this.#selection?.policyEpoch??0);
+  if(signal?.aborted||!this.release.current())return false;
+  const current=this.#selection;
+  if(!current||current.uid!==resolvedAccount.uid||current.policyEpoch!==ep||!this.accounts.current(current)){
+   const sameUid=current?.uid===resolvedAccount.uid;
+   const normalEnabled=sameUid&&current?this.accounts.enabled(current,'NORMAL'):false;
+   const vaultEnabled=sameUid&&current?this.accounts.enabled(current,'VAULT'):false;
+   const nextSelection=this.accounts.select(
+    this.profileId,
+    {uid:resolvedAccount.uid,provider:'google.com',anonymous:false},
+    ep,
+    true,
+   );
+   this.#selection=nextSelection;
+   this.#account=resolvedAccount;
+   if(normalEnabled)this.accounts.optIn(nextSelection,'NORMAL',true,true,this.enabled);
+   if(vaultEnabled)this.accounts.optIn(nextSelection,'VAULT',true,true,this.enabled);
+   this.syncRuntimeAccountGeneration();
+  }else{
+   this.#account=resolvedAccount;
+  }
+  this.changed();
+  return true;
  }
  async exportDerivedAnalytics(
   receipt:DerivedAnalyticsExportProof,
@@ -240,6 +481,7 @@ export class SyncSessionHost{
    this.runtime.prepareAccountGeneration(this.accounts.nextGeneration);
    if(await this.runtime.allowOnline(true,signal)!=='ONLINE_ALLOWED')throw new Error('POLICY_DENIED');
   }
+  let provisionalSelection:AccountSelection|null=null;
   try{
    await this.#controller.start(true,signal);
    this.#services=await prepareSessionServices();
@@ -256,29 +498,56 @@ export class SyncSessionHost{
    try{
     await this.invoke({purpose:'account-select',destination:this.release.authDestination,provider:'google.com'},'sync:account',binding,ctx,check);
     const result=selected as SelectionOutcome|undefined;
-    if(result?.status!=='selected'){await this.disconnect(signal);return result?.status??'unavailable';}
+    if(result?.status!=='selected'){
+     if(!this.#selection)this.#auth=null;
+     this.invalidateTransient();
+     await this.runtime.enterStrict(signal.aborted?AbortSignal.timeout(12000):signal).catch(()=>{});
+     return result?.status??'unavailable';
+    }
     const currentUser=this.#auth?.currentUser??null;
     const user=selectedGoogleIdentity(currentUser);
     if(!user||user.uid!==result.identity.uid||await readEpoch(this.db)!==ctx.policyEpoch||!check())throw new Error('STALE_OPERATION');
-    this.#selection=this.accounts.select(this.profileId,user,ctx.policyEpoch,true);
-    if(this.#selection.generation!==binding.fence.accountGeneration)throw new Error('STALE_OPERATION');
+    provisionalSelection=this.accounts.select(this.profileId,user,ctx.policyEpoch,true);
+    this.#selection=provisionalSelection;
+    if(provisionalSelection.generation!==binding.fence.accountGeneration)throw new Error('STALE_OPERATION');
     const profile=readGoogleProfileMetadata(currentUser);
-    this.#account=Object.freeze({
+    const connectedAccount:ConnectedSyncAccount=Object.freeze({
      uid:user.uid,
      email:profile?.email??currentUser?.email??null,
      displayName:profile?.displayName??currentUser?.displayName??null,
      photoURL:profile?.photoURL??currentUser?.photoURL??null,
     });
+    this.#account=connectedAccount;
+    provisionalSelection=null;
+    const stored=this.writePersistedGoogleSession(connectedAccount);
+    void this.db.settings.put({key:this.googleAccountSettingsKey,value:JSON.stringify(stored)}).catch(()=>{});
+    void this.db.settings.delete(this.googleSignedOutSettingsKey).catch(()=>{});
     this.changed();return 'selected';
    }finally{this.adapters.delete('sync:account');this.runtime.finish(ctx);}
   }catch(error){
-   await this.disconnect(signal).catch(()=>{});
+   if(provisionalSelection&&this.#selection===provisionalSelection){
+    this.accounts.clear();
+    this.#selection=null;
+    this.#account=null;
+   }
+   if(!this.#selection)this.#auth=null;
+   this.invalidateTransient();
+   await this.runtime.enterStrict(signal.aborted?AbortSignal.timeout(12000):signal).catch(()=>{});
    if(error instanceof Error&&['ATTESTATION_DENIED','CANCELLED','STALE_OPERATION'].includes(error.message))throw error;
    throw new Error('POLICY_DENIED');
   }
  }
  async disconnect(signal:AbortSignal){
   const old=this.#selection;
+  const auth=await this.resolveExistingOnlineAuth();
+  if(auth){
+   await signOutGoogle(auth).catch(()=>{});
+   await this.db.settings.delete(this.googleSignedOutSettingsKey).catch(()=>{});
+  }else{
+   await this.db.settings.put({key:this.googleSignedOutSettingsKey,value:true}).catch(()=>{});
+  }
+  this.clearPersistedGoogleSession();
+  await this.db.settings.delete(this.googleAccountSettingsKey).catch(()=>{});
   this.invalidate();this.#controller?.close();
   await this.runtime.enterStrict(signal.aborted?AbortSignal.timeout(12000):signal);
   if(old)await withWriter(old.profileId,AbortSignal.timeout(10000),()=>this.db.transaction('rw',this.db.outbox,async()=>{
@@ -291,8 +560,15 @@ export class SyncSessionHost{
   }));
  }
  private async firestore(s:AccountSelection,ticket:AbortSignal){
-  if(!this.selected(s)||ticket.aborted||!this.#controller||!this.#services)throw new Error('POLICY_DENIED');
-  return this.#controller.withApp(ticket,(app,registry)=>{
+  if(!this.selected(s)||ticket.aborted||!this.#controller)throw new Error('POLICY_DENIED');
+  if(!this.#services)this.#services=await prepareSessionServices();
+  if(!this.selected(s)||ticket.aborted)throw new Error('POLICY_DENIED');
+  return this.#controller.withApp(ticket,async(app,registry)=>{
+   if(!this.#auth){
+    this.#auth=this.#services!.auth(app,registry);
+    await waitForPersistedGoogleUser(this.#auth,ticket);
+    if(!this.selected(s)||ticket.aborted)throw new Error('POLICY_DENIED');
+   }
    this.#firestore??=this.#services!.firestore(app,registry,true);
    return this.#firestore;
   });
