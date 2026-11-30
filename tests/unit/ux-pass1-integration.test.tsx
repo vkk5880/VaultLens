@@ -109,35 +109,61 @@ describe('Pass 1 cross-lane UX integration wiring', () => {
         await Promise.resolve();
       });
 
-      // 1. OnboardingWizard renders inline without modal dialog and syncs defaultEgress -> LocalChat
+      // 1. FirstTimeSetupModal opens on clean profile; Step 1 theme syncs to documentElement
+      const setupDialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      expect(setupDialog).not.toBeNull();
+      expect(setupDialog?.textContent).toContain('First-Time Quick Setup');
+
+      const darkBtn = Array.from(
+        document.querySelectorAll<HTMLButtonElement>('[aria-label="Workspace theme"] button'),
+      ).find(btn => btn.textContent?.includes('Dark'))!;
+      expect(darkBtn).toBeDefined();
+      act(() => {
+        darkBtn.click();
+      });
+      expect(document.documentElement.dataset.theme).toBe('dark');
+
+      // Step 5 "Set up Vault passphrase" dismisses modal and navigates to Vault section
+      act(() => {
+        writeSetupPreferences({ currentStep: 5 });
+      });
+      expect(setupDialog?.textContent).toContain('Strongly Secure Protected Vault');
+      const vaultJumpBtn = Array.from(
+        document.querySelectorAll<HTMLButtonElement>(
+          '[aria-label="First-time quick setup"] button',
+        ),
+      ).find(b => b.textContent?.includes('Set up Vault passphrase'))!;
+      act(() => {
+        vaultJumpBtn.click();
+      });
       expect(document.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
-      expect(view.host.textContent).toContain('Your knowledge. Your control.');
+      expect(view.host.querySelector('#workspace-vault')).not.toBeNull();
 
-      // Ephemeral Chat sharing policy bar is mounted directly on Chats landing
-      const policyGroup = view.host.querySelector('[aria-label="Chat sharing policy"]');
-      expect(policyGroup).not.toBeNull();
+      // Switch back to Chats: clean view without duplicate WorkspaceWelcome, 2-axis privacy bar mounted
+      const chatsNavBtn = Array.from(
+        view.host.querySelectorAll<HTMLButtonElement>(
+          'nav[aria-label="Workspace sections"] button',
+        ),
+      ).find(b => b.textContent?.trim() === 'Chats')!;
+      act(() => {
+        chatsNavBtn.click();
+      });
+      expect(view.host.textContent).not.toContain('Your knowledge. Your control.');
 
-      // Update defaultEgress via OnboardingWizard preferences -> flows immediately into ephemeral LocalChat
+      const aiAccessGroup = view.host.querySelector('[aria-label="Chat AI model access"]');
+      expect(aiAccessGroup).not.toBeNull();
+
+      // Update defaultEgress via OnboardingWizard preferences -> flows into ephemeral LocalChat
       act(() => {
         writeSetupPreferences({
           defaultEgress: 'APPROVED_CLOUD',
           defaultSync: 'NEVER',
         });
       });
-      const allowCloudPill = Array.from(policyGroup!.querySelectorAll('button')).find(btn =>
-        btn.textContent?.includes('Allow Cloud AI'),
+      const anyModelPill = Array.from(aiAccessGroup!.querySelectorAll('button')).find(btn =>
+        btn.textContent?.includes('AI: Any Model'),
       );
-      expect(allowCloudPill?.getAttribute('aria-pressed')).toBe('true');
-
-      // Step 1 theme change in OnboardingWizard updates documentElement via LocalKnowledge
-      const darkBtn = Array.from(
-        view.host.querySelectorAll('[aria-label="Workspace theme"] button'),
-      ).find(btn => btn.textContent?.includes('Dark')) as HTMLButtonElement;
-      expect(darkBtn).toBeDefined();
-      act(() => {
-        darkBtn.click();
-      });
-      expect(document.documentElement.dataset.theme).toBe('dark');
+      expect(anyModelPill?.getAttribute('aria-pressed')).toBe('true');
 
       // 2. Topbar Account control opens Account & sync settings directly on 'account' tab
       const profileBtn = view.host.querySelector<HTMLButtonElement>(
@@ -190,35 +216,14 @@ describe('Pass 1 cross-lane UX integration wiring', () => {
       act(() => {
         knowledgeNavBtn.click();
       });
-      const captureSelect = Array.from(
+      const aiAccessSelect = Array.from(
         view.host.querySelectorAll<HTMLSelectElement>('form[aria-label="Capture knowledge"] select'),
-      ).find(sel => Array.from(sel.options).some(opt => opt.value === 'APPROVED_CLOUD'))!;
-      expect(captureSelect.value).toBe('APPROVED_CLOUD');
-
-      // 4. OnboardingWizard Step 4 "Set up Vault passphrase" navigates to Vault section
-      const chatsNavBtn = Array.from(
-        view.host.querySelectorAll<HTMLButtonElement>('nav[aria-label="Workspace sections"] button'),
-      ).find(b => b.textContent?.trim() === 'Chats')!;
-      act(() => {
-        chatsNavBtn.click();
-      });
-      const step4Btn = Array.from(
-        view.host.querySelectorAll<HTMLButtonElement>(
-          '[aria-label="First-time quick setup"] button',
-        ),
-      ).find(b => b.textContent?.includes('Strongly Secure Vault'))!;
-      act(() => {
-        step4Btn.click();
-      });
-      const vaultJumpBtn = Array.from(
-        view.host.querySelectorAll<HTMLButtonElement>(
-          '[aria-label="First-time quick setup"] button',
-        ),
-      ).find(b => b.textContent?.includes('Set up Vault passphrase'))!;
-      act(() => {
-        vaultJumpBtn.click();
-      });
-      expect(view.host.querySelector('#workspace-vault')).not.toBeNull();
+      ).find(sel => Array.from(sel.options).some(opt => opt.value === 'ANY_MODEL'))!;
+      expect(aiAccessSelect.value).toBe('ANY_MODEL');
+      const cloudSyncSelect = Array.from(
+        view.host.querySelectorAll<HTMLSelectElement>('form[aria-label="Capture knowledge"] select'),
+      ).find(sel => Array.from(sel.options).some(opt => opt.value === 'LOCAL_ONLY'))!;
+      expect(cloudSyncSelect.value).toBe('LOCAL_ONLY');
     } finally {
       view.unmount();
     }
@@ -308,7 +313,7 @@ describe('Pass 1 cross-lane UX integration wiring', () => {
 
       const sendBtn = Array.from(
         view.host.querySelectorAll<HTMLButtonElement>('#workspace-chats button'),
-      ).find(btn => btn.textContent?.includes('Send privately'))!;
+      ).find(btn => btn.textContent?.trim() === 'Send')!;
       expect(sendBtn.disabled).toBe(false);
 
       await act(async () => {
@@ -317,19 +322,19 @@ describe('Pass 1 cross-lane UX integration wiring', () => {
       await vi.waitFor(
         () => {
           expect(chatHistory?.textContent).not.toContain('No saved chats.');
-          expect(view.host.textContent).toContain('Tuesday');
+          expect(chatHistory?.textContent).toContain('Solaris Mirror Hexapods Alignment');
         },
         { timeout: 5000 },
       );
 
-      // Chat is now saved in IndexedDB with smart title, grounded answer, AND APPROVED_CLOUD policy!
+      // Chat is now saved in IndexedDB with smart title, user turn, AND APPROVED_CLOUD policy!
       const listed = await realWorkspace.list();
       const chats = listed.records.filter(r => r.metadata.kind === 'chat');
       expect(chats).toHaveLength(1);
       expect(chats[0]?.payload.title).toBe('Solaris Mirror Hexapods Alignment');
       expect(chats[0]?.metadata.policy.egress).toBe('APPROVED_CLOUD');
       expect(chats[0]?.metadata.id).not.toBe(note.receipt.id);
-      expect(view.host.textContent).toContain('Tuesday');
+      expect(view.host.textContent).toContain('Can you explain Solaris mirror hexapods alignment?');
     } finally {
       view.unmount();
       realWorkspace.close();

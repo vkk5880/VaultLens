@@ -171,9 +171,10 @@ describe('Pass 1 cross-module wiring & real-life flows', () => {
         );
         await Promise.resolve();
       });
-      expect(host.textContent).toContain('Local workspace chat ready');
-      const sendBtn = Array.from(host.querySelectorAll('button')).find(b =>
-        b.textContent?.includes('Send privately'),
+      expect(host.textContent).toContain('Saved · rev 2');
+      expect(host.textContent).toContain('42000 USD');
+      const sendBtn = Array.from(host.querySelectorAll('button')).find(
+        b => b.textContent?.trim() === 'Send',
       );
       expect(sendBtn).toBeDefined();
       act(() => root.unmount());
