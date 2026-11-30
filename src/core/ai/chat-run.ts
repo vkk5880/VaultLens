@@ -4,15 +4,20 @@ import {remainingMs,CHAT_RESPONSE_BYTES} from '../contracts/runtime';
 import type {SafeError} from '../contracts/errors';
 import {failure,errorCode} from '../contracts/errors';
 import type {Source} from '../contracts/domain';
-import type {BoundResponseBlock} from '../contracts/response-blocks';
+import {MAX_RESPONSE_BLOCKS} from '../contracts/response-blocks';
+import type {BoundResponseBlock,ResponseBlockProposal} from '../contracts/response-blocks';
 import {readPayload} from '../policy/payload';
 import type {AdmissionRequest} from '../policy/egress';
 import type {EgressBroker,PersistResult} from '../policy/dispatch';
 import type {ModelResult} from './adapters/hybrid';
 import {parseResponsePresentation} from './response-presentation';
-import {bindResponseBlocks} from './response-evidence';
 import type {HostCapturedToolResult,HostRecordEvidence} from './response-evidence';
-import type {ResponseBlockProposal} from '../contracts/response-blocks';
+import {
+ bindProposalsWithInlineCharts,
+ sanitizeSafeDescriptorText,
+ synthesizeChatToolProposals,
+} from './chat-tools-synthesizer';
+import type {SynthesizableWorkspaceItem} from './chat-tools-synthesizer';
 
 const finalSchema=z.object({text:z.string().max(CHAT_RESPONSE_BYTES).refine(text=>new TextEncoder().encode(text).length<=CHAT_RESPONSE_BYTES),observed:z.enum(['ON_DEVICE','IN_CLOUD','UNKNOWN']),
  finish:z.string().max(64),blocked:z.boolean(),elapsedMs:z.number().int().nonnegative()}).strict();
@@ -26,6 +31,8 @@ export interface ChatAuthority{
  saveLocal(text:string,evidence:readonly Source[],blocks?:readonly BoundResponseBlock[]):Promise<void>;
 }
 export interface OrdinaryBlockBindOptions{
+ readonly question?:string;
+ readonly items?:readonly SynthesizableWorkspaceItem[];
  readonly allowedSources?:readonly Source[];
  readonly records?:ReadonlyMap<string,HostRecordEvidence>|Readonly<Record<string,HostRecordEvidence>>;
  readonly citations?:ReadonlyMap<string,Source>|Readonly<Record<string,Source>>;
@@ -40,33 +47,52 @@ export function bindOrdinaryResponseBlocks(
  options?:OrdinaryBlockBindOptions,
 ):readonly BoundResponseBlock[]|undefined{
  const presentation=parseResponsePresentation({text,role:'assistant',status:'complete',streaming:false,grounded:false,channel:'chat'});
- let proposals:readonly ResponseBlockProposal[]=presentation.proposals;
- let citations=options?.citations;
- if(proposals.length===0&&options?.allowedSources?.length&&options.records){
-  const autoCitations=new Map<string,Source>();
-  const autoProposals:ResponseBlockProposal[]=[];
+ const synthesized=synthesizeChatToolProposals({
+  question:options?.question??'',
+  responseText:text,
+  ...(options?.items?{items:options.items}:{}),
+  ...(options?.records?{records:options.records}:{}),
+  ...(options?.allowedSources?{allowedSources:options.allowedSources}:{}),
+  ...(options?.citations?{existingCitations:options.citations}:{}),
+  existingProposals:presentation.proposals,
+ });
+ const mergedCitations=new Map<string,Source>(synthesized.citations);
+ const mergedToolResults=new Map<string,HostCapturedToolResult>();
+ if(options?.toolResults){
+  if(options.toolResults instanceof Map){
+   for(const [k,v] of options.toolResults)mergedToolResults.set(k,v);
+  }else{
+   for(const [k,v] of Object.entries(options.toolResults))mergedToolResults.set(k,v);
+  }
+ }
+ for(const [k,v] of synthesized.toolResults)mergedToolResults.set(k,v);
+
+ const combinedProposals:ResponseBlockProposal[]=[
+  ...presentation.proposals,
+  ...synthesized.proposals,
+ ];
+ if(options?.allowedSources?.length&&options.records&&presentation.proposals.length===0){
+  let previewCount=0;
   options.allowedSources.forEach((src,index)=>{
-   if(autoProposals.length>=4)return;
+   if(previewCount>=4||combinedProposals.length>=MAX_RESPONSE_BLOCKS)return;
    const rec=options.records instanceof Map?options.records.get(src.id):(options.records as Readonly<Record<string,HostRecordEvidence>>)[src.id];
    if(!rec||rec.metadata.kind==='secret'||!rec.normalizedText?.trim())return;
    const handle=`cite-${index+1}`;
-   autoCitations.set(handle,src);
-   autoProposals.push({version:1,kind:'reference-preview',citationHandle:handle,title:rec.title.slice(0,256)||'Workspace Source'});
+   if(!mergedCitations.has(handle))mergedCitations.set(handle,src);
+   const safeTitle=sanitizeSafeDescriptorText(rec.title,256,'Workspace Source');
+   combinedProposals.push({version:1,kind:'reference-preview',citationHandle:handle,title:safeTitle});
+   previewCount++;
   });
-  if(autoProposals.length>0){
-   proposals=autoProposals;
-   citations=autoCitations;
-  }
  }
- if(proposals.length===0)return undefined;
- const bound=bindResponseBlocks({
-  proposals,
+ if(combinedProposals.length===0)return undefined;
+ const bound=bindProposalsWithInlineCharts({
+  proposals:combinedProposals.slice(0,MAX_RESPONSE_BLOCKS),
   context,
   observed,
   allowedSources:options?.allowedSources??[],
   ...(options?.records?{records:options.records}:{}),
-  ...(citations?{citations}:{}),
-  ...(options?.toolResults?{toolResults:options.toolResults}:{}),
+  ...(mergedCitations.size>0?{citations:mergedCitations}:{}),
+  ...(mergedToolResults.size>0?{toolResults:mergedToolResults}:{}),
  });
  return bound.blocks.length>0?bound.blocks:undefined;
 }
@@ -133,7 +159,7 @@ export class ChatRun{
     });
     if(await this.current()){
      if(outcome.status==='applied'&&final){
-      const blocks=purpose==='inference'?bindOrdinaryResponseBlocks(this.ctx,final.text,final.observed):undefined;
+      const blocks=purpose==='inference'?bindOrdinaryResponseBlocks(this.ctx,final.text,final.observed,{question:payload.query}):undefined;
       if(await this.current())this.event({kind:'final',text:final.text,observed:final.observed,...(blocks?{blocks}:{})});
      }
      else this.event({kind:'error',error:failure(outcome.status==='denied'?'POLICY_DENIED':'MODEL_UNAVAILABLE'),partial:this.#bytes>0});

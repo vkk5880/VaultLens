@@ -143,7 +143,7 @@ export class WorkspaceOnlineRuntime{
    return await controller.refreshConfig(true,combined);
   }finally{if(this.#inferenceLease===lease)await this.endInference().catch(()=>{});}
  }
- async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection){
+ async prepareInference(thread:string,revision:number,question:string,mode:ComposerMode,signal:AbortSignal,device?:DeviceHost,media?:import('../core/ai/media-capability').CloudMediaSelection,aggregate?:import('../core/ai/cloud-aggregate-session').AggregateSelection,parentId?:string|null,regenerateUserId?:string,grounding?:GroundingSelection,preferredModel?:string){
   const target=this.release?.target,release=this.release?.inference?.cloud;
   if(grounding&&(!release?.web||mode!=='cloud-only'||media||aggregate||parentId!==undefined||regenerateUserId!==undefined))throw new Error('POLICY_DENIED');
   const web=grounding?{feature:grounding.feature,urls:[...grounding.urls]}:undefined;
@@ -158,7 +158,11 @@ export class WorkspaceOnlineRuntime{
    const killed=await configKilled(this.db);
    if(killed)throw new Error('MODEL_UNAVAILABLE');
    if(web){
-    const evidence=release.web?.evidence(config?.config.cloud_model??release.models[0]??'');
+    const trimmedPreferred=typeof preferredModel==='string'?preferredModel.trim():'';
+    const selectedWebModel=trimmedPreferred.length>0&&release.models.includes(trimmedPreferred)&&!this.#quota.blocked(release.project,release.backend,trimmedPreferred)
+     ?trimmedPreferred
+     :(config?.config.cloud_model??release.models[0]??'');
+    const evidence=release.web?.evidence(selectedWebModel);
     const routing=effectiveConfig(config,release.project,Date.now(),{
      models:release.models,cloud:true,search:webFeatureVerified(evidence,'search'),urlContext:webFeatureVerified(evidence,'url-context'),live:false,sync:false,
     },false,killed);
@@ -182,7 +186,7 @@ export class WorkspaceOnlineRuntime{
    combined.addEventListener('abort',()=>{if(this.#inferenceLease===lease)void this.endInference().catch(()=>{});},{once:true});
    this.#cloud=new CloudWorkspace(this.db,this.#runtime,release,this.#adapters,controller,this.#quota);
    if(device)this.#cloud.attachDevice(device);
-   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate,parentId,regenerateUserId,web);
+   return await this.#cloud.prepare(thread,revision,question,mode,combined,media,aggregate,parentId,regenerateUserId,web,preferredModel);
   }catch(error){if(this.#inferenceLease===lease)await this.endInference().catch(()=>{});throw error;}
  }
  editPublicQuestion(question:string){if(!this.#cloud)throw new Error('POLICY_DENIED');return this.#cloud.editPublic(question);}
