@@ -249,6 +249,10 @@ class RealHostIntegrationTest {
 
     @Test
     fun `sanitize consent pre-populates PII-redacted draft and chat document attach scopes prompt`() {
+        assertTrue(vm.state.value.chat.isDeviceOnly)
+        assertTrue(vm.state.value.chat.composerModes.none { it.isCloudCapable })
+        assertNotNull(vm.state.value.chat.sendDisabledReason)
+
         vm.onImportDocument(
             filename = "site_log.txt",
             mime = "text/plain",
@@ -260,19 +264,40 @@ class RealHostIntegrationTest {
         val scoped = vm.state.value.chat.scopedContext
         assertNotNull(scoped)
         assertTrue(scoped!!.label.contains("site_log.txt"))
+        assertNull("Scoped local document enables deterministic local send", vm.state.value.chat.sendDisabledReason)
 
         vm.onClearScopedContext()
+        assertNotNull(vm.state.value.chat.sendDisabledReason)
+
         vm.onToggleDeviceOnly(false)
         waitUntil { !vm.state.value.chat.isDeviceOnly }
+        assertNull(vm.state.value.chat.sendDisabledReason)
+
+        // Direct-send SANITIZE_CLOUD auto-redacts PII locally without opening a blocking modal and logs exact sent payload
         vm.onSelectComposerMode("SANITIZE_CLOUD")
         vm.onChatDraftChanged("Contact alice@example.com or 415-555-0199 regarding outage")
         vm.onSendChat()
+        waitUntil {
+            !vm.state.value.chat.isGenerating &&
+                vm.state.value.chat.sentPayloads.isNotEmpty()
+        }
+        assertFalse(vm.state.value.pendingConsent.isOpen)
+        val dispatched = vm.state.value.chat.sentPayloads.first()
+        assertEquals("Contact alice@example.com or 415-555-0199 regarding outage", dispatched.userPrompt)
+        assertTrue(dispatched.sentToModelText.contains("[EMAIL_1]"))
+        assertFalse(dispatched.sentToModelText.contains("alice@example.com"))
+        assertFalse(dispatched.sentToModelText.contains("415-555-0199"))
+        assertTrue(dispatched.redactionCount >= 2)
+
+        // Explicit SanitizeConsentSheet preview remains available for manual side-by-side inspection
+        vm.onChatDraftChanged("Contact bob@example.com or 415-555-0188 regarding relay")
+        vm.openSanitizeConsentPreview()
         waitUntil { vm.state.value.pendingConsent.isOpen }
 
         val consent = vm.state.value.pendingConsent
         assertTrue(consent.isOpen)
-        assertFalse(consent.sanitizedDraft.contains("alice@example.com"))
-        assertFalse(consent.sanitizedDraft.contains("415-555-0199"))
+        assertFalse(consent.sanitizedDraft.contains("bob@example.com"))
+        assertFalse(consent.sanitizedDraft.contains("415-555-0188"))
         assertTrue(consent.redactions.isNotEmpty())
         vm.onCancelSanitizeConsent()
         drainMainAndIo()
@@ -283,12 +308,14 @@ class RealHostIntegrationTest {
         vm.onToggleDeviceOnly(false)
         waitUntil { !vm.state.value.chat.isDeviceOnly }
         vm.onSelectComposerMode("SANITIZE_CLOUD")
-        vm.onChatDraftChanged("Explain solar inverter efficiency")
-        vm.onSendChat()
-        waitUntil { vm.state.value.pendingConsent.isOpen }
 
-        val chatId = vm.state.value.chat.activeChatId
+        val chatId = vm.state.value.chat.activeChatId.ifBlank { "22222222-2222-4222-8222-222222222222" }
+        vm.onSelectChatThread(chatId)
         val epoch = container.epochStore.epoch.value
+
+        vm.onChatDraftChanged("Explain solar inverter efficiency")
+        vm.openSanitizeConsentPreview()
+        waitUntil { vm.state.value.pendingConsent.isOpen }
 
         // Cancel consent first and verify Planning -> Cancel also leaves activeChatRunKey clear
         vm.onCancelSanitizeConsent()
@@ -340,8 +367,20 @@ class RealHostIntegrationTest {
         }
 
         // Now trigger AwaitingApproval and immediately deliver a new-turn grounded completion
-        vm.onChatDraftChanged("Explain battery charge controller sizing")
-        vm.onSendChat()
+        val awaitingKey = ChatRunKey(
+            profileId = container.profileId,
+            chatId = chatId,
+            turnId = "awaiting-approval-turn",
+            attemptId = "awaiting-approval-attempt",
+            policyEpoch = epoch,
+        )
+        vm.processChatEvent(ChatRunEvent.Planning(key = awaitingKey))
+        vm.processChatEvent(
+            ChatRunEvent.AwaitingApproval(
+                key = awaitingKey,
+                reason = "awaiting-sanitize-approval",
+            )
+        )
         waitUntil { vm.state.value.pendingConsent.isOpen }
 
         val groundedAfterApprovalKey = ChatRunKey(
@@ -375,6 +414,7 @@ class RealHostIntegrationTest {
         waitUntil {
             vm.state.value.chat.turns.any { !it.isUser && it.markdownBody.contains("Grounded answer after approval") }
         }
+        vm.onCancelSanitizeConsent()
     }
 
     @Test
@@ -401,13 +441,23 @@ class RealHostIntegrationTest {
         vm.onToggleDeviceOnly(false)
         waitUntil { !vm.state.value.chat.isDeviceOnly }
 
+        // Verify explicit SanitizeConsentSheet sees the attached normal photo
         vm.onSelectComposerMode("SANITIZE_CLOUD")
         vm.onChatDraftChanged("Check this meter reading")
-        vm.onSendChat()
+        vm.openSanitizeConsentPreview()
         waitUntil { vm.state.value.pendingConsent.isOpen }
 
         assertEquals(1, vm.state.value.pendingConsent.attachmentCount)
+        assertEquals("meter.jpg (640x480)", vm.state.value.pendingConsent.attachedImageLabel)
         vm.onCancelSanitizeConsent()
+
+        // Also verify direct-send preserves normal photo attachment on the user turn & outbound cloud dispatch
+        vm.onSendChat()
+        waitUntil {
+            !vm.state.value.chat.isGenerating &&
+                vm.state.value.chat.sentPayloads.isNotEmpty()
+        }
+        assertTrue(vm.state.value.chat.turns.any { it.isUser && it.attachedImageLabel == "meter.jpg" })
         drainMainAndIo()
     }
 
@@ -415,21 +465,24 @@ class RealHostIntegrationTest {
     fun `onRegenerateTurn mints fresh cloud grant or clears consumed grant without STALE_OPERATION`() {
         vm.onToggleDeviceOnly(false)
         waitUntil { !vm.state.value.chat.isDeviceOnly }
-        vm.onSelectComposerMode("SANITIZE_CLOUD")
+        vm.onSelectComposerMode("CLOUD_FAST")
         vm.onChatDraftChanged("Explain standard torque spec conversion")
+        val tracesBeforeSend = vm.state.value.traces.size
         vm.onSendChat()
-        waitUntil { vm.state.value.pendingConsent.isOpen }
-
-        val tracesBeforeApprove = vm.state.value.traces.size
-        vm.onApproveAndSendCloud()
         waitUntil {
             !vm.state.value.chat.isGenerating &&
-                vm.state.value.traces.size > tracesBeforeApprove
+                vm.state.value.traces.size > tracesBeforeSend &&
+                vm.state.value.chat.sentPayloads.isNotEmpty()
         }
+        assertEquals(
+            "Explain standard torque spec conversion",
+            vm.state.value.chat.sentPayloads.first().sentToModelText.lines().last(),
+        )
+        val assistantTurnId = vm.state.value.chat.turns.last { !it.isUser }.turnId
 
-        // Regenerate while still online: must mint a fresh grant rather than replaying consumed grant
+        // Regenerate while still online (passing turnId): must mint a fresh grant rather than replaying consumed grant
         val tracesBeforeRegen = vm.state.value.traces.size
-        vm.onRegenerateTurn()
+        vm.onRegenerateTurn(assistantTurnId)
         waitUntil {
             !vm.state.value.chat.isGenerating &&
                 vm.state.value.traces.size > tracesBeforeRegen
@@ -441,7 +494,7 @@ class RealHostIntegrationTest {
         vm.onToggleDeviceOnly(true)
         waitUntil { vm.state.value.chat.isDeviceOnly }
         val tracesBeforeStrictRegen = vm.state.value.traces.size
-        vm.onRegenerateTurn()
+        vm.onRegenerateTurn(assistantTurnId)
         waitUntil {
             !vm.state.value.chat.isGenerating &&
                 vm.state.value.traces.size > tracesBeforeStrictRegen

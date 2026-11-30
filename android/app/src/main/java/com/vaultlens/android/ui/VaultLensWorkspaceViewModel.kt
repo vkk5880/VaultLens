@@ -3341,7 +3341,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
     }
 
     fun onOpenNewNoteEditor() {
-        _state.value = _state.value.copy(
+        val cur = _state.value
+        _state.value = cur.copy(
             noteEditor = NoteEditorUiState(
                 noteId = UUID.randomUUID().toString(),
                 title = "",
@@ -3350,8 +3351,8 @@ class VaultLensWorkspaceViewModel @JvmOverloads constructor(
                 previewMode = false,
                 dirty = false,
                 wordCount = 0,
-                allowCloudAi = true,
-                allowEncryptedSync = true,
+                allowCloudAi = !cur.chat.isDeviceOnly,
+                allowEncryptedSync = false,
             )
         )
     }

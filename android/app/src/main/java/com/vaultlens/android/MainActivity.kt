@@ -53,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -96,6 +97,7 @@ import com.vaultlens.core.ui.vault.VaultScreen
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import javax.crypto.Cipher
 
@@ -156,6 +158,7 @@ private fun VaultLensRootContent(
     viewModel: VaultLensWorkspaceViewModel,
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val activity = context as? FragmentActivity
     val coroutineScope = rememberCoroutineScope()
     val attachmentReader = remember(context) {
@@ -164,6 +167,18 @@ private fun VaultLensRootContent(
         )
     }
     val ingressStatus by attachmentReader.ingressStatus.collectAsStateWithLifecycle()
+
+    LaunchedEffect(ingressStatus) {
+        if (ingressStatus.stage == AttachmentIngressStage.READY) {
+            delay(3500)
+            attachmentReader.clearStatus()
+        }
+    }
+
+    LaunchedEffect(state.currentDestination, state.showSyncHub, state.showInspector, state.noteEditor != null) {
+        focusManager.clearFocus()
+    }
+
     var activeImportJob by remember { mutableStateOf<Job?>(null) }
     var pendingCsvExportPayload by remember { mutableStateOf<String?>(null) }
     var pendingCsvRequiresUnlockedVault by remember { mutableStateOf(false) }
@@ -740,7 +755,7 @@ private fun VaultLensRootContent(
                                             onToggleDeviceOnly = viewModel::onToggleDeviceOnly,
                                             onSend = viewModel::onSendChat,
                                             onStop = viewModel::onStopGeneration,
-                                            onRegenerate = { viewModel.onRegenerateTurn() },
+                                            onRegenerate = viewModel::onRegenerateTurn,
                                             onEditAndResend = viewModel::onEditAndResendTurn,
                                             onSaveAsNote = viewModel::onSaveTurnAsNote,
                                             onCitationClick = viewModel::onCitationClick,
