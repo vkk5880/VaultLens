@@ -1,6 +1,5 @@
 package com.vaultlens.core.policy
 
-import com.vaultlens.core.contracts.EgressPolicy
 import com.vaultlens.core.contracts.RecordPolicy
 import com.vaultlens.core.contracts.StorageTier
 import java.net.URI
@@ -175,59 +174,28 @@ object SafeContentPolicy {
         scope: PolicyScope,
         explicitSecretRevealConfirmed: Boolean,
     ): ClipboardTransferDecision {
-        if (policy.egress == EgressPolicy.NEVER) {
+        val denial = PolicyEvaluator.explainDenial(policy, isSecret, PolicyOperation.CLIPBOARD, scope)
+        if (denial != null) {
             return ClipboardTransferDecision(
                 allowed = false,
                 osClipboardRetentionWarning = false,
                 deniedReason = "POLICY_DENIED",
-                userMessage = "This item's privacy policy does not allow copying to the clipboard.",
+                userMessage = denial,
             )
         }
-        if (isSecret || policy.storage == StorageTier.VAULT) {
-            if (!explicitSecretRevealConfirmed || !scope.vaultUnlocked || !scope.humanConfirmed || scope.strict != StrictState.ONLINE_ALLOWED) {
-                val msg = when {
-                    scope.strict != StrictState.ONLINE_ALLOWED ->
-                        "Device Only Shield prevents copying protected items to the system clipboard."
-                    !scope.vaultUnlocked ->
-                        "Unlock the Vault before copying protected content."
-                    !explicitSecretRevealConfirmed ->
-                        "Reveal the protected item explicitly before copying to the clipboard."
-                    else ->
-                        "Confirm clipboard copy before transferring protected content."
-                }
-                return ClipboardTransferDecision(
-                    allowed = false,
-                    osClipboardRetentionWarning = false,
-                    deniedReason = "POLICY_DENIED",
-                    userMessage = msg,
-                )
-            }
+        if ((isSecret || policy.storage == StorageTier.VAULT) && !explicitSecretRevealConfirmed) {
             return ClipboardTransferDecision(
-                allowed = true,
-                osClipboardRetentionWarning = true,
-                userMessage = "Copied to clipboard. Other apps may read clipboard contents until cleared.",
-            )
-        }
-        val permitted = PolicyEvaluator.permits(policy, isSecret = false, PolicyOperation.CLIPBOARD, scope)
-        return if (permitted) {
-            ClipboardTransferDecision(
-                allowed = true,
-                osClipboardRetentionWarning = true,
-                userMessage = "Copied to clipboard. Other apps may read clipboard contents until cleared.",
-            )
-        } else {
-            val msg = if (policy.egress == EgressPolicy.APPROVED_CLOUD && scope.strict != StrictState.ONLINE_ALLOWED) {
-                "Turn off Device Only Shield to allow copying to the system clipboard."
-            } else {
-                "This item's privacy policy does not allow copying to the clipboard."
-            }
-            ClipboardTransferDecision(
                 allowed = false,
                 osClipboardRetentionWarning = false,
                 deniedReason = "POLICY_DENIED",
-                userMessage = msg,
+                userMessage = "Reveal the protected item explicitly before copying to the clipboard.",
             )
         }
+        return ClipboardTransferDecision(
+            allowed = true,
+            osClipboardRetentionWarning = true,
+            userMessage = "Copied to clipboard. Other apps may read clipboard contents until cleared.",
+        )
     }
 
     fun explainBlockedReason(reason: String?): String? = when {
