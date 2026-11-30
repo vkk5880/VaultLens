@@ -109,6 +109,7 @@ fun ChatComposerCard(
     isDictating: Boolean = false,
     onStopDictation: () -> Unit = {},
     dictationStatusLabel: String = "Listening on-device — tap mic to stop",
+    sendDisabledReason: String? = null,
 ) {
     val trust = LocalTrustColors.current
     val motion = LocalVaultMotion.current
@@ -122,6 +123,7 @@ fun ChatComposerCard(
         ?: ComposerModeOptionUi("AUTO", "Auto", isCloudCapable = false, isLocked = false, lockReason = null)
 
     val canSend = draftText.isNotBlank() || pendingAttachments.isNotEmpty() || scopedContext != null
+    val effectiveCanSend = canSend && sendDisabledReason == null
     val micActive = speechGateEnabled && isDictating
 
     val borderColor by animateColorAsState(
@@ -133,7 +135,7 @@ fun ChatComposerCard(
     val ctaContainer by animateColorAsState(
         targetValue = when {
             isGenerating -> trust.blockedCrimson
-            !canSend -> trust.surfaceContainerHighest
+            !effectiveCanSend -> trust.surfaceContainerHighest
             selectedMode.isCloudCapable && !isDeviceOnly && !isVaultUnlocked -> trust.approvedCloudSky
             else -> trust.onDeviceTeal
         },
@@ -277,7 +279,7 @@ fun ChatComposerCard(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(
                         onSend = {
-                            if (canSend && !isGenerating) {
+                            if (effectiveCanSend && !isGenerating) {
                                 onSend()
                             }
                         }
@@ -325,7 +327,45 @@ fun ChatComposerCard(
                 }
             }
 
+            if (sendDisabledReason != null && !isGenerating) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = trust.deviceOnlyContainer,
+                    border = BorderStroke(1.dp, trust.deviceOnlyBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics(mergeDescendants = true) {}
+                        .testTag("composer_send_disabled_reason"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = VaultIcons.Info,
+                            contentDescription = null,
+                            tint = trust.deviceOnlyAmber,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = sendDisabledReason,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = trust.primaryInk,
+                        )
+                    }
+                }
+            }
+
             // Row 2: Route Mode Pill + Tool Icons + Morphing Send/Stop CTA (FlowRow prevents 2.0x fontScale clipping)
+            val isGreenPrivacyPill = isDeviceOnly || !selectedMode.isCloudCapable || selectedMode.id == "SANITIZE_CLOUD"
+            val modePillIcon = when {
+                isDeviceOnly || !selectedMode.isCloudCapable -> VaultIcons.Shield
+                selectedMode.id == "SANITIZE_CLOUD" -> VaultIcons.Sparkle
+                else -> VaultIcons.Cloud
+            }
+            val modePillIconTint = if (isGreenPrivacyPill) trust.onDeviceTeal else trust.approvedCloudSky
+
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -338,8 +378,8 @@ fun ChatComposerCard(
                     Surface(
                         onClick = { showModeSheet = true },
                         shape = CircleShape,
-                        color = if (isDeviceOnly) trust.deviceOnlyContainer else trust.approvedCloudContainer,
-                        border = BorderStroke(1.dp, if (isDeviceOnly) trust.deviceOnlyBorder else trust.approvedCloudBorder),
+                        color = if (isGreenPrivacyPill) trust.onDeviceContainer else trust.approvedCloudContainer,
+                        border = BorderStroke(1.dp, if (isGreenPrivacyPill) trust.onDeviceBorder else trust.approvedCloudBorder),
                         modifier = Modifier
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             .testTag("composer_mode_pill"),
@@ -350,9 +390,9 @@ fun ChatComposerCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(
-                                imageVector = if (isDeviceOnly || isVaultUnlocked) VaultIcons.Shield else VaultIcons.Cloud,
+                                imageVector = modePillIcon,
                                 contentDescription = null,
-                                tint = if (isDeviceOnly) trust.deviceOnlyAmber else trust.approvedCloudSky,
+                                tint = modePillIconTint,
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
@@ -447,11 +487,11 @@ fun ChatComposerCard(
                         if (isGenerating) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             onStop()
-                        } else if (canSend) {
+                        } else if (effectiveCanSend) {
                             onSend()
                         }
                     },
-                    enabled = isGenerating || canSend,
+                    enabled = isGenerating || effectiveCanSend,
                     shape = CircleShape,
                     color = ctaContainer,
                     modifier = Modifier
@@ -462,7 +502,7 @@ fun ChatComposerCard(
                         Icon(
                             imageVector = if (isGenerating) ComposerIcons.Stop else ComposerIcons.Send,
                             contentDescription = if (isGenerating) "Stop generation" else "Send prompt",
-                            tint = if (isGenerating || canSend) trust.canvasBackground else trust.mutedMetadata,
+                            tint = if (isGenerating || effectiveCanSend) trust.canvasBackground else trust.mutedMetadata,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -497,7 +537,7 @@ private fun RouteModeBottomSheet(
         isVaultUnlocked -> "Cloud modes are disabled while Vault is unlocked."
         else -> null
     }
-    val resolvedModes = if (modes.isNotEmpty()) {
+    val baseModes = if (modes.isNotEmpty()) {
         modes
     } else {
         listOf(
@@ -507,6 +547,11 @@ private fun RouteModeBottomSheet(
             ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", true, fallbackLockReason != null, fallbackLockReason),
             ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", true, fallbackLockReason != null, fallbackLockReason),
         )
+    }
+    val resolvedModes = if (isDeviceOnly) {
+        baseModes.filterNot { it.isCloudCapable }
+    } else {
+        baseModes
     }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -535,8 +580,47 @@ private fun RouteModeBottomSheet(
                 ) { Text("Close") }
             }
 
+            if (isDeviceOnly) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = trust.onDeviceContainer,
+                    border = BorderStroke(1.dp, trust.onDeviceBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("route_mode_device_only_banner"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = VaultIcons.Shield,
+                            contentDescription = null,
+                            tint = trust.onDeviceTeal,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Device Only active — cloud models hidden for privacy",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = trust.onDeviceTeal,
+                        )
+                    }
+                }
+            }
+
             resolvedModes.forEach { mode ->
                 val isSelected = mode.id == selectedModeId
+                val optionIcon = when {
+                    !mode.isCloudCapable -> VaultIcons.Shield
+                    mode.id == "SANITIZE_CLOUD" -> VaultIcons.Sparkle
+                    else -> VaultIcons.Cloud
+                }
+                val optionIconTint = if (!mode.isCloudCapable || mode.id == "SANITIZE_CLOUD") {
+                    trust.onDeviceTeal
+                } else {
+                    trust.approvedCloudSky
+                }
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = if (isSelected) trust.onDeviceContainer else trust.surfaceContainer,
@@ -568,6 +652,12 @@ private fun RouteModeBottomSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                Icon(
+                                    imageVector = optionIcon,
+                                    contentDescription = null,
+                                    tint = optionIconTint,
+                                    modifier = Modifier.size(16.dp),
+                                )
                                 Text(mode.label, style = MaterialTheme.typography.titleMedium, color = trust.primaryInk)
                                 if (mode.isLocked) {
                                     Icon(
@@ -579,7 +669,7 @@ private fun RouteModeBottomSheet(
                                 }
                             }
                             Text(
-                                text = modePrivacyDescription(mode.id),
+                                text = modePrivacyDescription(mode),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = trust.mutedMetadata,
                             )
@@ -599,13 +689,18 @@ private fun RouteModeBottomSheet(
     }
 }
 
-private fun modePrivacyDescription(modeId: String): String = when (modeId) {
+private fun modePrivacyDescription(mode: ComposerModeOptionUi): String = when (mode.id) {
     "AUTO" -> "Prefers on-device Gemini Nano & local FTS5; cloud requires explicit approval."
+    "ON_DEVICE" -> "Runs 100% locally on-device with zero cloud egress."
     "PREFER_DEVICE" -> "Runs locally first; cloud fallback remains fenced unless verified."
     "SANITIZE_CLOUD" -> "Rewrites and strips private identifiers on-device before cloud review."
     "PREFER_CLOUD" -> "Uses approved cloud reasoning when online and public-eligible."
     "CLOUD_ONLY" -> "Requires online mode and per-turn human consent before egress."
-    else -> "Follows active VaultLens privacy boundary."
+    else -> if (mode.isCloudCapable) {
+        "Approved Gemini Cloud model with per-turn privacy broker inspection."
+    } else {
+        "Runs locally within the active VaultLens privacy boundary."
+    }
 }
 
 private object ComposerIcons {

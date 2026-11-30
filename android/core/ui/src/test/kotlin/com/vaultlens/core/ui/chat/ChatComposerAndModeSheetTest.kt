@@ -76,24 +76,26 @@ class ChatComposerAndModeSheetTest {
     }
 
     @Test
-    fun `tapping mode pill opens 5 mode sheet with privacy descriptions and explicit lock reasons`() {
-        var selectedMode = "AUTO"
+    fun `DeviceOnly hides cloud models in route sheet with green privacy banner while Hybrid shows locked Vault reasons`() {
+        var isDeviceOnly by mutableStateOf(true)
+        var isVaultUnlocked by mutableStateOf(false)
+        var selectedMode by mutableStateOf("AUTO")
         var lockedExplanationRequested: String? = null
 
         val modes = listOf(
             ComposerModeOptionUi("AUTO", "Auto", false, false, null),
             ComposerModeOptionUi("PREFER_DEVICE", "Prefer Device", false, false, null),
-            ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Cloud", true, true, "Locked while Device Only shield is active."),
-            ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", true, true, "Locked while Device Only shield is active."),
-            ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", true, true, "Locked while Device Only shield is active."),
+            ComposerModeOptionUi("SANITIZE_CLOUD", "Sanitize & Cloud", true, true, "Cloud modes are disabled while Vault is unlocked."),
+            ComposerModeOptionUi("PREFER_CLOUD", "Prefer Cloud", true, true, "Cloud modes are disabled while Vault is unlocked."),
+            ComposerModeOptionUi("CLOUD_ONLY", "Cloud Only", true, true, "Cloud modes are disabled while Vault is unlocked."),
         )
 
         composeRule.setContent {
             VaultLensTheme {
                 ChatComposerCard(
                     draftText = "Test",
-                    isDeviceOnly = true,
-                    isVaultUnlocked = false,
+                    isDeviceOnly = isDeviceOnly,
+                    isVaultUnlocked = isVaultUnlocked,
                     isGenerating = false,
                     selectedModeId = selectedMode,
                     composerModes = modes,
@@ -118,25 +120,81 @@ class ChatComposerAndModeSheetTest {
         composeRule.onNodeWithTag("composer_mode_pill").performClick()
         composeRule.waitForIdle()
 
+        // Device Only active -> green privacy banner shown and cloud models hidden from selection
         composeRule.onNodeWithTag("route_mode_sheet").assertIsDisplayed()
+        composeRule.onNodeWithTag("route_mode_device_only_banner").assertIsDisplayed()
+        composeRule.onNodeWithText("Device Only active — cloud models hidden for privacy").assertIsDisplayed()
         composeRule.onNodeWithTag("mode_sheet_option_AUTO").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("mode_sheet_option_PREFER_DEVICE").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("mode_sheet_option_SANITIZE_CLOUD").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("mode_sheet_option_PREFER_CLOUD").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("mode_sheet_option_CLOUD_ONLY").performScrollTo().assertIsDisplayed()
-        composeRule.onAllNodesWithText("Locked while Device Only shield is active.", substring = true)
-            .onFirst()
-            .assertIsDisplayed()
+        composeRule.onNodeWithTag("mode_sheet_option_SANITIZE_CLOUD").assertDoesNotExist()
+        composeRule.onNodeWithTag("mode_sheet_option_PREFER_CLOUD").assertDoesNotExist()
+        composeRule.onNodeWithTag("mode_sheet_option_CLOUD_ONLY").assertDoesNotExist()
 
         composeRule.onNodeWithTag("mode_sheet_option_PREFER_DEVICE").performScrollTo().performClick()
         composeRule.waitForIdle()
         assertEquals("PREFER_DEVICE", selectedMode)
 
+        // Switch to Hybrid Online with Vault unlocked -> all 5 modes shown with explicit lock reasons
+        isDeviceOnly = false
+        isVaultUnlocked = true
+        composeRule.waitForIdle()
+
         composeRule.onNodeWithTag("composer_mode_pill").performClick()
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("route_mode_device_only_banner").assertDoesNotExist()
+        composeRule.onNodeWithTag("mode_sheet_option_SANITIZE_CLOUD").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("mode_sheet_option_PREFER_CLOUD").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("mode_sheet_option_CLOUD_ONLY").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("Cloud modes are disabled while Vault is unlocked.", substring = true)
+            .onFirst()
+            .assertIsDisplayed()
         composeRule.onNodeWithTag("mode_sheet_option_CLOUD_ONLY").performScrollTo().performClick()
         composeRule.waitForIdle()
-        assertEquals("Locked while Device Only shield is active.", lockedExplanationRequested)
+        assertEquals("Cloud modes are disabled while Vault is unlocked.", lockedExplanationRequested)
+    }
+
+    @Test
+    fun `sendDisabledReason disables send button and displays unavailable Nano 4 notice until cleared`() {
+        var disabledReason by mutableStateOf<String?>(
+            "Gemini Nano 4 is unavailable on this device — choose another model or switch to Hybrid Online."
+        )
+        var sendCount = 0
+
+        composeRule.setContent {
+            VaultLensTheme {
+                ChatComposerCard(
+                    draftText = "Summarize receipt offline",
+                    isDeviceOnly = true,
+                    isVaultUnlocked = false,
+                    isGenerating = false,
+                    selectedModeId = "ON_DEVICE",
+                    composerModes = listOf(
+                        ComposerModeOptionUi("ON_DEVICE", "Gemini Nano 4", false, false, null),
+                    ),
+                    sendDisabledReason = disabledReason,
+                    onDraftChange = {},
+                    onSelectMode = {},
+                    onSend = { sendCount++ },
+                    onStop = {},
+                    onPickPhoto = {},
+                    onPickDocument = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("send_generation_btn").assertIsNotEnabled()
+        composeRule.onNodeWithTag("composer_send_disabled_reason").assertIsDisplayed()
+        composeRule.onNodeWithText(
+            "Gemini Nano 4 is unavailable on this device — choose another model or switch to Hybrid Online."
+        ).assertIsDisplayed()
+
+        disabledReason = null
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("composer_send_disabled_reason").assertDoesNotExist()
+        composeRule.onNodeWithTag("send_generation_btn").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, sendCount)
     }
 
     @Test

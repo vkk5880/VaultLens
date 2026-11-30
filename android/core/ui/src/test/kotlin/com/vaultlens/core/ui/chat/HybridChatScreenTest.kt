@@ -12,6 +12,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.unit.Density
 import com.vaultlens.core.contracts.ObservedInferenceSource
 import com.vaultlens.core.ui.theme.VaultLensTheme
@@ -31,9 +33,9 @@ class HybridChatScreenTest {
     val composeRule = createComposeRule()
 
     @Test
-    fun `DeviceOnly locks cloud modes with explanation, Stop stops streaming, hostile markdown is inert, and stale citations disabled at 2x scale`() {
+    fun `DeviceOnly shows green safety shield hides cloud modes Stop stops streaming hostile markdown is inert and stale citations disabled at 2x scale`() {
         var stopped = false
-        var selectedModeExplanation by mutableStateOf<String?>(null)
+        var selectedModeExplanation by mutableStateOf<String?>("Locked while Vault is unlocked.")
         var isGenerating by mutableStateOf(true)
         var turnSource by mutableStateOf(ObservedInferenceSource.UNKNOWN)
 
@@ -78,11 +80,7 @@ class HybridChatScreenTest {
                         ),
                         onSelectThread = {},
                         onDraftChange = {},
-                        onSelectMode = { id ->
-                            if (id == "CLOUD_ONLY") {
-                                selectedModeExplanation = "Locked while Device Only shield is active."
-                            }
-                        },
+                        onSelectMode = {},
                         onToggleDeviceOnly = {},
                         onSend = {},
                         onStop = {
@@ -103,6 +101,19 @@ class HybridChatScreenTest {
         }
 
         composeRule.waitForIdle()
+        // Safety green circle dot + shield icon inside trust_pill
+        composeRule.onNodeWithTag("trust_pill").assertIsDisplayed()
+        composeRule.onNodeWithTag("trust_pill_safety_dot", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("trust_pill_shield_icon", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Device Only Shield").assertIsDisplayed()
+        composeRule.onNodeWithText("Streaming...").assertIsDisplayed()
+
+        // Locked mode explanation card dismisses cleanly
+        composeRule.onNodeWithTag("locked_mode_explanation").assertIsDisplayed()
+        composeRule.onNodeWithText("OK").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("locked_mode_explanation").assertDoesNotExist()
+
         // Hostile script/image neutralized and external link inert in DeviceOnly
         composeRule.onNodeWithText("bad [blocked link]", substring = true).assertIsDisplayed()
         composeRule.onNodeWithText("[Image blocked: tracker]", substring = true).assertIsDisplayed()
@@ -111,12 +122,14 @@ class HybridChatScreenTest {
         // Stale citation disabled
         composeRule.onNodeWithTag("citation_chip_h1").assertIsNotEnabled()
 
-        // Locked cloud mode option in route sheet explains reason when tapped
+        // Cloud mode options are hidden in route_mode_sheet while Device Only is active
         composeRule.onNodeWithTag("composer_mode_pill").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("mode_sheet_option_CLOUD_ONLY").performScrollTo().performClick()
+        composeRule.onNodeWithTag("route_mode_sheet").assertIsDisplayed()
+        composeRule.onNodeWithTag("route_mode_device_only_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("mode_sheet_option_CLOUD_ONLY").assertDoesNotExist()
+        composeRule.onNodeWithText("Close").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("locked_mode_explanation").assertIsDisplayed()
 
         // Stop cancels generation and reveals Observed Source badge
         composeRule.onNodeWithTag("stop_generation_btn").performClick()
@@ -240,5 +253,207 @@ class HybridChatScreenTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("trust_sheet_device_only_switch").assertIsNotEnabled()
         composeRule.onNodeWithTag("trust_sheet_switch_hybrid_chip").assertIsDisplayed().assertIsNotEnabled()
+    }
+
+    @Test
+    fun `clicking chat_inspect_sent_btn opens sent_payload_sheet with empty state and exact sent payloads`() {
+        var payloads by mutableStateOf<List<SentPayloadItemUi>>(emptyList())
+
+        composeRule.setContent {
+            VaultLensTheme {
+                HybridChatScreen(
+                    state = ChatUiState(
+                        isDeviceOnly = false,
+                        selectedModeId = "SANITIZE_CLOUD",
+                        activeModelShortLabel = "Gemini 2.5 Flash · Sanitized",
+                        threads = listOf(ChatThreadSummaryUi("c1", "Audit Chat", false, "Now")),
+                        activeChatId = "c1",
+                        sentPayloads = payloads,
+                    ),
+                    onSelectThread = {},
+                    onDraftChange = {},
+                    onSelectMode = {},
+                    onToggleDeviceOnly = {},
+                    onSend = {},
+                    onStop = {},
+                    onRegenerate = {},
+                    onEditAndResend = {},
+                    onSaveAsNote = {},
+                    onCitationClick = {},
+                    onPickPhoto = {},
+                    onPickDocument = {},
+                    onDismissModeExplanation = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        // Hybrid Online dynamic model label shown in trust_pill
+        composeRule.onNodeWithText("Gemini 2.5 Flash · Sanitized").assertIsDisplayed()
+        composeRule.onNodeWithText("Sent").assertIsDisplayed()
+
+        // Empty state in Sent inspector sheet
+        composeRule.onNodeWithTag("chat_inspect_sent_btn").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("sent_payload_sheet").assertIsDisplayed()
+        composeRule.onNodeWithText("Nothing has been sent to an AI model in this chat yet.").assertIsDisplayed()
+        composeRule.onNodeWithTag("sent_payload_sheet_close_btn").performClick()
+        composeRule.waitForIdle()
+
+        // Populate local + sanitized cloud payloads
+        payloads = listOf(
+            SentPayloadItemUi(
+                turnId = "turn-local",
+                timestampLabel = "10:15 AM",
+                userPrompt = "Total travel spend",
+                sentToModelText = "[Local Prompt]\nTotal travel spend\n[Evidence]\nTravel: 55.00 USD",
+                modelOrEngineLabel = "Gemini Nano 4",
+                privacyPostureLabel = "Device Only",
+                isZeroCloudEgress = true,
+                groundedSources = listOf("Q3_Ledger.csv"),
+            ),
+            SentPayloadItemUi(
+                turnId = "turn-cloud",
+                timestampLabel = "10:18 AM",
+                userPrompt = "Draft memo for [REDACTED_EMAIL]",
+                sentToModelText = "Draft memo for [EMAIL_1] summarizing Q3 variance.",
+                modelOrEngineLabel = "Gemini 2.5 Flash",
+                privacyPostureLabel = "Sanitize & Cloud",
+                isZeroCloudEgress = false,
+                redactionCount = 2,
+                groundedSources = listOf("Variance_Summary.md"),
+            ),
+        )
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("Sent (2)").assertIsDisplayed()
+        composeRule.onNodeWithTag("chat_inspect_sent_btn").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("sent_payload_sheet").assertIsDisplayed()
+        composeRule.onNodeWithText("Sent to Gemini 2.5 Flash · Sanitize & Cloud").assertIsDisplayed()
+        composeRule.onNodeWithText("2 PII item(s) auto-redacted").assertIsDisplayed()
+        composeRule.onNodeWithTag("sent_payload_text_turn-cloud").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Draft memo for [EMAIL_1] summarizing Q3 variance.").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("sent_payload_item_turn-local").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("0 Bytes Cloud Egress · Stayed On-Device").assertIsDisplayed()
+        composeRule.onNodeWithText(
+            "[Local Prompt]\nTotal travel spend\n[Evidence]\nTravel: 55.00 USD"
+        ).assertIsDisplayed()
+    }
+
+    @Test
+    fun `Hybrid trust_pill reflects selected mode sendDisabledReason gates composer and threads back button returns to chat`() {
+        var selectedMode by mutableStateOf("PREFER_DEVICE")
+
+        composeRule.setContent {
+            VaultLensTheme {
+                HybridChatScreen(
+                    state = ChatUiState(
+                        isDeviceOnly = false,
+                        nanoReady = false,
+                        selectedModeId = selectedMode,
+                        draftText = "Analyze local receipt",
+                        sendDisabledReason = "Gemini Nano 4 unavailable on this device.",
+                        threads = listOf(ChatThreadSummaryUi("c1", "Receipt Chat", false, "Now")),
+                        activeChatId = "c1",
+                        turns = listOf(
+                            ChatTurnUi(
+                                turnId = "t-stream",
+                                isUser = false,
+                                markdownBody = "Streaming cloud answer...",
+                                isStreaming = true,
+                                observedSource = ObservedInferenceSource.IN_CLOUD,
+                                durationLabel = null,
+                                citations = emptyList(),
+                            )
+                        ),
+                    ),
+                    onSelectThread = {},
+                    onDraftChange = {},
+                    onSelectMode = { selectedMode = it },
+                    onToggleDeviceOnly = {},
+                    onSend = {},
+                    onStop = {},
+                    onRegenerate = {},
+                    onEditAndResend = {},
+                    onSaveAsNote = {},
+                    onCitationClick = {},
+                    onPickPhoto = {},
+                    onPickDocument = {},
+                    onDismissModeExplanation = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Hybrid · On-Device Nano").assertIsDisplayed()
+        composeRule.onNodeWithText("Streaming · Gemini Cloud").assertIsDisplayed()
+        composeRule.onNodeWithTag("send_generation_btn").assertIsNotEnabled()
+        composeRule.onNodeWithTag("composer_send_disabled_reason").assertIsDisplayed()
+
+        selectedMode = "CLOUD_ONLY"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Hybrid Online").assertIsDisplayed()
+
+        // Navigate to Threads pane on compact width and return via threads_back_to_chat_btn
+        composeRule.onNodeWithTag("chat_threads_btn").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("threads_back_to_chat_btn").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("trust_pill").assertIsDisplayed()
+    }
+
+    @Test
+    fun `clicking Jump to latest scrolls tall last turn all the way to bottom and dismisses pill`() {
+        val turns = (1..10).map { idx ->
+            ChatTurnUi(
+                turnId = "turn-$idx",
+                isUser = idx % 2 == 1,
+                markdownBody = "Turn $idx\n" + List(18) { "Line $it of tall turn content for bottom scroll verification." }.joinToString("\n"),
+                isStreaming = false,
+                observedSource = ObservedInferenceSource.ON_DEVICE,
+                durationLabel = "80 ms",
+                citations = emptyList(),
+            )
+        }
+
+        composeRule.setContent {
+            VaultLensTheme(reducedMotion = true) {
+                HybridChatScreen(
+                    state = ChatUiState(
+                        isDeviceOnly = true,
+                        threads = listOf(ChatThreadSummaryUi("c1", "Scroll Chat", false, "Now")),
+                        activeChatId = "c1",
+                        turns = turns,
+                    ),
+                    onSelectThread = {},
+                    onDraftChange = {},
+                    onSelectMode = {},
+                    onToggleDeviceOnly = {},
+                    onSend = {},
+                    onStop = {},
+                    onRegenerate = {},
+                    onEditAndResend = {},
+                    onSaveAsNote = {},
+                    onCitationClick = {},
+                    onPickPhoto = {},
+                    onPickDocument = {},
+                    onDismissModeExplanation = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("chat_transcript_list").performTouchInput {
+            swipeDown(startY = centerY, endY = bottom)
+            swipeDown(startY = centerY, endY = bottom)
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("chat_jump_to_latest_pill").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("chat_jump_to_latest_pill").assertDoesNotExist()
     }
 }
