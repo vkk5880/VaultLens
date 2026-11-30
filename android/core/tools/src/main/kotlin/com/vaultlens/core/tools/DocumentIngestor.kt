@@ -257,6 +257,27 @@ class DocumentIngestor(
             }
         }
 
+        // Support audio memo attachments (.m4a, .mp3, .wav, .ogg and audio/* MIME types)
+        val audioExtMime = when (ext) {
+            "m4a" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "ogg" -> "audio/ogg"
+            else -> null
+        }
+        if (audioExtMime != null && (baseMime.isEmpty() || baseMime == "*/*" || baseMime == "application/octet-stream" || baseMime.startsWith("audio/"))) {
+            return audioExtMime
+        }
+        if (baseMime.startsWith("audio/") && baseMime != "audio/*") {
+            return when (baseMime) {
+                "audio/m4a", "audio/x-m4a", "audio/mp4", "audio/aac" -> "audio/mp4"
+                "audio/mpeg", "audio/mp3" -> "audio/mpeg"
+                "audio/wav", "audio/x-wav", "audio/wave" -> "audio/wav"
+                "audio/ogg", "audio/opus" -> "audio/ogg"
+                else -> baseMime
+            }
+        }
+
         val extMime = when (ext) {
             "md", "markdown" -> "text/markdown"
             "txt", "text", "log" -> "text/plain"
@@ -400,7 +421,18 @@ class DocumentIngestor(
             throw IngestionRejectedException("INVALID_INPUT")
         }
         if (opts.outWidth > 0 && opts.outHeight > 0) {
-            checkDimensions(opts.outWidth, opts.outHeight)
+            val sampleSize = checkDimensions(opts.outWidth, opts.outHeight)
+            if (sampleSize > 1) {
+                val sampledOpts = BitmapFactory.Options().apply {
+                    inJustDecodeBounds = true
+                    inSampleSize = sampleSize
+                }
+                runCatching {
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, sampledOpts)
+                }.onFailure {
+                    throw IngestionRejectedException("INVALID_INPUT")
+                }
+            }
         } else if (headerBounds != null) {
             // JVM/Robolectric ImageIO may lack native WebP/HEIC codecs; structural header already verified
             checkDimensions(headerBounds.first, headerBounds.second)
@@ -508,17 +540,37 @@ class DocumentIngestor(
             ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
             ((bytes[offset + 3].toInt() and 0xFF) shl 24)
 
-    private fun checkDimensions(w: Int, h: Int) {
+    private fun checkDimensions(w: Int, h: Int): Int {
         if (w <= 0 || h <= 0) {
             throw IngestionRejectedException("INVALID_INPUT")
         }
-        if (w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION) {
+        if (w > MAX_CONTAINER_IMAGE_DIMENSION || h > MAX_CONTAINER_IMAGE_DIMENSION) {
             throw IngestionRejectedException("QUOTA")
         }
-        val decodedArgbBytes = w.toLong() * h.toLong() * 4L
-        if (decodedArgbBytes > MAX_DECODED_IMAGE_BYTES) {
+        val sampleSize = calculateSafeInSampleSize(w, h)
+        val sampledW = maxOf(1, w / sampleSize)
+        val sampledH = maxOf(1, h / sampleSize)
+        val decodedArgbBytes = sampledW.toLong() * sampledH.toLong() * 4L
+        if (sampledW > MAX_IMAGE_DIMENSION || sampledH > MAX_IMAGE_DIMENSION || decodedArgbBytes > MAX_DECODED_IMAGE_BYTES) {
             throw IngestionRejectedException("QUOTA")
         }
+        return sampleSize
+    }
+
+    internal fun calculateSafeInSampleSize(width: Int, height: Int): Int {
+        var sampleSize = 1
+        var sampledW = width
+        var sampledH = height
+        while (
+            sampledW > MAX_IMAGE_DIMENSION ||
+            sampledH > MAX_IMAGE_DIMENSION ||
+            (sampledW.toLong() * sampledH.toLong() * 4L) > MAX_DECODED_IMAGE_BYTES
+        ) {
+            sampleSize *= 2
+            sampledW = maxOf(1, width / sampleSize)
+            sampledH = maxOf(1, height / sampleSize)
+        }
+        return sampleSize
     }
 
     /**
@@ -1197,7 +1249,12 @@ class DocumentIngestor(
                         partial = true
                         break
                     }
-                    val sliceEnd = minOf(normPage.length, pageOffset + CHUNK_CHAR_SIZE)
+                    val targetEnd = minOf(normPage.length, pageOffset + CHUNK_CHAR_SIZE)
+                    val sliceEnd = if (targetEnd < normPage.length) {
+                        findCleanSplitEnd(normPage, pageOffset, targetEnd, preferLineBreakOnly = false)
+                    } else {
+                        targetEnd
+                    }
                     val sliceText = normPage.substring(pageOffset, sliceEnd)
                     if (sliceText.isNotEmpty()) {
                         chunks.add(
@@ -1210,7 +1267,8 @@ class DocumentIngestor(
                             )
                         )
                     }
-                    pageOffset = sliceEnd
+                    if (sliceEnd >= normPage.length) break
+                    pageOffset = computeNextOverlapOffset(normPage, pageOffset, sliceEnd, preferLineStart = false)
                 }
             }
 
@@ -1224,32 +1282,135 @@ class DocumentIngestor(
         }
     }
 
-    private fun chunkTextWithTruncation(normalized: String): Pair<List<TextChunk>, Boolean> {
+    private fun chunkTextWithTruncation(
+        normalized: String,
+        mimeType: String = "text/plain",
+    ): Pair<List<TextChunk>, Boolean> {
         if (normalized.isEmpty()) return emptyList<TextChunk>() to false
+        val isTabular = mimeType == "text/csv" || mimeType == "text/tab-separated-values"
+        val csvHeaderPrefix: String? = if (isTabular) {
+            val firstNewline = normalized.indexOf('\n')
+            if (firstNewline > 0) {
+                val candidate = normalized.substring(0, firstNewline + 1)
+                if (candidate.length < CHUNK_CHAR_SIZE / 2) candidate else null
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
         val chunks = mutableListOf<TextChunk>()
         var offset = 0
-        while (offset < normalized.length && chunks.size < MAX_CHUNKS) {
-            val end = minOf(normalized.length, offset + CHUNK_CHAR_SIZE)
+        var hitLimit = false
+        while (offset < normalized.length) {
+            if (chunks.size >= MAX_CHUNKS) {
+                hitLimit = true
+                break
+            }
+            val prependHeader = csvHeaderPrefix != null && chunks.isNotEmpty()
+            val bodyBudget = if (prependHeader) {
+                (CHUNK_CHAR_SIZE - csvHeaderPrefix!!.length).coerceAtLeast(200)
+            } else {
+                CHUNK_CHAR_SIZE
+            }
+            val targetEnd = minOf(normalized.length, offset + bodyBudget)
+            val splitEnd = if (targetEnd < normalized.length) {
+                findCleanSplitEnd(normalized, offset, targetEnd, preferLineBreakOnly = isTabular)
+            } else {
+                targetEnd
+            }
+            val slice = normalized.substring(offset, splitEnd)
+            val chunkText = if (prependHeader) csvHeaderPrefix + slice else slice
             chunks.add(
                 TextChunk(
                     index = chunks.size,
-                    text = normalized.substring(offset, end),
+                    text = chunkText,
                     start = offset.toLong(),
-                    end = end.toLong(),
+                    end = splitEnd.toLong(),
                     page = null,
                 )
             )
-            offset = end
+            if (splitEnd >= normalized.length) {
+                break
+            }
+            offset = computeNextOverlapOffset(normalized, offset, splitEnd, preferLineStart = isTabular)
         }
-        val hitLimit = offset < normalized.length
         return chunks to hitLimit
+    }
+
+    private fun findCleanSplitEnd(
+        text: String,
+        start: Int,
+        targetEnd: Int,
+        preferLineBreakOnly: Boolean,
+    ): Int {
+        val minEnd = start + ((targetEnd - start) / 2).coerceAtLeast(1)
+        // 1. Prefer paragraph break
+        if (!preferLineBreakOnly) {
+            val paraBreak = text.lastIndexOf("\n\n", targetEnd - 1)
+            if (paraBreak >= minEnd) {
+                return paraBreak + 1
+            }
+        }
+        // 2. Prefer newline boundary
+        val lineBreak = text.lastIndexOf('\n', targetEnd - 1)
+        if (lineBreak >= minEnd) {
+            return lineBreak + 1
+        }
+        if (!preferLineBreakOnly) {
+            // 3. Prefer sentence boundary
+            for (i in (targetEnd - 1) downTo minEnd) {
+                val ch = text[i]
+                if ((ch == '.' || ch == '!' || ch == '?') &&
+                    (i + 1 < text.length && text[i + 1].isWhitespace())
+                ) {
+                    return i + 1
+                }
+            }
+            // 4. Prefer word boundary
+            for (i in (targetEnd - 1) downTo minEnd) {
+                if (text[i].isWhitespace()) {
+                    return i + 1
+                }
+            }
+        }
+        return targetEnd
+    }
+
+    private fun computeNextOverlapOffset(
+        text: String,
+        currentStart: Int,
+        splitEnd: Int,
+        preferLineStart: Boolean,
+    ): Int {
+        val rawOverlapStart = (splitEnd - CHUNK_OVERLAP_CHARS).coerceAtLeast(currentStart + 1)
+        if (rawOverlapStart >= splitEnd) {
+            return splitEnd
+        }
+        // Snap forward to a clean line start if available within the overlap region
+        val nextNewline = text.indexOf('\n', rawOverlapStart)
+        if (nextNewline in rawOverlapStart until (splitEnd - 1)) {
+            return nextNewline + 1
+        }
+        if (!preferLineStart) {
+            // Snap forward to a word boundary so we don't start mid-word
+            for (i in rawOverlapStart until (splitEnd - 1)) {
+                if (text[i].isWhitespace() && !text[i + 1].isWhitespace()) {
+                    return i + 1
+                }
+            }
+        }
+        return if (preferLineStart) splitEnd else rawOverlapStart
     }
 
     companion object {
         const val MAX_PDF_PAGES = 100
         const val MAX_CHUNKS = 256
         const val CHUNK_CHAR_SIZE = 2000
+        const val CHUNK_OVERLAP_CHARS = 200
         const val MAX_IMAGE_DIMENSION = 4096
+        const val MAX_CONTAINER_IMAGE_DIMENSION = 16384
         const val MAX_DECODED_IMAGE_BYTES = 25L * 1024L * 1024L
         const val MAX_ZIP_ENTRIES = 256
         const val MAX_ZIP_UNCOMPRESSED_BYTES = 16L * 1024L * 1024L
@@ -1268,6 +1429,10 @@ class DocumentIngestor(
             "image/heif",
             "image/gif",
             "image/bmp",
+        )
+
+        private val SUPPORTED_AUDIO_EXTENSIONS = setOf(
+            "m4a", "mp3", "wav", "ogg",
         )
 
         private val SUPPORTED_TEXT_MIMES = setOf(
@@ -1291,8 +1456,8 @@ class DocumentIngestor(
         private val KNOWN_BINARY_EXTENSIONS = setOf(
             "png", "jpg", "jpeg", "pdf",
             "zip", "gz", "tar", "7z", "rar", "apk", "aab", "dex", "exe", "dll",
-            "so", "bin", "doc", "xls", "ppt", "pptx", "mp3",
-            "mp4", "m4a", "wav", "ogg", "flac", "mov", "avi", "mkv", "sqlite", "db",
+            "so", "bin", "doc", "xls", "ppt", "pptx",
+            "mp4", "flac", "mov", "avi", "mkv", "sqlite", "db",
         )
 
         internal fun ensurePdfBoxInitialized(context: Context) {

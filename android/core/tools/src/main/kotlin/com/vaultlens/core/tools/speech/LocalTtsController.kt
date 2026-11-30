@@ -30,11 +30,29 @@ class LocalTtsController(appContext: Context) {
     private val _state = MutableStateFlow(LocalTtsState())
     val state: StateFlow<LocalTtsState> = _state.asStateFlow()
 
+    private val _speechRateFlow = MutableStateFlow(1.0f)
+    val speechRateFlow: StateFlow<Float> = _speechRateFlow.asStateFlow()
+
     private var tts: TextToSpeech? = null
     private var initRequested: Boolean = false
     private var isEngineReady: Boolean = false
     private var isReleased: Boolean = false
     private var pendingUtterance: Pair<String, String>? = null
+    private var activeUtteranceId: String? = null
+    private var activeFinalChunkId: String? = null
+    private var activeChunkIds: Set<String> = emptySet()
+
+    fun cycleSpeechRate(): Float {
+        val next = when (_speechRateFlow.value) {
+            1.0f -> 1.25f
+            1.25f -> 1.5f
+            else -> 1.0f
+        }
+        _speechRateFlow.value = next
+        val engine = synchronized(lock) { tts }
+        runCatching { engine?.setSpeechRate(next) }
+        return next
+    }
 
     fun toggleSpeak(utteranceId: String, rawMarkdownOrText: String) {
         if (_state.value.speakingId == utteranceId) {
@@ -84,6 +102,9 @@ class LocalTtsController(appContext: Context) {
         val engine: TextToSpeech?
         synchronized(lock) {
             pendingUtterance = null
+            activeUtteranceId = null
+            activeFinalChunkId = null
+            activeChunkIds = emptySet()
             engine = tts
         }
         runCatching { engine?.stop() }
@@ -95,6 +116,9 @@ class LocalTtsController(appContext: Context) {
         synchronized(lock) {
             isReleased = true
             pendingUtterance = null
+            activeUtteranceId = null
+            activeFinalChunkId = null
+            activeChunkIds = emptySet()
             initRequested = false
             isEngineReady = false
             engine = tts
@@ -184,6 +208,7 @@ class LocalTtsController(appContext: Context) {
         readyEngine?.let { engine ->
             configureProgressListener(engine)
             applyDefaultLocaleSafely(engine)
+            runCatching { engine.setSpeechRate(_speechRateFlow.value) }
         }
         _state.update { it.copy(isReady = true, errorMessage = null) }
 
@@ -199,17 +224,27 @@ class LocalTtsController(appContext: Context) {
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     if (utteranceId != null) {
-                        _state.update { it.copy(speakingId = utteranceId, errorMessage = null) }
+                        val logicalId = synchronized(lock) {
+                            if (utteranceId in activeChunkIds) activeUtteranceId ?: utteranceId else utteranceId
+                        }
+                        _state.update { it.copy(speakingId = logicalId, errorMessage = null) }
                     }
                 }
 
                 override fun onDone(utteranceId: String?) {
-                    _state.update { current ->
-                        if (utteranceId == null || current.speakingId == utteranceId) {
-                            current.copy(speakingId = null)
-                        } else {
-                            current
+                    val shouldClear = synchronized(lock) {
+                        val clear = utteranceId == null ||
+                            utteranceId == activeFinalChunkId ||
+                            (activeFinalChunkId == null && utteranceId == _state.value.speakingId)
+                        if (clear) {
+                            activeUtteranceId = null
+                            activeFinalChunkId = null
+                            activeChunkIds = emptySet()
                         }
+                        clear
+                    }
+                    if (shouldClear) {
+                        _state.update { it.copy(speakingId = null) }
                     }
                 }
 
@@ -223,12 +258,20 @@ class LocalTtsController(appContext: Context) {
                 }
 
                 override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                    _state.update { current ->
-                        if (utteranceId == null || current.speakingId == utteranceId) {
-                            current.copy(speakingId = null)
-                        } else {
-                            current
+                    val shouldClear = synchronized(lock) {
+                        val belongsToActive = utteranceId == null ||
+                            utteranceId in activeChunkIds ||
+                            utteranceId == activeUtteranceId ||
+                            utteranceId == _state.value.speakingId
+                        if (belongsToActive) {
+                            activeUtteranceId = null
+                            activeFinalChunkId = null
+                            activeChunkIds = emptySet()
                         }
+                        belongsToActive
+                    }
+                    if (shouldClear) {
+                        _state.update { it.copy(speakingId = null) }
                     }
                 }
             })
@@ -236,14 +279,21 @@ class LocalTtsController(appContext: Context) {
     }
 
     private fun handleUtteranceError(utteranceId: String?) {
-        _state.update { current ->
-            val nextSpeaking = if (utteranceId == null || current.speakingId == utteranceId) {
-                null
-            } else {
-                current.speakingId
+        val shouldClear = synchronized(lock) {
+            val belongsToActive = utteranceId == null ||
+                utteranceId in activeChunkIds ||
+                utteranceId == activeUtteranceId ||
+                utteranceId == _state.value.speakingId
+            if (belongsToActive) {
+                activeUtteranceId = null
+                activeFinalChunkId = null
+                activeChunkIds = emptySet()
             }
+            belongsToActive
+        }
+        _state.update { current ->
             current.copy(
-                speakingId = nextSpeaking,
+                speakingId = if (shouldClear) null else current.speakingId,
                 errorMessage = "Speech playback failed.",
             )
         }
@@ -262,23 +312,55 @@ class LocalTtsController(appContext: Context) {
     }
 
     private fun dispatchSpeak(engine: TextToSpeech, utteranceId: String, cleanText: String) {
-        applyDefaultLocaleSafely(engine)
-        val result = runCatching {
-            engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-        }.getOrDefault(TextToSpeech.ERROR)
-
-        if (result == TextToSpeech.ERROR) {
+        val chunks = splitTextForSpeech(cleanText)
+        if (chunks.isEmpty()) {
             _state.update { current ->
-                current.copy(
-                    speakingId = if (current.speakingId == utteranceId) null else current.speakingId,
-                    errorMessage = "Speech playback failed.",
-                )
+                if (current.speakingId == utteranceId) current.copy(speakingId = null) else current
+            }
+            return
+        }
+        val chunkIds = if (chunks.size == 1) {
+            listOf(utteranceId)
+        } else {
+            chunks.indices.map { idx -> "$utteranceId#chunk$idx" }
+        }
+        synchronized(lock) {
+            activeUtteranceId = utteranceId
+            activeFinalChunkId = chunkIds.last()
+            activeChunkIds = chunkIds.toSet()
+        }
+
+        applyDefaultLocaleSafely(engine)
+        runCatching { engine.setSpeechRate(_speechRateFlow.value) }
+
+        for ((index, chunk) in chunks.withIndex()) {
+            val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val result = runCatching {
+                engine.speak(chunk, queueMode, null, chunkIds[index])
+            }.getOrDefault(TextToSpeech.ERROR)
+
+            if (result == TextToSpeech.ERROR) {
+                synchronized(lock) {
+                    if (activeUtteranceId == utteranceId) {
+                        activeUtteranceId = null
+                        activeFinalChunkId = null
+                        activeChunkIds = emptySet()
+                    }
+                }
+                _state.update { current ->
+                    current.copy(
+                        speakingId = if (current.speakingId == utteranceId) null else current.speakingId,
+                        errorMessage = "Speech playback failed.",
+                    )
+                }
+                return
             }
         }
     }
 
     companion object {
         const val SAFE_MAX_SPEECH_CHARS = 3900
+        const val MAX_CHUNK_SPEECH_CHARS = 3500
 
         private val FENCED_CODE_OPEN_REGEX = Regex("(?m)^\\s*`{3,}[a-zA-Z0-9_+.-]*\\s*$")
         private val FENCED_CODE_INLINE_REGEX = Regex("`{3,}")
@@ -297,11 +379,7 @@ class LocalTtsController(appContext: Context) {
 
         fun sanitizeMarkdownForSpeech(rawMarkdownOrText: String): String {
             if (rawMarkdownOrText.isBlank()) return ""
-            val maxAllowed = runCatching {
-                minOf(SAFE_MAX_SPEECH_CHARS, TextToSpeech.getMaxSpeechInputLength())
-            }.getOrDefault(SAFE_MAX_SPEECH_CHARS).coerceIn(1, SAFE_MAX_SPEECH_CHARS)
-
-            val cleaned = rawMarkdownOrText
+            return rawMarkdownOrText
                 .replace("\r\n", "\n")
                 .replace('\r', '\n')
                 .replace(FENCED_CODE_OPEN_REGEX, "")
@@ -321,17 +399,66 @@ class LocalTtsController(appContext: Context) {
                 .replace(MULTI_WHITESPACE_REGEX, " ")
                 .replace(MULTI_NEWLINE_REGEX, "\n\n")
                 .trim()
-
-            return truncateCodePointSafe(cleaned, maxAllowed)
         }
 
-        private fun truncateCodePointSafe(text: String, maxChars: Int): String {
-            if (text.length <= maxChars) return text
-            var end = maxChars
-            if (end > 0 && Character.isHighSurrogate(text[end - 1])) {
-                end--
+        fun splitTextForSpeech(
+            cleanText: String,
+            maxChunkChars: Int = MAX_CHUNK_SPEECH_CHARS,
+        ): List<String> {
+            val trimmed = cleanText.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val effectiveMax = runCatching {
+                minOf(maxChunkChars, TextToSpeech.getMaxSpeechInputLength())
+            }.getOrDefault(maxChunkChars).coerceIn(1, maxChunkChars)
+            if (trimmed.length <= effectiveMax) return listOf(trimmed)
+
+            val chunks = mutableListOf<String>()
+            var offset = 0
+            while (offset < trimmed.length) {
+                while (offset < trimmed.length && trimmed[offset].isWhitespace()) {
+                    offset++
+                }
+                if (offset >= trimmed.length) break
+                val targetEnd = minOf(trimmed.length, offset + effectiveMax)
+                val splitEnd = if (targetEnd < trimmed.length) {
+                    findSpeechSplitEnd(trimmed, offset, targetEnd)
+                } else {
+                    targetEnd
+                }
+                val chunk = trimmed.substring(offset, splitEnd).trim()
+                if (chunk.isNotEmpty()) {
+                    chunks.add(chunk)
+                }
+                offset = splitEnd.coerceAtLeast(offset + 1)
             }
-            return text.substring(0, end).trimEnd()
+            return chunks
+        }
+
+        private fun findSpeechSplitEnd(text: String, start: Int, targetEnd: Int): Int {
+            val minEnd = start + ((targetEnd - start) / 2).coerceAtLeast(1)
+            val paraBreak = text.lastIndexOf("\n\n", targetEnd - 1)
+            if (paraBreak >= minEnd) return paraBreak + 1
+
+            val lineBreak = text.lastIndexOf('\n', targetEnd - 1)
+            if (lineBreak >= minEnd) return lineBreak + 1
+
+            for (i in (targetEnd - 1) downTo minEnd) {
+                val ch = text[i]
+                if ((ch == '.' || ch == '!' || ch == '?') &&
+                    (i + 1 < text.length && text[i + 1].isWhitespace())
+                ) {
+                    return i + 1
+                }
+            }
+            for (i in (targetEnd - 1) downTo minEnd) {
+                if (text[i].isWhitespace()) return i + 1
+            }
+
+            var safeEnd = targetEnd
+            if (safeEnd > start + 1 && Character.isHighSurrogate(text[safeEnd - 1])) {
+                safeEnd--
+            }
+            return safeEnd
         }
     }
 }
