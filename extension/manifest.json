@@ -16,6 +16,7 @@
   ],
   "host_permissions": [
     "https://*.googleapis.com/*",
+    "wss://*.googleapis.com/*",
     "https://*.firebaseio.com/*",
     "https://*.firebaseapp.com/*"
   ],

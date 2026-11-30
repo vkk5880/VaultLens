@@ -158,7 +158,9 @@ export function ExtensionHybridAiPanel({
         const code = err instanceof Error ? err.message : '';
         setErrorMessage(
           code === 'POLICY_DENIED'
-            ? 'Blocked while Device Only is active. Switch to Hybrid Ready for cloud features.'
+            ? deviceOnly
+              ? 'Blocked while Device Only is active. Switch to Hybrid Ready for cloud features.'
+              : 'Cloud/Live policy denied. Check Firebase config, extension origin, or App Check debug token.'
             : 'Hybrid AI request could not complete. Check network or App Check configuration.',
         );
       }

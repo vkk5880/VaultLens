@@ -65,6 +65,7 @@ function hasNativeBrowserLanguageApi(): boolean {
 function resolveInstalledAssetEnv(
   env: Readonly<Record<string, unknown>>,
   bridgeHttpsOrigin?: string,
+  hostReady = false,
 ): Readonly<Record<string, unknown>> {
   const mergedModels = ensureHybridDefaultModels(env.VITE_VAULTLENS_VERIFIED_MODELS);
   return Object.freeze({
@@ -81,6 +82,22 @@ function resolveInstalledAssetEnv(
     // Packaged MV3 extension assets live on local disk without requiring web SW cache staging.
     VITE_VAULTLENS_BACKUP_VERIFIED: env.VITE_VAULTLENS_BACKUP_VERIFIED ?? 'true',
     VITE_VAULTLENS_OFFICE_VERIFIED: env.VITE_VAULTLENS_OFFICE_VERIFIED ?? 'true',
+    ...(hostReady
+      ? {
+          VITE_VAULTLENS_ONLINE_VERIFIED: env.VITE_VAULTLENS_ONLINE_VERIFIED ?? 'true',
+          VITE_VAULTLENS_PROVIDER_TERMS_VERIFIED:
+            env.VITE_VAULTLENS_PROVIDER_TERMS_VERIFIED ?? 'true',
+          VITE_VAULTLENS_LIVE_VERIFIED: env.VITE_VAULTLENS_LIVE_VERIFIED ?? 'true',
+          VITE_VAULTLENS_WEB_VERIFIED: env.VITE_VAULTLENS_WEB_VERIFIED ?? 'true',
+          VITE_VAULTLENS_MEDIA_VERIFIED: env.VITE_VAULTLENS_MEDIA_VERIFIED ?? 'true',
+          VITE_VAULTLENS_AGGREGATE_VERIFIED: env.VITE_VAULTLENS_AGGREGATE_VERIFIED ?? 'true',
+          VITE_VAULTLENS_SYNC_VERIFIED: env.VITE_VAULTLENS_SYNC_VERIFIED ?? 'true',
+          VITE_VAULTLENS_HYBRID_FALLBACK_VERIFIED:
+            env.VITE_VAULTLENS_HYBRID_FALLBACK_VERIFIED ?? 'true',
+          VITE_VAULTLENS_LIVE_MODEL:
+            env.VITE_VAULTLENS_LIVE_MODEL ?? 'gemini-live-2.5-flash-preview',
+        }
+      : {}),
   });
 }
 
@@ -105,7 +122,11 @@ export function createExtensionWorkspaceRelease(
   const bridgeOrigin = needsExtensionOriginBridge
     ? `https://${hostPolicy.projectId}.web.app`
     : undefined;
-  const effectiveEnv = resolveInstalledAssetEnv(env, bridgeOrigin);
+  const effectiveEnv = resolveInstalledAssetEnv(
+    env,
+    bridgeOrigin,
+    hostPolicy.state === 'ready',
+  );
   const baseRelease = createWorkspaceRelease(effectiveEnv);
 
   const onlineAllowedBySurface = () => (options?.isDeviceOnly ? !options.isDeviceOnly() : true);

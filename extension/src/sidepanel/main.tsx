@@ -1,7 +1,6 @@
 import { StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import '@web/app/styles.css';
-import { createExtensionWorkspaceRelease } from '../host/extension-release';
 import { SidePanelApp } from './SidePanelApp';
 
 export function mountSidePanelRoot(
@@ -11,7 +10,6 @@ export function mountSidePanelRoot(
 ): Root | null {
   if (!container) return null;
 
-  const releaseBundle = createExtensionWorkspaceRelease(import.meta.env);
   const reactRoot = createRoot(container, {
     onUncaughtError: () => {
       container.replaceChildren();
@@ -26,7 +24,7 @@ export function mountSidePanelRoot(
 
   reactRoot.render(
     <StrictMode>
-      <SidePanelApp releaseBundle={releaseBundle} />
+      <SidePanelApp />
     </StrictMode>,
   );
 

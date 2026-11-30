@@ -35,6 +35,7 @@ import type { ExtensionFirebaseHost } from './firebase-host';
 import { ensureExtensionAppCheck } from './extension-app-check';
 
 export const DEFAULT_EXTENSION_HYBRID_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_EXTENSION_LIVE_MODEL = 'gemini-live-2.5-flash-preview';
 
 export type ExtensionHybridMode =
   | 'auto-hybrid'
@@ -467,7 +468,7 @@ export function createExtensionHybridAiEngine(
   options: ExtensionHybridAiEngineOptions,
 ): ExtensionHybridAiEngine {
   const defaultModel = options.defaultModel ?? DEFAULT_EXTENSION_HYBRID_MODEL;
-  const defaultLiveModel = options.liveModel ?? defaultModel;
+  const defaultLiveModel = options.liveModel ?? DEFAULT_EXTENSION_LIVE_MODEL;
 
   async function acquireAI(): Promise<AI> {
     if (options.aiFactory) {

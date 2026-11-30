@@ -200,6 +200,7 @@ export async function ensureExtensionAppCheck(app: FirebaseApp): Promise<AppChec
  */
 export async function prepareAppCheck() {
   const sdk = await import('firebase/app-check');
+  await getExtensionAppCheckDebugToken();
   return (app: FirebaseApp, policy: ProjectPolicy, registry: ServiceRegistry): AppCheck | null => {
     const runtimeOrigin = globalThis.location?.origin;
     if (
@@ -230,7 +231,7 @@ export async function prepareAppCheck() {
             return exchangeDebugTokenForJwt(app, activeToken);
           },
         }),
-        isTokenAutoRefreshEnabled: false,
+        isTokenAutoRefreshEnabled: true,
       });
       initializedApps.set(app, check);
       registry.add('app-check', () => {
